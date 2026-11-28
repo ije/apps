@@ -39,7 +39,7 @@ flowchart LR
 
 The [bundler](../crates/cli/src/bundler/mod.rs) uses Oxc to parse, transform, and minify JavaScript, TypeScript, and JSX. It resolves dependencies separately for main, preload, and page code. It also processes HTML, CSS, assets, workers, native addons, and custom loaders.
 
-The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal `import.meta.resolve()` calls identify pages or script chunks. A `new Worker()` or `fork()` call with a path that the bundler can read from the code makes that file a script chunk. Literal `loadFile()` calls in main code also include the target HTML and its dependencies in the bundle.
+The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal `import.meta.resolve()` calls identify pages or script chunks. A `new Worker()` or `fork()` call with a path that the bundler can read from the code makes that file a script chunk. Literal `loadFile()` calls in main code also include the target HTML and its dependencies in the bundle. A CSS file that a page script names becomes a style sheet of the bundle, which a `<link>` element loads when a script sets its `href`.
 
 JavaScript apps use `apps-runtime` as their executable and `app.js` as their main entry. Apps with `"type": "rust"` use a Cargo binary linked to `pierre-apps`, which exposes the `apps-runtime` app API. Their entry calls `app::run()`, creates windows, and registers native handlers through the [Rust app API](../crates/runtime/src/desktop/app.rs).
 
@@ -55,7 +55,7 @@ Modules with cycles, CommonJS, top-level await, or other incompatible constructs
 
 [bundle.rs](../crates/runtime/src/bundle.rs) defines `app.bundle`. It starts with an eight-byte header: `APP\0` and a format version. Postcard data follows the header:
 
-- Files: main code, script chunks, package metadata, asset maps, and native addons.
+- Files: main code, script chunks, style sheets for `<link>` elements, package metadata, asset maps, and native addons.
 - Pages: one packed block for each page, with its parsed HTML document, stylesheets, and inline style declarations.
 - Optional bytecode: an index followed by blocks at eight-byte aligned offsets.
 

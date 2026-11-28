@@ -1249,3 +1249,63 @@ fn keyframes_append_rule_only_appends() {
     )
     .unwrap();
 }
+
+#[test]
+fn script_links_load_bundled_sheets_and_drop_them_when_removed() {
+  let host = Rc::new(RefCell::new(Host::default()));
+  let app = apps_runtime::bundle::AppInfo {
+    scripts: std::sync::Arc::new(std::collections::HashMap::from([
+      (
+        "sheet-0.css".into(),
+        bytes::Bytes::from_static(b".x { width: 10px }"),
+      ),
+      (
+        "sheet-1.css".into(),
+        bytes::Bytes::from_static(b".x { width: 20px }"),
+      ),
+    ])),
+    ..Default::default()
+  };
+  host.borrow_mut().app = Rc::new(app);
+  let mut page = Page {
+    doc: Document::parse("<html><head></head><body><div id=a class=x></div></body></html>"),
+    ..Default::default()
+  };
+  page.state.base = Some(url::Url::parse("apps:///index.html").unwrap());
+  host.borrow().store.borrow_mut().pages.insert(1, page);
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .eval(
+      r#"__appsSetLocation('apps:///index.html'); globalThis.testResult = 'pending';
+      const width = () => getComputedStyle(document.getElementById('a')).width;
+      const loaded = link => new Promise(resolve => { link.onload = () => resolve('load'); link.onerror = () => resolve('error'); });
+      (async () => {
+        const steps = [], link = document.createElement('link'), before = width();
+        link.rel = 'stylesheet'; link.href = '/sheet-0.css'; let done = loaded(link); document.head.append(link);
+        steps.push(await done, width(), link.sheet.cssRules[0].cssText);
+        done = loaded(link); link.href = 'sheet-1.css'; steps.push(await done, width());
+        done = loaded(link); link.href = 'missing.css'; steps.push(await done, width() === before, link.sheet);
+        done = loaded(link); link.setAttribute('href', '/sheet-0.css'); steps.push(await done, width());
+        link.remove(); steps.push(width() === before);
+        done = loaded(link); document.head.append(link); steps.push(await done, width());
+        link.removeAttribute('href'); steps.push(width() === before);
+        const remote = document.createElement('link'); remote.rel = 'stylesheet'; remote.href = 'https://example.com/a.css'; done = loaded(remote); document.head.append(remote); steps.push(await done);
+        const gone = document.createElement('link'); gone.rel = 'stylesheet'; gone.href = '/sheet-1.css'; let fired = false; gone.onload = gone.onerror = () => fired = true;
+        document.head.append(gone); gone.remove(); await new Promise(resolve => setTimeout(resolve, 20)); steps.push(fired, width() === before);
+        const icon = document.createElement('link'); icon.rel = 'icon'; icon.href = '/sheet-1.css'; document.head.append(icon); steps.push(width() === before);
+        return steps.join();
+      })().then(value => testResult = value, error => testResult = String(error));"#,
+      "test",
+    )
+    .unwrap();
+  let started = std::time::Instant::now();
+  while engine.eval("testResult", "test").unwrap() == "pending" {
+    engine.tick().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+  }
+  assert_eq!(
+    engine.eval("testResult", "test").unwrap(),
+    "load,10px,.x { width: 10px; },load,20px,error,true,,load,10px,true,load,10px,true,error,false,true,true"
+  );
+}

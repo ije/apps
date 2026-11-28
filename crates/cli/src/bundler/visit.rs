@@ -939,7 +939,9 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
           _ => None,
         }
         && let Some(file) = value.strip_prefix('/')
-        && Path::new(file).extension().is_some_and(is_asset)
+        && Path::new(file)
+          .extension()
+          .is_some_and(|extension| is_asset(extension) || extension == "css")
         && !is_remote(self.path)
         && let Ok(path) = self.builder.shared.root.join(file).canonicalize()
         && path.starts_with(&self.builder.shared.root)

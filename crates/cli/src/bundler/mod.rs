@@ -45,6 +45,7 @@ struct Shared {
   files: Rc<RefCell<BTreeSet<PathBuf>>>,
   production: bool,
   meta_env: Value,
+  // The pages and the style sheets for `<link>` elements that the build makes, by their file: a name and the text.
   pages: RefCell<BBTreeMap<PathBuf, (String, String)>>,
   manifests: RefCell<BBTreeMap<PathBuf, Rc<Value>>>,
   workers: RefCell<BBTreeMap<(PathBuf, Realm), usize>>,
@@ -542,6 +543,25 @@ impl Builder {
     ) {
       let index = self.script_chunk(path.to_owned())?;
       return Ok(Some(format!("apps:///script-{index}.js")));
+    }
+    if path.extension().is_some_and(|extension| extension == "css") {
+      let known = self
+        .shared
+        .pages
+        .borrow()
+        .get(path)
+        .map(|(name, _)| name.clone());
+      let name = match known {
+        Some(name) => name,
+        None => {
+          let text = css::css(path, None, &mut Vec::new(), &self.shared)?;
+          let mut pages = self.shared.pages.borrow_mut();
+          let name = format!("sheet-{}.css", pages.len());
+          pages.insert(path.to_owned(), (name.clone(), text));
+          name
+        }
+      };
+      return Ok(Some(format!("apps:///{name}")));
     }
     let Some(name) = self.shared.asset_name(path) else {
       return Ok(None);

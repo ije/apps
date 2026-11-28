@@ -116,6 +116,61 @@ fn page_script_asset_paths_become_bundled_assets() {
 }
 
 #[test]
+fn page_script_stylesheets_become_bundled_sheets() {
+  let dir = tempfile::tempdir().unwrap();
+  let app = dir.path().join("app");
+  fs::create_dir_all(app.join("themes")).unwrap();
+  fs::write(app.join("themes/cover.png"), b"png").unwrap();
+  fs::write(app.join("themes/base.css"), ".base { color: red }").unwrap();
+  fs::write(
+    app.join("themes/dark.css"),
+    "@import './base.css'; body { background: url(cover.png) }",
+  )
+  .unwrap();
+  fs::write(app.join("themes/light.css"), "body { color: black }").unwrap();
+  fs::write(
+    app.join("page.js"),
+    "import light from './themes/light.css?url'; document.querySelector('link').href = matchMedia('(prefers-color-scheme: dark)').matches ? '/themes/dark.css' : light; console.log('/themes/missing.css', `/themes/dark.css`);",
+  )
+  .unwrap();
+  fs::write(
+    app.join("index.html"),
+    "<link rel=stylesheet href=themes/light.css><script type='module' src='./page.js'></script>",
+  )
+  .unwrap();
+  let entry = app.join("main.js");
+  fs::write(&entry, "console.log(import.meta.resolve('./index.html'));").unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  let root = app.canonicalize().unwrap();
+  let cover = asset_name(&root, &root.join("themes/cover.png")).unwrap();
+  let sheets: Vec<_> = files
+    .keys()
+    .filter(|name| name.starts_with("sheet-"))
+    .collect();
+  assert_eq!(
+    sheets,
+    ["sheet-1.css", "sheet-2.css"],
+    "{:?}",
+    files.keys().collect::<Vec<_>>()
+  );
+  let dark = files
+    .values()
+    .find(|text| text.contains("background"))
+    .unwrap();
+  assert!(
+    dark.contains(".base") && dark.contains(&format!("apps:///{cover}")),
+    "{dark}"
+  );
+  let output = files.values().cloned().collect::<String>();
+  assert!(
+    output.contains(r#"? \"apps:///sheet-1.css\" : "#)
+      && output.contains(r#"console.log(\"/themes/missing.css\", \"apps:///sheet-1.css\")"#)
+      && output.contains(r#"$appsDefault = \"apps:///sheet-2.css\""#),
+    "{output}"
+  );
+}
+
+#[test]
 fn production_optimizes_html_scripts() {
   let dir = tempfile::tempdir().unwrap();
   fs::write(dir.path().join("page.ts"), "const unused: string = 'UNUSED_PAGE_MARKER'; await Promise.resolve(); document.querySelector('h1').textContent = '</script>';").unwrap();

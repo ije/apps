@@ -328,14 +328,14 @@ impl AppInfo {
     Ok(app)
   }
 
-  // Adds the native addons and script chunks of a development bundle.
+  // Adds the native addons, script chunks and style sheets of a development bundle.
   pub fn install(&mut self, files: &BBTreeMap<String, String>) -> Result<()> {
     let paths: HashMap<String, std::path::PathBuf> =
       serde_json::from_str(files.get("native.json").map_or("{}", String::as_str))?;
     self.native_modules.extend(paths);
     let mut scripts = files
       .iter()
-      .filter(|(name, _)| name.starts_with("script-"))
+      .filter(|(name, _)| name.starts_with("script-") || name.starts_with("sheet-"))
       .peekable();
     if scripts.peek().is_some() {
       std::sync::Arc::make_mut(&mut self.scripts)
@@ -573,7 +573,7 @@ pub fn read(directory: &Path) -> Result<Bundle> {
   for (name, source) in mapped.files {
     let duplicate = if name == "app.js" {
       bundle.main.replace(bytes.slice_ref(source)).is_some()
-    } else if name.starts_with("script-") || name.ends_with(".node") {
+    } else if name.starts_with("script-") || name.starts_with("sheet-") || name.ends_with(".node") {
       bundle
         .scripts
         .insert(name, bytes.slice_ref(source))

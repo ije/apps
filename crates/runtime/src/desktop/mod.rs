@@ -131,7 +131,7 @@ impl Desktop {
               for (name, source) in bundle.files.iter() {
                 if name.ends_with(".html") {
                   pages.insert(name.clone(), source.clone());
-                } else if name.starts_with("script-") {
+                } else if name.starts_with("script-") || name.starts_with("sheet-") {
                   scripts.insert(name.clone(), source.clone().into());
                 }
               }

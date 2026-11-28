@@ -179,7 +179,7 @@
       const tag = rec.tag; if (tag.includes('-')) customTags.add(tag);
       if (tag === 'base' || tag === 'title') rare[tag]++;
       if (tag === 'template' && end > i + 5 && rec.attrs.has('shadowrootmode')) (declarative ??= []).push(rec);
-      media ||= tag === 'img' || tag === 'video' || tag === 'audio';
+      media ||= tag === 'img' || tag === 'video' || tag === 'audio' || tag === 'link';
       if (tag === 'webview') (parsedWebviews ??= []).push(rec);
       if (readers) noteNode(rec, up);
       if (tag === 'input' && end > i + 5 && rec.attrs.has('checked')) (radios ??= []).push(rec);
@@ -899,7 +899,7 @@
       if (parented) forgetRemoved();
       if (removal) change(removal);
       if (observed) change({ type: 'childList', target: this, addedNodes: listOf(NodeList, [child]), previousSibling: child.previousSibling, nextSibling: child.nextSibling });
-      if (kid.tag === 'link' && kid.attrs.has('href') && /(^|\s)(stylesheet|preload|modulepreload)(\s|$)/i.test(kid.attrs.get('rel') ?? '') && child.isConnected) setTimeout(() => dispatch(child, new Event('error')));
+      if (kid.tag === 'link' && kid.attrs.has('href') && child.isConnected) { if (/(^|\s)(preload|modulepreload)(\s|$)/i.test(kid.attrs.get('rel') ?? '')) setTimeout(() => dispatch(child, new Event('error'))); else child._loadSheet(true); }
       return child;
     }
     removeChild(child) {
@@ -2022,7 +2022,7 @@
     if (decodes.size) for (const [request, result] of host('dom.decoded')) { decodes.get(request)?.(result); decodes.delete(request); }
     if (placeholders) for (const [node, width, height] of call('dom.frames')) { const canvas = wrap(node); if (canvas.width !== width) canvas.setAttribute('width', width); if (canvas.height !== height) canvas.setAttribute('height', height); }
   };
-  globalThis.__appsImages = root => { find(root._m, rec => { if (rec.tag === 'img' && (rec.attrs.has('src') || rec.attrs.has('srcset'))) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
+  globalThis.__appsImages = root => { find(root._m, rec => { if (rec.tag === 'img' && (rec.attrs.has('src') || rec.attrs.has('srcset'))) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); else if (rec.tag === 'link' && rec.attrs.has('href')) of(rec)._loadSheet(true); return false; }); };
   // Retain playing media after page code drops it, as browsers do.
   const players = new Map(), playing = new Set(), mediaFeature = globalThis.__appsMedia;
   // Node ids can come back, so a collected element closes its player only when no live element has the id.
@@ -3952,6 +3952,22 @@
   Object.defineProperty(Document.prototype, 'styleSheets', { configurable: true, get() { return styleSheetsOf(this); } });
   const ownSheet = node => { let inert = !node.isConnected; for (let rec = node._m.up; rec && !inert; rec = rec.up) inert = rec.tag === 'template' || rec.tag === 'noscript'; return inert ? node._sheet = null : node._sheet ??= new CSSStyleSheet({}, node); };
   Object.defineProperty(HTMLStyleElement.prototype, 'sheet', { configurable: true, get() { return ownSheet(this); } });
+  // A stylesheet link loads a sheet of the build, a local file, or a remote sheet with the httpImport feature. With
+  // `keep`, a link that has a sheet keeps it.
+  HTMLLinkElement.prototype._loadSheet = function (keep = false) {
+    if (!this.isConnected) return;
+    const href = this.getAttribute('href'), rel = this.getAttribute('rel') ?? '';
+    // As in Chrome, a link that stops being a stylesheet drops its sheet, but its load still fires its event.
+    if (!href || !/(^|\s)stylesheet(\s|$)/i.test(rel) || /(^|\s)alternate(\s|$)/i.test(rel)) { call('dom.link', this._id, null); return; }
+    const load = this._sheetLoad = {}, url = resolved(href), current = () => load === this._sheetLoad && this.isConnected;
+    (async () => {
+      let done = call('dom.link', this._id, url, null, keep);
+      if (done === 'remote') { const response = await fetch(url), text = response.ok && await response.text(); done = text !== false && current() && call('dom.link', this._id, url, text); }
+      return done;
+    })().catch(() => false).then(done => { this._linked = undefined; this._sheet = null; setTimeout(() => { if (current()) dispatch(this, new Event(done ? 'load' : 'error')); }); });
+  };
+  HTMLLinkElement.prototype.setAttribute = function (name, value) { HTMLElement.prototype.setAttribute.call(this, name, value); if (name === 'href' || name === 'rel') this._loadSheet(); };
+  HTMLLinkElement.prototype.removeAttribute = function (name) { HTMLElement.prototype.removeAttribute.call(this, name); if (name === 'href' || name === 'rel') this._loadSheet(); };
   Object.defineProperty(HTMLLinkElement.prototype, 'sheet', { configurable: true, get() { return /(^|\s)stylesheet(\s|$)/i.test(this.getAttribute('rel') ?? '') && (this._linked ??= call('dom.css', this._id) !== null) ? ownSheet(this) : null; } });
   Object.defineProperty(Node.prototype, 'baseURI', { configurable: true, get() { return document.baseURI; } });
   globalThis.Option = function Option(text = '', value, defaultSelected = false, selected = false) { const option = document.createElement('option'); if (text !== '') option.text = text; if (value !== undefined) option.value = value; option.defaultSelected = defaultSelected; option.selected = selected; return option; };

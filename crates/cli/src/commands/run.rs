@@ -339,6 +339,7 @@ pub fn run(
                   .collect();
                 let main = |(name, _): &(&String, &String)| {
                   !name.ends_with(".html")
+                    && !name.starts_with("sheet-")
                     && (!name.starts_with("script-") || chunks.contains(*name))
                 };
                 running.iter().filter(main).eq(next.iter().filter(main))

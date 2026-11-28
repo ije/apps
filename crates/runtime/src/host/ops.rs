@@ -962,6 +962,51 @@ impl Host {
         page.dirty |= std::mem::take(&mut state.dirty);
         return Ok(json!(loaded));
       }
+      // The sheet of a `<link>`: a sheet of the build, a local file, or the text of a remote sheet.
+      if op == "dom.link" {
+        let node = args[0].as_u64().context("Invalid node")? as usize;
+        ensure!(
+          page
+            .doc
+            .nodes
+            .get(node)
+            .is_some_and(|node| node.tag == "link"),
+          "Invalid link"
+        );
+        if args[3] == true && page.doc.nodes[node].stylesheet.is_some() {
+          return Ok(json!(true));
+        }
+        let http = self.app.features.has(crate::bundle::Feature::HttpImport);
+        let text = match (args[1].as_str(), args[2].as_str()) {
+          (_, Some(text)) => http.then(|| text.to_owned()),
+          (None, _) => None,
+          (Some(url), _) => {
+            let base = state.base.as_ref().context("Missing page URL")?;
+            let url = base.join(url)?;
+            if matches!(url.scheme(), "http" | "https") {
+              if http {
+                return Ok(json!("remote"));
+              }
+              None
+            } else if url.scheme() == "apps" && url.path().starts_with("/sheet-") {
+              let text = self.app.scripts.get(&url.path()[1..]);
+              text.map(|text| String::from_utf8_lossy(text).into_owned())
+            } else {
+              crate::bundle::local_path(&self.app.assets, base, &url)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+            }
+          }
+        };
+        let found = text.is_some();
+        let sheet = text.map(|text| std::rc::Rc::new(crate::css::sheet::Stylesheet::parse(&text)));
+        if sheet.is_some() || page.doc.nodes[node].stylesheet.is_some() {
+          page.doc.nodes[node].stylesheet = sheet;
+          state.styles.cache.cssom.remove(&node);
+          state.styles.invalidate();
+          page.dirty = true;
+        }
+        return Ok(json!(found));
+      }
       if op == "dom.imageURL" {
         let node = args[0].as_u64().context("Invalid node")? as usize;
         ensure!(node < page.doc.nodes.len(), "Invalid node id");
