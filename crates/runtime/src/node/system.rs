@@ -169,6 +169,143 @@ pub(crate) enum Codec {
   Encode(flate2::Compress),
   // The dictionary of a zlib stream waits here until its header asks for it.
   Decode(flate2::Decompress, bool, Option<Vec<u8>>),
+  Brotli(Brotli),
+}
+
+// macOS decodes Brotli in libcompression, so the runtime ships no decoder there.
+#[cfg(target_os = "macos")]
+pub(crate) struct Brotli(Box<[usize; 5]>);
+
+#[cfg(target_os = "macos")]
+#[link(name = "compression")]
+unsafe extern "C" {
+  fn compression_stream_init(stream: *mut [usize; 5], operation: i32, algorithm: i32) -> i32;
+  fn compression_stream_process(stream: *mut [usize; 5], flags: i32) -> i32;
+  fn compression_stream_destroy(stream: *mut [usize; 5]) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for Brotli {}
+
+#[cfg(target_os = "macos")]
+impl Drop for Brotli {
+  fn drop(&mut self) {
+    unsafe { compression_stream_destroy(&mut *self.0) };
+  }
+}
+
+#[cfg(target_os = "macos")]
+impl Brotli {
+  pub(crate) fn new() -> Result<Self> {
+    let mut stream = Box::new([0; 5]);
+    ensure!(
+      unsafe { compression_stream_init(&mut *stream, 1, 0xB02) } == 0,
+      "Brotli is not available"
+    );
+    Ok(Self(stream))
+  }
+
+  // The fields are dst_ptr, dst_size, src_ptr, src_size and state. Returns true at the end of the stream.
+  pub(crate) fn decode(&mut self, input: &[u8], output: &mut Vec<u8>, limit: u64) -> Result<bool> {
+    let stream = &mut *self.0;
+    (stream[2], stream[3]) = (input.as_ptr() as usize, input.len());
+    loop {
+      if output.capacity() - output.len() < 1024 {
+        output.reserve(output.capacity().max(1024));
+      }
+      let free = output.capacity() - output.len();
+      (stream[0], stream[1]) = (output.as_mut_ptr() as usize + output.len(), free);
+      let status = unsafe { compression_stream_process(stream, 0) };
+      unsafe { output.set_len(output.len() + free - stream[1]) };
+      ensure!(
+        output.len() as u64 <= limit,
+        "Cannot create a Buffer larger than {limit} bytes"
+      );
+      match status {
+        1 => return Ok(true),
+        0 if stream[3] == 0 && stream[1] > 0 => return Ok(false),
+        0 => {}
+        _ => bail!("Decompression failed"),
+      }
+    }
+  }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct Brotli(Box<brotli_decompressor::BrotliState<HeapAlloc, HeapAlloc, HeapAlloc>>);
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct Cell<T>(Box<[T]>);
+
+#[cfg(not(target_os = "macos"))]
+impl<T> brotli_decompressor::SliceWrapper<T> for Cell<T> {
+  fn slice(&self) -> &[T] {
+    &self.0
+  }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl<T> brotli_decompressor::SliceWrapperMut<T> for Cell<T> {
+  fn slice_mut(&mut self) -> &mut [T] {
+    &mut self.0
+  }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct HeapAlloc;
+
+#[cfg(not(target_os = "macos"))]
+impl<T: Clone + Default> brotli_decompressor::Allocator<T> for HeapAlloc {
+  type AllocatedMemory = Cell<T>;
+  fn alloc_cell(&mut self, len: usize) -> Cell<T> {
+    Cell(vec![T::default(); len].into_boxed_slice())
+  }
+  fn free_cell(&mut self, _data: Cell<T>) {}
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Brotli {
+  pub(crate) fn new() -> Result<Self> {
+    Ok(Self(Box::new(brotli_decompressor::BrotliState::new(
+      HeapAlloc, HeapAlloc, HeapAlloc,
+    ))))
+  }
+
+  // Returns true at the end of the stream.
+  pub(crate) fn decode(&mut self, input: &[u8], output: &mut Vec<u8>, limit: u64) -> Result<bool> {
+    use brotli_decompressor::BrotliResult;
+    let (mut available_in, mut read) = (input.len(), 0);
+    loop {
+      if output.capacity() - output.len() < 1024 {
+        output.reserve(output.capacity().max(1024));
+      }
+      let start = output.len();
+      output.resize(output.capacity(), 0);
+      let (mut available_out, mut written, mut total) = (output.len() - start, start, 0);
+      let result = brotli_decompressor::BrotliDecompressStream(
+        &mut available_in,
+        &mut read,
+        input,
+        &mut available_out,
+        &mut written,
+        output,
+        &mut total,
+        &mut self.0,
+      );
+      output.truncate(written);
+      ensure!(
+        output.len() as u64 <= limit,
+        "Cannot create a Buffer larger than {limit} bytes"
+      );
+      match result {
+        BrotliResult::ResultSuccess => return Ok(true),
+        BrotliResult::NeedsMoreInput => return Ok(false),
+        BrotliResult::NeedsMoreOutput => {}
+        BrotliResult::ResultFailure => bail!("Decompression failed"),
+      }
+    }
+  }
 }
 
 impl Codec {
@@ -193,6 +330,7 @@ impl Codec {
         bits,
       )),
       ("gzip", true) => Self::Decode(Decompress::new_gzip(bits), true, None),
+      ("brotli", true) => Self::Brotli(Brotli::new()?),
       ("deflate" | "deflate-raw", true) => Self::Decode(
         Decompress::new_with_window_bits(format == "deflate", bits),
         false,
@@ -205,6 +343,7 @@ impl Codec {
         Self::Encode(encoder) => encoder.set_dictionary(dictionary).map(drop)?,
         Self::Decode(_, _, pending) if format == "deflate" => *pending = Some(dictionary.to_vec()),
         Self::Decode(decoder, ..) => decoder.set_dictionary(dictionary).map(drop)?,
+        Self::Brotli(_) => {}
       }
     }
     Ok(codec)
@@ -218,6 +357,13 @@ impl Codec {
     limit: u64,
   ) -> Result<Vec<u8>> {
     use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
+    if let Self::Brotli(brotli) = self {
+      let mut output = Vec::with_capacity((input.len() * 4).clamp(1024, 1 << 20));
+      if !*ended {
+        *ended = brotli.decode(input, &mut output, limit)?;
+      }
+      return Ok(output);
+    }
     let mut output =
       Vec::with_capacity((input.len() / 2 + 1024).min(limit.saturating_add(1) as usize));
     loop {
@@ -225,6 +371,7 @@ impl Codec {
         output.reserve(output.capacity());
       }
       let (status, read, written) = match self {
+        Self::Brotli(_) => break,
         Self::Encode(encoder) => {
           if *ended {
             break;

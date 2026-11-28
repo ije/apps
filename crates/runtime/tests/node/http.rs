@@ -467,3 +467,20 @@ fn a_custom_check_server_identity_replaces_the_host_name_check() {
     "#),
   );
 }
+
+#[test]
+fn brotli_bodies_decode() {
+  run(
+    r#"
+        const {assert,http,zlib}=__apps,text=JSON.stringify({a:'x'.repeat(1000)}),br=Buffer.from('G+8D+I3UYs0Z7tQiYXh7S6evJKktEDj0hRE=','base64');
+        assert.strictEqual(zlib.brotliDecompressSync(br).toString(),text);
+        assert.strictEqual(typeof zlib.createBrotliCompress,'undefined');
+        const server=http.createServer((req,res)=>{res.setHeader('Content-Encoding','br');res.end(br);});
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const body=await new Promise((resolve,reject)=>http.get({host:'127.0.0.1',port:server.address().port},res=>{let body='';res.pipe(zlib.createBrotliDecompress()).on('data',chunk=>body+=chunk).on('end',()=>resolve(body)).on('error',reject);}));
+        assert.strictEqual(body,text);
+        await assert.rejects(new Promise((resolve,reject)=>zlib.brotliDecompress(Buffer.from('nope'),(error,data)=>error?reject(error):resolve(data))),{code:'Z_DATA_ERROR'});
+        server.close();
+    "#,
+  );
+}
