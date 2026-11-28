@@ -222,6 +222,17 @@ mod process {
         "--bundle-stdin --devtools-mcp=0 -- {entry} \n--bundle-stdin --devtools-mcp=0 -- {entry} 4242 token\n"
       )
     );
+    // The folder of the token is private, also where the temp folder is shared, like /tmp on Linux.
+    let folder = fs::read_dir(std::env::temp_dir())
+      .unwrap()
+      .flatten()
+      .map(|entry| entry.path())
+      .find(|path| fs::read_to_string(path.join("devtools")).is_ok_and(|text| text == "4242 token"))
+      .unwrap();
+    assert_eq!(
+      fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+      0o700
+    );
   }
 
   #[test]

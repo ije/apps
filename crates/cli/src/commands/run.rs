@@ -111,9 +111,15 @@ pub fn run(
   let mut writer = None;
   let mut input: Option<ChildStdin> = None;
   let mut running: Option<BBTreeMap<String, String>> = None;
-  // A private folder (0700), so no other user can read the bundle or plant a link. Drop removes it.
+  // A private folder (0700), so no other user can read the bundle or the devtools token, or plant a link. Drop
+  // removes it.
   let dev_folder = (rust.is_none() || mcp.is_some())
-    .then(tempfile::tempdir)
+    .then(|| {
+      let mut folder = tempfile::Builder::new();
+      #[cfg(unix)]
+      folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+      folder.tempdir()
+    })
     .transpose()?;
   let dev_bundle = dev_folder
     .as_ref()
