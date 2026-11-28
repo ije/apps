@@ -505,12 +505,15 @@ pub(crate) fn flags(
           let bytes = value.as_bytes();
           !prop.is_custom()
             && bytes.iter().enumerate().any(|(index, &byte)| {
-              byte == b'v'
-                && matches!(bytes.get(index + 1), Some(b'w' | b'h' | b'i' | b'b' | b'm'))
+              // Units take any case.
+              byte.eq_ignore_ascii_case(&b'v')
+                && bytes.get(index + 1).is_some_and(|next| {
+                  matches!(next.to_ascii_lowercase(), b'w' | b'h' | b'i' | b'b' | b'm')
+                })
                 && bytes[..index]
                   .iter()
                   .rev()
-                  .find(|byte| !matches!(byte, b's' | b'l' | b'd'))
+                  .find(|byte| !matches!(byte.to_ascii_lowercase(), b's' | b'l' | b'd'))
                   .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
             })
         }),
@@ -725,6 +728,24 @@ mod tests {
       .filter_map(|id| Some((doc.nodes[id].attrs.get("id")?.clone(), id)))
       .collect();
     (doc, styles, move |name: &str| ids[name])
+  }
+
+  #[test]
+  fn viewport_units_read_the_viewport_in_any_case() {
+    let (doc, styles, id) = page(
+      "<div id=a style='width:10VW'></div><div id=b style='height:10Vh'></div>\
+       <div id=c style='margin:1Dvmin'></div><div id=d style='width:10px'></div>",
+    );
+    for (name, reads) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+      let node = id(name);
+      let flags = super::flags(
+        &doc.nodes[node].tag,
+        &styles.values[node],
+        &styles.lengths[node],
+        600.,
+      );
+      assert_eq!(flags & READS_VIEWPORT != 0, reads, "{name}");
+    }
   }
 
   #[test]
