@@ -194,6 +194,9 @@ unsafe extern "C" fn page_limit(ctx: Ptr, _: Ptr) -> bool {
   again()
 }
 
+// The most time that one tick runs due tasks, so frames and input come between the tasks of a long queue.
+const SLICE: std::time::Duration = std::time::Duration::from_millis(8);
+
 static STOPPING: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 static STOP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -500,27 +503,47 @@ impl JsContext {
     self.engine.collect_garbage();
   }
 
+  // Runs due tasks for one slice, or less when a frame or input waits. 0 means that tasks are left.
   pub fn tick(&self) -> Result<i64> {
+    Ok(self.slice()?.unwrap_or(0))
+  }
+
+  // Runs all due tasks, for loops that wait for no frames.
+  pub fn tick_all(&self) -> Result<i64> {
+    loop {
+      if let Some(delay) = self.slice()? {
+        return Ok(delay);
+      }
+    }
+  }
+
+  fn slice(&self) -> Result<Option<i64>> {
     if let Some(napi) = &self.napi {
       napi.sweep();
       napi.drain();
     }
-    // `__appsTick` runs tasks for about 8 ms at most and returns -2 when tasks are left: they are due now.
-    let delay = self
-      .engine
-      .api()
-      .call_json(self.engine.ptr(), "__appsTick", &[], |value| {
-        self.engine.api().to_f64(self.engine.ptr(), value)
-      })
-      .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
-    // Delays can be fractional, so round up or the loop wakes before the timer is due.
-    Ok(if delay == -2. {
-      0
-    } else if delay.is_finite() {
-      delay.ceil() as i64
-    } else {
-      -1
-    })
+    let start = std::time::Instant::now();
+    loop {
+      // `__appsTick` runs tasks for about 1 ms and returns -2 when tasks are left.
+      let delay = self
+        .engine
+        .api()
+        .call_json(self.engine.ptr(), "__appsTick", &[], |value| {
+          self.engine.api().to_f64(self.engine.ptr(), value)
+        })
+        .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
+      if delay != -2. {
+        // Delays can be fractional, so round up or the loop wakes before the timer is due.
+        return Ok(Some(if delay.is_finite() {
+          delay.ceil() as i64
+        } else {
+          -1
+        }));
+      }
+      if renderer::work_waiting() || start.elapsed() >= SLICE {
+        return Ok(None);
+      }
+    }
   }
 
   pub fn validate_bundle(&self, files: &BBTreeMap<String, String>) -> Result<()> {

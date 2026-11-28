@@ -31,7 +31,7 @@ pub(crate) use glass::available as supports_glass;
 pub(crate) use metal::{Atlas, Present, prewarm};
 pub(crate) use threads::{
   AppThread, app_thread, ask, end_thread, native_after, native_post, native_sync, park_render,
-  post, run_after, spawn_render,
+  post, run_after, spawn_render, waiting,
 };
 pub(crate) use window::Window;
 pub use window::WindowControl;

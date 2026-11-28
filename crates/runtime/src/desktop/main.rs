@@ -141,7 +141,7 @@ impl Main {
   // Runs the due timers and tasks of the main script, for a check without windows.
   pub(crate) fn tick(&self) -> Result<()> {
     if let Some(engine) = &self.engine {
-      engine.tick()?;
+      engine.tick_all()?;
     }
     Ok(())
   }

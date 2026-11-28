@@ -220,8 +220,8 @@ mod tests {
       ensure!(std::time::Instant::now() < deadline, "No reply from Rust");
       std::thread::sleep(std::time::Duration::from_millis(1));
       desktop.pump(None, None)?;
-      preload.tick()?;
-      page.tick()?;
+      preload.tick_all()?;
+      page.tick_all()?;
     }
     assert_eq!(
       page.eval("typeof process + ':' + typeof __appsNative", "test")?,

@@ -297,8 +297,8 @@
     phase = 0;
     return __appsDelay();
   };
-  // Yield -2 after about 8 ms, so frames and input can run between tasks. Check time every 8 tasks to limit clock overhead.
-  globalThis.__appsTick = () => { const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 8)) return delay; codec.drain(); } };
+  // Yield -2 after about 1 ms, so Rust can see a waiting frame or input. Check time every 8 tasks to limit clock overhead.
+  globalThis.__appsTick = () => { const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1)) return delay; codec.drain(); } };
   globalThis.__appsDelay = () => {
     if (ticks.length || immediates.size || bridge.poll.queued()) return 0;
     const at = earliest(), delay = at === Infinity ? -1 : Math.max(0, at - clock());

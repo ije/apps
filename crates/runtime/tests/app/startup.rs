@@ -267,3 +267,35 @@ fn a_busy_window_keeps_timers_captures_and_the_exit_code() {
     assert!(text.contains(step), "{step}: {text}");
   }
 }
+
+#[test]
+fn checks_run_every_timer_that_is_due_at_startup() {
+  let code = r#"
+        let ran = 0;
+        for (let i = 0; i < 16; i++) setTimeout(() => { const end = performance.now() + 1.5; while (performance.now() < end); ran++; });
+        setTimeout(() => console.log(`LAST AFTER ${ran}`));
+        const wait = performance.now() + 5; while (performance.now() < wait);
+    "#;
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([
+      ("app.js".into(), format!("$appsDefine({definition});")),
+      ("package.json".into(), "{}".into()),
+    ]),
+    ..Default::default()
+  };
+  let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .args(["--bundle-stdin", "--check"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  serde_json::to_writer(child.stdin.take().unwrap(), &bundle).unwrap();
+  let output = child.wait_with_output().unwrap();
+  let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+  assert!(output.status.success(), "{text}");
+  assert!(text.contains("LAST AFTER 16"), "{text}");
+}

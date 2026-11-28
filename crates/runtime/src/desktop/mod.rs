@@ -942,7 +942,7 @@ impl Desktop {
     loop {
       main.tick()?;
       for engine in self.views.values().flat_map(View::engines) {
-        engine.tick()?;
+        engine.tick_all()?;
       }
       self.pump(None, None)?;
       let mut pending = main.pending()?;
