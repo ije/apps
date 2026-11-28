@@ -820,10 +820,10 @@ impl Host {
         );
         let url = args[0].as_str().context("Expected navigation URL")?;
         // Main gets `will-navigate` first, but not for a reload, as in Electron.
-        let action = if self.app.rust_main || args[2] == true {
-          "loadFile"
-        } else {
+        let action = if args[2] != true && self.navigating.contains(&id) {
           "navigate"
+        } else {
+          "loadFile"
         };
         if action == "loadFile" && !url.starts_with("apps:///") && !url.starts_with("file:///") {
           eprintln!("apps: a page can't go to {url}");

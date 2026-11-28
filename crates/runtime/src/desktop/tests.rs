@@ -302,6 +302,45 @@ fn ignored_web_preferences_warn() {
 }
 
 #[test]
+fn pages_navigate_through_main_only_while_it_listens() {
+  let mut desktop = app(
+    "__apps.app.whenReady().then(()=>{globalThis.win=new __apps.BrowserWindow();win.load('<body>first</body>')})",
+    &[],
+    std::path::PathBuf::new(),
+  );
+  let mut step = |script: &str| {
+    desktop.js().eval(script, "test").unwrap();
+    desktop.pump(None, None).unwrap();
+    desktop
+      .host
+      .borrow_mut()
+      .call(
+        Role::Renderer(1),
+        "dom.navigate",
+        serde_json::json!(["apps:///x.html"]),
+      )
+      .unwrap();
+    let action = desktop
+      .commands()
+      .into_iter()
+      .find(|args| args[2] == "apps:///x.html")
+      .unwrap()[0]
+      .clone();
+    desktop.pump(None, None).unwrap();
+    action
+  };
+  assert_eq!(step("0"), "loadFile");
+  assert_eq!(
+    step("win.webContents.on('will-navigate',()=>{})"),
+    "navigate"
+  );
+  assert_eq!(
+    step("win.webContents.removeAllListeners('will-navigate')"),
+    "loadFile"
+  );
+}
+
+#[test]
 fn check_reports_page_script_errors() {
   for (script, fails) in [
     ("throw Error('page failure')", true),

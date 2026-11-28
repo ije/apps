@@ -133,7 +133,7 @@ fn validate(args: &Value) -> Result<()> {
       ) && (args[3].is_null() || args[3].is_string()),
       "Invalid edit command"
     ),
-    "input" | "willChange" => ensure!(args[2].is_boolean(), "Expected a boolean"),
+    "input" | "willChange" | "willNavigate" => ensure!(args[2].is_boolean(), "Expected a boolean"),
     "deliver" => ensure!(
       matches!(
         args[2].as_str(),

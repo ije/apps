@@ -229,6 +229,18 @@ impl Main {
       if sender.is_some_and(|id| !self.windows.borrow().contains_key(&id)) {
         continue;
       }
+      // A nested loop can't run main scripts, so a page goes on without `will-navigate`.
+      if let ToMain::Navigate(id, url) = &message
+        && (!scripts || self.engine.is_none())
+      {
+        if url.starts_with("apps:///") || url.starts_with("file:///") {
+          self.link.page(ToPage::Window(
+            *id,
+            json!({"op":"window","args":["loadFile",id,url,"page"]}),
+          ));
+        }
+        continue;
+      }
       if !scripts
         && self.engine.is_some()
         && matches!(
@@ -293,7 +305,17 @@ impl Main {
             Err(error) => eprintln!("apps: developer tools: {error:#}"),
           }
         }
-        (ToMain::OpenTools, None) => {}
+        (ToMain::Navigate(id, url), Some(engine)) => {
+          let args = [&id.to_string(), &json!({"url":url}).to_string()];
+          if let Err(error) = engine.call_logged(
+            "__appsEvent",
+            &["\"navigate\"", args[0], args[1]],
+            "apps:navigate",
+          ) {
+            eprintln!("apps: {error}");
+          }
+        }
+        (ToMain::OpenTools | ToMain::Navigate(..), None) => {}
         (ToMain::Event(..) | ToMain::Sync(..) | ToMain::Open(..), None) => {}
       }
     }
@@ -892,6 +914,45 @@ mod tests {
       assert_eq!(reply.try_recv().is_ok(), id == 902);
     }
     assert_eq!(runs(), "event,open902");
+  }
+
+  #[test]
+  fn nested_loops_navigate_pages_without_main_scripts() {
+    let api = JavaScriptCore::load().unwrap();
+    let host = Rc::new(RefCell::new(Host::default()));
+    let engine = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+    engine
+      .eval(
+        "globalThis.runs=[];globalThis.__appsEvent=(name,id,data)=>runs.push(name+id+data.url)",
+        "test",
+      )
+      .unwrap();
+    let link = Link::new();
+    let main = Main::new(Some(engine), host, link.clone(), api);
+    let navigate = |url: &str| link.main(ToMain::Navigate(7, url.into()));
+    main.driving.set(true);
+    navigate("apps:///a.html");
+    navigate("https://example.com/");
+    main.receive();
+    let loads: Vec<_> = link
+      .shared_queue()
+      .take()
+      .into_iter()
+      .map(|message| match message {
+        ToPage::Window(id, command) => (id, command["args"].clone()),
+        _ => unreachable!(),
+      })
+      .collect();
+    assert_eq!(
+      loads,
+      [(7, json!(["loadFile", 7, "apps:///a.html", "page"]))]
+    );
+    assert!(!link.main_pending());
+    main.driving.set(false);
+    navigate("https://example.com/");
+    main.receive();
+    let runs = main.engine.as_ref().unwrap().eval("runs.join()", "test");
+    assert_eq!(runs.unwrap(), "navigate7https://example.com/");
   }
 
   #[test]

@@ -511,12 +511,18 @@ impl Desktop {
               );
             }
           }
-          "navigate" => self.link.event(
-            "navigate",
+          "navigate" => self.link.main(ToMain::Navigate(
             id,
-            Some(serde_json::json!({"url":args[2]})),
-            "apps:navigate",
-          ),
+            args[2].as_str().unwrap_or_default().to_owned(),
+          )),
+          "willNavigate" => {
+            let mut host = self.host.borrow_mut();
+            if args[2] == true {
+              host.navigating.insert(id);
+            } else {
+              host.navigating.remove(&id);
+            }
+          }
           "htmlFullscreen" => {
             let on = args[2] == true;
             let view = self.views.get_mut(&id).context("Window is closed")?;

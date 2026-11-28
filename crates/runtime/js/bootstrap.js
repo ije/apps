@@ -655,8 +655,14 @@
       this.emit('did-fail-load', event(), failure.errno, failure.code, url, true, info.pid, 1);
       return Promise.reject(failure);
     }
-    #input = false;
-    #listen() { const on = this.listenerCount('before-input-event') > 0; if (on !== this.#input && !this.isDestroyed()) { this.#input = on; call('window', 'input', pages.get(this).win, on); } return this; }
+    #input = false; #navigate = false;
+    #listen() {
+      if (this.isDestroyed()) return this;
+      const input = this.listenerCount('before-input-event') > 0, navigate = this.listenerCount('will-navigate') > 0, { win } = pages.get(this);
+      if (input !== this.#input) { this.#input = input; call('window', 'input', win, input); }
+      if (navigate !== this.#navigate) { this.#navigate = navigate; call('window', 'willNavigate', win, navigate); }
+      return this;
+    }
     static { for (const method of ['on', 'addListener', 'prependListener', 'removeListener', 'removeAllListeners']) this.prototype[method] = function(...args) { events.EventEmitter.prototype[method].apply(this, args); return this.#listen(); }; }
     getType() { return 'window'; }
     get session() { return browsers.session.defaultSession; }
