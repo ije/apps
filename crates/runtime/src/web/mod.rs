@@ -600,7 +600,12 @@ impl State {
                         }
                         Ok(())
                     }.await;
-                    if let Err(error) = result { let _ = events_tx.send(json!({"kind": "error", "message": format!("{error:#}")}).into()).await; wake.wake(); }
+                    if let Err(error) = result {
+                        // An address that the private-network rule blocks is a permission error of the connection.
+                        let blocked = error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied));
+                        let _ = events_tx.send(json!({"kind": "error", "message": format!("{error:#}"), "blocked": blocked}).into()).await;
+                        wake.wake();
+                    }
                 }));
         self.next_id += 1;
         self.fetches.insert(

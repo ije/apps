@@ -263,12 +263,18 @@ fn event_source_parses_streams_and_reconnects() {
   run(
     r#"
         const assert=(v,m)=>{if(!v)throw Error(m)};
+        // Like Node.js and Electron, main has no global EventSource: it comes from undici.
+        assert(globalThis.EventSource===undefined,'No global EventSource in main');
+        const {EventSource}=__apps.undici;
         const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), encode=text=>new TextEncoder().encode(text);
         const seen=[];let connections=0;
         const stream=parts=>new Response(new ReadableStream({async start(c){for(const part of parts){if(typeof part==='number')await wait(part);else if(part!=='open')c.enqueue(encode(part));}if(parts.at(-1)!=='open')c.close();}}),{headers:{'content-type':'text/event-stream; charset=utf-8'}});
         const server=__apps.serve({hostname:'127.0.0.1',port:0,fetch(request){
           const path=new URL(request.url).pathname;
           if(path==='/wrong'){connections++;return new Response('data: x\n\n',{headers:{'content-type':'text/plain'}});}
+          if(path==='/cr')return stream(['data: one\rdata: two\r\r']);
+          if(path==='/now')return stream(['data: now\r\r','open']);
+          if(path==='/long')return stream(['data: ',...Array.from({length:300},()=>'x'.repeat(100)),'\n\n']);
           seen.push([request.headers.get('accept'),request.headers.get('last-event-id')].join());
           if(seen.length===1)return stream(['﻿retry: 50\n\n:comment\nid: 1\ndata: a\ndata: b\n\nevent: custom\ndata: c\r',20,'\n\r\n','data: lost']);
           return stream(['data: d\rid\r\r','data:  two\nid: x\0y\n\n','open']);
@@ -285,6 +291,14 @@ fn event_source_parses_streams_and_reconnects() {
         const wrong=new EventSource('http://127.0.0.1:'+server.port+'/wrong');
         await new Promise(resolve=>wrong.onerror=resolve);await wait(100);
         assert(wrong.readyState===2&&connections===1,'A wrong type ends the source');
+        const ended=[],cr=new EventSource('http://127.0.0.1:'+server.port+'/cr');cr.onmessage=event=>ended.push(event.data);
+        await new Promise(resolve=>cr.onerror=resolve);cr.close();
+        assert(ended.join()==='one\ntwo','A CR at the end of the stream ends the event: '+JSON.stringify(ended));
+        const now=new EventSource('http://127.0.0.1:'+server.port+'/now');
+        assert(await new Promise(resolve=>now.onmessage=event=>resolve(event.data))==='now','A CR at the end of a chunk ends the event at once');now.close();
+        const long=new EventSource('http://127.0.0.1:'+server.port+'/long');
+        assert((await new Promise(resolve=>long.onmessage=event=>resolve(event.data))).length===30000,'A line over many chunks');long.close();
+        now.readyState=5;assert(now.readyState===2&&Object.getOwnPropertyDescriptor(EventSource.prototype,'readyState').get,'readyState is read-only');
         let failed=new SyntaxError();try{new EventSource('http://[bad')}catch(error){failed=error}
         assert(failed instanceof DOMException&&failed.name==='SyntaxError','Invalid URL');
         server.stop();

@@ -168,7 +168,7 @@
     for (let i = 0; i < ticks.length; i++) { const [fn, args] = ticks[i]; try { fn(...args); } catch (error) { ticks.splice(0, i + 1); i = -1; fail(error); } }
     ticks.length = 0;
   };
-  const pollWeb = globalThis.__appsWeb(call, codec);
+  const pollWeb = globalThis.__appsWeb(call, codec, !nodeRole);
   delete globalThis.__appsWeb;
   const download = globalThis.fetch;
   const moduleLoader = globalThis.__appsModuleLoader = (url, resolve, reject) => {
@@ -1250,7 +1250,7 @@
     });
   };
   const perf_hooks = { performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceObserver, PerformanceObserverEntryList, createHistogram: () => new RecordableHistogram(), monitorEventLoopDelay };
-  const compat = once(() => installCompat(events.EventEmitter, stream));
+  const compat = once(() => installCompat(events.EventEmitter, stream, pollWeb.EventSource));
   const crypto = once(() => ({ ...globalThis.__appsNodeCrypto, ...io().crypto }));
   const lazy = (target, key, get) => Object.defineProperty(target, key, { get, enumerable: true, configurable: true });
   // The keys keep their order, which `builtinModules` lists.

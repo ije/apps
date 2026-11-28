@@ -1,4 +1,4 @@
-globalThis.__appsWeb = (call, codec) => {
+globalThis.__appsWeb = (call, codec, page) => {
   const disturbed = globalThis.__appsStreamDisturbed;
   delete globalThis.__appsStreamDisturbed;
   const bytes = value => {
@@ -548,6 +548,8 @@ globalThis.__appsWeb = (call, codec) => {
     constructor(type, options = {}) { super(type, options); this.code = options.code ?? 0; this.reason = options.reason ?? ''; this.wasClean = !!options.wasClean; }
   }
   const sockets = new Map(), acceptSocket = Symbol();
+  // Fetch errors of addresses that the private-network rule blocks.
+  const blocked = new WeakSet();
   class WebSocket extends EventTarget {
     constructor(url, protocols = []) {
       super();
@@ -586,54 +588,66 @@ globalThis.__appsWeb = (call, codec) => {
     Object.defineProperty(WebSocket, name, { value }); Object.defineProperty(WebSocket.prototype, name, { value });
   }
   globalThis.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
-  // A stream that ends or breaks connects again after `retry` ms. A wrong response or `close()` ends the source.
+  // A stream that ends or breaks connects again after `retry` ms. A wrong response, a blocked address or `close()`
+  // ends the source.
   class EventSource extends EventTarget {
-    #controller = null; #timer = 0; #retry = 3000; #last = ''; #origin;
+    #controller = null; #timer = 0; #retry = 3000; #last = ''; #origin; #url; #credentials; #state = 0;
     constructor(url, options) {
       super();
       let address; try { address = new URL(url, globalThis.location?.href); } catch { throw new DOMException('Invalid EventSource URL', 'SyntaxError'); }
-      this.url = address.href; this.#origin = address.origin; this.withCredentials = !!options?.withCredentials; this.readyState = 0; this.onopen = this.onmessage = this.onerror = null;
+      this.#url = address.href; this.#origin = address.origin; this.#credentials = !!options?.withCredentials; this.onopen = this.onmessage = this.onerror = null;
       this.#connect();
     }
-    close() { this.readyState = 2; clearTimeout(this.#timer); this.#controller?.abort(); this.#controller = null; }
+    get url() { return this.#url; }
+    get withCredentials() { return this.#credentials; }
+    get readyState() { return this.#state; }
+    close() { this.#state = 2; clearTimeout(this.#timer); this.#controller?.abort(); this.#controller = null; }
     #end(again) {
-      this.#controller = null; this.readyState = again ? 0 : 2;
+      this.#controller = null; this.#state = again ? 0 : 2;
       this.dispatchEvent(new Event('error'));
-      if (again && this.readyState === 0) this.#timer = setTimeout(() => this.#connect(), this.#retry);
+      if (again && this.#state === 0) this.#timer = setTimeout(() => this.#connect(), this.#retry);
     }
     async #connect() {
       const controller = this.#controller = new AbortController(), live = () => controller === this.#controller;
       try {
-        const response = await fetch(this.url, { headers: this.#last ? { accept: 'text/event-stream', 'last-event-id': this.#last } : { accept: 'text/event-stream' }, cache: 'no-store', credentials: this.withCredentials ? 'include' : 'same-origin', signal: controller.signal });
+        const response = await fetch(this.#url, { headers: this.#last ? { accept: 'text/event-stream', 'last-event-id': this.#last } : { accept: 'text/event-stream' }, cache: 'no-store', credentials: this.#credentials ? 'include' : 'same-origin', signal: controller.signal });
         if (!live()) return;
         if (response.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(response.headers.get('content-type') ?? '')) { response.body?.cancel().catch(() => {}); return this.#end(false); }
-        this.readyState = 1; this.dispatchEvent(new Event('open'));
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-        let rest = '', data = '', type = '', id = this.#last;
+        this.#state = 1; this.dispatchEvent(new Event('open'));
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader(), breaks = /\r\n?|\n/g, parts = [];
+        // `skip` is true after a CR at the end of a chunk: an LF at the start of the next chunk ends no line.
+        let data = '', type = '', id = this.#last, skip = false;
+        const line = text => {
+          if (!text) {
+            this.#last = id;
+            if (data) this.dispatchEvent(new MessageEvent(type || 'message', { data: data.slice(0, -1), origin: this.#origin, lastEventId: id }));
+            data = type = '';
+            return;
+          }
+          const colon = text.indexOf(':'), field = colon < 0 ? text : text.slice(0, colon);
+          let value = colon < 0 ? '' : text.slice(colon + 1); if (value[0] === ' ') value = value.slice(1);
+          if (field === 'data') data += value + '\n';
+          else if (field === 'event') type = value;
+          else if (field === 'id') { if (!value.includes('\0')) id = value; }
+          else if (field === 'retry' && /^\d+$/.test(value)) this.#retry = +value;
+        };
         while (live()) {
           const { value, done } = await reader.read();
           if (done || !live()) break;
-          // A CR at the end can be the start of a CRLF, so it waits for the next chunk.
-          const lines = (rest + value).split(/\r\n|\r(?!$)|\n/); rest = lines.pop();
-          for (const line of lines) {
-            if (!line) {
-              this.#last = id;
-              if (data) this.dispatchEvent(new MessageEvent(type || 'message', { data: data.slice(0, -1), origin: this.#origin, lastEventId: id }));
-              data = type = '';
-              if (!live()) break;
-              continue;
-            }
-            const colon = line.indexOf(':'), field = colon < 0 ? line : line.slice(0, colon);
-            let text = colon < 0 ? '' : line.slice(colon + 1); if (text[0] === ' ') text = text.slice(1);
-            if (field === 'data') data += text + '\n';
-            else if (field === 'event') type = text;
-            else if (field === 'id') { if (!text.includes('\0')) id = text; }
-            else if (field === 'retry' && /^\d+$/.test(text)) this.#retry = +text;
+          let at = skip && value[0] === '\n' ? 1 : 0;
+          skip = false;
+          while (live()) {
+            breaks.lastIndex = at;
+            const found = breaks.exec(value);
+            if (!found) { if (at < value.length) parts.push(value.slice(at)); break; }
+            parts.push(value.slice(at, found.index)); at = breaks.lastIndex;
+            skip = found[0] === '\r' && at === value.length;
+            line(parts.join('')); parts.length = 0;
           }
         }
         if (!live()) { reader.cancel().catch(() => {}); return; }
         this.#end(true);
-      } catch (error) { if (live()) this.#end(!/private networks/.test(error?.message)); }
+      } catch (error) { if (live()) this.#end(!blocked.has(error)); }
     }
   }
   for (const [name, value] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSED: 2 })) {
@@ -768,7 +782,7 @@ globalThis.__appsWeb = (call, codec) => {
         state.pullDone?.(); state.pullDone = null;
       } else {
         if (event.kind === 'done') state.controller?.deref()?.close();
-        else { const error = new TypeError(event.message); state.reject(error); state.controller?.deref()?.error(error); }
+        else { const error = new TypeError(event.message); if (event.blocked) blocked.add(error); state.reject(error); state.controller?.deref()?.error(error); }
         state.pullDone?.(); cleanup(event.id, state);
       }
     }
@@ -892,6 +906,9 @@ globalThis.__appsWeb = (call, codec) => {
     abort() { if (this.readyState !== 1) { return; } this.#run++; this.readyState = 2; this.result = null; const blob = new Blob(); this.#fire('abort', blob); this.#fire('loadend', blob); }
   }
   Object.assign(globalThis, { FileReader, ProgressEvent, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, DOMException, Event, CustomEvent, ErrorEvent, EventTarget, AbortSignal, AbortController, TextEncoder, TextDecoder, TextEncoderStream,
-    TextDecoderStream, URL, URLSearchParams, crypto, Headers, Request, Response, Blob, File, FormData, fetch, WebSocket, EventSource, MessageEvent, CloseEvent });
+    TextDecoderStream, URL, URLSearchParams, crypto, Headers, Request, Response, Blob, File, FormData, fetch, WebSocket, MessageEvent, CloseEvent });
+  // Like Node.js and Electron, the main process has no global `EventSource`, only the one of `undici`.
+  if (page) globalThis.EventSource = EventSource;
+  poll.EventSource = EventSource;
   return poll;
 };
