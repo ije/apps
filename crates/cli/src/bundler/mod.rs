@@ -57,6 +57,7 @@ struct Shared {
   process_entries: RefCell<BTreeSet<PathBuf>>,
   names: RefCell<HashMap<String, PathBuf>>,
   tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsPaths>>>>,
+  browsers: RefCell<HashMap<PathBuf, Option<Rc<resolve::BrowserMap>>>>,
 }
 
 struct TsPaths {

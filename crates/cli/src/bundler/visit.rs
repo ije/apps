@@ -5,7 +5,7 @@ use super::{
   module::{Awaits, Export, Import, Imports, Module, TopLevelAwait, Writes},
   property, report,
   resolve::{
-    ELECTRON, PACKAGES, entry_fields, in_packages, is_remote, native_specifier, resolve_file,
+    ELECTRON, EMPTY, PACKAGES, entry_fields, in_packages, is_remote, native_specifier, resolve_file,
   },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -122,6 +122,8 @@ impl Builder {
       });
     let source = if let Some(source) = inline {
       source
+    } else if path == Path::new(EMPTY) {
+      "const api={};export default api;export{api as 'module.exports'};".into()
     } else if let Some((index, module, loaders)) = loader {
       self.shared.files.borrow_mut().insert(path.clone());
       let (code, source_type, map) = (|| -> Result<_> {

@@ -764,3 +764,47 @@ fn export_conditions_follow_the_build_mode_and_module() {
     assert_eq!(engine.eval("result", "test").unwrap(), expected);
   }
 }
+
+#[test]
+fn browser_field_maps_files_and_modules_in_page_code() {
+  let dir = tempfile::tempdir().unwrap();
+  let package = dir.path().join("node_modules/both");
+  fs::create_dir_all(package.join("lib")).unwrap();
+  for (name, source) in [
+    (
+      "package.json",
+      r#"{"main":"./lib/node.js","browser":{"./lib/node.js":"./lib/web.js","./lib/extra":false,"fs":false,"other":"./lib/shim.js","alias":"aliased"}}"#,
+    ),
+    ("lib/node.js", "module.exports = 'node';"),
+    (
+      "lib/web.js",
+      "const fs = require('fs'); const extra = require('./extra'); module.exports = ['web', typeof fs, Object.keys(extra).length, require('other'), require('alias')].join(':');",
+    ),
+    ("lib/extra.js", "module.exports = {extra: 1};"),
+    ("lib/shim.js", "module.exports = 'shim';"),
+  ] {
+    fs::write(package.join(name), source).unwrap();
+  }
+  let aliased = dir.path().join("node_modules/aliased");
+  fs::create_dir_all(&aliased).unwrap();
+  fs::write(aliased.join("package.json"), "{}").unwrap();
+  fs::write(aliased.join("index.js"), "module.exports = 'aliased';").unwrap();
+  let entry = dir.path().join("page.js");
+  fs::write(&entry, "import both from 'both'; globalThis.result = both;").unwrap();
+  for (realm, expected) in [
+    (Realm::Renderer, "web:object:0:shim:aliased"),
+    (Realm::Main, "node"),
+  ] {
+    for production in [false, true] {
+      let files = compile(&entry, realm, None, Rc::default(), production, None).unwrap();
+      let engine = apps_runtime::host::context::JsContext::new(
+        apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+        Rc::default(),
+        apps_runtime::jsc::Role::Main,
+      )
+      .unwrap();
+      engine.load_bundle(&files, "test").unwrap();
+      assert_eq!(engine.eval("result", "test").unwrap(), expected);
+    }
+  }
+}
