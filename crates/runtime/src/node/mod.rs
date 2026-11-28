@@ -514,13 +514,13 @@ impl State {
           .codecs
           .get_mut(&args[0].as_u64().context("Expected zlib ID")?)
           .context("Zlib stream is closed")?;
-        let output = codec.write(
+        let (output, read) = codec.write(
           bytes(&args[1])?,
           args[2].as_u64().unwrap_or(0),
           ended,
-          u64::MAX,
+          args[3].as_u64().unwrap_or(16384).max(64) as usize,
         )?;
-        Ok(json!({"bytes":crate::jsc::payload::write(output),"ended":*ended}))
+        Ok(json!({"bytes":crate::jsc::payload::write(output),"ended":*ended,"read":read}))
       }
       "zlib.params" => {
         if let Some((Codec::Encode(encoder), _)) = self

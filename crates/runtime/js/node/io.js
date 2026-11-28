@@ -14,35 +14,29 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
       this.#format = format; this.#inflate = inflate; this.#options = o; this.bytesWritten = 0;
       this._defaultFlushFlag = o.flush ?? zlib.constants.Z_NO_FLUSH; this._finishFlushFlag = o.finishFlush ?? zlib.constants.Z_FINISH;
     }
-    #write(chunk, flush) {
+    #write(chunk, flush, callback) {
       if (this.#id === null) {
         if (this.#format === 'unzip') {
           if (this.#head) { chunk = Buffer.concat([this.#head, chunk]); this.#head = null; }
-          if (chunk.length < 2 && flush !== zlib.constants.Z_FINISH) { this.#head = Buffer.from(chunk); return null; }
+          if (chunk.length < 2 && flush !== zlib.constants.Z_FINISH) { this.#head = Buffer.from(chunk); return callback(); }
         }
         const kind = this.#format === 'unzip' ? (chunk[0] === 0x1f && chunk[1] === 0x8b ? 'gzip' : 'deflate') : this.#format, opts = this.#options;
         this.#id = sync('zlib.new', kind, this.#inflate, opts.level ?? -1, opts.windowBits ?? 15, opts.dictionary ? input(opts.dictionary) : null);
         codecs.register(this, this.#id, this);
       }
-      try {
-        const result = sync('zlib.write', this.#id, chunk, flush);
+      // Output comes in pieces of `chunkSize` bytes. A full piece can have more after it, which waits while the readable side is full.
+      for (const size = Math.max(this.#options.chunkSize ?? 16384, 64); ;) {
+        let result;
+        try { result = sync('zlib.write', this.#id, chunk, flush, size); } catch (error) { return callback(zlibError(error)); }
         this.#ended = result.ended;
-        return result.bytes.length ? output(result.bytes) : null;
-      } catch (error) { throw zlibError(error); }
+        const data = result.bytes.length ? output(result.bytes) : null;
+        if (result.bytes.length < size) return callback(null, data);
+        chunk = chunk.subarray(result.read);
+        if (!this.push(data)) { this._pending = () => this.#write(chunk, flush, callback); return; }
+      }
     }
-    _transform(chunk, _encoding, callback) {
-      let data;
-      try { this.bytesWritten += chunk.length; data = this.#write(chunk, flushes.get(chunk) ?? this._defaultFlushFlag); } catch (error) { return callback(error); }
-      callback(null, data);
-    }
-    _flush(callback) {
-      let data;
-      try {
-        data = this.#write(Buffer.alloc(0), this._finishFlushFlag);
-        if (this.#inflate && !this.#ended) throw Object.assign(new Error('unexpected end of file'), { code: 'Z_BUF_ERROR', errno: -5 });
-      } catch (error) { return callback(error); }
-      callback(null, data);
-    }
+    _transform(chunk, _encoding, callback) { this.bytesWritten += chunk.length; this.#write(chunk, flushes.get(chunk) ?? this._defaultFlushFlag, callback); }
+    _flush(callback) { this.#write(Buffer.alloc(0), this._finishFlushFlag, (error, data) => callback(error ?? (this.#inflate && !this.#ended ? Object.assign(new Error('unexpected end of file'), { code: 'Z_BUF_ERROR', errno: -5 }) : null), data)); }
     _destroy(error, callback) { if (this.#id !== null) { codecs.unregister(this); sync('zlib.free', this.#id); this.#id = null; } callback(error); }
     flush(kind = zlib.constants.Z_FULL_FLUSH, callback) {
       if (typeof kind === 'function') [kind, callback] = [zlib.constants.Z_FULL_FLUSH, kind];

@@ -1433,6 +1433,23 @@ fn node_zlib_streams_crypto_digests_and_os_priority() {
 }
 
 #[test]
+fn node_zlib_streams_give_output_in_chunks_and_wait_for_readers() {
+  run(
+    r#"
+        const {assert,zlib,stream,crypto}=__apps;
+        const gunzip=zlib.createGunzip();let peak=0,largest=0,total=0;
+        const slow=new stream.Writable({write(chunk,encoding,callback){largest=Math.max(largest,chunk.length);total+=chunk.length;peak=Math.max(peak,gunzip.readableLength);setImmediate(callback);}});
+        gunzip.end(zlib.gzipSync(Buffer.alloc(32<<20)));await stream.promises.pipeline(gunzip,slow);
+        assert.deepStrictEqual([total,largest],[32<<20,16384]);assert.ok(peak<=65536+16384,'readable side holds '+peak+' bytes');
+        const data=crypto.randomBytes(1<<20),deflate=zlib.createDeflate(),inflate=zlib.createInflate({chunkSize:1000}),sizes=[],parts=[];
+        deflate.on('data',chunk=>sizes.push(chunk.length));inflate.on('data',chunk=>parts.push(chunk));deflate.pipe(inflate);deflate.end(data);
+        await new Promise(resolve=>inflate.on('end',resolve));
+        assert.ok(Math.max(...sizes)===16384&&Math.max(...parts.map(part=>part.length))===1000,'chunk sizes');assert.ok(Buffer.concat(parts).equals(data),'round trip');
+    "#,
+  );
+}
+
+#[test]
 fn node_event_targets_timerify_loop_use_and_net_addresses_match_node() {
   run(
     r#"

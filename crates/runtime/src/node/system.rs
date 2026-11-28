@@ -210,19 +210,21 @@ impl Codec {
     Ok(codec)
   }
 
+  // Stops when the output has `limit` bytes, and returns the output and the count of input bytes it read.
   pub(super) fn write(
     &mut self,
     mut input: &[u8],
     flush: u64,
     ended: &mut bool,
-    limit: u64,
-  ) -> Result<Vec<u8>> {
+    limit: usize,
+  ) -> Result<(Vec<u8>, usize)> {
     use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
-    let mut output =
-      Vec::with_capacity((input.len() / 2 + 1024).min(limit.saturating_add(1) as usize));
+    let length = input.len();
+    let (mut output, mut size) = (Vec::new(), 0);
     loop {
-      if output.capacity() - output.len() < 1024 {
-        output.reserve(output.capacity());
+      if size == output.len() {
+        let grow = size.max(input.len() / 2 + 1024).min(limit - size);
+        output.resize(size + grow, 0);
       }
       let (status, read, written) = match self {
         Self::Encode(encoder) => {
@@ -237,7 +239,7 @@ impl Codec {
             _ => FlushCompress::None,
           };
           let status = encoder
-            .compress_vec(input, &mut output, mode)
+            .compress(input, &mut output[size..], mode)
             .map_err(|error| {
               anyhow::anyhow!("{}", error.message().unwrap_or("compression failed"))
             })?;
@@ -261,7 +263,7 @@ impl Codec {
           } else {
             FlushDecompress::Sync
           };
-          let mut result = decoder.decompress_vec(input, &mut output, mode);
+          let mut result = decoder.decompress(input, &mut output[size..], mode);
           if result
             .as_ref()
             .is_err_and(|error| error.needs_dictionary().is_some())
@@ -269,7 +271,8 @@ impl Codec {
           {
             decoder.set_dictionary(&dictionary)?;
             let rest = &input[(decoder.total_in() - read) as usize..];
-            result = decoder.decompress_vec(rest, &mut output, mode);
+            let at = size + (decoder.total_out() - written) as usize;
+            result = decoder.decompress(rest, &mut output[at..], mode);
           }
           let status = result
             .map_err(|error| anyhow::anyhow!("{}", error.message().unwrap_or("invalid data")))?;
@@ -280,20 +283,19 @@ impl Codec {
           )
         }
       };
-      ensure!(
-        output.len() as u64 <= limit,
-        "Cannot create a Buffer larger than {limit} bytes"
-      );
+      size += written as usize;
       input = &input[read as usize..];
       *ended |= status == Status::StreamEnd;
       if *ended && input.is_empty()
-        || !*ended && input.is_empty() && output.len() < output.capacity()
+        || !*ended && input.is_empty() && size < output.len()
         || read == 0 && written == 0 && !*ended
+        || size == limit
       {
         break;
       }
     }
-    Ok(output)
+    output.truncate(size);
+    Ok((output, length - input.len()))
   }
 }
 
@@ -475,14 +477,19 @@ pub(crate) fn call(op: &str, args: &Value) -> Result<Value> {
       let inflate = args[1] == true;
       let dictionary = (!args[6].is_null()).then(|| bytes(&args[6])).transpose()?;
       let mut ended = false;
-      let output = Codec::new(
+      let limit = args[4].as_u64().unwrap_or(1 << 30).min(1 << 32) as usize;
+      let (output, _) = Codec::new(
         format,
         inflate,
         args[3].as_i64(),
         args[5].as_u64(),
         dictionary,
       )?
-      .write(input, 4, &mut ended, args[4].as_u64().unwrap_or(1 << 30))?;
+      .write(input, 4, &mut ended, limit + 1)?;
+      ensure!(
+        output.len() <= limit,
+        "Cannot create a Buffer larger than {limit} bytes"
+      );
       ensure!(!inflate || ended, "unexpected end of file");
       Ok(crate::jsc::payload::write(output))
     }
