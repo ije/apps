@@ -189,6 +189,23 @@ impl Builder {
         }
         "css" if self.realm == Realm::Renderer => {
           let text = json!(css(&path, None, &mut Vec::new(), &self.shared)?);
+          // `apps run` finds the sheets of a page in this code, to swap their text.
+          if !self.shared.production {
+            self.requests = outer;
+            self.define(
+              id,
+              Module {
+                code: format!(
+                  "const $appsDefault=__appsStyle({});",
+                  json!([path.to_string_lossy(), text])
+                ),
+                exports: vec![("default".into(), Export::Local("$appsDefault".into()))],
+                linked: true,
+                ..Module::default()
+              },
+            );
+            return Ok(id);
+          }
           format!(
             "const sheet=document.createElement('style');sheet.textContent={text};document.head.append(sheet);export default {text};"
           )

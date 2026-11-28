@@ -291,7 +291,7 @@ mod process {
   }
 
   #[test]
-  fn watch_reloads_pages_and_restarts_for_main_changes() {
+  fn watch_updates_only_changed_pages_and_restarts_for_main_changes() {
     let mut app = App::new();
     let reloads = app.directory.path().join("reloads");
     fs::write(
@@ -300,15 +300,26 @@ mod process {
         )
         .unwrap();
     let entry = app.root.join("index.js");
-    let main =
-      "import {BrowserWindow} from 'electron'; new BrowserWindow().loadFile('index.html');";
+    let main = "import {BrowserWindow} from 'electron'; new BrowserWindow().loadFile('index.html'); new BrowserWindow().loadFile('other.html');";
     fs::write(&entry, main).unwrap();
     fs::write(
       app.root.join("index.html"),
-      "<script type=module src=./page.js></script>",
+      "<style>h1{color:red}</style><link rel=stylesheet href=./a.css><script type=module src=./page.js></script>",
     )
     .unwrap();
-    fs::write(app.root.join("page.js"), "console.log('page 1');").unwrap();
+    fs::write(
+      app.root.join("other.html"),
+      "<script type=module src=./other.js></script>",
+    )
+    .unwrap();
+    fs::write(app.root.join("a.css"), "p{color:red}").unwrap();
+    fs::write(app.root.join("b.css"), "b{color:red}").unwrap();
+    fs::write(
+      app.root.join("page.js"),
+      "import './b.css'; console.log('page 1');",
+    )
+    .unwrap();
+    fs::write(app.root.join("other.js"), "console.log('other 1');").unwrap();
     app.child = Some(
       app
         .command()
@@ -319,17 +330,60 @@ mod process {
         .unwrap(),
     );
     app.wait(1);
-    fs::write(app.root.join("page.js"), "console.log('page 2');").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let reloaded = loop {
-      let text = fs::read_to_string(&reloads).unwrap_or_default();
-      if let Some(line) = text.lines().next().filter(|_| text.ends_with('\n')) {
-        break serde_json::from_str::<apps_runtime::bundle::Bundle>(line).unwrap();
+    let mut count = 0;
+    let mut next = |change: &dyn Fn()| {
+      change();
+      count += 1;
+      let deadline = Instant::now() + Duration::from_secs(60);
+      loop {
+        let text = fs::read_to_string(&reloads).unwrap_or_default();
+        if text.ends_with('\n')
+          && let Some(line) = text.lines().nth(count - 1)
+        {
+          break serde_json::from_str::<serde_json::Value>(line).unwrap();
+        }
+        assert!(Instant::now() < deadline, "Expected update {count}");
+        std::thread::sleep(Duration::from_millis(25));
       }
-      assert!(Instant::now() < deadline, "Expected a reload");
-      std::thread::sleep(Duration::from_millis(25));
     };
-    assert!(reloaded.files.values().any(|code| code.contains("page 2")));
+    let update = next(&|| {
+      fs::write(
+        app.root.join("page.js"),
+        "import './b.css'; console.log('page 2');",
+      )
+      .unwrap()
+    });
+    assert_eq!(update["pages"], serde_json::json!({"index.html": "reload"}));
+    let patch = update["files"].as_object().unwrap();
+    assert_eq!(patch.len(), 1);
+    let [_, _, middle] = patch
+      .values()
+      .next()
+      .unwrap()
+      .as_array()
+      .unwrap()
+      .as_slice()
+    else {
+      panic!("Expected a patch");
+    };
+    assert!(middle.as_str().unwrap().contains("page 2"));
+    assert!(middle.as_str().unwrap().len() < 1000);
+    let update = next(&|| fs::write(app.root.join("other.js"), "console.log('other 2');").unwrap());
+    assert_eq!(update["pages"], serde_json::json!({"other.html": "reload"}));
+    let update = next(&|| fs::write(app.root.join("a.css"), "p{color:blue}").unwrap());
+    let sheets = &update["pages"]["index.html"];
+    assert_eq!(sheets[0][1], "p{color:blue}");
+    assert!(sheets[0][0].is_u64() && update["pages"].as_object().unwrap().len() == 1);
+    let update = next(&|| fs::write(app.root.join("b.css"), "b{color:blue}").unwrap());
+    assert_eq!(
+      update["pages"]["index.html"],
+      serde_json::json!([[app.root.join("b.css"), "b{color:blue}"]])
+    );
+    let html = "<style>h1{color:blue}</style><link rel=stylesheet href=./a.css><script type=module src=./page.js></script>";
+    let update = next(&|| fs::write(app.root.join("index.html"), html).unwrap());
+    assert_eq!(update["pages"]["index.html"][0][1], "h1{color:blue}");
+    let update = next(&|| fs::write(app.root.join("index.html"), format!("<p>{html}")).unwrap());
+    assert_eq!(update["pages"], serde_json::json!({"index.html": "reload"}));
     assert_eq!(app.launches().lines().count(), 1);
     fs::write(&entry, format!("{main} console.log('main 2');")).unwrap();
     app.wait(2);

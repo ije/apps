@@ -3907,6 +3907,10 @@
   const ownSheet = node => { let inert = !node.isConnected; for (let rec = node._m.up; rec && !inert; rec = rec.up) inert = rec.tag === 'template' || rec.tag === 'noscript'; return inert ? node._sheet = null : node._sheet ??= new CSSStyleSheet({}, node); };
   Object.defineProperty(HTMLStyleElement.prototype, 'sheet', { configurable: true, get() { return ownSheet(this); } });
   Object.defineProperty(HTMLLinkElement.prototype, 'sheet', { configurable: true, get() { return /(^|\s)stylesheet(\s|$)/i.test(this.getAttribute('rel') ?? '') && (this._linked ??= call('dom.css', this._id) !== null) ? ownSheet(this) : null; } });
+  // `apps run` swaps the text of changed sheets: page `<style>` and `<link>` elements by node, CSS modules by file.
+  const devSheets = new Map();
+  globalThis.__appsStyle = ([file, text]) => { const sheet = document.createElement('style'); sheet.textContent = text; document.head.append(sheet); devSheets.set(file, sheet); return text; };
+  globalThis.__appsSheets = list => { for (const [key, text] of list) { const rec = typeof key === 'number' ? records[key] : devSheets.get(key)?._m; if (rec?.tag === 'link') { call('dom.sheet', rec.id, 'text', text); if (of(rec)._sheet) of(rec)._sheet._text = null; } else if (rec?.tag === 'style') of(rec).textContent = text; } };
   Object.defineProperty(Node.prototype, 'baseURI', { configurable: true, get() { return document.baseURI; } });
   globalThis.Option = function Option(text = '', value, defaultSelected = false, selected = false) { const option = document.createElement('option'); if (text !== '') option.text = text; if (value !== undefined) option.value = value; option.defaultSelected = defaultSelected; option.selected = selected; return option; };
   const handlers = new WeakMap();

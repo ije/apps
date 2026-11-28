@@ -1,8 +1,11 @@
 use crate::bundler;
 use anyhow::{Context, Result};
-use apps_runtime::{bundle::Bundle, host::context::JsContext, jsc::JavaScriptCore, jsc::Role};
+use apps_runtime::{
+  bundle::Bundle, dom::Document, host::context::JsContext, jsc::JavaScriptCore, jsc::Role,
+};
 use bbtree::unsync::BBTreeMap;
 use notify::Watcher;
+use serde_json::{Value, json};
 use std::{
   cell::RefCell,
   collections::BTreeSet,
@@ -57,24 +60,6 @@ pub fn run(
   let build = || match rust {
     Some(root) => crate::rust::build(root, entry, false, target),
     None => Ok(runtime.clone()),
-  };
-  let main_chunks = |files: &BBTreeMap<String, String>| {
-    let mut chunks = BTreeSet::new();
-    let mut pending = vec!["app.js".to_owned()];
-    while let Some(name) = pending.pop() {
-      let source = files.get(&name).map_or("", String::as_str);
-      for (at, _) in source.match_indices("script-") {
-        let rest = &source[at + 7..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 && rest[digits..].starts_with(".js") {
-          let chunk = format!("script-{}.js", &rest[..digits]);
-          if chunks.insert(chunk.clone()) {
-            pending.push(chunk);
-          }
-        }
-      }
-    }
-    chunks
   };
   let mut binary = None;
   let mut bundle = match compile(files.clone()).and_then(|bundle| Ok((build()?, bundle))) {
@@ -233,15 +218,14 @@ pub fn run(
           std::thread::Builder::new()
             .name("apps-bundle".into())
             .spawn(move || -> Result<PipeWriter> {
+              // ELECTRON_RUN_AS_NODE reads script chunks from this file.
+              if let Some(path) = &dev_bundle {
+                write_dev_bundle(path, &files)?;
+              }
               let bundle = Bundle {
                 files,
                 ..Default::default()
               };
-              // Write the bundle before launch: ELECTRON_RUN_AS_NODE reads script chunks from
-              // it.
-              if let Some(path) = &dev_bundle {
-                write_dev_bundle(path, &bundle)?;
-              }
               let mut sender = BufWriter::new(sender);
               serde_json::to_writer(&mut sender, &bundle)?;
               sender.write_all(b"\n")?;
@@ -340,8 +324,21 @@ pub fn run(
         fresh = true;
         let next_files = Rc::default();
         let rebuild = Instant::now();
+        // Main keeps its code. Only page code can change without a restart.
+        let restart = |next: &BBTreeMap<String, String>| {
+          addon
+            || child.is_none()
+            || binary.is_none()
+            || running.as_ref().is_none_or(|running| {
+              let chunks: BTreeSet<_> = reach(running, "app.js")
+                .into_iter()
+                .chain(reach(next, "app.js"))
+                .collect();
+              !main_files(running, &chunks).eq(main_files(next, &chunks))
+            })
+        };
         let rebuilt = compile(Rc::clone(&next_files)).and_then(|bundle| {
-          if rust.is_none() {
+          if rust.is_none() && restart(&bundle) {
             if validator.is_none() {
               validator = Some(JsContext::new(
                 JavaScriptCore::load()?,
@@ -357,52 +354,32 @@ pub fn run(
           Ok(next) => {
             files = next_files;
             failed = false;
-            // Main keeps its code. Only page-exclusive code can change without a restart.
-            let (assets, addons) = (std::mem::take(&mut asset), std::mem::take(&mut addon));
-            let pages = !addons
-              && child.is_some()
-              && binary.is_some()
-              && running.as_ref().is_some_and(|running| {
-                let chunks: BTreeSet<_> = main_chunks(running)
-                  .into_iter()
-                  .chain(main_chunks(&next))
-                  .collect();
-                let main = |(name, _): &(&String, &String)| {
-                  !name.ends_with(".html")
-                    && (!name.starts_with("script-") || chunks.contains(*name))
-                };
-                running.iter().filter(main).eq(next.iter().filter(main))
-              });
-            if pages
-              && !assets
-              && running
-                .as_ref()
-                .is_some_and(|running| running.iter().eq(next.iter()))
-            {
-              continue;
-            }
-            let next = Bundle {
-              files: next,
-              ..Default::default()
-            };
-            if pages {
+            let restart = restart(&next);
+            let (assets, _) = (std::mem::take(&mut asset), std::mem::take(&mut addon));
+            if !restart && let Some(old) = &running {
+              let (patch, pages) = update(old, &next, assets);
+              if pages.is_empty() {
+                continue;
+              }
               if let Some(writer) = writer.take() {
                 input = writer.join().ok().and_then(Result::ok);
               }
-              if let Some(path) = &dev_bundle
-                && let Err(error) = write_dev_bundle(path, &next)
-              {
-                eprintln!("apps: {error:#}");
-              }
+              let line = serde_json::json!({"files": patch, "pages": pages});
               let sent = input.as_mut().is_some_and(|input| {
                 let mut input = BufWriter::new(input);
-                serde_json::to_writer(&mut input, &next).is_ok()
+                serde_json::to_writer(&mut input, &line).is_ok()
                   && input.write_all(b"\n").and_then(|()| input.flush()).is_ok()
               });
               if sent {
-                running = Some(next.files);
+                running = Some(next);
                 println!(
-                  "apps: reloaded pages in {} ms",
+                  "apps: {} {} page(s) in {} ms",
+                  if pages.values().all(serde_json::Value::is_array) {
+                    "swapped the styles of"
+                  } else {
+                    "updated"
+                  },
+                  pages.len(),
                   rebuild.elapsed().as_millis()
                 );
                 continue;
@@ -418,7 +395,7 @@ pub fn run(
                 if let Some(writer) = writer.take() {
                   let _ = writer.join();
                 }
-                bundle = Some(next.files);
+                bundle = Some(next);
                 println!("apps: restarted in {} ms", rebuild.elapsed().as_millis());
               }
               Err(error) => {
@@ -449,16 +426,193 @@ pub fn run(
   result
 }
 
-// Forked children read script chunks from this file, so replace it whole.
-fn write_dev_bundle(path: &Path, bundle: &Bundle) -> Result<()> {
-  if !bundle.files.keys().any(|name| name.starts_with("script-")) {
+// Forked children read script chunks of main from this file, so replace it whole.
+fn write_dev_bundle(path: &Path, files: &BBTreeMap<String, String>) -> Result<()> {
+  let chunks = reach(files, "app.js");
+  if chunks.is_empty() {
     return Ok(());
   }
+  let bundle = Bundle {
+    files: main_files(files, &chunks)
+      .map(|(name, source)| (name.clone(), source.clone()))
+      .collect(),
+    ..Default::default()
+  };
   let temp = path.with_extension("tmp");
   let mut file = BufWriter::new(std::fs::File::create(&temp)?);
-  serde_json::to_writer(&mut file, bundle)?;
+  serde_json::to_writer(&mut file, &bundle)?;
   file.flush()?;
   drop(file);
   std::fs::rename(temp, path)?;
   Ok(())
+}
+
+// The script chunks that a file loads, also through other chunks.
+fn reach(files: &BBTreeMap<String, String>, start: &str) -> BTreeSet<String> {
+  let mut chunks = BTreeSet::new();
+  let mut pending = vec![start.to_owned()];
+  while let Some(name) = pending.pop() {
+    let source = files.get(&name).map_or("", String::as_str);
+    for (at, _) in source.match_indices("script-") {
+      let rest = &source[at + 7..];
+      let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+      if digits > 0 && rest[digits..].starts_with(".js") {
+        let chunk = format!("script-{}.js", &rest[..digits]);
+        if chunks.insert(chunk.clone()) {
+          pending.push(chunk);
+        }
+      }
+    }
+  }
+  chunks
+}
+
+fn main_files<'a>(
+  files: &'a BBTreeMap<String, String>,
+  chunks: &'a BTreeSet<String>,
+) -> impl Iterator<Item = (&'a String, &'a String)> {
+  files.iter().filter(|(name, _)| {
+    !name.ends_with(".html") && (!name.starts_with("script-") || chunks.contains(*name))
+  })
+}
+
+// The length of the same bytes at the start of two texts, or at the end with `back`. Blocks compare fast: one
+// module changes in a page chunk of many megabytes.
+fn same<'a>(
+  a: impl Iterator<Item = &'a [u8]>,
+  b: impl Iterator<Item = &'a [u8]>,
+  back: bool,
+) -> usize {
+  let mut count = 0;
+  for (a, b) in a.zip(b) {
+    if a != b {
+      return count
+        + if back {
+          a.iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+        } else {
+          a.iter().zip(b).take_while(|(a, b)| a == b).count()
+        };
+    }
+    count += a.len();
+  }
+  count
+}
+
+// The changed files as `[kept start, kept end, new middle]`, or null when removed, and what each page whose
+// files changed does: reload, or swap the text of its sheets when only CSS changed.
+fn update(
+  old: &BBTreeMap<String, String>,
+  new: &BBTreeMap<String, String>,
+  assets: bool,
+) -> (
+  serde_json::Map<String, Value>,
+  serde_json::Map<String, Value>,
+) {
+  let mut patch = serde_json::Map::new();
+  for name in old
+    .keys()
+    .chain(new.keys().filter(|name| !old.contains_key(*name)))
+  {
+    let (a, b) = (old.get(name), new.get(name));
+    if a == b {
+      continue;
+    }
+    let Some(b) = b else {
+      patch.insert(name.clone(), Value::Null);
+      continue;
+    };
+    let a = a.map_or("", String::as_str);
+    let mut start = same(a.as_bytes().chunks(256), b.as_bytes().chunks(256), false);
+    while !a.is_char_boundary(start) {
+      start -= 1;
+    }
+    let (rest, other) = (&a.as_bytes()[start..], &b.as_bytes()[start..]);
+    let mut end = same(rest.rchunks(256), other.rchunks(256), true);
+    while !a.is_char_boundary(a.len() - end) {
+      end -= 1;
+    }
+    patch.insert(name.clone(), json!([start, end, &b[start..b.len() - end]]));
+  }
+  let mut pages = serde_json::Map::new();
+  for page in new.keys().filter(|name| name.ends_with(".html")) {
+    let mut files = reach(old, page);
+    files.extend(reach(new, page));
+    files.insert(page.clone());
+    if !assets && !files.iter().any(|name| patch.contains_key(name)) {
+      continue;
+    }
+    let sheets = (!assets)
+      .then(|| {
+        files
+          .iter()
+          .filter(|name| patch.contains_key(*name))
+          .try_fold(Vec::new(), |mut sheets, name| {
+            let (a, b) = (old.get(name)?, new.get(name)?);
+            if name.ends_with(".html") {
+              let (mut a, mut b) = (Document::parse(a), Document::parse(b));
+              if a.nodes.len() != b.nodes.len() {
+                return None;
+              }
+              for id in 0..b.nodes.len() {
+                let (key, old, new) = if b.nodes[id].tag == "link" {
+                  let key = apps_runtime::bundle::LINK_SHEET;
+                  (
+                    id,
+                    a.nodes[id].attrs.remove(key),
+                    b.nodes[id].attrs.remove(key),
+                  )
+                } else if let Some(parent) = b.nodes[id].parent
+                  && b.nodes[parent].tag == "style"
+                  && b.nodes[id].tag == "#text"
+                {
+                  let take =
+                    |node: &mut apps_runtime::dom::Node| Some(std::mem::take(&mut node.text));
+                  (parent, take(&mut a.nodes[id]), take(&mut b.nodes[id]))
+                } else {
+                  continue;
+                };
+                if old != new {
+                  sheets.push(json!([key, new]));
+                }
+              }
+              (a.serialize(0) == b.serialize(0)).then_some(sheets)
+            } else {
+              let sheet = |line: &str| {
+                let module: Value =
+                  serde_json::from_str(line.strip_prefix("$appsDefine(")?.strip_suffix(");")?)
+                    .ok()?;
+                serde_json::from_str::<[Value; 2]>(
+                  module["code"]
+                    .as_str()?
+                    .strip_prefix("const $appsDefault=__appsStyle(")?
+                    .strip_suffix(");")?,
+                )
+                .ok()
+              };
+              let (a, b) = (a.split('\n'), b.split('\n'));
+              if a.clone().count() != b.clone().count() {
+                return None;
+              }
+              for (a, b) in a.zip(b).filter(|(a, b)| a != b) {
+                let ([file, _], [key, text]) = (sheet(a)?, sheet(b)?);
+                if file != key {
+                  return None;
+                }
+                sheets.push(json!([key, text]));
+              }
+              Some(sheets)
+            }
+          })
+      })
+      .flatten();
+    pages.insert(
+      page.clone(),
+      sheets.map_or_else(|| "reload".into(), Value::from),
+    );
+  }
+  (patch, pages)
 }
