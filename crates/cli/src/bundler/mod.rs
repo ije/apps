@@ -751,19 +751,52 @@ fn expand_braces(pattern: &str) -> Vec<String> {
   }
 }
 
+// Oxc diagnostics with the file, line and column in characters, and the line of each label. A long line shows only
+// the part around its label.
 fn report(diagnostics: oxc_diagnostics::Diagnostics, name: &Path, source: &str) -> anyhow::Error {
-  let name = name.to_string_lossy();
-  anyhow::anyhow!(
-    "{}",
-    diagnostics
-      .into_vec()
-      .into_iter()
-      .map(|diagnostic| {
-        diagnostic.render_with_source_code(oxc_diagnostics::NamedSource::new(&name, source))
-      })
-      .collect::<String>()
-      .trim_end()
-  )
+  const AROUND: usize = 60;
+  let mut text = String::new();
+  for diagnostic in diagnostics.iter() {
+    let _ = writeln!(text, "  x {}", diagnostic.message);
+    for label in &diagnostic.labels {
+      let start = (label.span().start as usize).min(source.len());
+      let end = (label.span().end as usize).clamp(start, source.len());
+      let Some(line_start) = source
+        .get(..start)
+        .map(|before| before.rfind('\n').map_or(0, |at| at + 1))
+      else {
+        continue;
+      };
+      let line_end = source[start..]
+        .find('\n')
+        .map_or(source.len(), |at| start + at);
+      let line = &source[line_start..line_end];
+      let row = source[..line_start].matches('\n').count() + 1;
+      let column = source[line_start..start].chars().count();
+      let width = source[start..end.min(line_end)].chars().count().max(1);
+      let skip = column.saturating_sub(AROUND);
+      let shown: String = line
+        .chars()
+        .skip(skip)
+        .take(2 * AROUND + width.min(AROUND))
+        .collect();
+      let cut = |cut: bool| if cut { "..." } else { "" };
+      let more = line.chars().count() > skip + shown.chars().count();
+      let _ = writeln!(text, "   ,-[{}:{row}:{}]", name.display(), column + 1);
+      let _ = writeln!(text, " {row} | {}{shown}{}", cut(skip > 0), cut(more));
+      let _ = writeln!(
+        text,
+        "   : {}{} {}",
+        " ".repeat(column - skip + cut(skip > 0).len()),
+        "^".repeat(width.min(AROUND)),
+        label.label().unwrap_or_default()
+      );
+    }
+    if let Some(help) = &diagnostic.help {
+      let _ = writeln!(text, "  help: {help}");
+    }
+  }
+  anyhow::anyhow!("{}", text.trim_end())
 }
 
 // JSC keeps a whole script as UTF-16 when it has one non-ASCII character.

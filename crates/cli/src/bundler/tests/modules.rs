@@ -1246,3 +1246,29 @@ fn build_errors_show_the_file_line_and_code() {
     );
   }
 }
+
+#[test]
+fn build_errors_cut_long_lines_and_count_characters() {
+  let dir = tempfile::tempdir().unwrap();
+  let entry = dir.path().join("app.js");
+  fs::write(
+    &entry,
+    format!("{}let x = ;{}", "a;".repeat(100_000), "b;".repeat(100_000)),
+  )
+  .unwrap();
+  let message = format!(
+    "{:#}",
+    compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err()
+  );
+  assert!(
+    message.len() < 1000 && message.contains("app.js:1:200009]"),
+    "{}",
+    &message[..message.len().min(2000)]
+  );
+  fs::write(&entry, "const s = 'é ö 日本語'; let y = ;").unwrap();
+  let message = format!(
+    "{:#}",
+    compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err()
+  );
+  assert!(message.contains("app.js:1:30]"), "{message}");
+}
