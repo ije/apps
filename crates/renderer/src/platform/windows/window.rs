@@ -619,8 +619,10 @@ impl Shared {
           }
         }
         WindowChange::Show(true) => self.activate(),
+        // As on macOS, an inactive show also brings the window to the top.
         WindowChange::Show(false) => {
           let _ = ShowWindow(hwnd, SW_SHOWNA);
+          place(HWND_TOP);
         }
         WindowChange::Hide => {
           let _ = ShowWindow(hwnd, SW_HIDE);
