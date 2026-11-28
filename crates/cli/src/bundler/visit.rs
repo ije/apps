@@ -1,5 +1,5 @@
 use super::{
-  Builder, Cached, Realm, attributed,
+  Builder, Cached, Realm, Transform, attributed,
   css::css,
   expand_braces, glob, is_asset,
   module::{Awaits, Export, Import, Imports, Module, TopLevelAwait, Writes},
@@ -17,7 +17,7 @@ use oxc_parser::Parser;
 use oxc_react_compiler::{CompileResult, PluginOptions};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
-use oxc_transformer::{TransformOptions, Transformer};
+use oxc_transformer::{JsxRuntime, TransformOptions, Transformer};
 use serde_json::{Value, json};
 use std::{
   collections::{BTreeSet, HashMap},
@@ -83,11 +83,18 @@ impl Builder {
       .then(|| fs::metadata(&path).ok())
       .flatten()
       .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let config = if dependency || !path.is_absolute() {
+      None
+    } else {
+      self.shared.tsconfig(folder)?
+    };
+    let transform = config.map_or_else(Transform::default, |config| config.transform.clone());
     let cached = self
       .graph
       .modules
       .get(&id)
-      .filter(|cached| Some(cached.stamp) == stamp)
+      .filter(|cached| Some(cached.stamp) == stamp && cached.transform == transform)
       .map(|cached| (cached.line.clone(), cached.requests.clone()));
     if let Some((line, requests)) = cached {
       self.shared.files.borrow_mut().insert(path.clone());
@@ -297,6 +304,22 @@ impl Builder {
     let mut options = TransformOptions::default();
     options.jsx.development = !self.shared.production;
     options.typescript.only_remove_type_imports = true;
+    if transform.classic {
+      options.jsx.runtime = JsxRuntime::Classic;
+      options.jsx.pragma = transform.factory.clone();
+      options.jsx.pragma_frag = transform.fragment.clone();
+      if let Some(factory) = &transform.factory {
+        options.typescript.jsx_pragma = factory.clone().into();
+      }
+      if let Some(fragment) = &transform.fragment {
+        options.typescript.jsx_pragma_frag = fragment.clone().into();
+      }
+    }
+    options.jsx.import_source = transform.import_source.clone();
+    options.decorator.legacy = transform.legacy_decorators;
+    options.decorator.emit_decorator_metadata = transform.decorator_metadata;
+    options.assumptions.set_public_class_fields = transform.assign_fields;
+    options.typescript.remove_class_fields_without_initializer = transform.assign_fields;
     let transformed =
       Transformer::new(&allocator, &path, &options).build_with_scoping(scoping, &mut program);
     if !transformed.diagnostics.is_empty() {
@@ -315,7 +338,6 @@ impl Builder {
     let mut asynchronous = TopLevelAwait(0);
     asynchronous.visit_program(&program);
     let asynchronous = asynchronous.0;
-    let folder = path.parent().unwrap_or(Path::new("."));
     let mut linker = Linker {
       builder: self,
       allocator: &allocator,
@@ -708,6 +730,7 @@ impl Builder {
           id,
           Cached {
             stamp,
+            transform,
             line: line.clone(),
             requests,
           },

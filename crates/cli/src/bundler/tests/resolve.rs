@@ -808,3 +808,72 @@ fn browser_field_maps_files_and_modules_in_page_code() {
     }
   }
 }
+
+#[test]
+fn tsconfig_extends_packages_and_arrays_and_sets_jsx_and_classes() {
+  let dir = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "node_modules/@cfg/base/tsconfig.json",
+      r#"{"compilerOptions":{"experimentalDecorators":true,"target":"ES2020","jsx":"react-jsx"}}"#,
+    ),
+    (
+      "local.json",
+      r#"{"compilerOptions":{"jsx":"react","jsxFactory":"h","jsxFragmentFactory":"Frag"}}"#,
+    ),
+    (
+      "tsconfig.json",
+      r#"{"extends":["@cfg/base/tsconfig.json","./local"]}"#,
+    ),
+    (
+      "other/tsconfig.json",
+      r#"{"compilerOptions":{"jsxImportSource":"mini"}}"#,
+    ),
+    ("other/view.tsx", "export const view = <i>v</i>;"),
+    (
+      "node_modules/mini/package.json",
+      r#"{"exports":{"./jsx-runtime":"./runtime.js","./jsx-dev-runtime":"./runtime.js"}}"#,
+    ),
+    (
+      "node_modules/mini/runtime.js",
+      "export const Fragment = 'f'; export const jsx = (type) => 'mini ' + type; export const jsxs = jsx, jsxDEV = jsx;",
+    ),
+    (
+      "app.tsx",
+      "import {view} from './other/view'; const Frag = 'frag'; function h(type: string, props: unknown, ...children: string[]) { return type + '(' + children.join() + ')'; } function mark(...args: unknown[]) { (args[0] as any).count = args.length; } @mark class A {} class B { x: number; } globalThis.result = [<b>x</b>, <>y</>, (A as any).count, 'x' in new B(), view].join(':');",
+    ),
+  ] {
+    fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+    fs::write(dir.path().join(path), source).unwrap();
+  }
+  let entry = dir.path().join("app.tsx");
+  let cache = Rc::new(Cache::default());
+  let run = |production: bool| {
+    let files = compile(
+      &entry,
+      Realm::Main,
+      None,
+      Rc::default(),
+      production,
+      (!production).then(|| cache.clone()),
+    )
+    .unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "app.js").unwrap();
+    engine.eval("result", "test").unwrap()
+  };
+  for production in [false, true] {
+    assert_eq!(run(production), "b(x):frag(y):1:false:mini i");
+  }
+  fs::write(
+    dir.path().join("local.json"),
+    r#"{"compilerOptions":{"jsx":"react","jsxFactory":"h","jsxFragmentFactory":"Frag","useDefineForClassFields":true}}"#,
+  )
+  .unwrap();
+  assert_eq!(run(false), "b(x):frag(y):1:true:mini i");
+}

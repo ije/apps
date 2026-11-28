@@ -43,6 +43,8 @@ The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal 
 
 Package `exports` and `imports` match the conditions `browser` in page code or `node`, `module-sync` and `node-addons` in other code, `import` and `module` or `require`, `development` or `production` by the build mode, and `default`. The order of the package decides. In page code, the object form of the `browser` field replaces files and modules of its package, and `false` gives an empty module.
 
+App code takes `paths`, `baseUrl`, `jsx`, `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`, `experimentalDecorators`, `emitDecoratorMetadata` and `useDefineForClassFields` from its nearest `tsconfig.json`, also through `extends` of files, packages and arrays. As in esbuild, without `useDefineForClassFields` a `target` before ES2022 assigns class fields. The bundler doesn't lower standard decorators, and JavaScriptCore can't parse them, so only `experimentalDecorators` works.
+
 JavaScript apps use `apps-runtime` as their executable and `app.js` as their main entry. Apps with `"type": "rust"` use a Cargo binary linked to `pierre-apps`, which exposes the `apps-runtime` app API. Their entry calls `app::run()`, creates windows, and registers native handlers through the [Rust app API](../crates/runtime/src/desktop/app.rs).
 
 ### Module execution

@@ -8,7 +8,7 @@ use bbtree::unsync::BBTreeMap;
 use emit::bundle;
 use module::Module;
 use oxc_ast::ast::*;
-use resolve::{entry_fields, native_specifier, remote_base, resolve_file, tsconfig_paths};
+use resolve::{entry_fields, native_specifier, remote_base, resolve_file, tsconfig};
 use serde_json::{Value, json};
 use std::{
   cell::{Cell, RefCell},
@@ -56,13 +56,26 @@ struct Shared {
   loaders: Option<Rc<Loaders>>,
   process_entries: RefCell<BTreeSet<PathBuf>>,
   names: RefCell<HashMap<String, PathBuf>>,
-  tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsPaths>>>>,
+  tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsConfig>>>>,
   browsers: RefCell<HashMap<PathBuf, Option<Rc<resolve::BrowserMap>>>>,
 }
 
-struct TsPaths {
+struct TsConfig {
   base: PathBuf,
   paths: serde_json::Map<String, Value>,
+  transform: Transform,
+}
+
+// The tsconfig.json options that change the code of a module.
+#[derive(Clone, Default, PartialEq)]
+struct Transform {
+  classic: bool,
+  factory: Option<String>,
+  fragment: Option<String>,
+  import_source: Option<String>,
+  legacy_decorators: bool,
+  decorator_metadata: bool,
+  assign_fields: bool,
 }
 
 struct Loaders {
@@ -426,14 +439,14 @@ impl Shared {
   }
 
   // Like TypeScript, only the nearest tsconfig.json counts, even when it has no paths.
-  fn tsconfig(&self, directory: &Path) -> Result<Option<Rc<TsPaths>>> {
+  fn tsconfig(&self, directory: &Path) -> Result<Option<Rc<TsConfig>>> {
     if let Some(found) = self.tsconfigs.borrow().get(directory) {
       return Ok(found.clone());
     }
     let file = directory.join("tsconfig.json");
     let found = if file.is_file() {
       let mut read = Vec::new();
-      let result = tsconfig_paths(&file, 0, &mut read);
+      let result = tsconfig(&file, 0, &mut read);
       // Watch the whole `extends` chain, also when it has no `paths` or is invalid.
       for file in &mut read {
         if let Ok(path) = file.canonicalize() {
@@ -444,13 +457,42 @@ impl Shared {
         cache.tsconfigs.borrow_mut().extend(read.iter().cloned());
       }
       self.files.borrow_mut().extend(read);
-      let (paths, base) = result?;
-      paths.map(|(directory, paths)| {
-        Rc::new(TsPaths {
-          base: base.unwrap_or(directory),
-          paths,
-        })
-      })
+      let (paths, base, options) = result?;
+      let text = |key: &str| options.get(key).and_then(Value::as_str).map(str::to_owned);
+      let flag = |key: &str| options.get(key).and_then(Value::as_bool);
+      // Like esbuild, without `useDefineForClassFields` a target before ES2022 assigns class fields.
+      let target = text("target").unwrap_or_default().to_ascii_lowercase();
+      let (directory, paths) = paths.unwrap_or_else(|| (directory.to_owned(), Default::default()));
+      Some(Rc::new(TsConfig {
+        base: base.unwrap_or(directory),
+        paths,
+        transform: Transform {
+          classic: text("jsx").as_deref() == Some("react"),
+          factory: text("jsxFactory"),
+          fragment: text("jsxFragmentFactory"),
+          import_source: text("jsxImportSource"),
+          legacy_decorators: flag("experimentalDecorators") == Some(true),
+          decorator_metadata: flag("emitDecoratorMetadata") == Some(true),
+          assign_fields: flag("useDefineForClassFields").map_or_else(
+            || {
+              matches!(
+                target.as_str(),
+                "es3"
+                  | "es5"
+                  | "es6"
+                  | "es2015"
+                  | "es2016"
+                  | "es2017"
+                  | "es2018"
+                  | "es2019"
+                  | "es2020"
+                  | "es2021"
+              )
+            },
+            |define| !define,
+          ),
+        },
+      }))
     } else {
       match directory.parent() {
         Some(parent) => self.tsconfig(parent)?,
@@ -489,6 +531,7 @@ struct Graph {
 
 struct Cached {
   stamp: (std::time::SystemTime, u64),
+  transform: Transform,
   line: Rc<str>,
   requests: Vec<(PathBuf, String, bool, usize)>,
 }

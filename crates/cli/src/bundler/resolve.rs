@@ -9,14 +9,15 @@ use std::{
   rc::Rc,
 };
 
-type Paths = (
+// The options of a tsconfig.json after its `extends` chain: `paths` with the folder they are relative to without
+// `baseUrl`, `baseUrl`, and `compilerOptions`. Each value comes from the nearest config that sets it.
+pub(super) type TsConfig = (
   Option<(PathBuf, serde_json::Map<String, Value>)>,
   Option<PathBuf>,
+  serde_json::Map<String, Value>,
 );
 
-// Returns `paths` with the folder they are relative to without `baseUrl`, and `baseUrl`. Each comes from the nearest
-// config in the `extends` chain that sets it.
-pub(super) fn tsconfig_paths(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Result<Paths> {
+pub(super) fn tsconfig(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Result<TsConfig> {
   ensure!(
     depth < 16,
     "tsconfig.json extends itself: {}",
@@ -58,31 +59,53 @@ pub(super) fn tsconfig_paths(file: &Path, depth: usize, read: &mut Vec<PathBuf>)
       _ => json.push(c),
     }
   }
-  let config: Value =
+  let mut config: Value =
     serde_json::from_str(&json).with_context(|| format!("Invalid {}", file.display()))?;
   let directory = file.parent().context("Missing tsconfig.json folder")?;
-  let options = &config["compilerOptions"];
-  let mut paths = options["paths"]
-    .as_object()
-    .map(|paths| (directory.to_owned(), paths.clone()));
-  let mut base = options["baseUrl"].as_str().map(|url| directory.join(url));
-  if let Some(parent) = config["extends"]
-    .as_str()
-    .filter(|_| paths.is_none() || base.is_none())
-    && parent.starts_with('.')
-  {
-    let mut parent = directory.join(parent);
-    if parent
-      .extension()
-      .is_none_or(|extension| extension != "json")
-    {
-      parent.as_mut_os_string().push(".json");
-    }
-    let (inherited, inherited_base) = tsconfig_paths(&parent, depth + 1, read)?;
+  let mut options = match config["compilerOptions"].take() {
+    Value::Object(options) => options,
+    _ => serde_json::Map::new(),
+  };
+  let mut paths = options
+    .remove("paths")
+    .and_then(|paths| Some((directory.to_owned(), paths.as_object()?.clone())));
+  let mut base = options
+    .remove("baseUrl")
+    .and_then(|url| Some(directory.join(url.as_str()?)));
+  // In an array, a later config wins over an earlier one.
+  let parents = match &config["extends"] {
+    Value::String(parent) => vec![parent.as_str()],
+    Value::Array(parents) => parents.iter().rev().filter_map(Value::as_str).collect(),
+    _ => Vec::new(),
+  };
+  for parent in parents {
+    let file = if parent.starts_with('.') || Path::new(parent).is_absolute() {
+      let mut file = directory.join(parent);
+      if file.extension().is_none_or(|extension| extension != "json") {
+        file.as_mut_os_string().push(".json");
+      }
+      file
+    } else {
+      let package = directory
+        .ancestors()
+        .map(|folder| folder.join("node_modules").join(parent))
+        .find(|path| path.exists())
+        .with_context(|| format!("Cannot find {parent}, which {} extends", file.display()))?;
+      let mut json = package.clone().into_os_string();
+      json.push(".json");
+      [package.clone(), json.into(), package.join("tsconfig.json")]
+        .into_iter()
+        .find(|path| path.is_file())
+        .with_context(|| format!("Cannot find {parent}, which {} extends", file.display()))?
+    };
+    let (inherited, inherited_base, inherited_options) = tsconfig(&file, depth + 1, read)?;
     paths = paths.or(inherited);
     base = base.or(inherited_base);
+    for (key, value) in inherited_options {
+      options.entry(key).or_insert(value);
+    }
   }
-  Ok((paths, base))
+  Ok((paths, base, options))
 }
 
 pub(super) const ELECTRON: &[&str] = &[
@@ -214,6 +237,25 @@ impl Builder {
           .collect::<String>()
       );
       return Ok((path, Some(source)));
+    }
+    // The helpers of TypeScript's experimental decorators.
+    if let Some(name) = specifier.strip_prefix("@oxc-project/runtime/helpers/") {
+      let source = match name {
+        "decorate" => {
+          "export default function(decorators,target,key,desc){var c=arguments.length,r=c<3?target:desc===null?desc=Object.getOwnPropertyDescriptor(target,key):desc,d;if(typeof Reflect==='object'&&typeof Reflect.decorate==='function')r=Reflect.decorate(decorators,target,key,desc);else for(var i=decorators.length-1;i>=0;i--)if(d=decorators[i])r=(c<3?d(r):c>3?d(target,key,r):d(target,key))||r;return c>3&&r&&Object.defineProperty(target,key,r),r}"
+        }
+        "decorateParam" => {
+          "export default function(index,decorator){return function(target,key){decorator(target,key,index)}}"
+        }
+        "decorateMetadata" => {
+          "export default function(key,value){if(typeof Reflect==='object'&&typeof Reflect.metadata==='function')return Reflect.metadata(key,value)}"
+        }
+        _ => bail!("Unsupported transform helper: {name}"),
+      };
+      return Ok((
+        PathBuf::from(format!("apps:{specifier}")),
+        Some(source.into()),
+      ));
     }
     if let Some((path, source)) = remote(
       base,
