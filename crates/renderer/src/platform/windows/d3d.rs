@@ -523,9 +523,12 @@ impl Renderer {
     Ok(())
   }
 
-  // Layers go; the swap chain keeps the last frame on screen.
-  pub fn release(&mut self) {
+  // Layers go; the swap chain keeps the last frame on screen. Direct3D orders the writes to freed tiles
+  // after the frames that read them.
+  pub fn release(&mut self, scene: &Scene) {
+    self.atlas.release(scene.texels(), || {});
     self.frame.clear_pool(&mut self.pool);
+    self.gpu.instances.take();
   }
 
   pub fn draw(&mut self, scene: &Scene, capture: bool) -> Option<Result<([u32; 2], Vec<u8>)>> {
@@ -845,6 +848,10 @@ impl PageStore for Pages {
 
   fn remove(&mut self, tile: Tile) {
     self.pages[tile.kind as usize].free(tile.page as usize, tile.id);
+  }
+
+  fn trim(&mut self) {
+    self.pages.iter_mut().for_each(PageList::trim);
   }
 
   fn max_side(&self) -> i32 {

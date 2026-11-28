@@ -260,9 +260,9 @@ impl Window {
     }
   }
 
-  pub fn release(&self, _: &Scene) {
+  pub fn release(&self, scene: &Scene) {
     if let Ok(mut renderer) = self.shared.drawing.try_borrow_mut() {
-      renderer.release();
+      renderer.release(scene);
     }
   }
 
