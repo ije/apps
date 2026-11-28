@@ -193,7 +193,7 @@ const load = (id, ancestors = new Set()) => {
   const pending = [];
   const execute = () => {
     for (const item of module.definition.imports ?? []) {
-      if (item.local && item.name !== '*' && !modules.get(item.id).dynamicStars && !Object.hasOwn(namespaceOf(modules.get(item.id)), item.name)) throw Error(`Missing export ${item.name} from ${item.id}`);
+      if (item.local && item.name !== '*' && !modules.get(item.id).commonjs && !Object.hasOwn(namespaceOf(modules.get(item.id)), item.name)) throw Error(`Missing export ${item.name} from ${item.id}`);
     }
     if (module.definition.flat) {
       const { factory, args } = module.definition;
