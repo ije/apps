@@ -505,24 +505,22 @@ impl JsContext {
       napi.sweep();
       napi.drain();
     }
-    // `__appsTick` runs tasks for about 1 s at most and returns -2 when tasks are left.
-    loop {
-      let delay = self
-        .engine
-        .api()
-        .call_json(self.engine.ptr(), "__appsTick", &[], |value| {
-          self.engine.api().to_f64(self.engine.ptr(), value)
-        })
-        .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
-      if delay != -2. {
-        // Delays can be fractional, so round up or the loop wakes before the timer is due.
-        return Ok(if delay.is_finite() {
-          delay.ceil() as i64
-        } else {
-          -1
-        });
-      }
-    }
+    // `__appsTick` runs tasks for about 8 ms at most and returns -2 when tasks are left: they are due now.
+    let delay = self
+      .engine
+      .api()
+      .call_json(self.engine.ptr(), "__appsTick", &[], |value| {
+        self.engine.api().to_f64(self.engine.ptr(), value)
+      })
+      .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
+    // Delays can be fractional, so round up or the loop wakes before the timer is due.
+    Ok(if delay == -2. {
+      0
+    } else if delay.is_finite() {
+      delay.ceil() as i64
+    } else {
+      -1
+    })
   }
 
   pub fn validate_bundle(&self, files: &BBTreeMap<String, String>) -> Result<()> {
