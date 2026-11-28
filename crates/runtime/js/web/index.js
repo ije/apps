@@ -586,6 +586,59 @@ globalThis.__appsWeb = (call, codec) => {
     Object.defineProperty(WebSocket, name, { value }); Object.defineProperty(WebSocket.prototype, name, { value });
   }
   globalThis.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
+  // A stream that ends or breaks connects again after `retry` ms. A wrong response or `close()` ends the source.
+  class EventSource extends EventTarget {
+    #controller = null; #timer = 0; #retry = 3000; #last = ''; #origin;
+    constructor(url, options) {
+      super();
+      let address; try { address = new URL(url, globalThis.location?.href); } catch { throw new DOMException('Invalid EventSource URL', 'SyntaxError'); }
+      this.url = address.href; this.#origin = address.origin; this.withCredentials = !!options?.withCredentials; this.readyState = 0; this.onopen = this.onmessage = this.onerror = null;
+      this.#connect();
+    }
+    close() { this.readyState = 2; clearTimeout(this.#timer); this.#controller?.abort(); this.#controller = null; }
+    #end(again) {
+      this.#controller = null; this.readyState = again ? 0 : 2;
+      this.dispatchEvent(new Event('error'));
+      if (again && this.readyState === 0) this.#timer = setTimeout(() => this.#connect(), this.#retry);
+    }
+    async #connect() {
+      const controller = this.#controller = new AbortController(), live = () => controller === this.#controller;
+      try {
+        const response = await fetch(this.url, { headers: this.#last ? { accept: 'text/event-stream', 'last-event-id': this.#last } : { accept: 'text/event-stream' }, cache: 'no-store', credentials: this.withCredentials ? 'include' : 'same-origin', signal: controller.signal });
+        if (!live()) return;
+        if (response.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(response.headers.get('content-type') ?? '')) { response.body?.cancel().catch(() => {}); return this.#end(false); }
+        this.readyState = 1; this.dispatchEvent(new Event('open'));
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let rest = '', data = '', type = '', id = this.#last;
+        while (live()) {
+          const { value, done } = await reader.read();
+          if (done || !live()) break;
+          // A CR at the end can be the start of a CRLF, so it waits for the next chunk.
+          const lines = (rest + value).split(/\r\n|\r(?!$)|\n/); rest = lines.pop();
+          for (const line of lines) {
+            if (!line) {
+              this.#last = id;
+              if (data) this.dispatchEvent(new MessageEvent(type || 'message', { data: data.slice(0, -1), origin: this.#origin, lastEventId: id }));
+              data = type = '';
+              if (!live()) break;
+              continue;
+            }
+            const colon = line.indexOf(':'), field = colon < 0 ? line : line.slice(0, colon);
+            let text = colon < 0 ? '' : line.slice(colon + 1); if (text[0] === ' ') text = text.slice(1);
+            if (field === 'data') data += text + '\n';
+            else if (field === 'event') type = text;
+            else if (field === 'id') { if (!text.includes('\0')) id = text; }
+            else if (field === 'retry' && /^\d+$/.test(text)) this.#retry = +text;
+          }
+        }
+        if (!live()) { reader.cancel().catch(() => {}); return; }
+        this.#end(true);
+      } catch (error) { if (live()) this.#end(!/private networks/.test(error?.message)); }
+    }
+  }
+  for (const [name, value] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSED: 2 })) {
+    Object.defineProperty(EventSource, name, { value }); Object.defineProperty(EventSource.prototype, name, { value });
+  }
   const pending = new Map(), queued = [];
   const waiting = () => { for (const state of pending.values()) if (state.waiting) return true; return false; };
   const cleanup = (id, state) => {
@@ -839,6 +892,6 @@ globalThis.__appsWeb = (call, codec) => {
     abort() { if (this.readyState !== 1) { return; } this.#run++; this.readyState = 2; this.result = null; const blob = new Blob(); this.#fire('abort', blob); this.#fire('loadend', blob); }
   }
   Object.assign(globalThis, { FileReader, ProgressEvent, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, DOMException, Event, CustomEvent, ErrorEvent, EventTarget, AbortSignal, AbortController, TextEncoder, TextDecoder, TextEncoderStream,
-    TextDecoderStream, URL, URLSearchParams, crypto, Headers, Request, Response, Blob, File, FormData, fetch, WebSocket, MessageEvent, CloseEvent });
+    TextDecoderStream, URL, URLSearchParams, crypto, Headers, Request, Response, Blob, File, FormData, fetch, WebSocket, EventSource, MessageEvent, CloseEvent });
   return poll;
 };

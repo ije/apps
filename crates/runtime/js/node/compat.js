@@ -119,7 +119,7 @@ globalThis.__appsNodeCompat = (EventEmitter, stream) => {
   class Pool extends Client {}
   let global = new Agent();
   const undici = {
-    Dispatcher, Agent, Client, Pool, Headers, Request, Response, FormData, WebSocket: globalThis.WebSocket, fetch: (...args) => fetch(...args), getGlobalDispatcher: () => global, setGlobalDispatcher: value => { global = value; },
+    Dispatcher, Agent, Client, Pool, Headers, Request, Response, FormData, WebSocket: globalThis.WebSocket, EventSource: globalThis.EventSource, fetch: (...args) => fetch(...args), getGlobalDispatcher: () => global, setGlobalDispatcher: value => { global = value; },
     request: (url, options = {}) => { const target = new URL(url); return (options.dispatcher ?? global).request({ ...options, origin: target.origin, path: options.path ?? target.pathname + target.search }); },
   };
   const v8 = {

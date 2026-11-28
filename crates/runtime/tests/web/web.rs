@@ -439,3 +439,33 @@ fn storage_events_and_broadcast_channels_reach_other_windows() {
   assert_eq!(first.eval("own.join()", "own").unwrap(), "m");
   assert_eq!(quiet.eval("messages.length", "quiet").unwrap(), "0");
 }
+
+#[test]
+fn page_event_sources_follow_the_private_network_rule() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let host = Rc::new(RefCell::new(Host::default()));
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: apps_runtime::dom::Document::parse("<html><body></body></html>"),
+      dirty: false,
+      ..Default::default()
+    },
+  );
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .eval(
+      &format!(
+        "globalThis.state='pending';const source=new EventSource('http://{}/');source.onerror=()=>setTimeout(()=>state=String(source.readyState),100);",
+        listener.local_addr().unwrap()
+      ),
+      "source",
+    )
+    .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while engine.eval("state", "state").unwrap() == "pending" && Instant::now() < deadline {
+    engine.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(engine.eval("state", "state").unwrap(), "2");
+}

@@ -259,6 +259,40 @@ fn durable_browser_storage_crypto_keys_and_transactions() {
 }
 
 #[test]
+fn event_source_parses_streams_and_reconnects() {
+  run(
+    r#"
+        const assert=(v,m)=>{if(!v)throw Error(m)};
+        const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), encode=text=>new TextEncoder().encode(text);
+        const seen=[];let connections=0;
+        const stream=parts=>new Response(new ReadableStream({async start(c){for(const part of parts){if(typeof part==='number')await wait(part);else if(part!=='open')c.enqueue(encode(part));}if(parts.at(-1)!=='open')c.close();}}),{headers:{'content-type':'text/event-stream; charset=utf-8'}});
+        const server=__apps.serve({hostname:'127.0.0.1',port:0,fetch(request){
+          const path=new URL(request.url).pathname;
+          if(path==='/wrong'){connections++;return new Response('data: x\n\n',{headers:{'content-type':'text/plain'}});}
+          seen.push([request.headers.get('accept'),request.headers.get('last-event-id')].join());
+          if(seen.length===1)return stream(['﻿retry: 50\n\n:comment\nid: 1\ndata: a\ndata: b\n\nevent: custom\ndata: c\r',20,'\n\r\n','data: lost']);
+          return stream(['data: d\rid\r\r','data:  two\nid: x\0y\n\n','open']);
+        }});
+        const source=new EventSource('http://127.0.0.1:'+server.port+'/events'),events=[];
+        assert(source.readyState===EventSource.CONNECTING&&source.onmessage===null&&source.url.endsWith('/events'),'Starts connecting');
+        source.onopen=()=>events.push('open');source.onerror=()=>events.push('error'+source.readyState);
+        source.onmessage=event=>{events.push([event.type,event.data,event.lastEventId,event.origin==='http://127.0.0.1:'+server.port].join());if(event.data===' two')source.close();};
+        source.addEventListener('custom',event=>events.push([event.type,event.data,event.lastEventId].join()));
+        for(let i=0;i<200&&source.readyState!==2;i++)await wait(10);
+        await wait(150);
+        assert(events.join('|')==='open|message,a\nb,1,true|custom,c,1|error0|open|message,d,,true|message, two,,true','Events: '+JSON.stringify(events));
+        assert(seen.join('|')==='text/event-stream,|text/event-stream,1','Requests: '+JSON.stringify(seen));
+        const wrong=new EventSource('http://127.0.0.1:'+server.port+'/wrong');
+        await new Promise(resolve=>wrong.onerror=resolve);await wait(100);
+        assert(wrong.readyState===2&&connections===1,'A wrong type ends the source');
+        let failed=new SyntaxError();try{new EventSource('http://[bad')}catch(error){failed=error}
+        assert(failed instanceof DOMException&&failed.name==='SyntaxError','Invalid URL');
+        server.stop();
+    "#,
+  );
+}
+
+#[test]
 fn workers_never_block_on_post_and_own_no_process_state() {
   run(
     r#"
