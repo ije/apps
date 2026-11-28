@@ -47,7 +47,7 @@ struct Gpu {
   // Globals, the composite and the blur, in registers b0 to b2.
   uniforms: [Option<ID3D11Buffer>; 3],
   instances: RefCell<Option<(ID3D11Buffer, usize)>>,
-  atlas: Rc<Atlas>,
+  max_side: i32,
 }
 
 thread_local! {
@@ -56,7 +56,7 @@ thread_local! {
         const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
-// Made again after the device was lost. The atlas stays the same object, emptied.
+// Made again after the device was lost.
 fn gpu() -> Result<Rc<Gpu>> {
   GPU.with(|slot| {
     let mut slot = slot.borrow_mut();
@@ -66,9 +66,7 @@ fn gpu() -> Result<Rc<Gpu>> {
     {
       return Ok(gpu.clone());
     }
-    // A failed attempt keeps the lost device here, and with it the atlas, for the next try.
-    let atlas = slot.as_ref().map(|lost| lost.atlas.clone());
-    let gpu = Rc::new(Gpu::new(atlas)?);
+    let gpu = Rc::new(Gpu::new()?);
     *slot = Some(gpu.clone());
     Ok(gpu)
   })
@@ -135,7 +133,7 @@ fn made<T>(value: Option<T>, what: &str) -> Result<T> {
 }
 
 impl Gpu {
-  fn new(atlas: Option<Rc<Atlas>>) -> Result<Self> {
+  fn new() -> Result<Self> {
     let open = |driver| -> Result<_> {
       let (mut device, mut context, mut level) = (None, None, D3D_FEATURE_LEVEL::default());
       // SAFETY: the out pointers are locals.
@@ -238,23 +236,6 @@ impl Gpu {
         Some(&mut rasterizer),
       )?;
       let uniform = |bytes: usize| dynamic(&device, bytes, D3D11_BIND_CONSTANT_BUFFER).map(Some);
-      let pages = Pages {
-        device: device.clone(),
-        context: context.clone(),
-        max: if level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
-          16384
-        } else {
-          8192
-        },
-        pages: Default::default(),
-      };
-      let atlas = match atlas {
-        Some(atlas) => {
-          atlas.clear(pages);
-          atlas
-        }
-        None => Rc::new(Atlas::new(pages)),
-      };
       Ok(Self {
         layout: made(layout, "input layout")?,
         draw,
@@ -270,7 +251,11 @@ impl Gpu {
           uniform(size_of::<Blur>())?,
         ],
         instances: RefCell::new(None),
-        atlas,
+        max_side: if level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+          16384
+        } else {
+          8192
+        },
         device,
         context,
         factory,
@@ -465,6 +450,8 @@ impl Surface {
 
 pub(crate) struct Renderer {
   gpu: Rc<Gpu>,
+  // Each window has its own atlas, since its sweeps and frame counts are for the scene of one window.
+  atlas: Rc<Atlas>,
   hwnd: HWND,
   opaque: bool,
   background: [f32; 4],
@@ -481,6 +468,7 @@ impl Renderer {
     let size = size.map(|side| side.max(1));
     let surface = Surface::new(&gpu, hwnd, size, !transparent)?;
     Ok(Self {
+      atlas: Rc::new(Atlas::new(Pages::new(&gpu))),
       gpu,
       hwnd,
       opaque: !transparent,
@@ -494,7 +482,7 @@ impl Renderer {
   }
 
   pub fn atlas(&self) -> &Rc<Atlas> {
-    &self.gpu.atlas
+    &self.atlas
   }
 
   pub fn set_background(&mut self, color: Color) {
@@ -564,12 +552,14 @@ impl Renderer {
       // The old composition target must go before the window takes a new one.
       self.surface = None;
       self.frame.clear_pool(&mut self.pool);
+      if !Rc::ptr_eq(&gpu, &self.gpu) {
+        self.atlas.clear(Pages::new(&gpu));
+      }
       self.gpu = gpu;
       self.surface = Some(Surface::new(&self.gpu, self.hwnd, self.size, self.opaque)?);
     }
     let mut frame = mem::take(&mut self.frame);
-    let max = self.gpu.atlas.pages.borrow().max_side() as u32;
-    frame.record(scene, self.size, max, true);
+    frame.record(scene, self.size, self.gpu.max_side as u32, true);
     let encoded = self.encode(&frame);
     if encoded.is_ok() {
       for &(key, target, region) in &frame.shots {
@@ -611,7 +601,7 @@ impl Renderer {
       .context("no back buffer")?;
     let image = |target: Target| frame.pooled(&self.pool, target).unwrap_or(back);
     let source = |target: Target| image(target).read.clone();
-    let pages = gpu.atlas.pages.borrow();
+    let pages = self.atlas.pages.borrow();
     let page = |kind, index: Option<u32>| index.and_then(|index| pages.view(kind, index));
     let none: [Option<ID3D11ShaderResourceView>; 3] = Default::default();
     let bind = |target: Target, clear: bool| -> Result<()> {
@@ -799,6 +789,15 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+  fn new(gpu: &Gpu) -> Self {
+    Self {
+      device: gpu.device.clone(),
+      context: gpu.context.clone(),
+      max: gpu.max_side,
+      pages: Default::default(),
+    }
+  }
+
   fn view(&self, kind: PageKind, index: u32) -> Option<ID3D11ShaderResourceView> {
     self.pages[kind as usize].get(index as usize)?.read.clone()
   }
