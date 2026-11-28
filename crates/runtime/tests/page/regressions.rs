@@ -190,6 +190,43 @@ fn finalization_registry_callbacks_run_after_gc_and_wake_the_thread_once() {
 }
 
 #[test]
+fn a_script_stopped_in_deferred_work_leaves_the_page_working() {
+  let host = page().1;
+  let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let engine = JsContext::new_interruptible(
+    JavaScriptCore::load().unwrap(),
+    host,
+    Role::Renderer(1),
+    Some(stop.clone()),
+  )
+  .unwrap();
+  engine.eval("globalThis.spun=false;globalThis.registry=new FinalizationRegistry(()=>{if(!spun){spun=true;for(;;);}});(()=>{for(let i=0;i<100;i++)registry.register({},i)})()", "test").unwrap();
+  engine.tick().unwrap();
+  engine.collect_garbage();
+  let stopper = std::thread::spawn({
+    let stop = stop.clone();
+    move || {
+      std::thread::sleep(Duration::from_millis(200));
+      stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+  });
+  let _ = engine.tick();
+  stopper.join().unwrap();
+  stop.store(false, std::sync::atomic::Ordering::Release);
+  engine
+    .eval(
+      "globalThis.done=0;Promise.resolve().then(()=>done=1);setTimeout(()=>done+=1,0)",
+      "test",
+    )
+    .unwrap();
+  for _ in 0..20 {
+    engine.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+  }
+  assert_eq!(engine.eval("done", "test").unwrap(), "2");
+}
+
+#[test]
 fn binary_files_and_compression_preserve_views_and_large_data() {
   let dir = tempfile::tempdir().unwrap();
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();

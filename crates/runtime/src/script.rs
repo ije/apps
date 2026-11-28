@@ -36,7 +36,11 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
   while engine.eval_page(crate::host::context::NEXT, "apps:node")? == "true" {}
   let code = loop {
     let delay = engine.tick()?;
-    if delay != 0 && !engine.addons_pending() && engine.call("__appsAlive", &[])? != "true" {
+    if delay != 0
+      && !engine.addons_pending()
+      && !api.deferred_pending()
+      && engine.call("__appsAlive", &[])? != "true"
+    {
       let code = engine.call("__appsFinish", &[])?;
       if code != "-1" {
         break code.parse().unwrap_or(0);

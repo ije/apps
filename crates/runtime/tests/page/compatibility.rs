@@ -1901,6 +1901,38 @@ fn process_rejection_events_follow_late_await() {
 }
 
 #[test]
+fn pending_async_wasm_keeps_scripts_and_workers_alive() {
+  // A 4 MB module of 20000 functions, so the compile ends after the script.
+  let module = "const leb=n=>{const o=[];do{let b=n&127;n>>>=7;if(n)b|=128;o.push(b)}while(n);return o};const N=20000,body=[0,...Array(200).fill(1),11],fn=[...leb(body.length),...body],code=[...leb(N)];for(let i=0;i<N;i++)code.push(...fn);const sec=(id,c)=>[id,...leb(c.length),...c];const bytes=new Uint8Array([0,97,115,109,1,0,0,0,...sec(1,[1,96,0,0]),...sec(3,[...leb(N),...Array(N).fill(0)]),...sec(10,code)]);";
+  let main = format!("{module}WebAssembly.compile(bytes).then(()=>console.log('compiled'));");
+  let worker = format!(
+    "new(require('node:worker_threads').Worker)(`const{{parentPort}}=require('node:worker_threads');{module}WebAssembly.compile(bytes).then(()=>parentPort.postMessage('compiled'))`,{{eval:true}}).on('message',console.log);"
+  );
+  let dir = tempfile::tempdir().unwrap();
+  let bundle = dir.path().join("bundle.json");
+  std::fs::write(
+    &bundle,
+    serde_json::json!({"files":[["main.js",main],["package.json","{}"],["worker.js",worker]]})
+      .to_string(),
+  )
+  .unwrap();
+  for script in ["main.js", "worker.js"] {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+      .arg(script)
+      .env("ELECTRON_RUN_AS_NODE", "1")
+      .env("APPS_DEV_BUNDLE", &bundle)
+      .output()
+      .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+      output.status.success() && stdout.contains("compiled"),
+      "{script}: {stdout} {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+  }
+}
+
+#[test]
 fn worker_finalization_registry_callbacks_run() {
   run(
     r#"
