@@ -473,7 +473,7 @@ fn caret_past_a_line_end_takes_editable_text_of_that_line_like_chrome() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn scrollers_take_script_and_tab_focus_like_chrome() {
-  run_hidden(
+  run_hidden_with_hooks(
     r#"
         await load('a.html');
         const focus = await run("[$('s').focus(), $('n').focus(), document.activeElement.id].join()");

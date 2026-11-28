@@ -59,7 +59,7 @@ impl Context {
   pub(crate) fn add_scope(&mut self, devtools: bool) {
     let api = &self.api;
     unsafe {
-      self.scope = (api.object_make)(self.ctx, ptr::null_mut(), ptr::null_mut());
+      self.scope = api.bare_object(self.ctx);
       (api.protect)(self.ctx, self.scope);
       for (name, value) in [
         ("__appsDevtools", (api.boolean)(self.ctx, devtools)),
@@ -85,7 +85,7 @@ impl Context {
     unsafe {
       let global = (api.global)(self.ctx);
       self.internal = if hidden {
-        (api.object_make)(self.ctx, ptr::null_mut(), ptr::null_mut())
+        api.bare_object(self.ctx)
       } else {
         global
       };
@@ -232,6 +232,15 @@ impl Drop for Context {
 
 // The engine operations for callbacks and contexts that are known only by their pointer.
 impl JavaScriptCore {
+  // An object without a prototype, so a getter that page code puts on `Object.prototype` never sees it.
+  pub(crate) fn bare_object(&self, ctx: Ptr) -> Ptr {
+    unsafe {
+      let object = (self.object_make)(ctx, ptr::null_mut(), ptr::null_mut());
+      (self.set_prototype)(ctx, object, (self.null)(ctx));
+      object
+    }
+  }
+
   // Stops the scripts of all contexts of the group when `callback` returns true, or after `seconds` asks it
   // again.
   pub(crate) fn limit(

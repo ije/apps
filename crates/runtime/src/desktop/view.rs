@@ -162,7 +162,7 @@ impl Input {
     );
   }
 
-  fn run(&self, name: &str, arguments: &[&str], window: &mut Window, cx: &mut App) {
+  fn run(&self, name: &'static str, arguments: &[&str], window: &mut Window, cx: &mut App) {
     if let Err(error) = scripted(cx, Some(window), || {
       let renderer = self.renderer().context("Page is not loaded")?;
       renderer.call_logged(name, arguments, "apps:input")
@@ -195,8 +195,8 @@ impl Input {
       "__appsDrag",
       &[
         &serde_json::json!(kind).to_string(),
-        &f32::from(position.x).to_string(),
-        &f32::from(position.y).to_string(),
+        &serde_json::json!(f32::from(position.x)).to_string(),
+        &serde_json::json!(f32::from(position.y)).to_string(),
         &serde_json::json!(names).to_string(),
       ],
       window,
@@ -240,8 +240,8 @@ impl Input {
       "__appsDrop",
       &[
         &serde_json::json!(files).to_string(),
-        &f32::from(position.x).to_string(),
-        &f32::from(position.y).to_string(),
+        &serde_json::json!(f32::from(position.x)).to_string(),
+        &serde_json::json!(f32::from(position.y)).to_string(),
       ],
       window,
       cx,
@@ -626,7 +626,7 @@ impl renderer::View for PageView {
       return false;
     };
     match scripted(cx, Some(window), || {
-      renderer.call("__appsObserve", &[&first.to_string()])
+      renderer.call_logged("__appsObserve", &[&first.to_string()], "apps:observe")
     }) {
       Ok(changed) => changed == "true",
       Err(error) => {

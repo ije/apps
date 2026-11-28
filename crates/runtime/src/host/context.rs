@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use bbtree::unsync::BBTreeMap;
-use std::{cell::RefCell, ptr, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ptr, rc::Rc};
 
 pub(super) struct Binding {
   pub(super) api: Rc<JavaScriptCore>,
@@ -19,15 +19,44 @@ pub(super) struct Binding {
   pub(super) ffi: crate::node::ffi::State,
   pub(super) node: RefCell<crate::node::State>,
   pub(super) inspector: std::cell::Cell<Ptr>,
-  pub(super) internal: Ptr,
+  internal: Ptr,
+  hooks: RefCell<HashMap<&'static str, Ptr>>,
 }
 
-static HOOKS_EXPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl Binding {
+  // Finds a function of the internal object once, and keeps it protected until the context closes.
+  pub(super) fn hook(&self, ctx: Ptr, name: &'static str) -> Result<Ptr> {
+    if let Some(&function) = self.hooks.borrow().get(name) {
+      return Ok(function);
+    }
+    let api = &self.api;
+    let key = api.string(name);
+    let mut exception = ptr::null_mut();
+    let function = unsafe { (api.get)(ctx, self.internal, key, &mut exception) };
+    unsafe { (api.string_release)(key) };
+    // JSC casts call targets to objects without checking, so a primitive would crash.
+    anyhow::ensure!(
+      exception.is_null()
+        && unsafe { (api.value_type)(ctx, function) } == 5
+        && unsafe { (api.is_function)(ctx, function) },
+      "Missing JavaScript function: {name}"
+    );
+    unsafe { (api.protect)(ctx, function) };
+    self.hooks.borrow_mut().insert(name, function);
+    Ok(function)
+  }
+}
 
-// Puts the hooks of the page realms made after this call on their global object, for tests that call them from page
-// code. The `APPS_EXPOSE_HOOKS` environment variable does the same.
+#[cfg(debug_assertions)]
+thread_local! {
+  static HOOKS_EXPOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Debug builds only: page realms that this thread makes after this call keep their hooks on the global object, for
+// tests that call them from page code. `APPS_EXPOSE_HOOKS=1` does the same for a whole debug runtime.
+#[cfg(debug_assertions)]
 pub fn expose_hooks() {
-  HOOKS_EXPOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+  HOOKS_EXPOSED.set(true);
 }
 
 // The binding of a context of this thread.
@@ -243,6 +272,7 @@ pub(crate) const NEXT: &str = "this.__appsNext?.()";
 
 pub struct JsContext {
   engine: Engine,
+  binding: Rc<Binding>,
   napi: Option<Rc<crate::node::napi::Root>>,
   // Kept for the limit callback, which reads it.
   _interrupt: Option<Box<Interrupt>>,
@@ -261,12 +291,11 @@ impl JsContext {
   ) -> Result<Self> {
     let devtools = !host.borrow().app.packaged;
     let mut engine = Engine::new(api.clone(), &format!("apps {role:?}"), devtools)?;
-    // Page code can't see the hooks of a page realm, except in tests of the runtime.
-    engine.add_internal(
-      matches!(role, Role::Renderer(_))
-        && !HOOKS_EXPOSED.load(std::sync::atomic::Ordering::Relaxed)
-        && std::env::var_os("APPS_EXPOSE_HOOKS").is_none(),
-    );
+    #[cfg(debug_assertions)]
+    let exposed = HOOKS_EXPOSED.get() || std::env::var_os("APPS_EXPOSE_HOOKS").is_some();
+    #[cfg(not(debug_assertions))]
+    let exposed = false;
+    engine.add_internal(matches!(role, Role::Renderer(_)) && !exposed);
     let ctx = engine.ptr();
     let binding = Binding {
       api: api.clone(),
@@ -282,17 +311,22 @@ impl JsContext {
       node: RefCell::default(),
       inspector: std::cell::Cell::new(ptr::null_mut()),
       internal: engine.internal(),
+      hooks: RefCell::default(),
     };
     let callback_api = api.clone();
     binding
       .sqlite
       .borrow_mut()
       .set_authorizer_callback(Rc::new(move |id, action, args| {
+        let name = "__appsSqliteAuthorize";
+        let function = self::binding(ctx)
+          .context("The JavaScript context is closed")?
+          .hook(ctx, name)?;
         callback_api
           .call_json(
             ctx,
-            unsafe { (callback_api.global)(ctx) },
-            "__appsSqliteAuthorize",
+            function,
+            name,
             &[
               &id.to_string(),
               &action.to_string(),
@@ -310,7 +344,8 @@ impl JsContext {
         Role::Main => None,
       },
     );
-    jsc::register(ctx, api.clone(), Rc::new(binding));
+    let binding = Rc::new(binding);
+    jsc::register(ctx, api.clone(), binding.clone());
     let napi = if matches!(role, Role::Renderer(_)) {
       None
     } else {
@@ -376,6 +411,7 @@ impl JsContext {
     engine.install(false, &[("__appsChunk", chunk)]);
     let engine = Self {
       engine,
+      binding,
       napi,
       _interrupt: interrupt,
     };
@@ -459,37 +495,41 @@ impl JsContext {
   }
 
   // Calls a function of the internal object with JSON arguments. Unlike a script of new text, it compiles nothing.
-  pub fn call(&self, name: &str, arguments: &[&str]) -> Result<String> {
-    self.engine.api().call_json(
-      self.engine.ptr(),
-      self.engine.internal(),
-      name,
-      arguments,
-      |value| self.engine.api().text(self.engine.ptr(), value),
-    )
+  pub fn call(&self, name: &'static str, arguments: &[&str]) -> Result<String> {
+    self.call_read(name, arguments, |value| {
+      self.engine.api().text(self.engine.ptr(), value)
+    })
   }
 
   // Like `call`, but reads the result as JSON. `undefined` reads as `null`.
-  pub fn call_value(&self, name: &str, arguments: &[&str]) -> Result<serde_json::Value> {
+  pub fn call_value(&self, name: &'static str, arguments: &[&str]) -> Result<serde_json::Value> {
     let (api, ctx) = (self.engine.api(), self.engine.ptr());
-    let text = api.call_json(
-      ctx,
-      self.engine.internal(),
-      name,
-      arguments,
-      |value| unsafe {
-        let json = (api.json_string)(ctx, value, 0, ptr::null_mut());
-        (!json.is_null()).then(|| {
-          let text = api.text(ctx, (api.make_string)(ctx, json));
-          (api.string_release)(json);
-          text
-        })
-      },
-    )?;
+    let text = self.call_read(name, arguments, |value| unsafe {
+      let json = (api.json_string)(ctx, value, 0, ptr::null_mut());
+      (!json.is_null()).then(|| {
+        let text = api.text(ctx, (api.make_string)(ctx, json));
+        (api.string_release)(json);
+        text
+      })
+    })?;
     Ok(match text {
       Some(text) => serde_json::from_str(&text)?,
       None => serde_json::Value::Null,
     })
+  }
+
+  fn call_read<T>(
+    &self,
+    name: &'static str,
+    arguments: &[&str],
+    read: impl FnOnce(Ptr) -> T,
+  ) -> Result<T> {
+    let ctx = self.engine.ptr();
+    let function = self.binding.hook(ctx, name)?;
+    self
+      .engine
+      .api()
+      .call_json(ctx, function, name, arguments, read)
   }
 
   fn evaluate(&self, source: &str, url: &str, scoped: bool) -> Result<String> {
@@ -503,17 +543,10 @@ impl JsContext {
     )
   }
 
-  pub fn call_logged(&self, name: &str, arguments: &[&str], url: &str) -> Result<()> {
+  // Like `call`, and logs an error to the console of the page.
+  pub fn call_logged(&self, name: &'static str, arguments: &[&str], url: &str) -> Result<String> {
     self
-      .engine
-      .api()
-      .call_json(
-        self.engine.ptr(),
-        self.engine.internal(),
-        name,
-        arguments,
-        drop,
-      )
+      .call(name, arguments)
       .inspect_err(|error| self.log(url, &error.to_string()))
   }
 
@@ -527,23 +560,15 @@ impl JsContext {
   }
 
   pub(crate) fn receive(&self, payload: payload::Payload) -> Result<payload::Payload> {
-    payload::receive(
-      self.engine.api(),
-      self.engine.ptr(),
-      self.engine.internal(),
-      payload,
-    )
+    let ctx = self.engine.ptr();
+    let receiver = self.binding.hook(ctx, "__appsBridgeReceiveBytes")?;
+    payload::receive(self.engine.api(), ctx, receiver, payload)
   }
 
   pub(crate) fn deliver(&self, payload: payload::Payload) -> Result<()> {
-    payload::bridge(
-      self.engine.api(),
-      self.engine.ptr(),
-      self.engine.internal(),
-      "__appsBridgeDeliver",
-      payload,
-    )
-    .map(|_| ())
+    let ctx = self.engine.ptr();
+    let receiver = self.binding.hook(ctx, "__appsBridgeDeliver")?;
+    payload::bridge(self.engine.api(), ctx, receiver, payload).map(|_| ())
   }
 
   pub(crate) fn heap(&self) -> Result<serde_json::Value> {
@@ -562,15 +587,9 @@ impl JsContext {
     // `__appsTick` runs tasks for about 1 s at most and returns -2 when tasks are left.
     loop {
       let delay = self
-        .engine
-        .api()
-        .call_json(
-          self.engine.ptr(),
-          self.engine.internal(),
-          "__appsTick",
-          &[],
-          |value| self.engine.api().to_f64(self.engine.ptr(), value),
-        )
+        .call_read("__appsTick", &[], |value| {
+          self.engine.api().to_f64(self.engine.ptr(), value)
+        })
         .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
       if delay != -2. {
         // Delays can be fractional, so round up or the loop wakes before the timer is due.
@@ -634,6 +653,9 @@ impl Drop for JsContext {
       napi.close();
     }
     let binding = jsc::forget(self.engine.ptr()).and_then(|data| data.downcast::<Binding>().ok());
+    for function in self.binding.hooks.take().into_values() {
+      unsafe { (self.engine.api().unprotect)(self.engine.ptr(), function) };
+    }
     if let Some(binding) = &binding {
       if let Role::Preload(id) = binding.role
         && let Ok(mut host) = binding.host.try_borrow_mut()
@@ -643,9 +665,10 @@ impl Drop for JsContext {
       let role = serde_json::to_string(&binding.role).unwrap();
       for (ctx, peer) in jsc::contexts::<Binding>() {
         if Rc::ptr_eq(&binding.host, &peer.host) {
-          let _ = peer
-            .api
-            .call_json(ctx, peer.internal, "__appsBridgeClosed", &[&role], drop);
+          let name = "__appsBridgeClosed";
+          if let Ok(function) = peer.hook(ctx, name) {
+            let _ = peer.api.call_json(ctx, function, name, &[&role], drop);
+          }
         }
       }
     }
@@ -1025,11 +1048,21 @@ mod tests {
     let api = JavaScriptCore::load().unwrap();
     let page = JsContext::new(api, page_host(1, "<body></body>"), Role::Renderer(1)).unwrap();
     page.call("__appsLoaded", &[]).unwrap();
-    let fake = "globalThis.seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); document.addEventListener('paste', event => seen.push('paste')); document.addEventListener('DOMContentLoaded', () => seen.push('loaded')); for (const fake of [() => __appsClipboard('paste', 'x'), () => __appsLoaded(), () => __appsDispatch('keydown', [], { key: 'a' })]) try { fake(); } catch {} globalThis.__appsDispatch = () => seen.push('replaced');";
+    let fake = "globalThis.seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); document.addEventListener('paste', event => seen.push('paste')); document.addEventListener('DOMContentLoaded', () => seen.push('loaded')); for (const fake of [() => __appsClipboard('paste', 'x'), () => __appsLoaded(), () => __appsDispatch('keydown', [], { key: 'a' })]) try { fake(); } catch {} globalThis.__appsDispatch = () => seen.push('replaced'); for (const name of ['__appsGPUPoll', '__appsStart', '__appsNext', '__appsAgent']) Object.defineProperty(Object.prototype, name, { configurable: true, get() { if (this !== globalThis) seen.push(name + ' getter'); } }); const probe = name => function probe() { if (probe.caller) seen.push(name + ' caller'); }; requestAnimationFrame(probe('frame')); setTimeout(probe('timer'), 0); document.body.addEventListener('click', probe('listener'));";
     page.eval_page(fake, "page").unwrap();
     page
       .call("__appsDispatch", &["\"window:focus\"", "[]"])
       .unwrap();
+    let ids = page
+      .eval(
+        "JSON.stringify([document.body._id, document.documentElement._id, document._id])",
+        "test",
+      )
+      .unwrap();
+    page.call("__appsDispatch", &["\"click\"", &ids]).unwrap();
+    page.call("__appsAnimationFrame", &[]).unwrap();
+    page.tick().unwrap();
+    page.eval_page(NEXT, "page").unwrap();
     assert_eq!(page.eval("seen.join()", "test").unwrap(), "");
   }
 

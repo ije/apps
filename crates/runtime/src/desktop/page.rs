@@ -357,23 +357,18 @@ impl Desktop {
     if let Err(error) = renderer.call_logged("__appsImages", &[], "apps:images") {
       eprintln!("apps: {error}");
     }
-    let page = |source: &str, url: &str| {
-      if url == "apps:loaded" {
-        renderer.call("__appsLoaded", &[])
-      } else {
-        renderer.eval_page(source, url)
-      }
-    };
     // Run one page script per __appsNext call so JSC drains microtasks between scripts.
     use crate::host::context::NEXT;
-    for (mut source, url) in scripts
+    for script in scripts
       .iter()
       .filter(|(kind, _)| *kind == "module")
-      .map(|(_, script)| (&**script, "apps:page"))
-      .chain([("", "apps:loaded")])
+      .map(|(_, script)| &**script)
     {
+      let mut source = script;
       loop {
-        let more = match scripted(cx.as_deref_mut(), || page(source, url)) {
+        let more = match scripted(cx.as_deref_mut(), || {
+          renderer.eval_page(source, "apps:page")
+        }) {
           Ok(more) => more == "true",
           Err(error) => {
             if cx.is_none() {
@@ -383,11 +378,19 @@ impl Desktop {
             true
           }
         };
-        if url != "apps:page" || source == NEXT && !more {
+        if source == NEXT && !more {
           break;
         }
         source = NEXT;
       }
+    }
+    if let Err(error) = scripted(cx.as_deref_mut(), || {
+      renderer.call_logged("__appsLoaded", &[], "apps:loaded")
+    }) {
+      if cx.is_none() {
+        return Err(error);
+      }
+      eprintln!("apps: page script: {error:#}");
     }
     if let Some(preload) = &preload {
       let ready = || preload.eval("dispatchEvent(new Event('DOMContentLoaded'))", "apps:ready");

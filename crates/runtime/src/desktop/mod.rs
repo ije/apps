@@ -960,7 +960,7 @@ impl Desktop {
       self.pump(None, None)?;
       let mut pending = main.pending()?;
       for engine in self.views.values().flat_map(View::engines) {
-        pending |= engine.call("__appsPending", &[])? == "true";
+        pending |= engine.call_logged("__appsPending", &[], "apps:startup")? == "true";
       }
       pending |= self.queue.pending() || self.link.main_pending();
       if !pending || self.quit {
@@ -1219,7 +1219,7 @@ fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App) {
     if let Ok(app) = runtime.try_borrow() {
       for view in app.views.values() {
         if let Some(page) = &view.renderer {
-          let _ = page.call("__appsDomSweep", &["true"]);
+          let _ = page.call_logged("__appsDomSweep", &["true"], "apps:trim");
         }
       }
       let host = app.host.borrow();

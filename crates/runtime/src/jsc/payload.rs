@@ -555,27 +555,14 @@ pub(crate) fn result(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Ptr {
   }
 }
 
-// Calls the global function `function` of a context with a payload.
+// Calls `receiver`, a function of a context, with a payload.
 pub(crate) fn bridge(
   api: &JavaScriptCore,
   context: Ptr,
-  target: Ptr,
-  function: &str,
+  receiver: Ptr,
   payload: Payload,
 ) -> Result<Ptr> {
-  let name = api.string(function);
   let mut error = ptr::null_mut();
-  let receiver = unsafe { (api.get)(context, target, name, &mut error) };
-  unsafe {
-    (api.string_release)(name);
-  }
-  // JSC casts call targets to objects without checking, so a primitive would crash.
-  anyhow::ensure!(
-    error.is_null()
-      && unsafe { (api.value_type)(context, receiver) } == 5
-      && unsafe { (api.is_function)(context, receiver) },
-    "Bridge target is unavailable"
-  );
   let argument = output(api, context, payload);
   unsafe {
     (api.protect)(context, argument);
@@ -594,10 +581,10 @@ pub(crate) fn bridge(
 pub(crate) fn receive(
   api: &JavaScriptCore,
   context: Ptr,
-  target: Ptr,
+  receiver: Ptr,
   payload: Payload,
 ) -> Result<Payload> {
-  let result = bridge(api, context, target, "__appsBridgeReceiveBytes", payload)?;
+  let result = bridge(api, context, receiver, payload)?;
   anyhow::ensure!(
     !result.is_null() && unsafe { (api.value_type)(context, result) } == 5,
     "Invalid bridge reply"
