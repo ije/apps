@@ -306,7 +306,10 @@ setTimeout(async () => {
   for name in ["app.js", &worker, &web, &page] {
     assert!(scripts[name].as_u64().unwrap() > 0, "{name} must compile");
   }
-  for name in scripts.keys().filter(|name| !name.starts_with("apps:")) {
+  for name in scripts
+    .keys()
+    .filter(|name| apps_runtime::jsc::runtime_scripts().all(|script| script.0 != *name))
+  {
     let expected = apps_runtime::jsc::aot::source(id, name);
     if let Some(source) = bundle.files.get(name) {
       assert_eq!(source, &expected);

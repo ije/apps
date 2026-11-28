@@ -237,7 +237,7 @@ pub fn compile(files: &mut BBTreeMap<String, String>, runtime: &Path) -> Result<
       .first()
       .map_or(result, |statement| statement.span().start as usize);
     let mut text = String::with_capacity(end - at + edits.len() * 16 + 64);
-    if name.starts_with("apps:") {
+    if apps_runtime::jsc::runtime_scripts().any(|script| script.0 == name) {
       text.push_str(NO_SOURCE);
     }
     text.push_str("module.exports=function(globalThis){");
