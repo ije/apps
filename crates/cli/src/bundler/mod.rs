@@ -481,7 +481,10 @@ impl Shared {
         cache.tsconfigs.borrow_mut().extend(read.iter().cloned());
       }
       self.files.borrow_mut().extend(read);
-      let (paths, base, options) = result?;
+      let (paths, base, options) = result.unwrap_or_else(|error| {
+        eprintln!("apps: warning: {error:#}");
+        Default::default()
+      });
       let text = |key: &str| options.get(key).and_then(Value::as_str).map(str::to_owned);
       let flag = |key: &str| options.get(key).and_then(Value::as_bool);
       // Like esbuild, without `useDefineForClassFields` a target before ES2022 assigns class fields.

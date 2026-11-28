@@ -1067,3 +1067,36 @@ fn browser_field_holds_after_rebuilds_and_in_the_app_package() {
     .is_err()
   );
 }
+
+#[test]
+fn broken_tsconfigs_only_warn() {
+  for config in [
+    "{ not json",
+    r#"{"extends":"./missing.json","compilerOptions":{"jsx":"react"}}"#,
+    r#"{"extends":"./tsconfig.json"}"#,
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("tsconfig.json"), config).unwrap();
+    let entry = dir.path().join("app.ts");
+    fs::write(
+      &entry,
+      "import { join } from 'node:path'; globalThis.result = typeof join;",
+    )
+    .unwrap();
+    let files = compile(&entry, Realm::Main, None, Rc::default(), false, None)
+      .unwrap_or_else(|error| panic!("{config}: {error:#}"));
+    assert!(files.contains_key("app.js"));
+  }
+  let dir = tempfile::tempdir().unwrap();
+  let entry = dir.path().join("app.js");
+  fs::write(
+    &entry,
+    "import helper from '@oxc-project/runtime/helpers/other';",
+  )
+  .unwrap();
+  let error = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err();
+  assert!(
+    format!("{error:#}").contains("Cannot resolve @oxc-project/runtime"),
+    "{error:#}"
+  );
+}

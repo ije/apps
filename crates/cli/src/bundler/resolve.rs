@@ -86,7 +86,6 @@ pub(super) fn tsconfig(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Re
       }
       file
     } else {
-      // Like esbuild, a missing package only warns.
       let found = directory
         .ancestors()
         .map(|folder| folder.join("node_modules").join(parent))
@@ -107,7 +106,14 @@ pub(super) fn tsconfig(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Re
       };
       found
     };
-    let (inherited, inherited_base, inherited_options) = tsconfig(&file, depth + 1, read)?;
+    // Like esbuild, a config that can't be read only warns.
+    let (inherited, inherited_base, inherited_options) = match tsconfig(&file, depth + 1, read) {
+      Ok(inherited) => inherited,
+      Err(error) => {
+        eprintln!("apps: warning: {error:#}");
+        continue;
+      }
+    };
     paths = paths.or(inherited);
     base = base.or(inherited_base);
     for (key, value) in inherited_options {
@@ -239,19 +245,18 @@ impl Builder {
       return Ok((path, Some(source)));
     }
     // The helpers of TypeScript's experimental decorators.
-    if let Some(name) = specifier.strip_prefix("@oxc-project/runtime/helpers/") {
-      let source = match name {
-        "decorate" => {
-          "export default function(decorators,target,key,desc){var c=arguments.length,r=c<3?target:desc===null?desc=Object.getOwnPropertyDescriptor(target,key):desc,d;if(typeof Reflect==='object'&&typeof Reflect.decorate==='function')r=Reflect.decorate(decorators,target,key,desc);else for(var i=decorators.length-1;i>=0;i--)if(d=decorators[i])r=(c<3?d(r):c>3?d(target,key,r):d(target,key))||r;return c>3&&r&&Object.defineProperty(target,key,r),r}"
-        }
-        "decorateParam" => {
-          "export default function(index,decorator){return function(target,key){decorator(target,key,index)}}"
-        }
-        "decorateMetadata" => {
-          "export default function(key,value){if(typeof Reflect==='object'&&typeof Reflect.metadata==='function')return Reflect.metadata(key,value)}"
-        }
-        _ => bail!("Unsupported transform helper: {name}"),
-      };
+    if let Some(source) = match specifier.strip_prefix("@oxc-project/runtime/helpers/") {
+      Some("decorate") => Some(
+        "export default function(decorators,target,key,desc){var c=arguments.length,r=c<3?target:desc===null?desc=Object.getOwnPropertyDescriptor(target,key):desc,d;if(typeof Reflect==='object'&&typeof Reflect.decorate==='function')r=Reflect.decorate(decorators,target,key,desc);else for(var i=decorators.length-1;i>=0;i--)if(d=decorators[i])r=(c<3?d(r):c>3?d(target,key,r):d(target,key))||r;return c>3&&r&&Object.defineProperty(target,key,r),r}",
+      ),
+      Some("decorateParam") => Some(
+        "export default function(index,decorator){return function(target,key){decorator(target,key,index)}}",
+      ),
+      Some("decorateMetadata") => Some(
+        "export default function(key,value){if(typeof Reflect==='object'&&typeof Reflect.metadata==='function')return Reflect.metadata(key,value)}",
+      ),
+      _ => None,
+    } {
       return Ok((
         PathBuf::from(format!("apps:{specifier}")),
         Some(source.into()),
