@@ -160,7 +160,7 @@
     for (let i = 0; i < ticks.length; i++) { const [fn, args] = ticks[i]; try { fn(...args); } catch (error) { ticks.splice(0, i + 1); i = -1; fail(error); } }
     ticks.length = 0;
   };
-  const pollWeb = globalThis.__appsWeb(call, codec);
+  const pollWeb = globalThis.__appsWeb(call, codec, nodeRole);
   delete globalThis.__appsWeb;
   const download = globalThis.fetch;
   const moduleLoader = globalThis.__appsModuleLoader = (url, resolve, reject) => {
@@ -439,12 +439,12 @@
   const quitApp = code => call('quit', finish(code));
   // Wait for the watchdog to stop the worker. Code after exit() must not run.
   const exit = code => { call('process.exit', finish(code)); for (;;); };
+  const store = (target, name, value) => { target[name] = String(value); if (name === 'UV_THREADPOOL_SIZE' && nodeRole) call('node.pool', target[name]); return true; };
   const env = new Proxy(info.env, {
-    set: (target, name, value) => { target[name] = String(value); return true; },
+    set: store,
     defineProperty: (target, name, descriptor) => {
       if (descriptor.configurable !== true || descriptor.writable !== true || descriptor.enumerable !== true || !('value' in descriptor)) throw Object.assign(new TypeError("'process.env' only accepts a configurable, writable, and enumerable data descriptor"), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
-      target[name] = String(descriptor.value);
-      return true;
+      return store(target, name, descriptor.value);
     },
   });
   const memoryUsage = () => ({ rss: memoryUsage.rss(), heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
@@ -531,13 +531,8 @@
   const outputs = [];
   for (const [fd, name] of [[1, 'stdout'], [2, 'stderr']]) Object.defineProperty(process, name, { enumerable: true, configurable: true, get: () => outputs[fd] ??= output(fd), set: value => { outputs[fd] = value; } });
   const fs = node.fs;
-  // Reading it holds a thread of the file pool until input comes, so it opens on first use.
   let stdin;
-  Object.defineProperty(process, 'stdin', { enumerable: true, configurable: true, get() {
-    if (stdin) return stdin;
-    stdin = fs.createReadStream('', { fd: 0, autoClose: false });
-    return Object.assign(stdin, { isTTY: node.tty.isatty(0) || undefined, setRawMode() { return this; }, ref() { return this; }, unref() { return this; } });
-  } });
+  Object.defineProperty(process, 'stdin', { enumerable: true, configurable: true, get() { return stdin ??= Object.assign(childProcess().stdin(), { isTTY: node.tty.isatty(0) || undefined, setRawMode() { return this; } }); } });
   const fileStream = (self, file, o, flags) => {
     const handle = typeof o.fd === 'object' && o.fd !== null ? o.fd : null;
     if (o.start !== undefined && o.end !== undefined && o.start > o.end) throw Object.assign(new RangeError(`The value of "start" is out of range. It must be <= "end" (here: ${o.end}). Received ${o.start}`), { code: 'ERR_OUT_OF_RANGE' });

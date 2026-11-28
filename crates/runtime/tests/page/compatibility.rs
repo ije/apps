@@ -345,6 +345,25 @@ fn node_stream_helpers_match_node() {
         const waiting=pulled([Buffer.alloc(0),Buffer.from('x'),null]);let read='';waiting.on('readable',()=>{let chunk;while((chunk=waiting.read())!==null)read+=chunk;});await new Promise(resolve=>waiting.on('end',resolve));assert.strictEqual(read,'x');
         const codes=[],corked=new Writable({write(){}});corked.cork();corked.write('a',error=>codes.push(error?.code));corked.write('b',error=>codes.push(error?.code));corked.destroy();await sleep(5);assert.deepStrictEqual([codes,corked.writableLength],[['ERR_STREAM_DESTROYED','ERR_STREAM_DESTROYED'],0]);
         const sink=new Writable({write(){}});sink.cork();const pending=Writable.toWeb(sink).getWriter().write(Buffer.from('a'));await sleep(1);sink.destroy();assert.strictEqual(await pending.then(()=>'resolved',error=>error.code),'ERR_STREAM_DESTROYED');
+        const numbers=()=>Readable.from([1,2,3,4,5]);
+        assert.deepStrictEqual([await numbers().map(async x=>x*2).toArray(),await numbers().filter(x=>x%2).toArray(),await numbers().take(2).toArray(),await numbers().drop(3).toArray(),await numbers().reduce((a,b)=>a+b),await numbers().reduce((a,b)=>a+b,10)],[[2,4,6,8,10],[1,3,5],[1,2],[4,5],15,25]);
+        const each=[];await numbers().forEach(x=>{each.push(x);});assert.deepStrictEqual(each,[1,2,3,4,5]);
+        await assert.rejects(Readable.from([]).reduce((a,b)=>a+b),{name:'TypeError',code:'ERR_MISSING_ARGS',message:'Reduce of an empty stream requires an initial value'});
+        let given;await numbers().map((x,o)=>{given=o.signal;return x;}).toArray();assert.ok(given instanceof AbortSignal);
+        const head=numbers();assert.deepStrictEqual(await head.take(1).toArray(),[1]);assert.ok(head.destroyed);
+        const disturbed=new Readable({read(){}});disturbed.push('x');assert.deepStrictEqual([disturbed.readableDidRead,stream.isDisturbed(disturbed)],[false,false]);
+        disturbed.read();assert.deepStrictEqual([disturbed.readableDidRead,stream.isDisturbed(disturbed)],[true,true]);
+        const aborted=new Readable({read(){}});aborted.destroy();assert.ok(stream.isDisturbed(aborted));
+        const throwing=new Readable({read(){throw new Error('boom');}}),failures=[];throwing.on('error',error=>failures.push(error.message));
+        assert.doesNotThrow(()=>throwing.read());await sleep(5);assert.deepStrictEqual([failures,throwing.destroyed],[['boom'],true]);
+        const early=numbers();early.read();assert.ok(stream.isDisturbed(early)&&early.readableDidRead,'read() reads a sync iterable at once');
+        assert.deepStrictEqual(await Promise.all([[-1],['a'],[NaN],[1.5],[undefined],[Infinity]].map(([count])=>Promise.resolve().then(()=>numbers().take(count).toArray()).catch(error=>error.code))),['ERR_OUT_OF_RANGE',[],[],[1,2],[],[1,2,3,4,5]]);
+        assert.deepStrictEqual([await numbers().drop('a').toArray(),await numbers().drop(1.5).toArray()],[[1,2,3,4,5],[3,4,5]]);
+        assert.throws(()=>numbers().map('x'),{code:'ERR_INVALID_ARG_TYPE',message:`The "fn" argument must be of type function. Received type string ('x')`});
+        assert.throws(()=>numbers().map(x=>x,{concurrency:0}),{code:'ERR_OUT_OF_RANGE'});assert.throws(()=>numbers().map(x=>x,{signal:1}),{code:'ERR_INVALID_ARG_TYPE'});
+        await assert.rejects(numbers().reduce({}),{code:'ERR_INVALID_ARG_TYPE',message:'The "reducer" argument must be of type function. Received an instance of Object'});
+        const stop=new AbortController(),mapped=numbers().map(async x=>x,{signal:stop.signal});stop.abort();await assert.rejects(mapped.toArray(),{name:'AbortError',code:'ABORT_ERR'});
+        await assert.rejects(numbers().forEach(()=>{},{signal:stop.signal}),{name:'AbortError'});
         const utf16=new Readable({read(){}});utf16.setEncoding('utf16le');for(const part of [[0x61,0],[0x3d],[0xd8,0x00,0xde]])utf16.push(Buffer.from(part));utf16.push(null);assert.strictEqual((await collect(utf16)).join(''),'a\u{1F600}');
     "##,
   );
@@ -891,6 +910,21 @@ fn pages_share_one_shared_worker() {
 }
 
 #[test]
+fn page_websockets_take_no_options_object() {
+  let host = Rc::new(RefCell::new(Host::default()));
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: Document::parse("<body></body>"),
+      dirty: false,
+      ..Default::default()
+    },
+  );
+  let page = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  assert_eq!(page.eval("[{protocols:['p']},{headers:{a:'b'}}].map(options=>{try{new WebSocket('ws://127.0.0.1:9/',options);return 'opened'}catch(e){return e.name+' '+(e instanceof DOMException)}}).join()", "test").unwrap(), "SyntaxError true,SyntaxError true");
+}
+
+#[test]
 fn page_workers_from_strings_need_js_execute() {
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow_mut().update_app(|app| {
@@ -1056,7 +1090,10 @@ fn node_http_and_websocket_adapters() {
         const wss=new __apps.ws.WebSocketServer({server});wss.on('connection',ws=>ws.on('message',data=>ws.send(data)));
         const ws=new __apps.ws.WebSocket(`ws://127.0.0.1:${address.port}/`);
         const result=await new Promise((resolve,reject)=>{ws.on('open',()=>ws.send('echo'));ws.on('message',data=>resolve(data.toString()));ws.on('error',reject);});
-        assert(result==='echo','WebSocket adapter');ws.close();wss.close();server.close();
+        assert(result==='echo','WebSocket adapter');ws.close();
+        const seen=new Promise(resolve=>wss.once('connection',(_,request)=>resolve([request.headers['x-token'],request.headers['sec-websocket-protocol']])));
+        const headed=new WebSocket(`ws://127.0.0.1:${address.port}/`,{protocols:['chat'],headers:{'X-Token':'abc'}});
+        const [token,protocol]=await seen;assert(token==='abc'&&protocol==='chat','WebSocket headers '+token+' '+protocol);headed.close();wss.close();server.close();
     "#,
   );
 }
@@ -1465,6 +1502,88 @@ fn node_fs_descriptors_handles_and_streams() {
   ));
 }
 
+#[cfg(unix)]
+#[test]
+fn node_fs_watchers_share_one_thread_and_route_events() {
+  let threads = || {
+    #[cfg(target_os = "macos")]
+    unsafe {
+      let mut info: libc::proc_taskinfo = std::mem::zeroed();
+      let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+      libc::proc_pidinfo(
+        libc::getpid(),
+        libc::PROC_PIDTASKINFO,
+        0,
+        (&raw mut info).cast(),
+        size,
+      );
+      info.pti_threadnum as usize
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_dir("/proc/self/task").map_or(0, Iterator::count)
+  };
+  let dir = tempfile::tempdir().unwrap();
+  let root = serde_json::to_string(dir.path()).unwrap();
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+  let before = threads();
+  engine
+    .eval(&format!("const {{fs,path}}=__apps;globalThis.folders=Array.from({{length:300}},(_,i)=>{{const folder=path.join({root},'d'+i);fs.mkdirSync(folder);return fs.watch(folder);}});"), "watch")
+    .unwrap();
+  let watching = threads();
+  // Other tests of this binary start threads too, so the bound is loose.
+  assert!(
+    watching < before + 30,
+    "300 watchers took {} threads",
+    watching - before
+  );
+  engine.eval(&format!(r#"globalThis.result='pending';(async()=>{{
+    const {{fs,path,assert}}=__apps,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    const until=async test=>{{for(let i=0;i<500&&!test();i++)await sleep(10);assert.ok(test(),JSON.stringify(seen));}};
+    const folder=path.join({root},'a'),seen={{flat:[],deep:[],closed:[]}};fs.mkdirSync(path.join(folder,'sub'),{{recursive:true}});
+    const flat=fs.watch(folder,(_,name)=>seen.flat.push(name)),deep=fs.watch(folder,{{recursive:true}},(_,name)=>seen.deep.push(name)),closed=fs.watch(folder,(_,name)=>seen.closed.push(name));
+    closed.close();await sleep(300);
+    fs.writeFileSync(path.join(folder,'sub','x.txt'),'1');fs.writeFileSync(path.join(folder,'y.txt'),'1');
+    await until(()=>seen.deep.includes(path.join('sub','x.txt'))&&seen.flat.includes('y.txt'));
+    assert.ok(!seen.flat.includes(path.join('sub','x.txt'))&&!seen.closed.length,JSON.stringify(seen));
+    deep.close();await sleep(300);fs.writeFileSync(path.join(folder,'z.txt'),'1');await until(()=>seen.flat.includes('z.txt'));
+    flat.close();for(const watcher of folders)watcher.close();
+  }})().then(()=>result='ok',e=>result=String(e)+'\n'+e.stack);"#), "route").unwrap();
+  let deadline = Instant::now() + Duration::from_secs(60);
+  while engine.eval("result", "test").unwrap() == "pending" {
+    engine.tick().unwrap();
+    assert!(Instant::now() < deadline, "Test timed out");
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(engine.eval("result", "test").unwrap(), "ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn node_fs_watch_changes_apply_once_per_task_and_nested_watches_keep_working() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = serde_json::to_string(dir.path()).unwrap();
+  run(&format!(
+    r#"const {{fs,path,assert}}=__apps,root=fs.realpathSync({root}),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+        for(let i=0;i<2000;i++)fs.mkdirSync(path.join(root,'d'+i));
+        let start=Date.now();const many=[];for(let i=0;i<2000;i++)many.push(fs.watch(path.join(root,'d'+i)));const add=Date.now()-start;
+        await sleep(0);start=Date.now();for(const watcher of many)watcher.close();await sleep(0);const close=Date.now()-start;
+        assert.ok(add<1000&&close<1000,`2000 watches: add ${{add}} ms, close ${{close}} ms`);
+        const seen={{deep:[],child:[],plain:[]}},until=async test=>{{for(let i=0;i<300&&!test();i++)await sleep(10);assert.ok(test(),JSON.stringify(seen));}};
+        const x=path.join(root,'x'),y=path.join(x,'y');fs.mkdirSync(y,{{recursive:true}});
+        const deep=fs.watch(x,{{recursive:true}},(_,name)=>seen.deep.push(name)),child=fs.watch(y,(_,name)=>seen.child.push(name));await sleep(300);
+        fs.writeFileSync(path.join(y,'one.txt'),'1');await until(()=>seen.deep.includes(path.join('y','one.txt'))&&seen.child.includes('one.txt'));await sleep(300);
+        if(process.platform==='darwin')assert.deepStrictEqual([seen.deep.filter(name=>name===path.join('y','one.txt')).length,seen.child.filter(name=>name==='one.txt').length],[1,1]);
+        child.close();await sleep(300);seen.deep=[];fs.writeFileSync(path.join(y,'two.txt'),'1');await until(()=>seen.deep.includes(path.join('y','two.txt')));
+        deep.close();
+        const plain=fs.watch(x,(_,name)=>seen.plain.push(name)),upgrade=fs.watch(x,{{recursive:true}});await sleep(300);upgrade.close();await sleep(300);
+        fs.writeFileSync(path.join(x,'three.txt'),'1');await until(()=>seen.plain.includes('three.txt'));plain.close();
+        assert.throws(()=>fs.watch(path.join(root,'missing')),{{code:'ENOENT'}});
+        const top=[],whole=fs.watch(path.parse(root).root,{{recursive:true}},(_,name)=>top.push(name));await sleep(300);
+        fs.writeFileSync(path.join(root,'rooted.txt'),'1');await until(()=>top.some(name=>name.endsWith(path.join(path.basename(root),'rooted.txt'))));whole.close();
+    "#
+  ));
+}
+
 #[test]
 fn node_zlib_streams_crypto_digests_and_os_priority() {
   run(
@@ -1524,6 +1643,77 @@ fn node_zlib_streams_crypto_digests_and_os_priority() {
         line.cursorTo(1).rollback();await line.commit();
         assert.deepStrictEqual(written,['\x1b[2K\x1b[4;3H\x1b[1D\x1b[1B\x1b[0J','']);
     "#,
+  );
+}
+
+#[test]
+fn node_zlib_streams_give_output_in_chunks_and_wait_for_readers() {
+  run(
+    r#"
+        const {assert,zlib,stream,crypto}=__apps;
+        const gunzip=zlib.createGunzip();let peak=0,largest=0,total=0;
+        const slow=new stream.Writable({write(chunk,encoding,callback){largest=Math.max(largest,chunk.length);total+=chunk.length;peak=Math.max(peak,gunzip.readableLength);setImmediate(callback);}});
+        gunzip.end(zlib.gzipSync(Buffer.alloc(32<<20)));await stream.promises.pipeline(gunzip,slow);
+        assert.deepStrictEqual([total,largest],[32<<20,16384]);assert.ok(peak<=65536+16384,'readable side holds '+peak+' bytes');
+        const data=crypto.randomBytes(1<<20),deflate=zlib.createDeflate(),inflate=zlib.createInflate({chunkSize:1000}),sizes=[],parts=[];
+        deflate.on('data',chunk=>sizes.push(chunk.length));inflate.on('data',chunk=>parts.push(chunk));deflate.pipe(inflate);deflate.end(data);
+        await new Promise(resolve=>inflate.on('end',resolve));
+        assert.ok(Math.max(...sizes)===16384&&Math.max(...parts.map(part=>part.length))===1000,'chunk sizes');
+        assert.throws(()=>zlib.createGzip({chunkSize:10}),{name:'RangeError',code:'ERR_OUT_OF_RANGE',message:'The value of "options.chunkSize" is out of range. It must be >= 64. Received 10'});
+        assert.throws(()=>zlib.createGzip({chunkSize:'a'}),{code:'ERR_INVALID_ARG_TYPE'});assert.ok(Buffer.concat(parts).equals(data),'round trip');
+    "#,
+  );
+}
+
+#[test]
+fn node_aes_cbc_ctr_and_streamed_aeads_match_node() {
+  run(
+    r##"
+        const {assert,crypto}=__apps,k=Buffer.alloc(32,1),k24=Buffer.alloc(24,5),k16=Buffer.alloc(16,9),iv=Buffer.alloc(16,2);
+        const parts=(data,size)=>{const list=[];for(let i=0;i<data.length;i+=size)list.push(data.subarray(i,i+size));return list.length?list:[data];};
+        const run=(cipher,data,size)=>Buffer.concat([...parts(Buffer.from(data),size).map(part=>cipher.update(part)),cipher.final()]);
+        const both=(algorithm,key,iv,data,hex,padding=true)=>{for(const size of [1,5,16,17,1000]){
+          const encrypted=run(crypto.createCipheriv(algorithm,key,iv).setAutoPadding(padding),data,size);assert.strictEqual(encrypted.toString('hex'),hex,algorithm+' '+size);
+          assert.ok(run(crypto.createDecipheriv(algorithm,key,iv).setAutoPadding(padding),encrypted,size).equals(Buffer.from(data)),algorithm+' decrypt '+size);}};
+        both('aes-256-cbc',k,iv,'hello world','f563737a376afbed282274255a7fcabd');
+        both('aes-192-cbc',k24,iv,'x'.repeat(32),'caa53f55d848fa7016c4f9b865bb3ce680549cfc6d86bdc666304bd7c1df03527535afe6b70fd071b55c602eebe518e5');
+        both('aes128',k16,iv,Buffer.alloc(16),'b4f65fca53525d4b667bd506daf77e81',false);
+        both('aes-128-ctr',k16,Buffer.from('ff'.repeat(16),'hex'),'counter wraps past 2^128 here!!!!','5e2db4405c9b19c1a850590959b85029f78de23c3f7eb43f9c7b8a993c6afe7b12');
+        both('aes-256-ctr',k,Buffer.from('000000000000000000000000ffffffff','hex'),'carry into the high bits of the counter','a849fece1712fcd2c3688549c38f9a2213819bbfa65e93bdc98765b02f27747413b504711388a7');
+        both('aes-192-ctr',k24,iv,'short','0021867ce7');
+        both('aes-128-ctr',k16,Buffer.from('0000000000000000fffffffffffffffe','hex'),'carry past 2^64 '.repeat(4),'c9f0b2809d649dd540cd65701c8d9e4fb88ff7c034248d3c0a4dfb11279417f7f22384f3f8a59ea29f42159e211e16ef82152669c758f34cd0ea0817e1df0f62');
+        const chacha=crypto.createCipheriv('chacha20-poly1305',k,Buffer.alloc(12,3),{authTagLength:16});
+        assert.strictEqual(Buffer.concat([chacha.update('chacha streaming '),chacha.update('in two parts'),chacha.final()]).toString('hex'),'ed60e7280e21ea58c6a52cd1b92227d75d197077bd0153a811ee33965c');
+        assert.strictEqual(chacha.getAuthTag().toString('hex'),'8d772b3bc5aa4ef486a73da0101d4a34');
+        const code=fn=>{try{fn();return 'none';}catch(error){return error.code+' '+error.message;}};
+        assert.deepStrictEqual([
+          code(()=>{const d=crypto.createDecipheriv('aes-256-cbc',k,iv);d.update(Buffer.alloc(16));d.final();}),
+          code(()=>{const d=crypto.createDecipheriv('aes-256-cbc',k,iv);d.update(Buffer.alloc(15));d.final();}),
+          code(()=>{const d=crypto.createCipheriv('aes-256-cbc',k,iv).setAutoPadding(false);d.update(Buffer.alloc(15));d.final();}),
+          code(()=>crypto.createDecipheriv('aes-256-cbc',k,iv).final()),
+          code(()=>crypto.createCipheriv('aes-256-cbc',k,Buffer.alloc(12))),
+          code(()=>crypto.createCipheriv('aes-256-cbc',k,iv).setAAD(Buffer.alloc(1))),
+          code(()=>crypto.createCipheriv('aes-192-gcm',k24,Buffer.alloc(12))),
+        ],[
+          'ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt','ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH error:1C80006B:Provider routines::wrong final block length',
+          'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH error:1C80006B:Provider routines::wrong final block length','ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH error:1C80006B:Provider routines::wrong final block length',
+          'ERR_CRYPTO_INVALID_IV Invalid initialization vector','ERR_CRYPTO_INVALID_STATE Invalid state for operation setAAD','ERR_CRYPTO_UNKNOWN_CIPHER Unknown cipher',
+        ]);
+        assert.strictEqual(crypto.createDecipheriv('aes-256-cbc',k,iv).setAutoPadding(false).final().length,0);
+        const s=crypto.webcrypto.subtle,cbc=await s.importKey('raw',new Uint8Array(16).fill(9),'AES-CBC',true,['encrypt','decrypt']),counter=new Uint8Array(16).fill(255);counter[0]=7;
+        const sealed=await s.encrypt({name:'AES-CBC',iv:new Uint8Array(16).fill(2)},cbc,new TextEncoder().encode('subtle cbc'));
+        assert.strictEqual(Buffer.from(sealed).toString('hex'),'5e78055a721e277adf878ea4db4dbb0e');
+        assert.strictEqual(new TextDecoder().decode(await s.decrypt({name:'AES-CBC',iv:new Uint8Array(16).fill(2)},cbc,sealed)),'subtle cbc');
+        const ctr=await s.importKey('raw',new Uint8Array(32).fill(1),'AES-CTR',true,['encrypt','decrypt']);
+        assert.strictEqual(Buffer.from(await s.encrypt({name:'AES-CTR',counter,length:8},ctr,new Uint8Array(40).fill(3))).toString('hex'),'35c9789fd0cd7b61f97d2d400edf1a0bf0b18723dc863c9b48b024716f906afddb68a055d7048c6d');
+        assert.deepStrictEqual(await s.exportKey('jwk',ctr),{key_ops:['encrypt','decrypt'],ext:true,alg:'A256CTR',kty:'oct',k:'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'});
+        const name=promise=>promise.then(()=>'none',error=>error.name);
+        assert.deepStrictEqual([await name(s.decrypt({name:'AES-CBC',iv:new Uint8Array(16)},cbc,new Uint8Array(16))),await name(s.encrypt({name:'AES-CTR',counter,length:0},ctr,new Uint8Array(4)))],['OperationError','OperationError']);
+        const zero=await s.importKey('raw',new Uint8Array(16),'AES-CTR',false,['encrypt']),full=new Uint8Array(16).fill(255),wrap=(length,size)=>s.encrypt({name:'AES-CTR',counter:full,length},zero,new Uint8Array(size)).then(data=>Buffer.from(data).toString('hex').slice(0,80),error=>error.name);
+        assert.deepStrictEqual([await wrap(1,32),await wrap(1,33),await wrap(8,4096),await wrap(8,4097),await name(s.encrypt({name:'AES-CTR',counter:full},zero,new Uint8Array(4)))],
+          ['3f5b8cc9ea855a0afa7347d23e8d664e5c005e72c1418c44f569f2ea33ba54f3','OperationError','3f5b8cc9ea855a0afa7347d23e8d664e3bd141ee84a0e6414a26e7a4f281f8a232a9d98f0375f170','OperationError','TypeError']);
+        const generated=await s.generateKey({name:'AES-CBC',length:128},true,['encrypt']);assert.deepStrictEqual([generated.algorithm.name,generated.algorithm.length],['AES-CBC',128]);
+    "##,
   );
 }
 
@@ -2250,6 +2440,88 @@ send({ready:process.argv.slice(2),type:process.type??null,fd:process.env.NODE_CH
     file = serde_json::to_string(&dir.path().join("child.js")).unwrap(),
     bundle = serde_json::to_string(&bundle).unwrap(),
   ));
+}
+
+#[cfg(unix)]
+#[test]
+fn uv_threadpool_size_sets_the_size_of_the_file_pool() {
+  let dir = tempfile::tempdir().unwrap();
+  let fifos: Vec<_> = (0..5)
+    .map(|index| dir.path().join(format!("fifo{index}")))
+    .collect();
+  for fifo in &fifos {
+    assert!(
+      std::process::Command::new("mkfifo")
+        .arg(fifo)
+        .status()
+        .unwrap()
+        .success()
+    );
+  }
+  // Each read of a FIFO holds a pool thread until a writer opens it.
+  let script = format!(
+    "if(process.argv[2])process.env.UV_THREADPOOL_SIZE=process.argv[2];const fs=require('fs'),fifos={};for(const fifo of fifos)fs.readFile(fifo,()=>{{}});
+    Promise.race([fs.promises.stat('/').then(()=>'free'),new Promise(resolve=>setTimeout(()=>resolve('full'),2000))]).then(state=>{{console.log(state);for(const fifo of fifos)fs.closeSync(fs.openSync(fifo,'w'));process.exit(0);}});",
+    serde_json::to_string(&fifos).unwrap()
+  );
+  let bundle = dir.path().join("bundle.json");
+  std::fs::write(
+    &bundle,
+    serde_json::json!({"files":[["pool.js",script]],"pages":[]}).to_string(),
+  )
+  .unwrap();
+  let state = |size: Option<&str>, set: &str| {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
+    command
+      .args(["pool.js", set])
+      .env("ELECTRON_RUN_AS_NODE", "1")
+      .env("APPS_DEV_BUNDLE", &bundle)
+      .env_remove("UV_THREADPOOL_SIZE");
+    if let Some(size) = size {
+      command.env("UV_THREADPOOL_SIZE", size);
+    }
+    let output = command.output().unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+  };
+  assert_eq!(state(None, ""), "full");
+  assert_eq!(state(Some("6"), ""), "free");
+  assert_eq!(state(None, "6"), "free");
+  // Like libuv's `atoi`: a negative size is a large one, and 0 is 1.
+  assert_eq!(state(Some("8abc"), ""), "free");
+  assert_eq!(state(Some("-1"), ""), "free");
+  assert_eq!(state(Some("0"), "6"), "free");
+  assert_eq!(state(Some("6"), "0"), "full");
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_reads_without_a_pool_thread() {
+  use std::io::{BufRead, Write};
+  let dir = tempfile::tempdir().unwrap();
+  let script = "const fs=require('fs'),parts=[];process.stdin.on('data',part=>parts.push(part)).on('end',()=>{console.log('read '+Buffer.concat(parts));process.exit(0);});
+    setTimeout(()=>Promise.race([fs.promises.stat('/').then(()=>'free'),new Promise(resolve=>setTimeout(()=>resolve('full'),2000))]).then(state=>console.log(state)),100);";
+  let bundle = dir.path().join("bundle.json");
+  std::fs::write(
+    &bundle,
+    serde_json::json!({"files":[["stdin.js",script]],"pages":[]}).to_string(),
+  )
+  .unwrap();
+  let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .arg("stdin.js")
+    .env("ELECTRON_RUN_AS_NODE", "1")
+    .env("APPS_DEV_BUNDLE", &bundle)
+    .env("UV_THREADPOOL_SIZE", "1")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+  assert_eq!(lines.next().unwrap().unwrap(), "free");
+  let mut input = child.stdin.take().unwrap();
+  input.write_all(b"typed").unwrap();
+  drop(input);
+  assert_eq!(lines.next().unwrap().unwrap(), "read typed");
+  assert!(child.wait().unwrap().success());
 }
 
 #[test]

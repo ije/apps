@@ -64,6 +64,7 @@ wuff = "0.2.10"
 windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+aes = "0.9.4"
 apps-webgpu = { path = "../webgpu" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
