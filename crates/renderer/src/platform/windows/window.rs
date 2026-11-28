@@ -1230,28 +1230,9 @@ impl Shared {
           );
           Some(isize::from(msg == WM_XBUTTONUP))
         }
-        // Another window or the system took the mouse, so the page gets no release of the held buttons.
+        // Another window or the system took the mouse. Like Chrome, the page gets no release for it.
         WM_CAPTURECHANGED if lparam.0 != hwnd.0 as isize => {
-          let held = self.held.replace(0);
-          for button in [
-            Button::Left,
-            Button::Middle,
-            Button::Right,
-            Button::Back,
-            Button::Forward,
-          ] {
-            if held & 1 << button as u8 != 0 {
-              events().input(
-                callbacks,
-                Event::PointerUp {
-                  at: self.pointer.get(),
-                  button,
-                  modifiers: keys::held(),
-                  clicks: self.press.get().3,
-                },
-              );
-            }
-          }
+          self.held.set(0);
           Some(0)
         }
         // The caption moves the window, as the drag areas of the page ask.
