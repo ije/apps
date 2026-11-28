@@ -118,8 +118,11 @@ impl Desktop {
     Self::create(bundle, false)
   }
 
+  // Each line from `apps run` holds the changed files, as `[kept start, kept end, new middle, old length]` or
+  // `null` for a removed file, and what each changed page does: `"reload"`, or a list of sheets to swap.
   pub fn reload_from(&self, mut input: impl std::io::BufRead + Send + 'static) {
     let link = self.link.clone();
+    let (mut pages, mut scripts) = (self.files.clone(), self.template.app.scripts.clone());
     let _ = std::thread::Builder::new()
       .name("apps-reload".into())
       .spawn(move || {
@@ -128,22 +131,68 @@ impl Desktop {
           .read_until(b'\n', &mut line)
           .is_ok_and(|read| read > 0)
         {
-          match serde_json::from_slice::<crate::bundle::Bundle>(&line) {
-            Ok(bundle) => {
-              let mut pages = HashMap::new();
-              let mut scripts = HashMap::new();
-              for (name, source) in bundle.files.iter() {
-                if name.ends_with(".html") {
-                  pages.insert(name.clone(), source.clone());
-                } else if name.starts_with("script-") {
-                  scripts.insert(name.clone(), source.clone().into());
-                }
-              }
+          let (mut next_pages, mut next_scripts) = ((*pages).clone(), (*scripts).clone());
+          let update = serde_json::from_slice::<serde_json::Value>(&line)
+            .ok()
+            .filter(|update| {
+              update["files"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .all(|(name, patch)| {
+                  let old = next_pages
+                    .get(name)
+                    .map(String::as_bytes)
+                    .or_else(|| next_scripts.get(name).map(|bytes| &bytes[..]))
+                    .unwrap_or_default();
+                  let new = match patch.as_array().map(Vec::as_slice) {
+                    Some([start, end, middle, length]) => {
+                      let [start, end, length] = [start, end, length]
+                        .map(|value| value.as_u64().unwrap_or(u64::MAX) as usize);
+                      if length != old.len() || start.saturating_add(end) > old.len() {
+                        return false;
+                      }
+                      Some(
+                        [
+                          &old[..start],
+                          middle.as_str().unwrap_or_default().as_bytes(),
+                          &old[old.len() - end..],
+                        ]
+                        .concat(),
+                      )
+                    }
+                    Some(_) => return false,
+                    None => None,
+                  };
+                  if name.ends_with(".html") {
+                    match new.map(String::from_utf8) {
+                      Some(Ok(new)) => next_pages.insert(name.clone(), new),
+                      Some(Err(_)) => return false,
+                      None => next_pages.remove(name),
+                    };
+                  } else if name.starts_with("script-") {
+                    match new {
+                      Some(new) => next_scripts.insert(name.clone(), new.into()),
+                      None => next_scripts.remove(name),
+                    };
+                  }
+                  true
+                })
+            });
+          match update {
+            Some(update) => {
+              (pages, scripts) = (Arc::new(next_pages), Arc::new(next_scripts));
               *RELOADED.lock().unwrap_or_else(|error| error.into_inner()) =
-                Some((Arc::new(pages), Arc::new(scripts)));
-              link.page(ToPage::All(serde_json::json!({"op":"reload"})));
+                Some((pages.clone(), scripts.clone()));
+              link.page(ToPage::All(
+                serde_json::json!({"op":"reload","pages":update["pages"]}),
+              ));
             }
-            Err(error) => eprintln!("apps: cannot read the new bundle: {error}"),
+            // `apps run` starts the app again with the whole bundle.
+            None => {
+              eprintln!("apps: the bundle update does not fit the app; restarting");
+              std::process::exit(75);
+            }
           }
           line.clear();
         }
@@ -370,14 +419,22 @@ impl Desktop {
             } else if command["op"] == "reload" {
               let host = self.host.borrow();
               for &id in self.views.keys() {
-                if let Some(url) = host.page_url(id)
-                  && url.as_str().starts_with("apps:///")
-                {
-                  self.link.page(ToPage::Window(
-                    id,
-                    serde_json::json!({"op":"window","args":["loadFile",id,url.as_str(),"page"]}),
-                  ));
-                }
+                let Some(url) = host.page_url(id) else {
+                  continue;
+                };
+                let name = url.path().trim_start_matches('/');
+                let args = match &command["pages"][name] {
+                  _ if url.scheme() != "apps" => continue,
+                  serde_json::Value::Null => continue,
+                  serde_json::Value::Array(sheets) => {
+                    serde_json::json!(["sheets", id, url.as_str(), sheets])
+                  }
+                  _ => serde_json::json!(["loadFile", id, url.as_str(), "page"]),
+                };
+                self.link.page(ToPage::Window(
+                  id,
+                  serde_json::json!({"op":"window","args":args}),
+                ));
               }
             }
             continue;
@@ -418,6 +475,22 @@ impl Desktop {
               if let Err(error) = scripted(cx.as_deref_mut(), || renderer.call(name, &values)) {
                 eprintln!("apps: page script: {error:#}");
               }
+            }
+          }
+          "sheets" => {
+            let renderer = self.views[&id].renderer.clone();
+            let sheets = args[3].to_string();
+            let swapped = renderer.is_some_and(|renderer| {
+              scripted(cx.as_deref_mut(), || {
+                renderer.call("__appsSheets", &[&sheets])
+              })
+              .is_ok_and(|swapped| swapped == "true")
+            });
+            if !swapped {
+              self.link.page(ToPage::Window(
+                id,
+                serde_json::json!({"op":"window","args":["loadFile", id, args[2], "page"]}),
+              ));
             }
           }
           "edit" => {

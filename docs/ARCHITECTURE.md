@@ -27,7 +27,7 @@ The runtime separates JavaScript API objects from native state. [js](../crates/r
 ```mermaid
 flowchart LR
     Source[App source and package.json] --> Bundler[CLI bundler]
-    Bundler --> Dev[Development bundle over stdin]
+    Bundler --> Dev[Development bundle over a pipe]
     Bundler --> Package[Executable, app.bundle, and libraries]
     Dev --> Runtime[apps-runtime or Rust app binary]
     Package --> Runtime
@@ -272,7 +272,9 @@ The allocator belongs to `apps-runtime`, so a Rust app cannot define another glo
 
 ## Development and distribution
 
-`apps run` compiles a development bundle and sends it to the app over stdin as a JSON line. With `--watch`, changes to pages and chunks used only by pages reload the open bundled pages. Main code, shared chunks, and other bundle changes restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable.
+`apps run` compiles a development bundle and sends it to the app as a JSON line on its own pipe, an inherited descriptor or Windows handle that `--bundle-fd` names. The runtime closes it for the app's children. The app gets the terminal on stdin, as a built app does.
+
+With `--watch`, changes to main code, shared chunks, and other bundle files restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable. A change of page code sends one more line with only the changed parts. For each changed file it holds the length of the text that stays at the start and at the end, the new text between them, and the length of the old text, so a change of one module in a page chunk of many megabytes sends that module. The line also names the pages whose files changed: the page HTML and the script chunks that it loads. Only windows that show such a page update. When the only differences are the text of `<style>` elements, the sheets of `<link>` elements and CSS modules, the page swaps the text of these sheets and keeps its DOM and JavaScript state. Development builds give each CSS module the code `$appsImport.style([file, text])`, a function that the module loader gets only in development pages, so the CLI finds the changed sheets by line in the chunk. Only the `<style>` and `<link>` elements that the parser made and that are still in the document swap. When one is gone, the page reloads. So does a change of a CSS module whose text an importer reads, like `import text from './a.css'`. Other changes reload the page too. The app applies a line to copies of its files. When a file has another length than the line expects, the app exits with code 75, and the CLI starts it again with the whole bundle. A rebuild for a page change checks main code in JavaScriptCore only when main changed. Children that run a chunk with `ELECTRON_RUN_AS_NODE`, like the ones of `fork()` in a preload, read it from a file. It holds main and the chunks built for main, which development builds list in `processes.json`, and it is written again when one of them changes.
 
 `apps build --sourcemap` writes a source map for each script of the app, like `app.js.map` and `script-3.js.map`, to the output folder beside the app package, which doesn't hold them. They map the places in the stacks of the built app, like `app.js:3:88` or `script-1.js:2:93`, to the lines of the source files: stacks of page, preload and worker scripts name their bundled file. `--sourcemap` can't be combined with `--aot`, whose stacks name its compiled entry files.
 

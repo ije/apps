@@ -336,6 +336,19 @@ impl Shared {
 
   // Adds the pages, script chunks, native addons, assets and package metadata to the output.
   fn finish(&self, files: &mut BBTreeMap<String, String>, main: Option<&Path>) -> Result<()> {
+    // `apps run` keeps the chunks of main code, like the scripts of `fork()`, in a file for children.
+    if !self.production {
+      let processes: Vec<_> = self
+        .workers
+        .borrow()
+        .iter()
+        .filter(|((_, realm), _)| *realm == Realm::Main)
+        .map(|(_, index)| format!("script-{index}.js"))
+        .collect();
+      if !processes.is_empty() {
+        files.insert("processes.json".into(), json!(processes).to_string());
+      }
+    }
     for (_, (name, source)) in self.pages.take() {
       files.insert(name, source);
     }

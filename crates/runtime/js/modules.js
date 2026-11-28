@@ -74,6 +74,8 @@ const loadAsync = (ids, visiting, seen = new Set()) => ids.flatMap(id => {
   return definition.async ? [load(id, visiting)] : loadAsync([...definition.deps, ...definition.defers ?? []], visiting, seen);
 });
 const $appsImport = (id, defer) => Promise.resolve().then(() => defer ? Promise.all(loadAsync([id])) : load(id)).then(() => defer ? $appsImport.defer(id) : namespaceOf(modules.get(id)));
+// Development CSS modules add their sheet with this. `apps run` can swap its text.
+$appsImport.style = internal.__appsStyle;
 $appsImport.defer = id => deferred.get(id) ?? deferred.set(id, new Proxy(Object.create(null), {
   get: (_, key) => exported(key) ? evaluated(id)[key] : key === Symbol.toStringTag ? 'Deferred Module' : undefined,
   has: (_, key) => exported(key) ? key in evaluated(id) : key === Symbol.toStringTag,

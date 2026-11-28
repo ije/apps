@@ -116,13 +116,15 @@ pub fn run(setup: impl FnOnce(&App) -> Result<()>) -> Result<()> {
   } else {
     dir.to_owned()
   };
-  let dev = !resources.join("app.bundle").is_file() && std::env::var_os("APPS_RUST_DEV").is_some();
-  let (bundle, input) = if dev {
+  let dev = std::env::var("APPS_RUST_DEV")
+    .ok()
+    .filter(|_| !resources.join("app.bundle").is_file());
+  let (bundle, input) = if let Some(fd) = &dev {
     if let Some(path) = std::env::var_os("APPS_RUST_LIBRARIES") {
       crate::native::library::set_dev_path(path.into());
     }
-    let (bundle, input) =
-      crate::bundle::from_stdin().context("Cannot read renderer bundle from apps run")?;
+    let (bundle, input) = crate::bundle::from_descriptor(fd.parse()?)
+      .context("Cannot read renderer bundle from apps run")?;
     (bundle, Some(input))
   } else {
     let bundle =
@@ -133,7 +135,7 @@ pub fn run(setup: impl FnOnce(&App) -> Result<()>) -> Result<()> {
   if let Some(input) = input {
     desktop.reload_from(input);
   }
-  let mcp = if dev {
+  let mcp = if dev.is_some() {
     std::env::var("APPS_RUST_MCP_PORT")
       .ok()
       .map(|port| port.parse())
@@ -141,7 +143,10 @@ pub fn run(setup: impl FnOnce(&App) -> Result<()>) -> Result<()> {
   } else {
     None
   };
-  let code = desktop.run(dev && std::env::var_os("APPS_RUST_DEVTOOLS").is_some(), mcp)?;
+  let code = desktop.run(
+    dev.is_some() && std::env::var_os("APPS_RUST_DEVTOOLS").is_some(),
+    mcp,
+  )?;
   if code != 0 {
     std::process::exit(code)
   }

@@ -64,7 +64,7 @@ fn run_app(main: &str, pages: &[(&str, &str)], hooks: bool) -> String {
     command.env("APPS_EXPOSE_HOOKS", "1");
   }
   let mut child = command
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .args(port.map(|port| format!("--devtools-mcp={port}")))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())

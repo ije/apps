@@ -152,7 +152,7 @@ fn oversized_windows_open_and_report_their_size() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -221,7 +221,7 @@ fn page_zoom_shrinks_the_viewport_and_survives_reloads() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -262,7 +262,7 @@ fn run_window_test(main: &str, page: &str) -> std::process::Output {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -650,7 +650,7 @@ fn native_theme_updates_hidden_renderers_and_cached_styles() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -747,7 +747,7 @@ fn native_browser_window_geometry_state_and_close() {
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -927,7 +927,7 @@ fn native_browser_window_extras_and_child_windows() {
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .env("APPS_WINDOW_LIST", &binary)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -955,6 +955,112 @@ fn native_browser_window_extras_and_child_windows() {
     output.status.success() && stdout.contains("BROWSER_WINDOW_EXTRAS_OK"),
     "{stdout}\n{stderr}"
   );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
+  use std::{
+    io::{BufRead, Write},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+  };
+  let main = r#"
+        const { app, BrowserWindow, ipcMain } = __apps;
+        ipcMain.on('report', (_, ...values) => console.log('REPORT ' + JSON.stringify(values)));
+        app.whenReady().then(() => {
+            new BrowserWindow({ show: false }).loadFile('apps:///index.html');
+            new BrowserWindow({ show: false }).loadFile('apps:///other.html');
+            new BrowserWindow({ show: false }).loadFile('apps:///gone.html');
+            setTimeout(() => process.exit(3), 20000);
+        });
+    "#;
+  let preload = "<script type='preload'>__apps.contextBridge.exposeInMainWorld('report', (...args) => __apps.ipcRenderer.send('report', ...args));</script>";
+  let index = format!(
+    "<style>h1{{color:rgb(1,1,1)}}</style><link rel=stylesheet apps-sheet='p{{color:rgb(2,2,2)}}'><h1>a</h1><p>b</p>{preload}\
+        <script>const id = Math.random(); let last; setInterval(() => {{ const now = ['h1', 'p'].map(tag => getComputedStyle(document.querySelector(tag)).color).join(); if (now !== last) report('index', id, last = now); }}, 20);</script>"
+  );
+  let other = format!(
+    "<b>one</b>{preload}<script>report('other', Math.random(), document.querySelector('b').textContent)</script>"
+  );
+  let gone = format!(
+    "<style>b{{color:rgb(1,1,1)}}</style><b>x</b>{preload}<script>document.querySelector('style').remove(); report('gone', Math.random())</script>"
+  );
+  let doc = apps_runtime::bundle::page(&index);
+  let node = |tag: &str| doc.nodes.iter().position(|node| node.tag == tag).unwrap();
+  let bundle = serde_json::json!({"files": [
+        ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
+        ["index.html", index],
+        ["other.html", &other],
+        ["gone.html", &gone],
+    ], "pages": []});
+  let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .arg("--bundle-fd=0")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut input = child.stdin.take().unwrap();
+  writeln!(input, "{bundle}").unwrap();
+  let (sender, reports) = std::sync::mpsc::channel();
+  let stdout = child.stdout.take().unwrap();
+  std::thread::spawn(move || {
+    for line in std::io::BufReader::new(stdout)
+      .lines()
+      .map_while(Result::ok)
+    {
+      if let Some(report) = line.strip_prefix("REPORT ") {
+        let _ = sender.send(serde_json::from_str::<serde_json::Value>(report).unwrap());
+      }
+    }
+  });
+  let deadline = Instant::now() + Duration::from_secs(15);
+  let next = || {
+    reports
+      .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+      .unwrap_or_else(|_| panic!("Expected a report"))
+  };
+  let mut seen = std::collections::HashMap::new();
+  while seen.len() < 3 {
+    let report = next();
+    seen.insert(report[0].as_str().unwrap().to_owned(), report);
+  }
+  assert_eq!(seen["index"][2], "rgb(1, 1, 1),rgb(2, 2, 2)");
+  let update = serde_json::json!({"files": {}, "pages": {"index.html": [[node("style"), "h1{color:rgb(3,3,3)}"], [node("link"), "p{color:rgb(4,4,4)}"]]}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "index");
+  assert_eq!(report[1], seen["index"][1], "The page reloaded");
+  assert_eq!(report[2], "rgb(3, 3, 3),rgb(4, 4, 4)");
+  let end = other.len() - "<b>one".len();
+  let update = serde_json::json!({"files": {"other.html": ["<b>".len(), end, "two", other.len()]}, "pages": {"other.html": "reload"}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "other");
+  assert_ne!(report[1], seen["other"][1]);
+  assert_eq!(report[2], "two");
+  assert!(
+    reports.recv_timeout(Duration::from_millis(300)).is_err(),
+    "Only the named page reloads"
+  );
+  let style = apps_runtime::bundle::page(&gone)
+    .nodes
+    .iter()
+    .position(|node| node.tag == "style")
+    .unwrap();
+  let update =
+    serde_json::json!({"files": {}, "pages": {"gone.html": [[style, "b{color:rgb(2,2,2)}"]]}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "gone");
+  assert_ne!(
+    report[1], seen["gone"][1],
+    "A sheet that the page removed reloads the page"
+  );
+  child.kill().unwrap();
+  let _ = child.wait();
 }
 
 #[test]

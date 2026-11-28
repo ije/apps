@@ -37,6 +37,12 @@ tempfile.workspace = true
 url.workspace = true
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [dev-dependencies]
 apps-media = { path = "../media" }
 apps-terminal = { path = "../terminal" }

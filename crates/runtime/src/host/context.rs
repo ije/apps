@@ -441,6 +441,10 @@ impl JsContext {
     }
     engine.engine.take_hooks();
     if matches!(role, Role::Renderer(_)) {
+      let dev = crate::bundle::DEV.load(std::sync::atomic::Ordering::Relaxed);
+      if dev {
+        engine.eval("globalThis.__appsInternal.__appsDev=true", "apps:dev")?;
+      }
       for (url, source) in runtime_sources(Runtime::Page) {
         if *url != "apps:gpu" || features.has(crate::bundle::Feature::WebGpu) {
           engine.run(source(), url)?;
@@ -1048,25 +1052,31 @@ mod tests {
 
   #[test]
   fn page_code_cannot_fake_native_input() {
-    let api = JavaScriptCore::load().unwrap();
-    let page = JsContext::new(api, page_host(1, "<body></body>"), Role::Renderer(1)).unwrap();
-    page.call("__appsLoaded", &[]).unwrap();
-    let fake = "globalThis.seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); document.addEventListener('paste', event => seen.push('paste')); document.addEventListener('DOMContentLoaded', () => seen.push('loaded')); for (const fake of [() => __appsClipboard('paste', 'x'), () => __appsLoaded(), () => __appsDispatch('keydown', [], { key: 'a' })]) try { fake(); } catch {} globalThis.__appsDispatch = () => seen.push('replaced'); for (const name of ['__appsGPUPoll', '__appsStart', '__appsNext', '__appsAgent']) Object.defineProperty(Object.prototype, name, { configurable: true, get() { if (this !== globalThis) seen.push(name + ' getter'); } }); const probe = name => function probe() { if (probe.caller) seen.push(name + ' caller'); }; requestAnimationFrame(probe('frame')); setTimeout(probe('timer'), 0); document.body.addEventListener('click', probe('listener'));";
-    page.eval_page(fake, "page").unwrap();
-    page
-      .call("__appsDispatch", &["\"window:focus\"", "[]"])
-      .unwrap();
-    let ids = page
-      .eval(
-        "JSON.stringify([document.body._id, document.documentElement._id, document._id])",
-        "test",
-      )
-      .unwrap();
-    page.call("__appsDispatch", &["\"click\"", &ids]).unwrap();
-    page.call("__appsAnimationFrame", &[]).unwrap();
-    page.tick().unwrap();
-    page.eval_page(NEXT, "page").unwrap();
-    assert_eq!(page.eval("seen.join()", "test").unwrap(), "");
+    // Development pages of `apps run` get more hooks, but no more globals.
+    for dev in [false, true] {
+      crate::bundle::DEV.store(dev, std::sync::atomic::Ordering::Relaxed);
+      let api = JavaScriptCore::load().unwrap();
+      let page = JsContext::new(api, page_host(1, "<body></body>"), Role::Renderer(1)).unwrap();
+      crate::bundle::DEV.store(false, std::sync::atomic::Ordering::Relaxed);
+      assert_eq!(page.call("__appsSheets", &["[]"]).is_ok(), dev);
+      page.call("__appsLoaded", &[]).unwrap();
+      let fake = "globalThis.seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); document.addEventListener('paste', event => seen.push('paste')); document.addEventListener('DOMContentLoaded', () => seen.push('loaded')); for (const fake of [() => __appsClipboard('paste', 'x'), () => __appsLoaded(), () => __appsDispatch('keydown', [], { key: 'a' })]) try { fake(); } catch {} globalThis.__appsDispatch = () => seen.push('replaced'); for (const name of ['__appsGPUPoll', '__appsStart', '__appsNext', '__appsAgent']) Object.defineProperty(Object.prototype, name, { configurable: true, get() { if (this !== globalThis) seen.push(name + ' getter'); } }); const probe = name => function probe() { if (probe.caller) seen.push(name + ' caller'); }; requestAnimationFrame(probe('frame')); setTimeout(probe('timer'), 0); document.body.addEventListener('click', probe('listener'));";
+      page.eval_page(fake, "page").unwrap();
+      page
+        .call("__appsDispatch", &["\"window:focus\"", "[]"])
+        .unwrap();
+      let ids = page
+        .eval(
+          "JSON.stringify([document.body._id, document.documentElement._id, document._id])",
+          "test",
+        )
+        .unwrap();
+      page.call("__appsDispatch", &["\"click\"", &ids]).unwrap();
+      page.call("__appsAnimationFrame", &[]).unwrap();
+      page.tick().unwrap();
+      page.eval_page(NEXT, "page").unwrap();
+      assert_eq!(page.eval("seen.join()", "test").unwrap(), "");
+    }
   }
 
   #[test]
