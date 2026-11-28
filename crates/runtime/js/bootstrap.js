@@ -1147,6 +1147,14 @@
       if (!updated.defaultPrevented) { states.get(win).title = data; call('window', 'title', id, data); }
     }
     else if (name === 'loaded' || name === 'failed') { win?.webContents._event(name, data); if (name === 'loaded') win?.emit('ready-to-show'); }
+    else if (name === 'navigate') {
+      if (!win) return;
+      const { url } = data, frame = win.webContents.mainFrame, details = Object.assign(event(), { url, isSameDocument: false, isMainFrame: true, frame, initiator: frame });
+      try { win.webContents.emit('will-navigate', details, url, false, true, info.pid, 1); } catch (error) { hooks.report(error); }
+      if (details.defaultPrevented || win.isDestroyed()) return;
+      if (/^(apps|file):\/\/\//.test(url)) call('window', 'loadFile', id, url, 'page');
+      else console.warn(`apps: a page can't go to ${url}. Call shell.openExternal() in a will-navigate listener`);
+    }
     else if (name === 'context-menu') win?.webContents.emit('context-menu', event(), { ...data, frame: win.webContents.mainFrame });
     else if (name === 'input-event') win?.webContents.emit('input-event', event(), data);
     else if (name === 'file-picker') { if (win) pickFiles(win, data); }

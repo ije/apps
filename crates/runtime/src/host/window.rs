@@ -97,7 +97,7 @@ fn validate(args: &Value) -> Result<()> {
       "Invalid background color"
     ),
     "load" | "loadFile" => ensure!(
-      args[2].is_string() && (args[3].is_null() || args[3].is_u64()),
+      args[2].is_string() && (args[3].is_null() || args[3].is_u64() || args[3] == "page"),
       "Invalid page load"
     ),
     "execute" => ensure!(
@@ -141,7 +141,7 @@ fn validate(args: &Value) -> Result<()> {
       ) && args[3].is_array(),
       "Invalid page delivery"
     ),
-    "executed" => bail!("Unsupported window action: executed"),
+    action @ ("executed" | "navigate") => bail!("Unsupported window action: {action}"),
     _ => {}
   }
   Ok(())

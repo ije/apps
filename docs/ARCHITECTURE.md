@@ -110,7 +110,7 @@ A worker message crosses threads as JSON text, and each side parses it once. Dat
 
 Synchronous page calls, such as `ipcRenderer.sendSync()` and `window.open()`, can wait for main. On macOS, native input and IME queries wait at most 100 ms for a page. Live resize waits at most 8 ms for a frame. Main continues native work during these waits.
 
-Window commands execute on main. Close and quit requests interrupt page JavaScript so a hung page script cannot prevent shutdown. Native calls and addons still execute on the thread that calls them.
+Window commands execute on main. A page that goes to another page asks main first: main emits `will-navigate` and then loads the page. A reload, and a page of an app with a Rust main, load at once. Close and quit requests interrupt page JavaScript so a hung page script cannot prevent shutdown. Native calls and addons still execute on the thread that calls them.
 
 Main dispatch uses common run loop modes, so native work continues inside modal dialogs and menus. A nested loop defers events that require re-entry into main JavaScript. `before-input-event` also skips main JavaScript during such a loop.
 

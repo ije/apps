@@ -448,8 +448,7 @@
       else if (type === 'file') pickFiles(activator);
       else if (tag === 'button' || tag === 'input') { if (type === 'reset' && activator.form) activator.form.reset(); invoke(activator, target); }
       else if ((tag === 'a' || tag === 'area') && !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? '')) openWindow(activator.href, activator.getAttribute('target'));
-      // Pages can only go to app pages and local files, so links to other URLs do nothing.
-      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && /^(apps|file):$/.test(activator.protocol)) location.assign(activator.href);
+      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && activator.protocol !== 'javascript:') location.assign(activator.href);
     }
     return allowed;
   };

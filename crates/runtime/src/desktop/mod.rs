@@ -511,6 +511,12 @@ impl Desktop {
               );
             }
           }
+          "navigate" => self.link.event(
+            "navigate",
+            id,
+            Some(serde_json::json!({"url":args[2]})),
+            "apps:navigate",
+          ),
           "htmlFullscreen" => {
             let on = args[2] == true;
             let view = self.views.get_mut(&id).context("Window is closed")?;

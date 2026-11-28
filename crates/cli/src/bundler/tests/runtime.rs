@@ -455,6 +455,46 @@ fn window_preload_runs_after_the_package_preload() {
 }
 
 #[test]
+fn will_navigate_lets_main_open_other_urls() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(dir.path().join("index.html"), "<a id='out' href='https://example.com/'>out</a><a id='script' href='javascript:void 0'>script</a><a id='next' href='./next.html'>next</a><script type='module'>for(const id of ['out','script','next'])document.getElementById(id).click();</script>").unwrap();
+  fs::write(dir.path().join("next.html"), "<script type='module'>location.href='https://example.com/next';location.href='./last.html';</script>").unwrap();
+  fs::write(dir.path().join("last.html"), "<p>last</p>").unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, r#"
+    import {app, BrowserWindow} from 'electron';
+    const opened = [], seen = [], pages = [import.meta.resolve('./next.html'), import.meta.resolve('./last.html')];
+    // An app calls shell.openExternal(url) here. The test only records the URL.
+    const openExternal = url => opened.push(url);
+    app.whenReady().then(() => {
+      const win = new BrowserWindow({show: false});
+      win.webContents.on('will-navigate', (event, url) => {
+        seen.push(url);
+        if (event.url !== url || event.isSameDocument) app.exit(2);
+        if (!url.startsWith('apps:')) {
+          event.preventDefault();
+          openExternal(url);
+        }
+      });
+      win.webContents.on('did-navigate', (_event, url) => {
+        if (!url.endsWith('/last.html')) return;
+        const want = 'https://example.com/,apps:///next.html,https://example.com/next,apps:///last.html';
+        app.exit(seen.join() === want && opened.join() === 'https://example.com/,https://example.com/next' ? 7 : 3);
+      });
+      win.loadFile('./index.html');
+    });
+  "#).unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert_eq!(
+    apps_runtime::desktop::Desktop::new(&files)
+      .unwrap()
+      .check()
+      .unwrap(),
+    7
+  );
+}
+
+#[test]
 fn package_preload_validates_metadata_and_runs_without_imports() {
   let dir = tempfile::tempdir().unwrap();
   let entry = dir.path().join("main.ts");

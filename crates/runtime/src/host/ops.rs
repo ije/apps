@@ -819,13 +819,19 @@ impl Host {
           "Window is closed"
         );
         let url = args[0].as_str().context("Expected navigation URL")?;
-        ensure!(
-          url.starts_with("apps:///") || url.starts_with("file:///"),
-          "Pages can only navigate to bundled or local files"
-        );
+        // Main gets `will-navigate` first, but not for a reload, as in Electron.
+        let action = if self.app.rust_main || args[2] == true {
+          "loadFile"
+        } else {
+          "navigate"
+        };
+        if action == "loadFile" && !url.starts_with("apps:///") && !url.starts_with("file:///") {
+          eprintln!("apps: a page can't go to {url}");
+          return Ok(Value::Null);
+        }
         self.command(
           Target::Window(id),
-          json!({"op":"window", "args":["loadFile",id,url,"page"]}),
+          json!({"op":"window", "args":[action,id,url,"page"]}),
         );
         return Ok(Value::Null);
       }

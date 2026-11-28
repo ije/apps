@@ -256,7 +256,14 @@ fn page_navigation_stays_local_and_never_quits() {
     "apps:/../../x.html",
     "file://host/share/x.html",
   ] {
-    assert!(navigate(&desktop, url).is_err(), "{url}");
+    navigate(&desktop, url).unwrap();
+    desktop.pump(None, None).unwrap();
+    let renderer = desktop.views[&1].renderer.clone().unwrap();
+    assert_eq!(
+      renderer.eval("document.body.textContent", "test").unwrap(),
+      "first",
+      "{url}"
+    );
   }
   navigate(&desktop, "file:///missing/page.html").unwrap();
   desktop.pump(None, None).unwrap();
