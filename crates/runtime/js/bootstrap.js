@@ -1160,7 +1160,7 @@
       const { url } = data, frame = win.webContents.mainFrame, details = Object.assign(event(), { url, isSameDocument: false, isMainFrame: true, frame, initiator: frame });
       try { win.webContents.emit('will-navigate', details, url, false, true, info.pid, 1); } catch (error) { hooks.report(error); }
       if (details.defaultPrevented || win.isDestroyed()) return;
-      if (/^(apps|file):\/\/\//.test(url)) call('window', 'loadFile', id, url, 'page');
+      if (data.allowed) call('window', 'loadFile', id, url, 'page');
       else console.warn(`apps: a page can't go to ${url}. Call shell.openExternal() in a will-navigate listener`);
     }
     else if (name === 'context-menu') win?.webContents.emit('context-menu', event(), { ...data, frame: win.webContents.mainFrame });

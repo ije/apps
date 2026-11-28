@@ -229,23 +229,15 @@ impl Main {
       if sender.is_some_and(|id| !self.windows.borrow().contains_key(&id)) {
         continue;
       }
-      // A nested loop can't run main scripts, so a page goes on without `will-navigate`.
-      if let ToMain::Navigate(id, url) = &message
-        && (!scripts || self.engine.is_none())
-      {
-        if url.starts_with("apps:///") || url.starts_with("file:///") {
-          self.link.page(ToPage::Window(
-            *id,
-            json!({"op":"window","args":["loadFile",id,url,"page"]}),
-          ));
-        }
-        continue;
-      }
       if !scripts
         && self.engine.is_some()
         && matches!(
           message,
-          ToMain::Event(..) | ToMain::Bridge(_) | ToMain::Sync(..) | ToMain::Open(..)
+          ToMain::Event(..)
+            | ToMain::Bridge(_)
+            | ToMain::Sync(..)
+            | ToMain::Open(..)
+            | ToMain::Navigate(..)
         )
       {
         later.push_back(message);
@@ -305,8 +297,8 @@ impl Main {
             Err(error) => eprintln!("apps: developer tools: {error:#}"),
           }
         }
-        (ToMain::Navigate(id, url), Some(engine)) => {
-          let args = [&id.to_string(), &json!({"url":url}).to_string()];
+        (ToMain::Navigate(id, data), Some(engine)) => {
+          let args = [&id.to_string(), &data.to_string()];
           if let Err(error) = engine.call_logged(
             "__appsEvent",
             &["\"navigate\"", args[0], args[1]],
@@ -917,7 +909,7 @@ mod tests {
   }
 
   #[test]
-  fn nested_loops_navigate_pages_without_main_scripts() {
+  fn nested_loops_defer_navigations_until_main_can_ask_its_listener() {
     let api = JavaScriptCore::load().unwrap();
     let host = Rc::new(RefCell::new(Host::default()));
     let engine = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
@@ -929,30 +921,24 @@ mod tests {
       .unwrap();
     let link = Link::new();
     let main = Main::new(Some(engine), host, link.clone(), api);
-    let navigate = |url: &str| link.main(ToMain::Navigate(7, url.into()));
+    let runs = || {
+      main
+        .engine
+        .as_ref()
+        .unwrap()
+        .eval("runs.join()", "test")
+        .unwrap()
+    };
     main.driving.set(true);
-    navigate("apps:///a.html");
-    navigate("https://example.com/");
+    link.main(ToMain::Navigate(
+      7,
+      json!({"url":"apps:///a.html","allowed":true}),
+    ));
     main.receive();
-    let loads: Vec<_> = link
-      .shared_queue()
-      .take()
-      .into_iter()
-      .map(|message| match message {
-        ToPage::Window(id, command) => (id, command["args"].clone()),
-        _ => unreachable!(),
-      })
-      .collect();
-    assert_eq!(
-      loads,
-      [(7, json!(["loadFile", 7, "apps:///a.html", "page"]))]
-    );
-    assert!(!link.main_pending());
+    assert!(runs().is_empty() && link.main_pending() && !link.shared_queue().pending());
     main.driving.set(false);
-    navigate("https://example.com/");
     main.receive();
-    let runs = main.engine.as_ref().unwrap().eval("runs.join()", "test");
-    assert_eq!(runs.unwrap(), "navigate7https://example.com/");
+    assert_eq!(runs(), "navigate7apps:///a.html");
   }
 
   #[test]

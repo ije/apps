@@ -513,7 +513,7 @@ impl Desktop {
           }
           "navigate" => self.link.main(ToMain::Navigate(
             id,
-            args[2].as_str().unwrap_or_default().to_owned(),
+            serde_json::json!({"url":args[2],"allowed":args[3]}),
           )),
           "willNavigate" => {
             let mut host = self.host.borrow_mut();
