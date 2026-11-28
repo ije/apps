@@ -41,6 +41,8 @@ The [bundler](../crates/cli/src/bundler/mod.rs) uses Oxc to parse, transform, an
 
 The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal `import.meta.resolve()` calls identify pages or script chunks. A `new Worker()` or `fork()` call with a path that the bundler can read from the code makes that file a script chunk. Literal `loadFile()` calls in main code also include the target HTML and its dependencies in the bundle.
 
+Package `exports` and `imports` match the conditions `browser` in page code or `node`, `module-sync` and `node-addons` in other code, `import` and `module` or `require`, `development` or `production` by the build mode, and `default`. The order of the package decides.
+
 JavaScript apps use `apps-runtime` as their executable and `app.js` as their main entry. Apps with `"type": "rust"` use a Cargo binary linked to `pierre-apps`, which exposes the `apps-runtime` app API. Their entry calls `app::run()`, creates windows, and registers native handlers through the [Rust app API](../crates/runtime/src/desktop/app.rs).
 
 ### Module execution

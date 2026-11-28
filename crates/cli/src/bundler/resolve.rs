@@ -330,13 +330,19 @@ impl Builder {
     let package_file = directory.join("package.json");
     let metadata = self.shared.manifest(&package_file)?;
     let entry = if let Some(exports) = metadata.get(if imports { "imports" } else { "exports" }) {
-      let conditions: &[&str] = match (self.realm == Realm::Renderer, require) {
-        (true, true) => &["browser", "require", "default"],
-        (true, false) => &["browser", "import", "default"],
-        (false, true) => &["node", "require", "module-sync", "node-addons", "default"],
-        (false, false) => &["node", "import", "module-sync", "node-addons", "default"],
+      let (renderer, production) = (self.realm == Realm::Renderer, self.shared.production);
+      // The package decides the order. Like esbuild, `module` applies to imports only.
+      let condition = |name: &str| match name {
+        "default" => true,
+        "browser" => renderer,
+        "node" | "module-sync" | "node-addons" => !renderer,
+        "require" => require,
+        "import" | "module" => !require,
+        "production" => production,
+        "development" => !production,
+        _ => false,
       };
-      let value = exported(exports, &key, conditions, imports)?;
+      let value = exported(exports, &key, &condition, imports)?;
       if imports && !value.starts_with(['.', '/', '#']) {
         ensure!(
           !self.shared.aliased(&value),
@@ -503,7 +509,7 @@ pub(super) fn resolve_file(path: &Path, fields: &[&str]) -> Result<PathBuf> {
 pub(super) fn exported(
   exports: &Value,
   key: &str,
-  conditions: &[&str],
+  condition: &dyn Fn(&str) -> bool,
   imports: bool,
 ) -> Result<String> {
   let mut replacement = None;
@@ -544,7 +550,7 @@ pub(super) fn exported(
       Value::Object(values) => candidates.extend(
         values
           .iter()
-          .filter(|(key, _)| conditions.contains(&key.as_str()))
+          .filter(|(key, _)| condition(key))
           .map(|(_, value)| value)
           .rev(),
       ),

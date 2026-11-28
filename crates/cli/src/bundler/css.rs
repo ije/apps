@@ -31,9 +31,14 @@ fn css_package(directory: &Path, name: &str) -> Result<PathBuf> {
     } else {
       &format!("./{subpath}")
     };
-    exported(exports, key, &["style", "default"], false)
-      .ok()
-      .filter(|entry| entry.starts_with("./") && entry.ends_with(".css"))
+    exported(
+      exports,
+      key,
+      &|name| matches!(name, "style" | "default"),
+      false,
+    )
+    .ok()
+    .filter(|entry| entry.starts_with("./") && entry.ends_with(".css"))
   }) {
     return Ok(root.join(entry));
   }

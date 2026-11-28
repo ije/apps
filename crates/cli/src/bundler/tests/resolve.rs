@@ -726,3 +726,41 @@ fn require_of_a_folder_uses_main() {
   assert!(files["app.js"].contains("CJS_MARKER"));
   assert!(!files["app.js"].contains("ESM_MARKER"));
 }
+
+#[test]
+fn export_conditions_follow_the_build_mode_and_module() {
+  let dir = tempfile::tempdir().unwrap();
+  let package = dir.path().join("node_modules/esm-env");
+  fs::create_dir_all(&package).unwrap();
+  fs::write(
+    package.join("package.json"),
+    r#"{"exports":{"./development":{"types":"./a.d.ts","development":"./true.js","production":"./false.js","default":"./fallback.js"},"./module":{"module":"./esm.js","default":"./other.js"}}}"#,
+  )
+  .unwrap();
+  for (name, source) in [
+    ("true.js", "export default true"),
+    ("false.js", "export default false"),
+    ("fallback.js", "export default 'fallback'"),
+    ("esm.js", "export default 'module'"),
+    ("other.js", "export default 'default'"),
+  ] {
+    fs::write(package.join(name), source).unwrap();
+  }
+  let entry = dir.path().join("app.js");
+  fs::write(
+    &entry,
+    "import dev from 'esm-env/development';import kind from 'esm-env/module';globalThis.result=dev+':'+kind",
+  )
+  .unwrap();
+  for (production, expected) in [(false, "true:module"), (true, "false:module")] {
+    let files = compile(&entry, Realm::Main, None, Rc::default(), production, None).unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "app.js").unwrap();
+    assert_eq!(engine.eval("result", "test").unwrap(), expected);
+  }
+}
