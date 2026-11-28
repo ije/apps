@@ -15,8 +15,8 @@ fn devtools_tools_wait_navigate_list_rules_and_keep_console_cursors() {
         const [hidden, once] = await tool('wait', { window: win.id, expression: 'false', once: true, timeout: 100 });
         if (hidden !== 400 || !once.includes('still false')) fail('wait has no hidden argument: ' + hidden + ' ' + once);
         const dom = JSON.parse(await check('rules', 'dom', { window: win.id, selector: '#box', rules: true }, () => true));
-        const rules = dom.rules.map(rule => rule.selector + (rule.at ? ' ' + rule.at : '')).join('|');
-        if (rules !== '#box|.a @media (min-width: 1px)|.a|#box @supports (display: grid)|#box @container (min-width: 99999px) (not checked)|#box|style attribute') fail('rules: ' + rules);
+        const rules = dom.rules.map(rule => rule.selector + (rule.at ? ' ' + rule.at : '') + (rule.checked === false ? ' unchecked' : '')).join('|');
+        if (rules !== '#box|.a @media (min-width: 1px)|.a|#box @supports (display: grid)|#box @container (min-width: 99999px) unchecked|#box|style attribute') fail('rules: ' + rules);
         await run("const sheet = new CSSStyleSheet(); sheet.replaceSync('.a{order:1}'); document.adoptedStyleSheets = [sheet];");
         const adopted = JSON.parse(await check('adopted rules', 'dom', { window: win.id, selector: '#box', rules: true }, () => true));
         if (!adopted.rules.some(rule => rule.style.includes('order: 1'))) fail('adopted rules: ' + JSON.stringify(adopted.rules));

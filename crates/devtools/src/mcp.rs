@@ -141,11 +141,11 @@ const SHOW: &str = r#"function(){const seen=new WeakSet(),plain=(v,d)=>{if(typeo
 // A client must name this token as the first part of each path. `apps run` keeps the port and the token in the
 // file of APPS_DEVTOOLS_MCP_FILE, so they stay the same when the app starts again.
 static TOKEN: OnceLock<String> = OnceLock::new();
-static FILE: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
-// Connections that showed the token, and connections that did not yet. A client without the token gets a short
-// time for its first request, and its own limit, so it cannot take the place of the developer's tools.
+// Connections that showed the token, and the ones that did not yet, by id with the time of their accept. A new
+// connection pushes out the old ones without the token, so they cannot take the place of the developer's tools.
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
-static STRANGERS: AtomicUsize = AtomicUsize::new(0);
+type Strangers = VecDeque<(u64, TcpStream)>;
+static STRANGERS: Mutex<Strangers> = Mutex::new(VecDeque::new());
 
 #[unsafe(no_mangle)]
 pub extern "C" fn apps_devtools_mcp_start(port: u16, host: &'static Host) -> *mut c_char {
@@ -158,26 +158,32 @@ pub extern "C" fn apps_devtools_mcp_start(port: u16, host: &'static Host) -> *mu
       .and_then(|text| {
         let mut parts = text.split_whitespace();
         let (port, token) = (parts.next()?.parse().ok()?, parts.next()?.to_owned());
-        Some((port, token, parts.next().and_then(|last| last.parse().ok())))
+        Some((port, token, parts.next()?.parse().ok()?))
       });
-    let (port, token, last) = saved.unwrap_or_else(|| {
+    let now = || {
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+    };
+    let fresh = saved.is_none();
+    let (port, token, first) = saved.unwrap_or_else(|| {
       let random = std::collections::hash_map::RandomState::new();
-      (
-        port,
-        format!("{:016x}{:016x}", random.hash_one(1), random.hash_one(2)),
-        None,
-      )
+      let token = format!("{:016x}{:016x}", random.hash_one(1), random.hash_one(2));
+      (port, token, now())
     });
-    // The numbers of console messages go on after a restart, so `since` stays right.
-    let last = last.unwrap_or(0);
-    *lock(&LOGS) = (VecDeque::new(), last, last);
+    // Console numbers count from 1000 for each millisecond since the first start, so the numbers of a new
+    // start come after the old ones and `since` stays right.
+    let base = now().saturating_sub(first) * 1000;
+    *lock(&LOGS) = (VecDeque::new(), base, base);
     let listener = TcpListener::bind(("127.0.0.1", port))
       .with_context(|| format!("Cannot start the devtools MCP server on port {port}"))?;
     let port = listener.local_addr()?.port();
-    if let Some(file) = file {
-      let head = format!("{port} {token}");
-      std::fs::write(&file, format!("{head} {last}"))?;
-      let _ = FILE.set((file.into(), head));
+    if let Some(file) = file.filter(|_| fresh) {
+      let mut options = std::fs::OpenOptions::new();
+      #[cfg(unix)]
+      std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+      let mut saved = options.write(true).create(true).truncate(true).open(file)?;
+      saved.write_all(format!("{port} {token} {first}").as_bytes())?;
     }
     let url = format!("http://127.0.0.1:{port}/{token}");
     let _ = TOKEN.set(token);
@@ -187,23 +193,40 @@ pub extern "C" fn apps_devtools_mcp_start(port: u16, host: &'static Host) -> *mu
     std::thread::Builder::new()
       .name("apps-mcp".into())
       .spawn(move || {
-        for stream in listener.incoming().flatten() {
-          if STRANGERS.fetch_add(1, Ordering::AcqRel) >= 64 {
-            STRANGERS.fetch_sub(1, Ordering::AcqRel);
+        for (id, stream) in (0u64..).zip(listener.incoming().flatten()) {
+          let Ok(copy) = stream.try_clone() else {
             continue;
+          };
+          let mut strangers = lock(&STRANGERS);
+          if strangers.len() >= 64
+            && let Some((_, mut old)) = strangers.pop_front()
+          {
+            let _ = old.set_write_timeout(Some(Duration::from_millis(100)));
+            let text = b"Too many connections";
+            let _ = respond(
+              &mut old,
+              "503 Service Unavailable",
+              "text/plain",
+              text,
+              true,
+              false,
+            );
+            let _ = old.shutdown(std::net::Shutdown::Both);
           }
+          strangers.push_back((id, copy));
+          drop(strangers);
           let spawned = std::thread::Builder::new()
             .name("apps-mcp-client".into())
             .spawn(move || {
               let mut known = false;
-              let _ = serve(stream, &mut known);
-              match known {
-                true => CLIENTS.fetch_sub(1, Ordering::AcqRel),
-                false => STRANGERS.fetch_sub(1, Ordering::AcqRel),
-              };
+              let _ = serve(stream, id, &mut known);
+              if known {
+                CLIENTS.fetch_sub(1, Ordering::AcqRel);
+              }
+              lock(&STRANGERS).retain(|(other, _)| *other != id);
             });
           if spawned.is_err() {
-            STRANGERS.fetch_sub(1, Ordering::AcqRel);
+            lock(&STRANGERS).retain(|(other, _)| *other != id);
           }
         }
       })?;
@@ -264,13 +287,32 @@ fn respond(
   Ok(())
 }
 
-fn serve(mut stream: TcpStream, known: &mut bool) -> Result<()> {
+// A connection that must end its reads by a deadline.
+struct Head(TcpStream, Option<Instant>);
+
+impl Read for Head {
+  fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+    if let Some(deadline) = self.1 {
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+      }
+      self.0.set_read_timeout(Some(left))?;
+    }
+    self.0.read(buffer)
+  }
+}
+
+fn serve(mut stream: TcpStream, id: u64, known: &mut bool) -> Result<()> {
   const LIMIT: usize = 64 << 20;
   stream.set_nodelay(true)?;
   stream.set_write_timeout(Some(Duration::from_secs(60)))?;
-  stream.set_read_timeout(Some(Duration::from_secs(3)))?;
   let token = TOKEN.get().map_or("", String::as_str);
-  let mut reader = BufReader::new(stream.try_clone()?);
+  // Without the token, the whole request head must come within 3 seconds of the accept.
+  let mut reader = BufReader::new(Head(
+    stream.try_clone()?,
+    Some(Instant::now() + Duration::from_secs(3)),
+  ));
   let local = |host: &str| {
     let host = host
       .rsplit_once(':')
@@ -356,8 +398,9 @@ fn serve(mut stream: TcpStream, known: &mut bool) -> Result<()> {
           false,
         );
       }
-      STRANGERS.fetch_sub(1, Ordering::AcqRel);
+      lock(&STRANGERS).retain(|(other, _)| *other != id);
       *known = true;
+      reader.get_mut().1 = None;
       stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     }
     if bad || length > LIMIT {
@@ -861,7 +904,6 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
     return;
   };
   let mut state = lock(&LOGS);
-  let start = state.1;
   for log in logs {
     let text = if log["type"] == "error" {
       format!("[error] {}", log["message"].as_str().unwrap_or(""))
@@ -886,9 +928,6 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
     state.1 += 1;
     let number = state.1;
     state.0.push_back(format!("{number} {text}"));
-  }
-  if let Some((file, head)) = FILE.get().filter(|_| state.1 != start) {
-    let _ = std::fs::write(file, format!("{head} {}", state.1));
   }
 }
 
@@ -1359,9 +1398,9 @@ fn screenshot(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Va
 }
 
 // The page script of `dom`. Nested rules match with their parent selector in place of `&`. Page JavaScript can't
-// test container queries, so their rules show with `(not checked)`. `dom` finds no element in a shadow root, so
+// test container queries, so their rules have `checked: false`. `dom` finds no element in a shadow root, so
 // the sheets are the ones of the document.
-const DOM: &str = r#"(s,p,m)=>{const e=s?document.querySelector(s):document.documentElement;if(!e)return null;const r=e.getBoundingClientRect(),c=getComputedStyle(e),rules=[],walk=(list,at,up)=>{for(const x of list){let t=x.selectorText;if(t!==undefined){if(up)t=t.includes('&')?t.replaceAll('&',`:is(${up})`):`:is(${up}) ${t}`;try{if(e.matches(t))rules.push(at?{selector:t,style:x.style.cssText,at}:{selector:t,style:x.style.cssText})}catch{}if(x.cssRules.length)walk(x.cssRules,at,t);continue}if(!x.cssRules||x.media&&!matchMedia(x.conditionText).matches)continue;const kind=x.constructor.name;if(kind==='CSSSupportsRule'&&!CSS.supports(x.conditionText))continue;walk(x.cssRules,(at?at+' ':'')+x.cssText.split('{')[0].trim()+(kind==='CSSContainerRule'?' (not checked)':''),up)}};if(m){for(const sheet of [...document.styleSheets,...document.adoptedStyleSheets])walk(sheet.cssRules,'','');if(e.getAttribute('style'))rules.push({selector:'style attribute',style:e.getAttribute('style')})}return{html:e.outerHTML,rect:[r.x,r.y,r.width,r.height],style:p===true?Object.fromEntries(Array.from(c,k=>[k,c.getPropertyValue(k)])):Object.fromEntries(p.map(k=>[k,c.getPropertyValue(k)])),rules:m?rules:undefined}}"#;
+const DOM: &str = r#"(s,p,m)=>{const e=s?document.querySelector(s):document.documentElement;if(!e)return null;const r=e.getBoundingClientRect(),c=getComputedStyle(e),rules=[],walk=(list,at,up,open)=>{for(const x of list){let t=x.selectorText;if(t!==undefined){if(up)t=t.includes('&')?t.replaceAll('&',`:is(${up})`):`:is(${up}) ${t}`;try{if(e.matches(t))rules.push({selector:t,style:x.style.cssText,...at&&{at},...open&&{checked:false}})}catch{}if(x.cssRules.length)walk(x.cssRules,at,t,open);continue}if(!x.cssRules||x.media&&!matchMedia(x.conditionText).matches)continue;const kind=x.constructor.name;if(kind==='CSSSupportsRule'&&!CSS.supports(x.conditionText))continue;walk(x.cssRules,(at?at+' ':'')+x.cssText.split('{')[0].trim(),up,open||kind==='CSSContainerRule')}};if(m){for(const sheet of [...document.styleSheets,...document.adoptedStyleSheets])walk(sheet.cssRules,'','',false);if(e.getAttribute('style'))rules.push({selector:'style attribute',style:e.getAttribute('style')})}return{html:e.outerHTML,rect:[r.x,r.y,r.width,r.height],style:p===true?Object.fromEntries(Array.from(c,k=>[k,c.getPropertyValue(k)])):Object.fromEntries(p.map(k=>[k,c.getPropertyValue(k)])),rules:m?rules:undefined}}"#;
 
 fn dom(args: &Value) -> Result<Value> {
   let window = window(args)?;
@@ -1567,21 +1606,26 @@ mod tests {
   #[test]
   fn clients_without_the_token_cannot_take_the_place_of_the_tools_and_numbers_go_on() {
     let file = std::env::temp_dir().join(format!("apps-devtools-test-{}", std::process::id()));
-    std::fs::write(&file, "0 secret 41").unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
+    let first = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_millis()
+      - 1000;
+    let saved = format!("{port} secret {first}");
+    std::fs::write(&file, &saved).unwrap();
     unsafe { std::env::set_var("APPS_DEVTOOLS_MCP_FILE", &file) };
     assert!(apps_devtools_mcp_start(0, &NONE).is_null());
-    let saved = std::fs::read_to_string(&file).unwrap();
-    let port: u16 = saved.split(' ').next().unwrap().parse().unwrap();
-    assert_eq!(saved, format!("{port} secret 41"));
 
-    // Message numbers go on from the last run, and the file keeps the newest number.
+    // The numbers of a later start come after the ones of the first start, and nothing writes the file again.
     let logs = br#"[{"method":"Runtime.consoleAPICalled","params":{"type":"log","text":"after","context":"main"}}]"#;
     unsafe { apps_devtools_mcp_logs(logs.as_ptr(), logs.len()) };
-    assert_eq!(
-      std::fs::read_to_string(&file).unwrap(),
-      format!("{port} secret 42")
-    );
-    let body = r#"{"since":41}"#;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let body = r#"{"since":1000000}"#;
     let (_, answer) = ask(
       port,
       &format!(
@@ -1589,7 +1633,12 @@ mod tests {
         body.len()
       ),
     );
-    assert!(answer.ends_with("42 [log] main: after"), "{answer}");
+    let line = answer.lines().last().unwrap();
+    let number: u64 = line.split(' ').next().unwrap().parse().unwrap();
+    assert!(
+      (1_000_001..2_000_000).contains(&number) && line.ends_with("[log] main: after"),
+      "{answer}"
+    );
     let (_, answer) = ask(
       port,
       "POST /secret/console HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"keep\":true}",
@@ -1597,30 +1646,44 @@ mod tests {
     assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
 
     // A request without the token gets 403 and the connection closes, even with keep-alive.
-    let mut strangers = Vec::new();
     for _ in 0..20 {
       let (mut stream, answer) = ask(port, "GET /wrong/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
       assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
       assert_eq!(stream.read(&mut [0; 16]).unwrap(), 0);
-      strangers.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
     }
-    // Silent connections don't count against the limit of the tools.
+    // 64 silent connections can't keep the tools out: the oldest one gets 503 and closes.
+    let mut strangers: Vec<_> = (0..64)
+      .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+      .collect();
+    std::thread::sleep(Duration::from_millis(200));
     let mut tools = Vec::new();
     for _ in 0..16 {
       let (stream, answer) = ask(port, "GET /secret/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
       assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
       tools.push(stream);
     }
+    let mut pushed = String::new();
+    strangers[0].read_to_string(&mut pushed).unwrap();
+    assert!(pushed.starts_with("HTTP/1.1 503"), "{pushed}");
     let (_, answer) = ask(port, "GET /secret/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
-    // A silent connection closes after a short time.
-    let silent = &mut strangers[0];
-    silent
-      .set_read_timeout(Some(Duration::from_secs(10)))
-      .unwrap();
+    // A head that comes one byte at a time must still end 3 seconds after the accept.
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let started = Instant::now();
-    assert_eq!(silent.read(&mut [0; 16]).unwrap_or(0), 0);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    while slow.write_all(b"G").is_ok() && started.elapsed() < Duration::from_secs(8) {
+      std::thread::sleep(Duration::from_millis(500));
+      slow
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+      if matches!(slow.read(&mut [0; 16]), Ok(0)) {
+        break;
+      }
+    }
+    assert!(
+      started.elapsed() < Duration::from_secs(5),
+      "{:?}",
+      started.elapsed()
+    );
     for stream in tools {
       stream.shutdown(Shutdown::Both).unwrap();
     }

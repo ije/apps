@@ -42,7 +42,7 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
   let mut command = Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
   let token_file = std::env::temp_dir().join(format!("apps-render-mcp-{}", port.unwrap_or(0)));
   if let Some(port) = port {
-    std::fs::write(&token_file, format!("{port} test-token")).unwrap();
+    std::fs::write(&token_file, format!("{port} test-token 0")).unwrap();
     command.env("APPS_DEVTOOLS_MCP_FILE", &token_file);
   }
   if main.contains("BUILT") {
