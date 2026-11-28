@@ -273,6 +273,32 @@ fn shifted_boxes_keep_the_viewports_of_the_scrolls_in_them() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn listed_boxes_in_layers_keep_copies_of_their_paint_in_place() {
+  // A z-indexed row in an opacity layer takes its mask from prepaint, which holds the interest area of the page
+  // scroll outside the layer. Debug builds check each copied paint against a fresh one.
+  let rows = (0..60)
+    .map(|i| format!("<div style='opacity:.9'><div class=y>row {i}</div></div>"))
+    .collect::<String>();
+  run_hidden(
+    r#"
+        await load('rows.html');
+        for (let step = 0; step < 20; step++) {
+            await run('scrollBy(0, 53)');
+            await win.webContents.capturePage();
+        }
+        "#,
+    &[(
+      "rows.html",
+      &format!(
+        "<body style='margin:0;height:6000px'><style>.y{{height:90px;margin-bottom:20px;background:#08f;\
+         position:relative;z-index:1}}</style><div style='position:absolute;top:0;width:300px'>{rows}</div></body>"
+      ),
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn svgs_far_outside_the_window_draw_as_copies_of_their_paint() {
   // The icon at the top of a tall row goes far outside the window while the row still shows. Debug builds check
   // each copied paint against a fresh one.
