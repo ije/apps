@@ -559,14 +559,16 @@ impl Renderer {
       // The old composition target must go before the window takes a new one.
       self.surface = None;
       self.frame.clear_pool(&mut self.pool);
-      let lost = !Rc::ptr_eq(&gpu, &self.gpu);
-      self.gpu = gpu;
-      self.surface = Some(Surface::new(&self.gpu, self.hwnd, self.size, self.opaque)?);
       self.shown = false;
       // The scene reads tiles of the lost atlas, so the windows build again on the empty one.
+      let lost = !Rc::ptr_eq(&gpu, &self.gpu);
       if lost {
-        self.atlas.clear(Pages::new(&self.gpu));
+        self.atlas.clear(Pages::new(&gpu));
         super::run_after(Duration::ZERO, || crate::platform::events().device_lost());
+      }
+      self.gpu = gpu;
+      self.surface = Some(Surface::new(&self.gpu, self.hwnd, self.size, self.opaque)?);
+      if lost {
         ensure!(!capture, "The GPU was lost");
         return Ok(None);
       }
