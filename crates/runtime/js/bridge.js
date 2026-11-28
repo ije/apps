@@ -56,7 +56,7 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
   // Each encode of a function counts one proxy on the other side. The proxy sends a release when it is collected,
   // and the owner drops the function when no proxy is left.
   const releases=new Map(),flushReleases=()=>{for(const[target,ids]of releases.values())try{send(target,{kind:'release',ids});}catch{}releases.clear();};
-  const proxies=new __appsFinalizers(([target,id])=>{const key=peer(target);if(!releases.size)queueMicrotask(flushReleases);if(releases.has(key))releases.get(key)[1].push(id);else releases.set(key,[target,[id]]);});
+  const proxies=new FinalizationRegistry(([target,id])=>{const key=peer(target);if(!releases.size)queueMicrotask(flushReleases);if(releases.has(key))releases.get(key)[1].push(id);else releases.set(key,[target,[id]]);});
   const decode=(value,target,seen=new Map())=>{
     if(value.type==='function'){const proxy=(...args)=>rpc(target,{kind:'call',function:value.id,args:encode(args,target,false)});proxies.register(proxy,[target,value.id]);return proxy;}
     if(value.type==='undefined')return undefined;
@@ -174,7 +174,7 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     const remote=(...args)=>answer(send(page,{kind:'dom',args:encode(args,page)}),page);
     const read=value=>Array.isArray(value)?value.map(read):value&&typeof value==='object'&&'$ref'in value?facade(value.$ref):value;
     const released=new Set(),flush=()=>{if(!released.size)return;const ids=[...released];released.clear();try{remote('release',0,null,ids);}catch{}};
-    const handles=new __appsFinalizers(ref=>{if(facades.get(ref)?.deref())return;facades.delete(ref);if(released.add(ref).size===1)queueMicrotask(flush);});
+    const handles=new FinalizationRegistry(ref=>{if(facades.get(ref)?.deref())return;facades.delete(ref);if(released.add(ref).size===1)queueMicrotask(flush);});
     const facade=ref=>{let proxy=facades.get(ref)?.deref();if(!proxy){proxy=new Proxy({},{get:(_,key)=>{if(typeof key!=='string'||key==='then')return undefined;const value=remote('get',ref,key);return value?.$method?(...args)=>read(remote('call',ref,key,args)):read(value);},set:(_,key,value)=>{if(typeof key!=='string')return false;remote('set',ref,key,value);return true;}});facades.set(ref,new WeakRef(proxy));handles.register(proxy,ref);released.delete(ref);}return proxy;};
     globalThis.window??=globalThis;
     Object.defineProperty(globalThis,'document',{get:()=>facade(0),configurable:true});

@@ -154,39 +154,6 @@ fn weak_sweeps_free_detached_nodes_and_preserve_live_subtrees() {
 }
 
 #[test]
-fn weak_finalizers_run_without_finalization_registry() {
-  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
-  engine.eval("globalThis.released=0;globalThis.registry=new __appsFinalizers(()=>released++);(()=>{for(let i=0;i<10000;i++)registry.register({},i)})()", "test").unwrap();
-  for _ in 0..20 {
-    engine.collect_garbage();
-    engine.tick().unwrap();
-    if engine
-      .eval("released", "test")
-      .unwrap()
-      .parse::<usize>()
-      .unwrap()
-      >= 9000
-    {
-      break;
-    }
-    engine
-      .eval(
-        "(()=>{const values=Array.from({length:10000},()=>({}));})()",
-        "test",
-      )
-      .unwrap();
-  }
-  assert!(
-    engine
-      .eval("released", "test")
-      .unwrap()
-      .parse::<usize>()
-      .unwrap()
-      >= 9000
-  );
-}
-
-#[test]
 fn finalization_registry_callbacks_run_after_gc_and_wake_the_thread_once() {
   let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
   apps_runtime::jsc::Waker::install({

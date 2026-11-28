@@ -1,6 +1,6 @@
 (() => {
   const handles = new WeakMap(), accesses = new WeakMap(), writers = new WeakMap();
-  const locks = typeof __appsFinalizers === 'function' ? new __appsFinalizers(state => state.node.locks.delete(state)) : null;
+  const locks = new FinalizationRegistry(state => state.node.locks.delete(state));
   const quota = 1024 ** 3;
   const root = { name: '', kind: 'directory', children: new Map(), parent: null, removed: false };
   const valid = handle => {
@@ -87,7 +87,7 @@
       const node = valid(this), mode = options.mode ?? 'readwrite';
       if (!['readwrite', 'read-only', 'readwrite-unsafe'].includes(mode)) throw new TypeError('Invalid access mode');
       if (node.locks.size && (mode === 'readwrite' || [...node.locks].some(lock => lock.mode !== mode))) throw new DOMException('File is locked', 'NoModificationAllowedError');
-      const result = new FileSystemSyncAccessHandle(accesses), state = { node, mode, cursor: 0, closed: false }; node.locks.add(state); accesses.set(result, state); locks?.register(result, state); return result;
+      const result = new FileSystemSyncAccessHandle(accesses), state = { node, mode, cursor: 0, closed: false }; node.locks.add(state); accesses.set(result, state); locks.register(result, state); return result;
     }
   }
   class FileSystemWritableFileStream extends WritableStream {
@@ -116,7 +116,7 @@
         },
         abort() { state.closed = true; state.node.locks.delete(state); },
       });
-      writers.set(this, state); locks?.register(this, state);
+      writers.set(this, state); locks.register(this, state);
       Object.defineProperty(this, 'mode', { value: state.mode, enumerable: true });
     }
     write(data) {

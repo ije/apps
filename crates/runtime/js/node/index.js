@@ -528,7 +528,7 @@ globalThis.__appsNode = (call, EventEmitter, { inspect, format, formatWithOption
     }
     return result ?? undefined;
   };
-  const handles = new __appsFinalizers(fd => { try { sync('close', fd); } catch {} });
+  const handles = new FinalizationRegistry(fd => { try { sync('close', fd); } catch {} });
   class FileHandle {
     #fd;
     constructor(fd) { this.#fd = fd; handles.register(this, fd, this); }

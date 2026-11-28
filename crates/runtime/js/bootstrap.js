@@ -46,13 +46,6 @@
   };
   Object.defineProperty(globalThis, '__appsBridgeReceiveBytes', { value: value => pack(__appsBridgeReceive(unpack(value))) });
   Object.defineProperty(globalThis, '__appsBridgeDeliver', { value: value => { __appsBridgeReceive(unpack(value)); __appsBridgeDrain(); } });
-  const finalizers = new Set();
-  let collected = new WeakRef({});
-  globalThis.__appsFinalizers = class {
-    constructor(release) { this.release = release; this.live = new Set(); this.tokens = new WeakMap(); finalizers.add(this); }
-    register(object, value, token) { const entry = { ref: new WeakRef(object), value }; this.live.add(entry); if (token) this.tokens.set(token, entry); }
-    unregister(token) { const entry = this.tokens.get(token); if (!entry) return false; this.live.delete(entry); this.tokens.delete(token); return true; }
-  };
   const inspector = globalThis.__appsInspect, { inspect, formatWithOptions } = inspector;
   delete globalThis.__appsInspect;
   const nodeRole = !(typeof role === 'object' && 'renderer' in role);
@@ -263,8 +256,6 @@
     if (phase === 1) {
       phase = 2;
       try {
-        // WeakRef targets only die in a GC, so sweep only after the canary is collected.
-        if (!collected.deref()) { collected = new WeakRef({}); for (const registry of finalizers) for (const entry of registry.live) if (!entry.ref.deref()) { registry.live.delete(entry); registry.release(entry.value); } }
         globalThis.__appsDomSweep?.();
         globalThis.__appsDecoded?.();
         globalThis.__appsGPUPoll?.();

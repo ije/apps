@@ -3,9 +3,9 @@
   const [call, json] = globalThis.__appsGPU, stringify = JSON.stringify.bind(JSON);
   delete globalThis.__appsGPU;
   const objects = new WeakMap(), rawBytes = Symbol();
-  const garbage = new __appsFinalizers(({ device, id }) => { try { call('gpu.release', device, [id]); } catch {} });
-  const adapters = new __appsFinalizers(id => call('gpu.releaseAdapter', id));
-  const devices = new __appsFinalizers(id => { try { call('gpu.destroyDevice', id, null); } catch {} });
+  const garbage = new FinalizationRegistry(({ device, id }) => { try { call('gpu.release', device, [id]); } catch {} });
+  const adapters = new FinalizationRegistry(id => call('gpu.releaseAdapter', id));
+  const devices = new FinalizationRegistry(id => { try { call('gpu.destroyDevice', id, null); } catch {} });
   const waiting = new Map();
   const settle = (device, token) => new Promise((resolve, reject) => waiting.set(token, { device, resolve, reject }));
   globalThis.__appsGPUPoll = () => {

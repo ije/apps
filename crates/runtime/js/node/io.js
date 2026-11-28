@@ -6,7 +6,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
 
   const zlibError = error => Object.assign(error, /^Cannot create a Buffer/.test(error.message) ? { code: 'ERR_BUFFER_TOO_LARGE' } : /^unexpected end of file/.test(error.message) ? { code: 'Z_BUF_ERROR', errno: -5 } : { code: 'Z_DATA_ERROR', errno: -3 });
   const zlib = { constants: { Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_BUF_ERROR: -5, Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1, Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0 } };
-  const codecs = new __appsFinalizers(id => sync('zlib.free', id)), flushes = new WeakMap();
+  const codecs = new FinalizationRegistry(id => sync('zlib.free', id)), flushes = new WeakMap();
   class Zlib extends stream.Transform {
     #format; #inflate; #options; #id = null; #ended = false; #head = null;
     constructor(format, inflate, o = {}) {
@@ -136,7 +136,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
 
   const hashes = ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'];
   const digest = algorithm => { const name = String(algorithm).toLowerCase().replace(/^rsa-/, '').replace('-', ''); if (!hashes.includes(name)) throw new Error('Digest method not supported'); return name; };
-  const handles = new __appsFinalizers(id => sync('hash.free', id));
+  const handles = new FinalizationRegistry(id => sync('hash.free', id));
   class Hash extends stream.Transform {
     #algorithm; #secret; #chunks = []; #size = 0; #id = null; #done = false;
     constructor(algorithm, secret, state) {

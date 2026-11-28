@@ -120,13 +120,13 @@ globalThis.__appsPlatform = (call, node, codec) => {
     if (/[^\x00-\xff]/.test(text)) throw new DOMException('Expected a binary string', 'InvalidCharacterError');
     return codec.encode(text, 1).toBase64();
   };
-  const codecs = typeof __appsFinalizers === 'function' ? new __appsFinalizers(id => call('web.platform.compression.close', id)) : null;
+  const codecs = new FinalizationRegistry(id => call('web.platform.compression.close', id));
   const transform = (format, decompress) => {
     format = String(format);
     if (!['gzip', 'deflate', 'deflate-raw'].includes(format)) throw new TypeError('Invalid compression format');
     const state = { id: call('web.platform.compression.new', format, decompress) };
-    codecs?.register(state, state.id, state);
-    const close = () => { if (state.id !== null) { call('web.platform.compression.close', state.id); state.id = null; codecs?.unregister(state); } };
+    codecs.register(state, state.id, state);
+    const close = () => { if (state.id !== null) { call('web.platform.compression.close', state.id); state.id = null; codecs.unregister(state); } };
     const write = (data, controller, finish) => {
       // The first `.buffer` read of a new array makes JSC allocate an ArrayBuffer. Empty ones may be detached.
       const input = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? (data instanceof Uint8Array && data.length && Object.getPrototypeOf(data) === Uint8Array.prototype ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) : null;
