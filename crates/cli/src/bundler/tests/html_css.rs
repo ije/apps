@@ -174,7 +174,7 @@ fn page_script_stylesheets_become_bundled_sheets() {
   .unwrap();
   fs::write(
     app.join("index.html"),
-    "<link rel=stylesheet href=themes/light.css><link rel='alternate stylesheet' href=themes/blue.css><script type='module' src='./page.js'></script>",
+    "<link rel=stylesheet href=themes/light.css><link rel=stylesheet href=themes/base.css><link rel='alternate stylesheet' href=themes/blue.css><script type='module' src='./page.js'></script>",
   )
   .unwrap();
   let entry = app.join("main.js");
@@ -186,11 +186,15 @@ fn page_script_stylesheets_become_bundled_sheets() {
     .keys()
     .filter(|name| name.starts_with("sheet-"))
     .collect();
-  // The sheet of an HTML link is only in its page, also when a script names it. An alternate sheet is not in the
-  // page, so it has a file.
+  // The sheet of an HTML link is only in its page, unless a script names it: other pages can load it then. An
+  // alternate sheet is not in the page, so it has a file.
   assert_eq!(
     sheets,
-    ["sheet-themes/blue.css", "sheet-themes/dark.css"],
+    [
+      "sheet-themes/blue.css",
+      "sheet-themes/dark.css",
+      "sheet-themes/light.css"
+    ],
     "{:?}",
     files.keys().collect::<Vec<_>>()
   );

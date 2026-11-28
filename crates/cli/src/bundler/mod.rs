@@ -191,11 +191,13 @@ impl Shared {
   // The URL of a style sheet that a `<link>` can load at runtime. Its file in the bundle is `sheet-` and its
   // URL path. A sheet that fails to compile stays out of the bundle, with a warning.
   fn sheet(&self, path: &Path) -> Option<String> {
-    if let Some((name, _)) = self.pages.borrow().get(path) {
-      return Some(match name.strip_prefix("sheet-") {
-        Some(url) => format!("apps:///{url}"),
-        None => format!("apps:///{}", self.app_url(path, "sheet~", "css")),
-      });
+    if let Some(url) = self
+      .pages
+      .borrow()
+      .get(path)
+      .and_then(|(name, _)| name.strip_prefix("sheet-"))
+    {
+      return Some(format!("apps:///{url}"));
     }
     let text = match css::css(path, None, &mut Vec::new(), self) {
       Ok(text) => text,
@@ -216,12 +218,9 @@ impl Shared {
   }
 
   // A sheet that the HTML of a page links is in that page, and the runtime gives it to a link that a script sets
-  // back to its URL. So it gets no file of its own, also when a script names it.
+  // back to its URL. It gets a file of its own only when a script names it, for the pages that don't link it.
   fn linked(&self, path: &Path) {
-    self
-      .pages
-      .borrow_mut()
-      .insert(path.to_owned(), (String::new(), String::new()));
+    self.pages.borrow_mut().entry(path.to_owned()).or_default();
   }
 
   // The name of a bundled page.
