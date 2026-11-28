@@ -855,3 +855,48 @@ fn font_loads_build_only_the_boxes_that_use_the_family() {
     );
   }
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn resized_windows_measure_again_only_what_reads_the_viewport() {
+  let mut page = String::from(
+    "<body style='margin:0;font:10px/12px sans-serif'><div class=w>\
+     <div id=g style='display:grid;grid-template-columns:auto 1fr;width:50vw'><span id=a>a few words that wrap</span>\
+     <span id=b>more words here</span></div>\
+     <div id=h style='display:grid;grid-template-columns:auto auto'><span id=c style='font-size:3vh'>tall words</span>\
+     <span id=d>side</span></div>\
+     <div id=i style='display:grid;grid-template-columns:auto auto'><span id=e>plain words in a grid cell</span>\
+     <span id=f>cell</span></div>\
+     <div style='display:grid;grid-template-columns:auto 1fr'><div id=x style='width:10vw;height:10px'></div>     <span id=y>next</span></div><div style='display:flex'><p id=v style='writing-mode:vertical-rl;margin:0'>turned words in a column</p></div>\
+     <p id=m style='margin:0;padding-left:5vw'>a paragraph with words that wrap at the width of the window</p></div>",
+  );
+  for index in 0..40 {
+    page.push_str(&format!(
+      "<div class=r style='height:20px'>row {index}</div>"
+    ));
+  }
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('sizes.html');
+            const size = async (width, height) => {{ win.setContentSize(width, height); await wait(100); await win.webContents.capturePage(); await win.webContents.capturePage(); }};
+            await size(400, 360);
+            console.log('TALL ' + await rects());
+            await load('sizes.html');
+            console.log('TALLFRESH ' + await rects());
+            await size(300, 360);
+            console.log('NARROW ' + await rects());
+            await load('sizes.html');
+            console.log('FRESH ' + await rects());
+            "#
+    ),
+    &[("sizes.html", &page)],
+  );
+  let line = |name: &str| {
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("{text}")).to_owned()
+  };
+  assert_ne!(line("TALL "), line("NARROW "), "{text}");
+  assert_eq!(line("TALL "), line("TALLFRESH "), "{text}");
+  assert_eq!(line("NARROW "), line("FRESH "), "{text}");
+}

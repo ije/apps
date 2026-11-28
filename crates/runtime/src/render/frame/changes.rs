@@ -570,12 +570,26 @@ pub(super) fn remeasure(
 ) {
   dom.layout.measurements.noted.clear();
   dom.layout.measurements.lines.clear();
-  if dom.layout.cull.frame[..3] != cx.frame[..3] {
+  let last = dom.layout.cull.frame;
+  if last[2] != cx.frame[2] {
     dom.layout.measurements.boxes.clear();
     dom.layout.measurements.texts.clear();
     dom.layout.grids.clear();
     cx.view.walked.borrow_mut().clear();
     cx.view.adjoined.borrow_mut().clear();
+  } else if last[..2] != cx.frame[..2] {
+    // Measures hold the sizes that they were made for, so only boxes that read the viewport measure again.
+    let measured = &mut dom.layout.measurements;
+    let (mut walked, mut adjoined) = (cx.view.walked.borrow_mut(), cx.view.adjoined.borrow_mut());
+    for (id, _) in
+      (info.iter().enumerate()).filter(|(_, info)| info.flags & cull::READS_VIEWPORT != 0)
+    {
+      measured.boxes.remove(&id);
+      measured.texts.remove(&id);
+      dom.layout.grids.remove(&id);
+      walked.remove(&id);
+      adjoined.remove(&id);
+    }
   } else if dom.layout.container_pass && !dom.styles.cache.units.is_empty() {
     // Container units change the boxes in the resized containers, and the sizes of the boxes around them.
     let mut nodes = rustc_hash::FxHashSet::default();
