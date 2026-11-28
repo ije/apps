@@ -420,7 +420,9 @@ fn open(build: &Build<'_>, id: usize, side: usize, width: f32) -> bool {
                 | "meter"
                 | "fieldset"
         )
-        && super::box_parent(doc, styles, id).is_none_or(|parent| container(build, parent))
+        && doc.nodes[id]
+            .parent
+            .is_none_or(|parent| container(build, parent))
         && style
             .get(Prop::DISPLAY)
             .is_some_and(|value| matches!(value, "block" | "list-item"))
