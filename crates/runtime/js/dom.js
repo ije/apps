@@ -264,10 +264,19 @@
   const XHTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg';
   const listOf = (Type, items) => Object.setPrototypeOf(items, Type.prototype);
   const quote = value => '"' + String(value).replace(/["\\]/g, '\\$&') + '"';
+  // The first slot of each name in a shadow tree. A change of any tree or of a slot name makes the map again.
+  const slotNamed = (root, name) => {
+    let slots = root._slots;
+    if (root._slotsAt !== shape || !slots) {
+      slots = root._slots = new Map(); root._slotsAt = shape;
+      find(root._m, rec => { if (rec.tag === 'slot') { const key = rec.attrs.get('name') ?? ''; if (!slots.has(key)) slots.set(key, rec); } return false; });
+    }
+    return of(slots.get(name));
+  };
   const assignedSlot = (node, parent = node.parentNode) => {
     if (!parent?._shadow) return null;
-    const rec = node._m, name = rec.attrs?.get('slot') ?? '';
-    return rec.tag[0] !== '#' || rec.tag === '#text' ? find(parent._shadow._m, slot => slot.tag === 'slot' && (slot.attrs.get('name') ?? '') === name) : null;
+    const rec = node._m;
+    return rec.tag[0] !== '#' || rec.tag === '#text' ? slotNamed(parent._shadow, rec.attrs?.get('slot') ?? '') : null;
   };
   const path = node => { const result = []; while (node) { result.push(node); const parent = node.parentNode; node = assignedSlot(node, parent) ?? parent ?? (node instanceof ShadowRoot ? node.host : null); } return result; };
   // Use WeakRefs for observer targets and global sets so forgotten observers cannot retain removed trees.
@@ -409,7 +418,7 @@
     if (name === 'type' && element.localName === 'input' && element._files && element.type !== 'file') element._files = null;
     if (name === 'type' && element.localName === 'input' && selectable(element)) { const old = (oldValue ?? '').toLowerCase(); if (!/^(text|search|tel|url|password)$/.test(inputTypes.has(old) ? old : 'text')) { element._start = element._end = 0; element._direction = 'none'; if (active === element) call('dom.selection', element._id, 0, 0); } }
     if (shadows && name === 'slot') { signal(element.parentNode, element, oldValue ?? ''); signal(element.parentNode, element); }
-    else if (shadows && name === 'name' && element.localName === 'slot') { const root = element.getRootNode(); if (root instanceof ShadowRoot && (slotted(root.host, oldValue ?? '') || slotted(root.host, value ?? ''))) queueSlot(element); }
+    else if (shadows && name === 'name' && element.localName === 'slot') { const root = element.getRootNode(); if (root instanceof ShadowRoot) root._slots = null; if (root instanceof ShadowRoot && (slotted(root.host, oldValue ?? '') || slotted(root.host, value ?? ''))) queueSlot(element); }
     else if (name === 'popover' && element._popover && popoverState(oldValue) !== popoverState(value)) hidePopover(element, true, true);
     else if (name === 'open' && element.localName === 'dialog' && value === null) closeDialog(element);
     else if (name === 'checked' && element.localName === 'input' && !element._dirty && (oldValue === null) !== (value === null)) setChecked(element, value !== null);
@@ -541,7 +550,7 @@
   const slotted = (host, name) => host._m.kids.some(kid => (kid.attrs?.get('slot') ?? '') === name && (kid.tag[0] !== '#' || kid.tag === '#text'));
   const signal = (host, child, name = child._m.attrs?.get('slot') ?? '') => {
     if (!host?._shadow || child._m.tag[0] === '#' && child._m.tag !== '#text') return;
-    const slot = find(host._shadow._m, slot => slot.tag === 'slot' && (slot.attrs.get('name') ?? '') === name);
+    const slot = slotNamed(host._shadow, name);
     if (slot) queueSlot(slot);
   };
   const slotsIn = (root, rec, self = false) => {
