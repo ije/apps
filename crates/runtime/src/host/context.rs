@@ -19,7 +19,17 @@ pub(super) struct Binding {
   pub(super) ffi: crate::node::ffi::State,
   pub(super) node: RefCell<crate::node::State>,
   pub(super) inspector: std::cell::Cell<Ptr>,
+  pub(super) internal: Ptr,
 }
+
+static HOOKS_EXPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Puts the hooks of the page realms made after this call on their global object, for tests that call them from page
+// code. The `APPS_EXPOSE_HOOKS` environment variable does the same.
+pub fn expose_hooks() {
+  HOOKS_EXPOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 // The binding of a context of this thread.
 pub(super) fn binding(ctx: Ptr) -> Option<Rc<Binding>> {
   jsc::data(ctx)
@@ -251,6 +261,12 @@ impl JsContext {
   ) -> Result<Self> {
     let devtools = !host.borrow().app.packaged;
     let mut engine = Engine::new(api.clone(), &format!("apps {role:?}"), devtools)?;
+    // Page code can't see the hooks of a page realm, except in tests of the runtime.
+    engine.add_internal(
+      matches!(role, Role::Renderer(_))
+        && !HOOKS_EXPOSED.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var_os("APPS_EXPOSE_HOOKS").is_none(),
+    );
     let ctx = engine.ptr();
     let binding = Binding {
       api: api.clone(),
@@ -265,6 +281,7 @@ impl JsContext {
       ffi: Default::default(),
       node: RefCell::default(),
       inspector: std::cell::Cell::new(ptr::null_mut()),
+      internal: engine.internal(),
     };
     let callback_api = api.clone();
     binding
@@ -274,6 +291,7 @@ impl JsContext {
         callback_api
           .call_json(
             ctx,
+            unsafe { (callback_api.global)(ctx) },
             "__appsSqliteAuthorize",
             &[
               &id.to_string(),
@@ -386,10 +404,6 @@ impl JsContext {
       engine.run(source(), url)?;
     }
     engine.engine.take_hooks();
-    engine.eval(
-      "delete globalThis.__appsRejection;delete globalThis.__appsModuleLoader",
-      "apps:rejections",
-    )?;
     if matches!(role, Role::Renderer(_)) {
       for (url, source) in runtime_sources(Runtime::Page) {
         if *url != "apps:gpu" || features.has(crate::bundle::Feature::WebGpu) {
@@ -402,6 +416,10 @@ impl JsContext {
           .disable_eval("Code generation is disabled in pages");
       }
     }
+    engine.eval(
+      "delete globalThis.__appsRejection;delete globalThis.__appsModuleLoader;delete globalThis.__appsInternal",
+      "apps:internal",
+    )?;
     Ok(engine)
   }
 
@@ -440,13 +458,38 @@ impl JsContext {
     self.napi.as_ref().is_some_and(|napi| napi.pending())
   }
 
+  // Calls a function of the internal object with JSON arguments. Unlike a script of new text, it compiles nothing.
   pub fn call(&self, name: &str, arguments: &[&str]) -> Result<String> {
-    self
-      .engine
-      .api()
-      .call_json(self.engine.ptr(), name, arguments, |value| {
-        self.engine.api().text(self.engine.ptr(), value)
-      })
+    self.engine.api().call_json(
+      self.engine.ptr(),
+      self.engine.internal(),
+      name,
+      arguments,
+      |value| self.engine.api().text(self.engine.ptr(), value),
+    )
+  }
+
+  // Like `call`, but reads the result as JSON. `undefined` reads as `null`.
+  pub fn call_value(&self, name: &str, arguments: &[&str]) -> Result<serde_json::Value> {
+    let (api, ctx) = (self.engine.api(), self.engine.ptr());
+    let text = api.call_json(
+      ctx,
+      self.engine.internal(),
+      name,
+      arguments,
+      |value| unsafe {
+        let json = (api.json_string)(ctx, value, 0, ptr::null_mut());
+        (!json.is_null()).then(|| {
+          let text = api.text(ctx, (api.make_string)(ctx, json));
+          (api.string_release)(json);
+          text
+        })
+      },
+    )?;
+    Ok(match text {
+      Some(text) => serde_json::from_str(&text)?,
+      None => serde_json::Value::Null,
+    })
   }
 
   fn evaluate(&self, source: &str, url: &str, scoped: bool) -> Result<String> {
@@ -460,12 +503,17 @@ impl JsContext {
     )
   }
 
-  // Calls a global function with JSON arguments. Unlike a script of new text, it compiles nothing.
   pub fn call_logged(&self, name: &str, arguments: &[&str], url: &str) -> Result<()> {
     self
       .engine
       .api()
-      .call_json(self.engine.ptr(), name, arguments, drop)
+      .call_json(
+        self.engine.ptr(),
+        self.engine.internal(),
+        name,
+        arguments,
+        drop,
+      )
       .inspect_err(|error| self.log(url, &error.to_string()))
   }
 
@@ -479,13 +527,19 @@ impl JsContext {
   }
 
   pub(crate) fn receive(&self, payload: payload::Payload) -> Result<payload::Payload> {
-    payload::receive(self.engine.api(), self.engine.ptr(), payload)
+    payload::receive(
+      self.engine.api(),
+      self.engine.ptr(),
+      self.engine.internal(),
+      payload,
+    )
   }
 
   pub(crate) fn deliver(&self, payload: payload::Payload) -> Result<()> {
     payload::bridge(
       self.engine.api(),
       self.engine.ptr(),
+      self.engine.internal(),
       "__appsBridgeDeliver",
       payload,
     )
@@ -510,9 +564,13 @@ impl JsContext {
       let delay = self
         .engine
         .api()
-        .call_json(self.engine.ptr(), "__appsTick", &[], |value| {
-          self.engine.api().to_f64(self.engine.ptr(), value)
-        })
+        .call_json(
+          self.engine.ptr(),
+          self.engine.internal(),
+          "__appsTick",
+          &[],
+          |value| self.engine.api().to_f64(self.engine.ptr(), value),
+        )
         .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
       if delay != -2. {
         // Delays can be fractional, so round up or the loop wakes before the timer is due.
@@ -582,13 +640,12 @@ impl Drop for JsContext {
       {
         host.bridge.remove(&id);
       }
-      let closed = format!(
-        "globalThis.__appsBridgeClosed?.({})",
-        serde_json::to_string(&binding.role).unwrap()
-      );
+      let role = serde_json::to_string(&binding.role).unwrap();
       for (ctx, peer) in jsc::contexts::<Binding>() {
         if Rc::ptr_eq(&binding.host, &peer.host) {
-          peer.api.evaluate_quietly(ctx, &closed);
+          let _ = peer
+            .api
+            .call_json(ctx, peer.internal, "__appsBridgeClosed", &[&role], drop);
         }
       }
     }
@@ -964,6 +1021,19 @@ mod tests {
   }
 
   #[test]
+  fn page_code_cannot_fake_native_input() {
+    let api = JavaScriptCore::load().unwrap();
+    let page = JsContext::new(api, page_host(1, "<body></body>"), Role::Renderer(1)).unwrap();
+    page.call("__appsLoaded", &[]).unwrap();
+    let fake = "globalThis.seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); document.addEventListener('paste', event => seen.push('paste')); document.addEventListener('DOMContentLoaded', () => seen.push('loaded')); for (const fake of [() => __appsClipboard('paste', 'x'), () => __appsLoaded(), () => __appsDispatch('keydown', [], { key: 'a' })]) try { fake(); } catch {} globalThis.__appsDispatch = () => seen.push('replaced');";
+    page.eval_page(fake, "page").unwrap();
+    page
+      .call("__appsDispatch", &["\"window:focus\"", "[]"])
+      .unwrap();
+    assert_eq!(page.eval("seen.join()", "test").unwrap(), "");
+  }
+
+  #[test]
   fn json_from_lone_surrogates_and_rooted_bytes() {
     let api = JavaScriptCore::load().unwrap();
     let host = page_host(1, "<body></body>");
@@ -975,7 +1045,7 @@ mod tests {
                 "test",
             )
             .unwrap();
-    page.eval("__appsSyncBridge()", "test").unwrap();
+    page.call("__appsSyncBridge", &[]).unwrap();
     assert_eq!(
       page
         .eval("JSON.stringify([api.text, api.echo('b')])", "test")
@@ -1024,7 +1094,7 @@ mod tests {
       preload.collect_garbage();
       preload.tick().unwrap();
       page.collect_garbage();
-      page.eval("__appsDomSweep?.(true)", "test").unwrap();
+      page.call("__appsDomSweep", &["true"]).unwrap();
       if live() < 500 {
         break;
       }
@@ -1042,7 +1112,7 @@ mod tests {
     let host = page_host(1, "<body><div id=list></div></body>");
     let page = JsContext::new(api, host.clone(), Role::Renderer(1)).unwrap();
     assert_eq!(
-            page.eval("customElements.define('x-row', class extends HTMLElement {});const list = document.getElementById('list');for (let i = 0; i < 50; i++) { list.innerHTML = '<div><span>a</span><span>b</span></div>'.repeat(20); list.insertAdjacentHTML('beforeend', '<p><b>c</b></p>'.repeat(20)); __appsDomSweep(); }const kept = list.firstChild, observer = new MutationObserver(() => {});observer.observe(list, { childList: true });list.innerHTML = '<i>x</i>';const records = observer.takeRecords();__appsDomSweep();[kept.textContent, kept.isConnected, records.length, records[0].removedNodes.length, records[0].removedNodes[0] === kept, list.textContent].join()", "test").unwrap(),
+            page.eval_page("customElements.define('x-row', class extends HTMLElement {});const list = document.getElementById('list');for (let i = 0; i < 50; i++) { list.innerHTML = '<div><span>a</span><span>b</span></div>'.repeat(20); list.insertAdjacentHTML('beforeend', '<p><b>c</b></p>'.repeat(20)); this.__appsInternal.__appsDomSweep(); }const kept = list.firstChild, observer = new MutationObserver(() => {});observer.observe(list, { childList: true });list.innerHTML = '<i>x</i>';const records = observer.takeRecords();this.__appsInternal.__appsDomSweep();[kept.textContent, kept.isConnected, records.length, records[0].removedNodes.length, records[0].removedNodes[0] === kept, list.textContent].join()", "test").unwrap(),
             "ab,false,1,40,true,x"
         );
     let host = host.borrow().store.clone();
@@ -1072,20 +1142,24 @@ mod tests {
       bounds.touch();
     };
     layout();
-    page.eval("__appsObserve(true)", "test").unwrap();
+    page.call("__appsObserve", &["true"]).unwrap();
     page
       .eval(
-        "box.style.padding = '10px'; box.style.width = '90px'; __appsObserve(true)",
+        "box.style.padding = '10px'; box.style.width = '90px'",
         "test",
       )
       .unwrap();
+    page.call("__appsObserve", &["true"]).unwrap();
     page
       .eval("getComputedStyle(box).paddingLeft", "test")
       .unwrap();
     layout();
     assert_eq!(
       page
-        .eval("__appsObserve(true); seen.join()", "test")
+        .eval_page(
+          "this.__appsInternal.__appsObserve(true); seen.join()",
+          "test"
+        )
         .unwrap(),
       "100,90"
     );

@@ -401,6 +401,7 @@ fn bridge_preload_calls_main_and_publishes_events() {
 
 #[test]
 fn bridge_clones_files_and_preload_reads_dropped_paths() {
+  apps_runtime::host::context::expose_hooks();
   let api = JavaScriptCore::load().unwrap();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
@@ -661,6 +662,7 @@ fn ipc_values_follow_structured_clone() {
 
 #[test]
 fn context_bridge_exposes_late_values_promises_and_the_page_dom() {
+  apps_runtime::host::context::expose_hooks();
   let (host, main, preload) = contexts();
   main
     .eval(
@@ -860,6 +862,7 @@ fn page_workers_from_strings_need_js_execute() {
 
 #[test]
 fn context_bridge_releases_collected_functions_and_rejects_taken_names() {
+  apps_runtime::host::context::expose_hooks();
   let (host, _main, preload) = contexts();
   preload.eval("globalThis.errors=[];__apps.contextBridge.exposeInMainWorld('early',1);try{__apps.contextBridge.exposeInMainWorld('early',2)}catch(e){errors.push(e.message)}", "test").unwrap();
   let page = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();

@@ -1,4 +1,5 @@
 globalThis.__appsPlatform = (call, node, codec) => {
+  const internal = globalThis.__appsInternal;
   const codecBytes = globalThis.__appsBytes;
   globalThis.self = globalThis;
   const native = globalThis.__appsNow;
@@ -120,7 +121,7 @@ globalThis.__appsPlatform = (call, node, codec) => {
     if (/[^\x00-\xff]/.test(text)) throw new DOMException('Expected a binary string', 'InvalidCharacterError');
     return codec.encode(text, 1).toBase64();
   };
-  const codecs = typeof __appsFinalizers === 'function' ? new __appsFinalizers(id => call('web.platform.compression.close', id)) : null;
+  const codecs = typeof internal.__appsFinalizers === 'function' ? new internal.__appsFinalizers(id => call('web.platform.compression.close', id)) : null;
   const transform = (format, decompress) => {
     format = String(format);
     if (!['gzip', 'deflate', 'deflate-raw'].includes(format)) throw new TypeError('Invalid compression format');

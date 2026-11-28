@@ -138,6 +138,7 @@ fn timers_scale_with_many_pending_and_count_only_referenced() {
 
 #[test]
 fn weak_sweeps_free_detached_nodes_and_preserve_live_subtrees() {
+  apps_runtime::host::context::expose_hooks();
   let (engine, host) = page();
   engine.eval(r#"globalThis.kept=document.createElement('section');kept.innerHTML='<b>saved</b>';kept.firstChild.addEventListener('test',()=>kept.value=42);document.body.append(kept);globalThis.live=kept.firstChild;kept.remove();"#, "test").unwrap();
   for _ in 0..15 {

@@ -97,7 +97,7 @@ impl Input {
     self.moves.set(moves);
     if let Some(renderer) = self.try_renderer()
       && let Err(error) = scripted(cx, Some(window), || {
-        renderer.eval("__appsLayout()", "apps:layout")
+        renderer.call_logged("__appsLayout", &[], "apps:layout")
       })
     {
       eprintln!("apps: {error}");
@@ -128,15 +128,12 @@ impl Input {
       .clone()
   }
 
-  fn evaluate(&self, script: &str) -> Result<String> {
-    let renderer = self.renderer().context("Page is not loaded")?;
-    renderer.eval(script, "apps:input")
-  }
-
   fn editing(&self) -> Option<serde_json::Value> {
-    serde_json::from_str(&self.evaluate("JSON.stringify(__appsEditing())").ok()?)
+    self
+      .renderer()?
+      .call_value("__appsEditing", &[])
       .ok()
-      .filter(|value: &serde_json::Value| !value.is_null())
+      .filter(|value| !value.is_null())
   }
 
   fn input(
@@ -151,19 +148,25 @@ impl Input {
     let start = range.as_ref().map(|r| r.start);
     let end = range.as_ref().map(|r| r.end);
     let selected = selected.map(|r| [r.start, r.end]);
-    let script = format!(
-      "__appsInput({},{},{},{},{})",
-      serde_json::json!(text),
-      serde_json::json!(start),
-      serde_json::json!(end),
-      marked,
-      serde_json::json!(selected)
+    self.run(
+      "__appsInput",
+      &[
+        &serde_json::json!(text).to_string(),
+        &serde_json::json!(start).to_string(),
+        &serde_json::json!(end).to_string(),
+        &marked.to_string(),
+        &serde_json::json!(selected).to_string(),
+      ],
+      window,
+      cx,
     );
-    self.run(&script, window, cx);
   }
 
-  fn run(&self, script: &str, window: &mut Window, cx: &mut App) {
-    if let Err(error) = scripted(cx, Some(window), || self.evaluate(script)) {
+  fn run(&self, name: &str, arguments: &[&str], window: &mut Window, cx: &mut App) {
+    if let Err(error) = scripted(cx, Some(window), || {
+      let renderer = self.renderer().context("Page is not loaded")?;
+      renderer.call_logged(name, arguments, "apps:input")
+    }) {
       eprintln!("apps: {error}");
     }
     self.defer_drive(cx);
@@ -188,14 +191,17 @@ impl Input {
           .into_owned()
       })
       .collect();
-    let script = format!(
-      "__appsDrag({},{},{},{})",
-      serde_json::json!(kind),
-      f32::from(position.x),
-      f32::from(position.y),
-      serde_json::json!(names),
+    self.run(
+      "__appsDrag",
+      &[
+        &serde_json::json!(kind).to_string(),
+        &f32::from(position.x).to_string(),
+        &f32::from(position.y).to_string(),
+        &serde_json::json!(names).to_string(),
+      ],
+      window,
+      cx,
     );
-    self.run(&script, window, cx);
   }
 
   fn drop_files(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
@@ -230,13 +236,16 @@ impl Input {
         Err(error) => eprintln!("apps: drop: {error}"),
       }
     }
-    let script = format!(
-      "__appsDrop({},{},{})",
-      serde_json::json!(files),
-      f32::from(position.x),
-      f32::from(position.y)
+    self.run(
+      "__appsDrop",
+      &[
+        &serde_json::json!(files).to_string(),
+        &f32::from(position.x).to_string(),
+        &f32::from(position.y).to_string(),
+      ],
+      window,
+      cx,
     );
-    self.run(&script, window, cx);
   }
 
   fn screen(&self, window: &Window, at: Point<Pixels>) -> [f32; 2] {
@@ -282,8 +291,13 @@ impl Pages for Input {
         serde_json::json!({"propertyName": name, "elapsedTime": elapsed, "pseudoElement": pseudo})
       };
       if let Some(renderer) = &renderer
-        && let Err(error) = renderer.eval(
-          &format!("__appsDispatch('{kind}',[{node}],{data})"),
+        && let Err(error) = renderer.call_logged(
+          "__appsDispatch",
+          &[
+            &serde_json::json!(kind).to_string(),
+            &format!("[{node}]"),
+            &data.to_string(),
+          ],
           "apps:animation",
         )
       {
@@ -547,7 +561,7 @@ fn animation_frame(input: Rc<Input>, window: &mut Window, cx: &mut App) {
   input.queued.set(false);
   if let Some(renderer) = input.try_renderer()
     && let Err(error) = scripted(cx, Some(window), || {
-      renderer.eval("__appsAnimationFrame()", "apps:frame")
+      renderer.call_logged("__appsAnimationFrame", &[], "apps:frame")
     })
   {
     eprintln!("apps: {error}");
@@ -611,12 +625,9 @@ impl renderer::View for PageView {
     let Some(renderer) = input.try_renderer() else {
       return false;
     };
-    let script = if first {
-      "__appsObserve(true)"
-    } else {
-      "__appsObserve(false)"
-    };
-    match scripted(cx, Some(window), || renderer.eval(script, "apps:observe")) {
+    match scripted(cx, Some(window), || {
+      renderer.call("__appsObserve", &[&first.to_string()])
+    }) {
       Ok(changed) => changed == "true",
       Err(error) => {
         eprintln!("apps: {error}");
@@ -640,7 +651,7 @@ impl renderer::View for PageView {
         let renderer = input.try_renderer();
         if let Some(renderer) = renderer
           && let Err(error) = scripted(cx, Some(window), || {
-            renderer.eval(&format!("__appsPaint({changed:?})"), "apps:paint")
+            renderer.call_logged("__appsPaint", &[&format!("{changed:?}")], "apps:paint")
           })
         {
           eprintln!("apps: {error}");
@@ -1223,7 +1234,8 @@ impl Input {
       .filter(|index| select.enabled(*index))
       .map_or(-1, |index| index as i64);
     self.run(
-      &format!("__appsSelectPicked({},{index})", select.id),
+      "__appsSelectPicked",
+      &[&select.id.to_string(), &index.to_string()],
       window,
       cx,
     );

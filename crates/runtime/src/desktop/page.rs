@@ -325,8 +325,8 @@ impl Desktop {
       Role::Renderer(id),
     )?);
     if cx.is_none() {
-      renderer.eval(
-                    "addEventListener('error', event => queueMicrotask(() => { if (!event.defaultPrevented) __appsTrackModule(Promise.reject(event.error)); }))",
+      renderer.eval_page(
+                    "(s=>addEventListener('error', event => queueMicrotask(() => { if (!event.defaultPrevented) s.__appsTrackModule(Promise.reject(event.error)); })))(this.__appsInternal)",
                     "apps:check",
                 )?;
     }
@@ -341,20 +341,25 @@ impl Desktop {
         eprintln!("apps: preload script: {error:#}");
       }
     }
-    renderer.eval(
-      &format!("__appsSetLocation({})", serde_json::json!(location)),
+    renderer.call_logged(
+      "__appsSetLocation",
+      &[&serde_json::json!(location).to_string()],
       "apps:location",
     )?;
     if !view.focused {
-      renderer.eval("__appsDispatch('window:blur',[],{quiet:true})", "apps:blur")?;
+      renderer.call_logged(
+        "__appsDispatch",
+        &["\"window:blur\"", "[]", "{\"quiet\":true}"],
+        "apps:blur",
+      )?;
     }
-    renderer.eval("__appsSyncBridge()", "apps:bridge")?;
-    if let Err(error) = renderer.eval("__appsImages(document)", "apps:images") {
+    renderer.call_logged("__appsSyncBridge", &[], "apps:bridge")?;
+    if let Err(error) = renderer.call_logged("__appsImages", &[], "apps:images") {
       eprintln!("apps: {error}");
     }
     let page = |source: &str, url: &str| {
-      if source == "__appsLoaded()" {
-        renderer.eval(source, url)
+      if url == "apps:loaded" {
+        renderer.call("__appsLoaded", &[])
       } else {
         renderer.eval_page(source, url)
       }
@@ -365,7 +370,7 @@ impl Desktop {
       .iter()
       .filter(|(kind, _)| *kind == "module")
       .map(|(_, script)| (&**script, "apps:page"))
-      .chain([("__appsLoaded()", "apps:loaded")])
+      .chain([("", "apps:loaded")])
     {
       loop {
         let more = match scripted(cx.as_deref_mut(), || page(source, url)) {

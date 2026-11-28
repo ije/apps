@@ -514,6 +514,7 @@ fn package_preload_dynamic_imports_follow_watch_changes() {
 #[test]
 #[ignore = "Run npm ci in examples/react first"]
 fn react_counter() {
+  apps_runtime::host::context::expose_hooks();
   for production in [false, true] {
     use apps_runtime::{
       host::{Host, context::JsContext},

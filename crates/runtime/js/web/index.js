@@ -1,4 +1,5 @@
 globalThis.__appsWeb = (call, codec) => {
+  const internal = globalThis.__appsInternal;
   const disturbed = globalThis.__appsStreamDisturbed;
   delete globalThis.__appsStreamDisturbed;
   const bytes = value => {
@@ -585,7 +586,7 @@ globalThis.__appsWeb = (call, codec) => {
   for (const [name, value] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
     Object.defineProperty(WebSocket, name, { value }); Object.defineProperty(WebSocket.prototype, name, { value });
   }
-  globalThis.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
+  internal.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
   const pending = new Map(), queued = [];
   const waiting = () => { for (const state of pending.values()) if (state.waiting) return true; return false; };
   const cleanup = (id, state) => {

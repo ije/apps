@@ -465,6 +465,7 @@ pub(super) fn dispatch(
       payload::receive(
         &target.api,
         destination,
+        target.internal,
         payload::Payload::snapshot(message),
       )?
       .into_value(),

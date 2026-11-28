@@ -151,6 +151,7 @@ fn page_error_survives_and_native_window_runs_finalizers() {
   apps_runtime::bundle::write(&output.path().join("app.bundle"), &files, &[]).unwrap();
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
     .arg(output.path())
+    .env("APPS_EXPOSE_HOOKS", "1")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()

@@ -58,6 +58,7 @@ fn checked_page(html: &str, script: &str) -> (Rc<RefCell<Host>>, JsContext) {
 }
 
 fn css_page(html: &str) -> (Rc<RefCell<Host>>, JsContext) {
+  apps_runtime::host::context::expose_hooks();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,

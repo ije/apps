@@ -1,6 +1,7 @@
 (() => {
+  const internal = globalThis.__appsInternal;
   const handles = new WeakMap(), accesses = new WeakMap(), writers = new WeakMap();
-  const locks = typeof __appsFinalizers === 'function' ? new __appsFinalizers(state => state.node.locks.delete(state)) : null;
+  const locks = typeof internal.__appsFinalizers === 'function' ? new internal.__appsFinalizers(state => state.node.locks.delete(state)) : null;
   const quota = 1024 ** 3;
   const root = { name: '', kind: 'directory', children: new Map(), parent: null, removed: false };
   const valid = handle => {

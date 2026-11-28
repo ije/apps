@@ -46,6 +46,9 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
   if main.contains("FORCE_P3") {
     command.env("APPS_FORCE_COLOR_PROFILE", "display-p3");
   }
+  if main.contains("__appsDispatch") || main.contains("__appsInput") {
+    command.env("APPS_EXPOSE_HOOKS", "1");
+  }
   let mut child = command
     .arg("--bundle-stdin")
     .args(port.map(|port| format!("--devtools-mcp={port}")))

@@ -559,12 +559,13 @@ pub(crate) fn result(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Ptr {
 pub(crate) fn bridge(
   api: &JavaScriptCore,
   context: Ptr,
+  target: Ptr,
   function: &str,
   payload: Payload,
 ) -> Result<Ptr> {
   let name = api.string(function);
   let mut error = ptr::null_mut();
-  let receiver = unsafe { (api.get)(context, (api.global)(context), name, &mut error) };
+  let receiver = unsafe { (api.get)(context, target, name, &mut error) };
   unsafe {
     (api.string_release)(name);
   }
@@ -590,8 +591,13 @@ pub(crate) fn bridge(
   Ok(result)
 }
 
-pub(crate) fn receive(api: &JavaScriptCore, context: Ptr, payload: Payload) -> Result<Payload> {
-  let result = bridge(api, context, "__appsBridgeReceiveBytes", payload)?;
+pub(crate) fn receive(
+  api: &JavaScriptCore,
+  context: Ptr,
+  target: Ptr,
+  payload: Payload,
+) -> Result<Payload> {
+  let result = bridge(api, context, target, "__appsBridgeReceiveBytes", payload)?;
   anyhow::ensure!(
     !result.is_null() && unsafe { (api.value_type)(context, result) } == 5,
     "Invalid bridge reply"

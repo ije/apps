@@ -1,14 +1,15 @@
 (() => {
+  const internal = globalThis.__appsInternal;
   // `json` skips the search for bytes in the arguments. Only `binary` values hold bytes, and `wire` notes them.
   const [call, json] = globalThis.__appsGPU, stringify = JSON.stringify.bind(JSON);
   delete globalThis.__appsGPU;
   const objects = new WeakMap(), rawBytes = Symbol();
-  const garbage = new __appsFinalizers(({ device, id }) => { try { call('gpu.release', device, [id]); } catch {} });
-  const adapters = new __appsFinalizers(id => call('gpu.releaseAdapter', id));
-  const devices = new __appsFinalizers(id => { try { call('gpu.destroyDevice', id, null); } catch {} });
+  const garbage = new internal.__appsFinalizers(({ device, id }) => { try { call('gpu.release', device, [id]); } catch {} });
+  const adapters = new internal.__appsFinalizers(id => call('gpu.releaseAdapter', id));
+  const devices = new internal.__appsFinalizers(id => { try { call('gpu.destroyDevice', id, null); } catch {} });
   const waiting = new Map();
   const settle = (device, token) => new Promise((resolve, reject) => waiting.set(token, { device, resolve, reject }));
-  globalThis.__appsGPUPoll = () => {
+  internal.__appsGPUPoll = () => {
     if (waiting.size) for (const [token, value] of call('gpu.poll')) { const entry = waiting.get(token); waiting.delete(token); entry?.resolve(value); }
   };
   let raw = false;
@@ -198,7 +199,7 @@
     }
     // Draws a drawable element of a canvas, or a part of it, as large as `size`.
     drawElementImageToTexture({ source, sourceX = 0, sourceY = 0, sourceWidth, sourceHeight }, { size, ...destination }) {
-      const image = __appsElementImage(source), [width, height, pixelWidth, pixelHeight] = image._size;
+      const image = internal.__appsElementImage(source), [width, height, pixelWidth, pixelHeight] = image._size;
       const canvas = new OffscreenCanvas(size?.width ?? size?.[0] ?? pixelWidth, size?.height ?? size?.[1] ?? pixelHeight);
       canvas.getContext('2d').drawElementImage(image, sourceX, sourceY, sourceWidth ?? width, sourceHeight ?? height, 0, 0, canvas.width, canvas.height);
       this.copyExternalImageToTexture({ source: canvas }, destination, [canvas.width, canvas.height]);

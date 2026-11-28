@@ -81,6 +81,7 @@ fn descendant_selector() {
 }
 
 fn page(html: &str, script: &str) -> String {
+  apps_runtime::host::context::expose_hooks();
   let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,
@@ -164,6 +165,7 @@ fn child_access() {
 #[test]
 #[ignore = "release performance measurement"]
 fn release_sweep() {
+  apps_runtime::host::context::expose_hooks();
   let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,
@@ -531,6 +533,7 @@ fn bridge_calls() {
 #[test]
 #[ignore = "release performance measurement"]
 fn layout_reads() {
+  apps_runtime::host::context::expose_hooks();
   let sections = 20;
   let html = format!(
     "<html><body><main style='overflow:auto'>{}</main></body></html>",

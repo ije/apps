@@ -209,7 +209,7 @@ pub struct JavaScriptCore {
   typed_from_buffer: unsafe extern "C" fn(Ptr, u32, Ptr, *mut Ptr) -> Ptr,
   memory: unsafe extern "C" fn(Ptr) -> Ptr,
   proxy_target: unsafe extern "C" fn(Ptr) -> Ptr,
-  json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
+  pub(crate) json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
   get_chars: unsafe extern "C" fn(Ptr, Ptr, *mut usize, *mut bool) -> *const c_void,
   get_bytes: unsafe extern "C" fn(Ptr, Ptr, *mut Ptr, *mut usize) -> bool,
   eval_enabled: unsafe extern "C" fn(Ptr, bool, Ptr),
@@ -967,13 +967,14 @@ impl JavaScriptCore {
   pub(crate) fn call_json<T>(
     &self,
     ctx: Ptr,
+    target: Ptr,
     name: &str,
     arguments: &[&str],
     read: impl FnOnce(Ptr) -> T,
   ) -> Result<T> {
     let key = self.string(name);
     let mut exception = ptr::null_mut();
-    let function = unsafe { (self.get)(ctx, (self.global)(ctx), key, &mut exception) };
+    let function = unsafe { (self.get)(ctx, target, key, &mut exception) };
     unsafe { (self.string_release)(key) };
     ensure!(
       exception.is_null()

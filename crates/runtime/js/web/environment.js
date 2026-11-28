@@ -1,4 +1,5 @@
 globalThis.__appsBrowserEnvironment = (call, task) => {
+  const internal = globalThis.__appsInternal;
   const codec = globalThis.__appsStorageClone, retries = globalThis.__appsRetries;
   delete globalThis.__appsStorageClone; delete globalThis.__appsRetries;
   const clone = codec.clone;
@@ -271,5 +272,5 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
   const navigation = new Navigation();
   function entryChanged() { navigation.dispatchEvent(new Event('currententrychange')); }
   Object.assign(globalThis, { Location, History, Navigation, NavigationHistoryEntry, location: new Location(), history: new History(), navigation });
-  globalThis.__appsSetLocation = url => { current = new URL(String(url)); entries = [{ url: current.href, state: null }]; position = 0; };
+  internal.__appsSetLocation = url => { current = new URL(String(url)); entries = [{ url: current.href, state: null }]; position = 0; };
 };
