@@ -276,24 +276,32 @@ impl Child {
       .as_ref()
       .map_or(std::ptr::null(), |time| time as *const _);
     let mut out: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
-    let count = unsafe {
-      libc::kevent(
-        queue.as_raw_fd(),
-        changes.as_ptr(),
-        changes.len() as _,
-        out.as_mut_ptr(),
-        2,
-        timeout,
-      )
-    };
-    match count {
-      // A process that already ended can't be watched.
-      ..0 => (Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(true),
-      0 => Some(false),
-      _ => Some(out[..count as usize].iter().any(|event| {
-        event.filter == libc::EVFILT_PROC
-          || event.flags & libc::EV_ERROR != 0 && event.data == libc::ESRCH as _
-      })),
+    loop {
+      let count = unsafe {
+        libc::kevent(
+          queue.as_raw_fd(),
+          changes.as_ptr(),
+          changes.len() as _,
+          out.as_mut_ptr(),
+          2,
+          timeout,
+        )
+      };
+      if count < 0 {
+        match Error::last_os_error().raw_os_error() {
+          Some(libc::EINTR) => continue,
+          // A process that already ended can't be watched.
+          error => return (error == Some(libc::ESRCH)).then_some(true),
+        }
+      }
+      let events = &out[..count as usize];
+      let ended = |event: &libc::kevent| event.filter == libc::EVFILT_PROC;
+      if (events.iter()).any(|event| {
+        event.flags & libc::EV_ERROR != 0 && !(ended(event) && event.data == libc::ESRCH as _)
+      }) {
+        return None;
+      }
+      return Some(events.iter().any(ended));
     }
   }
 

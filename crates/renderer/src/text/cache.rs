@@ -26,12 +26,9 @@ const BUDGET: usize = 4 << 20;
 #[derive(Default)]
 pub(super) struct Cache(RefCell<State>);
 
-// Entries are least recently used first by `used`, a count of lookups. A wrapped entry shares the text
-// and the line of its unwrapped entry, which counts their bytes and is used each time it is.
 #[derive(Default)]
 struct State {
   tick: u64,
-  // The tick at the end of each of the last frames.
   ends: VecDeque<u64>,
   bytes: usize,
   entries: FxHashMap<u64, Entry>,
@@ -45,7 +42,6 @@ struct Entry {
   wrap: Option<Wrapping>,
   line: Rc<Line>,
   breaks: Rc<[u32]>,
-  // The key of the unwrapped entry.
   base: Option<u64>,
   used: Cell<u64>,
   bytes: usize,
@@ -72,7 +68,6 @@ impl Cache {
       kept
     });
     state.bytes -= freed;
-    // The lines of this frame stay, so a page with more text than the budget does not shape each frame.
     if state.bytes > BUDGET {
       state.trim(BUDGET * 3 / 4, end);
     }
@@ -210,8 +205,6 @@ impl State {
     }
   }
 
-  // Removes the least recently used entries that were not used after `keep`, until `bytes` fits. A wrapped
-  // entry leaves before its unwrapped entry.
   fn trim(&mut self, bytes: usize, keep: u64) {
     let mut order: Vec<_> = (self.entries.iter())
       .filter(|(_, entry)| entry.used.get() <= keep)

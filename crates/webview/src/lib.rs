@@ -59,8 +59,6 @@ fn sync_main<R: Send>(f: impl FnOnce() -> R + Send) -> R {
   result.expect("The main thread dropped a browser call")
 }
 
-// Off main, calls that return nothing are posted, so a busy main script does not stall a frame. On main they
-// run now, in order with the calls that wait.
 #[cfg(target_os = "macos")]
 fn off_main() -> Option<MainPost> {
   MAIN_THREAD
@@ -370,11 +368,10 @@ impl Browser {
         unsafe { apps_browser_free(pointer) };
         Some(error)
       };
-      // Only a URL scheme, cookie or inspector that WebKit rejects fails, and callers off main only print it.
       match off_main() {
         Some(post) => post(Box::new(move || {
           if let Some(error) = run() {
-            eprintln!("apps: browser: {error}");
+            eprintln!("apps: iframe: {error}");
           }
         })),
         None => {
@@ -423,7 +420,6 @@ impl Drop for Browser {
     #[cfg(target_os = "macos")]
     {
       let browser = Native(self.handle.as_ptr());
-      // The events stay until the view is gone, because its callbacks write to them.
       let events = std::mem::take(&mut self.events);
       let destroy = move || {
         unsafe { apps_browser_destroy(browser.get()) };
@@ -451,21 +447,29 @@ mod tests {
     assert!(browser.set_bounds([f64::NAN, 0., 1., 1.]).is_err());
   }
 
+  type Task = Box<dyn FnOnce() + Send>;
+
   #[test]
   fn commands_off_main_do_not_wait_for_main() {
-    static POSTED: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+    static POSTED: Mutex<Option<Vec<Task>>> = Mutex::new(None);
     on_main_thread(
-      |_| panic!("a command waited for main"),
-      |task| POSTED.lock().unwrap().push(task),
+      |task| task(),
+      |task| match &mut *POSTED.lock().unwrap() {
+        Some(posted) => posted.push(task),
+        None => task(),
+      },
     );
+    *POSTED.lock().unwrap() = Some(Vec::new());
     let browser = std::mem::ManuallyDrop::new(Browser {
       handle: NonNull::dangling(),
       events: Box::default(),
     });
     browser.command("visible", &Value::Bool(false)).unwrap();
     browser.load_url("https://example.test/").unwrap();
-    // The handle is not a view, so the tasks never run.
-    std::mem::forget(std::mem::take(&mut *POSTED.lock().unwrap()));
+    let posted = POSTED.lock().unwrap().take().unwrap();
+    assert_eq!(posted.len(), 2);
+    // The handle is not a view, so the tasks must never run.
+    std::mem::forget(posted);
   }
 
   #[test]
