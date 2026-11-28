@@ -9,10 +9,7 @@ use std::{
     OnceLock,
     atomic::{AtomicUsize, Ordering},
   },
-  time::{Duration, Instant},
 };
-
-const POLL: Duration = Duration::from_millis(250);
 
 // The open tools of pages. Main sends its logs to the pages only while some are open.
 static PAGE_TOOLS: AtomicUsize = AtomicUsize::new(0);
@@ -46,7 +43,8 @@ pub(crate) struct DevTools {
   pub(super) closed: Cell<bool>,
   next: Cell<u64>,
   events: RefCell<Vec<Value>>,
-  polled: Cell<Instant>,
+  // The document revision that the agent last saw.
+  seen: Cell<u64>,
   fresh: Cell<bool>,
 }
 
@@ -83,7 +81,7 @@ impl DevTools {
       closed: Cell::new(false),
       next: Cell::new(0),
       events: RefCell::default(),
-      polled: Cell::new(Instant::now()),
+      seen: Cell::new(0),
       fresh: Cell::new(true),
     })
   }
@@ -237,14 +235,12 @@ impl DevTools {
     ])
   }
 
-  // Tells the panel when the document changed or a new page loaded, at most four times a second. Returns the
-  // milliseconds until the next check.
-  pub(crate) fn poll(&self, engine: &JsContext) -> Result<i64> {
-    let wait = POLL.saturating_sub(self.polled.get().elapsed());
-    if !wait.is_zero() {
-      return Ok(wait.as_micros().div_ceil(1000) as i64);
+  // Tells the panel when the document changed or a new page loaded. Only a new document revision asks the
+  // agent, whose observer knows if the tree changed, so an idle page costs nothing.
+  pub(crate) fn poll(&self, engine: &JsContext, revision: u64) -> Result<()> {
+    if self.seen.replace(revision) == revision {
+      return Ok(());
     }
-    self.polled.set(Instant::now());
     let state = agent(engine, "poll", &Value::Null)?.as_u64();
     // A new panel reads the page by itself.
     if !self.fresh.replace(false) {
@@ -254,7 +250,7 @@ impl DevTools {
         _ => {}
       }
     }
-    Ok(POLL.as_millis() as i64)
+    Ok(())
   }
 }
 

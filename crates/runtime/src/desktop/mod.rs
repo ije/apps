@@ -741,7 +741,11 @@ impl Desktop {
           for command in &commands {
             tools.answer(command, engine, &app.host, data.as_deref())?;
           }
-          delay = delay.min(tools.poll(engine)?);
+          let revision = data.as_deref().and_then(|data| {
+            let store = data.store.borrow();
+            store.pages.get(&id).map(|page| page.doc.nodes.latest())
+          });
+          tools.poll(engine, revision.unwrap_or(0))?;
           Ok(())
         });
         if let Err(error) = result {
