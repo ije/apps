@@ -101,7 +101,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
       const state = this._readableState;
       if (state.reading || state.ended || this.destroyed || state.length >= state.highWaterMark) return;
       state.reading = true;
-      this._read(state.highWaterMark);
+      try { this._read(state.highWaterMark); } catch (failure) { this.destroy(failure); }
     }
     _flow() {
       const state = this._readableState;

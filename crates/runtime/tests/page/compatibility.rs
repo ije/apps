@@ -341,6 +341,8 @@ fn node_stream_helpers_match_node() {
         const disturbed=new Readable({read(){}});disturbed.push('x');assert.deepStrictEqual([disturbed.readableDidRead,stream.isDisturbed(disturbed)],[false,false]);
         disturbed.read();assert.deepStrictEqual([disturbed.readableDidRead,stream.isDisturbed(disturbed)],[true,true]);
         const aborted=new Readable({read(){}});aborted.destroy();assert.ok(stream.isDisturbed(aborted));
+        const throwing=new Readable({read(){throw new Error('boom');}}),failures=[];throwing.on('error',error=>failures.push(error.message));
+        assert.doesNotThrow(()=>throwing.read());await sleep(5);assert.deepStrictEqual([failures,throwing.destroyed],[['boom'],true]);
         const early=numbers();early.read();assert.ok(stream.isDisturbed(early)&&early.readableDidRead,'read() reads a sync iterable at once');
         assert.deepStrictEqual(await Promise.all([[-1],['a'],[NaN],[1.5],[undefined],[Infinity]].map(([count])=>Promise.resolve().then(()=>numbers().take(count).toArray()).catch(error=>error.code))),['ERR_OUT_OF_RANGE',[],[],[1,2],[],[1,2,3,4,5]]);
         assert.deepStrictEqual([await numbers().drop('a').toArray(),await numbers().drop(1.5).toArray()],[[1,2,3,4,5],[3,4,5]]);
