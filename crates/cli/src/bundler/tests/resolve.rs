@@ -823,7 +823,7 @@ fn tsconfig_extends_packages_and_arrays_and_sets_jsx_and_classes() {
     ),
     (
       "tsconfig.json",
-      r#"{"extends":["@cfg/base/tsconfig.json","./local"]}"#,
+      r#"{"extends":["@missing/cfg","@cfg/base/tsconfig.json","./local"]}"#,
     ),
     (
       "other/tsconfig.json",

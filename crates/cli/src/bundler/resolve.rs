@@ -86,17 +86,26 @@ pub(super) fn tsconfig(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Re
       }
       file
     } else {
-      let package = directory
+      // Like esbuild, a missing package only warns.
+      let found = directory
         .ancestors()
         .map(|folder| folder.join("node_modules").join(parent))
         .find(|path| path.exists())
-        .with_context(|| format!("Cannot find {parent}, which {} extends", file.display()))?;
-      let mut json = package.clone().into_os_string();
-      json.push(".json");
-      [package.clone(), json.into(), package.join("tsconfig.json")]
-        .into_iter()
-        .find(|path| path.is_file())
-        .with_context(|| format!("Cannot find {parent}, which {} extends", file.display()))?
+        .and_then(|package| {
+          let mut json = package.clone().into_os_string();
+          json.push(".json");
+          [package.clone(), json.into(), package.join("tsconfig.json")]
+            .into_iter()
+            .find(|path| path.is_file())
+        });
+      let Some(found) = found else {
+        eprintln!(
+          "apps: warning: cannot find {parent}, which {} extends",
+          file.display()
+        );
+        continue;
+      };
+      found
     };
     let (inherited, inherited_base, inherited_options) = tsconfig(&file, depth + 1, read)?;
     paths = paths.or(inherited);
