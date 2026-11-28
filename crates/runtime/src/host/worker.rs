@@ -91,12 +91,16 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
           // A message has its text and, from a shared worker connection, its port. A port alone connects.
           let port = message.value[1].as_u64().unwrap_or(0);
           match &message.value[0] {
-            // The text goes to JavaScript as a string with one copy, and the buffers as arguments after it.
+            // The text goes to JavaScript as a string with one copy, and the buffers as an array after it.
             Value::String(_) => {
               let Payload { mut value, buffers } = message;
               if let Some(items) = value.as_array_mut() {
                 items.resize(2, Value::Null);
-                items.extend((0..buffers.len()).map(|index| json!({"$appsBytes": index})));
+                items.push(
+                  (0..buffers.len())
+                    .map(|index| json!({"$appsBytes": index}))
+                    .collect(),
+                );
               }
               engine.deliver("__appsWorkerReceive", Payload { value, buffers })?;
             }

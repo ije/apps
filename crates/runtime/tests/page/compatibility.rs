@@ -908,6 +908,30 @@ fn page_workers_from_strings_need_js_execute() {
 }
 
 #[test]
+fn messages_with_many_buffers_cross_the_bridge() {
+  let (host, main, preload) = contexts();
+  main
+    .eval("__apps.ipcMain.handle('echo',(e,v)=>v.length)", "test")
+    .unwrap();
+  preload.eval("globalThis.sent='pending';__apps.ipcRenderer.invoke('echo',Array.from({length:100000},()=>new Uint8Array(1))).then(v=>sent=v,e=>sent=e.message);__apps.contextBridge.exposeInMainWorld('api',{many:()=>Array.from({length:70000},(_,i)=>new Uint8Array([i]))})", "test").unwrap();
+  for _ in 0..3 {
+    main.tick().unwrap();
+    preload.tick().unwrap();
+  }
+  assert_eq!(preload.eval("sent", "test").unwrap(), "100000");
+  let page = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  assert_eq!(
+    page
+      .eval(
+        "(()=>{const v=api.many();return v.length+':'+v[69999][0]})()",
+        "test"
+      )
+      .unwrap(),
+    "70000:111"
+  );
+}
+
+#[test]
 fn context_bridge_releases_collected_functions_and_rejects_taken_names() {
   let (host, _main, preload) = contexts();
   preload.eval("globalThis.errors=[];__apps.contextBridge.exposeInMainWorld('early',1);try{__apps.contextBridge.exposeInMainWorld('early',2)}catch(e){errors.push(e.message)}", "test").unwrap();

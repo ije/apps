@@ -236,7 +236,7 @@ pub(super) unsafe extern "C" fn call(
         .read_into(&arg(1), out, arg(5).as_u64())?;
       return Ok(api.make_number(ctx, count as f64));
     }
-    let mut buffers = Vec::new();
+    let (mut buffers, mut roots) = (Vec::new(), Vec::new());
     let mut args = Vec::with_capacity(values.len() - 1);
     for &value in &values[1..] {
       args.push(match api.kind(ctx, value) {
@@ -244,12 +244,25 @@ pub(super) unsafe extern "C" fn call(
         3 => number_value(api.to_f64(ctx, value)),
         4 => Value::String(api.text(ctx, value)),
         5 if api.is_callable(ctx, value) => Value::Null,
-        5 => {
-          // These bytes are not static: they borrow the arguments, which live only until the call
-          // returns.
-          buffers.push(bytes::Bytes::from_static(payload::view(&api, ctx, value)?));
-          serde_json::json!({"$appsBytes": buffers.len() - 1})
-        }
+        // These bytes are not static: they borrow the arguments, which live only until the call returns.
+        5 => match payload::view(&api, ctx, value) {
+          Ok(bytes) => {
+            buffers.push(bytes::Bytes::from_static(bytes));
+            serde_json::json!({"$appsBytes": buffers.len() - 1})
+          }
+          // An array of buffers.
+          Err(_) => {
+            let (items, root) = payload::input(&api, ctx, value)?;
+            roots.push(root);
+            let first = buffers.len();
+            buffers.extend(items);
+            Value::Array(
+              (first..buffers.len())
+                .map(|index| serde_json::json!({"$appsBytes": index}))
+                .collect(),
+            )
+          }
+        },
         7 => bail!("Do not know how to serialize a BigInt"),
         _ => Value::Null,
       });

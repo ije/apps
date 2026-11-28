@@ -289,7 +289,10 @@ pub(crate) fn input<'a>(
   }
   let count = unsafe { (api.to_number)(ctx, count, &mut error) };
   ensure!(
-    error.is_null() && count.is_finite() && (0. ..=65536.).contains(&count) && count.fract() == 0.,
+    error.is_null()
+      && count.is_finite()
+      && (0. ..=1048576.).contains(&count)
+      && count.fract() == 0.,
     "Invalid binary arguments"
   );
   // Protect all items before borrowing bytes: getters can trigger GC. Host operations must not run
@@ -331,8 +334,8 @@ pub(crate) fn raw(json: String, buffers: Value) -> Value {
   json!({"$appsRaw": json, "$appsBuffers": buffers})
 }
 
-// The arguments of a bridge call: the items of a JSON array, with buffers for their `$appsBytes` markers.
-// Strings become JavaScript strings with one copy, so the text of a message is not escaped.
+// The arguments of a bridge call: the items of a JSON array. A `$appsBytes` marker, or an array of them, becomes
+// its buffers. Strings become JavaScript strings with one copy, so the text of a message is not escaped.
 fn output(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Vec<Ptr> {
   let Payload { value, mut buffers } = payload;
   let Value::Array(items) = value else {
@@ -341,19 +344,51 @@ fn output(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Vec<Ptr> {
   items
     .into_iter()
     .map(|item| {
-      let value = match item
-        .get("$appsBytes")
-        .and_then(Value::as_u64)
-        .and_then(|index| buffers.get_mut(index as usize))
-      {
-        Some(bytes) => buffer(api, ctx, std::mem::take(bytes)),
-        None => result(api, ctx, item.into()),
-      };
+      let value = argument(api, ctx, item, &mut buffers);
       // Values kept in a heap Vec are invisible to JSC's stack scan.
       unsafe { (api.protect)(ctx, value) };
       value
     })
     .collect()
+}
+
+fn marker(value: &Value) -> Option<u64> {
+  value.get("$appsBytes").and_then(Value::as_u64)
+}
+
+fn argument(api: &JavaScriptCore, ctx: Ptr, value: Value, buffers: &mut [Bytes]) -> Ptr {
+  let mut bytes = |index: u64| {
+    buffer(
+      api,
+      ctx,
+      buffers
+        .get_mut(index as usize)
+        .map(std::mem::take)
+        .unwrap_or_default(),
+    )
+  };
+  match value {
+    Value::Array(items) if items.iter().all(|item| marker(item).is_some()) => {
+      let items: Vec<Ptr> = items
+        .iter()
+        .filter_map(marker)
+        .map(|index| {
+          let item = bytes(index);
+          unsafe { (api.protect)(ctx, item) };
+          item
+        })
+        .collect();
+      let array = api.array(ctx, &items);
+      for &item in &items {
+        unsafe { (api.unprotect)(ctx, item) };
+      }
+      array
+    }
+    value => match marker(&value) {
+      Some(index) => bytes(index),
+      None => result(api, ctx, value.into()),
+    },
+  }
 }
 
 fn buffer_object(api: &JavaScriptCore, ctx: Ptr, bytes: bytes::Bytes) -> (Ptr, bool) {
@@ -421,22 +456,16 @@ pub(crate) fn result(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Ptr {
         .unwrap_or_else(|_| (api.null)(ctx)),
       Value::Array(values)
         if values.len() <= 32
-          && values.iter().all(|value| {
-            !value.is_array() && (!value.is_object() || value.get("$appsBytes").is_some())
+          && values.iter().all(|value| match value {
+            Value::Array(items) => items.iter().all(|item| marker(item).is_some()),
+            value => !value.is_object() || marker(value).is_some(),
           }) =>
       {
         // The items stay on the stack, where JSC's conservative scan keeps them alive.
         let mut items = [ptr::null_mut(); 32];
         let count = values.len();
         for (item, value) in items.iter_mut().zip(values) {
-          *item = match value
-            .get("$appsBytes")
-            .and_then(Value::as_u64)
-            .and_then(|index| buffers.get_mut(index as usize))
-          {
-            Some(bytes) => buffer(api, ctx, std::mem::take(bytes)),
-            None => result(api, ctx, value.into()),
-          };
+          *item = argument(api, ctx, value, &mut buffers);
         }
         (api.make_array)(ctx, count, items.as_ptr(), ptr::null_mut())
       }
@@ -563,7 +592,7 @@ pub(crate) fn bridge(
   Ok(result)
 }
 
-// Delivers a bridge message and reads the answer: null, a boolean, or an array of strings and bytes.
+// Delivers a bridge message and reads the answer: null, a boolean, or [mode, text, buffers].
 pub(crate) fn receive(api: &JavaScriptCore, context: Ptr, payload: Payload) -> Result<Payload> {
   let result = bridge(api, context, "__appsBridgeReceive", payload)?;
   match api.kind(context, result) {
@@ -574,33 +603,25 @@ pub(crate) fn receive(api: &JavaScriptCore, context: Ptr, payload: Payload) -> R
   unsafe {
     (api.protect)(context, result);
   }
-  let mut error = ptr::null_mut();
   let decoded = (|| -> Result<_> {
-    let key = api.string("length");
-    let count = unsafe { (api.get)(context, result, key, &mut error) };
-    unsafe {
-      (api.string_release)(key);
-    }
-    let count = api.to_f64(context, count);
-    ensure!(
-      error.is_null() && (0. ..=65536.).contains(&count),
-      "Invalid bridge reply"
-    );
-    let (mut items, mut buffers) = (Vec::new(), Vec::new());
-    for index in 0..count as u32 {
-      let item = unsafe { (api.get_index)(context, result, index, &mut error) };
-      ensure!(error.is_null(), "Invalid bridge reply");
-      items.push(match api.kind(context, item) {
-        4 => Value::String(api.text(context, item)),
-        5 => {
-          buffers.push(Bytes::copy_from_slice(view(api, context, item)?));
-          json!({"$appsBytes": buffers.len() - 1})
-        }
-        _ => Value::Null,
-      });
-    }
+    let item = |index| unsafe { (api.get_index)(context, result, index, ptr::null_mut()) };
+    let text = |value| match api.kind(context, value) {
+      4 => Value::String(api.text(context, value)),
+      _ => Value::Null,
+    };
+    let (mode, value) = (text(item(0)), text(item(1)));
+    let list = item(2);
+    let buffers = match api.kind(context, list) {
+      5 => input(api, context, list)?
+        .0
+        .iter()
+        .map(|bytes| Bytes::copy_from_slice(bytes))
+        .collect(),
+      _ => Vec::new(),
+    };
+    let markers = (0..buffers.len()).map(|index| json!({"$appsBytes": index}));
     Ok(Payload {
-      value: Value::Array(items),
+      value: json!([mode, value, markers.collect::<Vec<_>>()]),
       buffers,
     })
   })();

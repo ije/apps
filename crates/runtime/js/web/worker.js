@@ -197,7 +197,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     parentPort.close = () => call('web.worker.close');
     globalThis.postMessage = parentPort.postMessage;
     globalThis.close = parentPort.close;
-    globalThis.__appsWorkerReceive = (text, _, ...buffers) => { const data = decode(parse(text), () => buffers); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
+    globalThis.__appsWorkerReceive = (text, _, buffers) => { const data = decode(parse(text), () => buffers); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
   }
   // As in browsers, a page worker stays alive after an error that it does not handle, and its `Worker` gets it.
   const report = parentPort && !nativeAccess ? event => call('web.worker.error', String(event.message), String(event.filename ?? ''), event.lineno >>> 0, event.colno >>> 0) : undefined;
@@ -288,7 +288,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
       try { onconnect?.call(globalThis, event); } catch (error) { fail(error); }
     };
     globalThis.__appsWorkerDisconnect = id => { ports.get(id)?.close(); ports.delete(id); };
-    globalThis.__appsWorkerReceive = (text, id, ...buffers) => { const data = decode(parse(text), () => buffers); ports.get(id)?._receive(data); };
+    globalThis.__appsWorkerReceive = (text, id, buffers) => { const data = decode(parse(text), () => buffers); ports.get(id)?._receive(data); };
   }
   // As in browsers, all pages of the app that make a SharedWorker with the same URL and name connect to one worker.
   class SharedWorker extends EventTarget {

@@ -2,10 +2,10 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
   const pending=new Map(),functions=new Map(),functionIds=new WeakMap(),handlers=new Map(),queue=[],refs=new Map(),refIds=new WeakMap(),facades=new Map(),emitter=EventEmitter?new EventEmitter():null;
   const random=crypto.randomUUID.bind(crypto),{encode:wire,decode:unwire,files}=hooks.codec,stringify=JSON.stringify.bind(JSON),parse=JSON.parse.bind(JSON);
   // A target is 'main', 'preload:<window>' or 'renderer:<window>'.
-  const send=(target,kind,id=0,extra=null,value=[])=>call('bridge.dispatch',target,kind,id,extra,...value);
+  const native=hooks.native,send=(target,kind,id=0,extra=null,[text,buffers]=[])=>native('bridge.dispatch',target,kind,id,extra,text,buffers);
   const uncloneable=()=>{throw new Error('An object could not be cloned.');};
   const capability=(action,target,once)=>{const id=random();functions.set(id,{action,recipient:target,persistent:!once,once,count:1});return id;};
-  // The JSON text of a value and its buffers. Only contextBridge values (`strict` false) can hold functions and promises.
+  // [the JSON text of a value, its buffers]. Only contextBridge values (`strict` false) can hold functions and promises.
   const encode=(value,target,strict=true,persistent=false)=>{
     const buffers=[],extend=value=>{
       // A terminal session crosses between a preload script and its page as an ID. The other side has its own object for it.
@@ -18,7 +18,7 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     let text;
     try{text=stringify(wire(value,buffers,undefined,extend));}catch(error){if(error?.name==='DataCloneError')uncloneable();throw error;}
     for(const buffer of buffers)if(!(buffer instanceof ArrayBuffer))uncloneable();
-    return[text,...buffers];
+    return[text,buffers];
   };
   // Each encode of a function counts one proxy on the other side. The proxy sends a release when it is collected,
   // and the owner drops the function when no proxy is left.
@@ -30,8 +30,8 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     if(node[0]==='terminal')return hooks.adopt?.(node[1])??null;
     throw new DOMException('Invalid clone data','DataCloneError');
   });
-  // A direct answer is ['value' or 'thrown', text, ...buffers], or ['pending'] for a later reply.
-  const answer=(response,target)=>{if(!Array.isArray(response))return response;const[mode,text,...buffers]=response,value=decode(text,buffers,target);if(mode==='thrown')throw value;return value;};
+  // A direct answer is ['value' or 'thrown', text, buffers], or ['pending'] for a later reply.
+  const answer=(response,target)=>{if(!Array.isArray(response))return response;const[mode,text,buffers]=response,value=decode(text,buffers,target);if(mode==='thrown')throw value;return value;};
   let lastCall=0;
   const rpc=(target,kind,extra,value)=>{
     const id=++lastCall;let resolve,reject;
@@ -74,7 +74,7 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     if(ref===undefined){ref=++lastRef;refs.set(ref,value);refIds.set(value,ref);}
     return{$ref:ref};
   };
-  globalThis.__appsBridgeReceive=(sender,kind,id,extra,text,...buffers)=>{
+  globalThis.__appsBridgeReceive=(sender,kind,id,extra,text,buffers)=>{
     const value=()=>decode(text,buffers,sender);
     if(kind==='reply'){const done=()=>settle(sender,id,extra==='error',value);if(queue.length)enqueue(done);else done();return null;}
     if(kind==='event'){if(emitter)enqueue(()=>emit(extra,event(sender),...value()));return null;}
@@ -102,19 +102,19 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
   globalThis.__appsSyncBridge=()=>{
     if(typeof role!=='object'||!('renderer'in role))return;
     const source='preload:'+role.renderer;
-    for(const[name,[text,...buffers]]of Object.entries(call('bridge.exposures'))){
+    for(const[name,[text,buffers]]of Object.entries(call('bridge.exposures'))){
       if(name==='__appsPreload'){if(!preloadExports||preloadReady){preloadExports=decode(text,buffers,source);preloadReady?.(preloadExports);preloadReady=undefined;}continue;}
       if(!Object.hasOwn(globalThis,name))Object.defineProperty(globalThis,name,{value:decode(text,buffers,source),configurable:true});
     }
   };
   const preload=typeof role==='object'&&'preload'in role,page='renderer:'+role?.preload;
-  if(preload)globalThis.__appsPublishPreload=value=>{call('bridge.preload',...encode(value,page,false,true));try{send(page,'expose');}catch{}};
+  if(preload)globalThis.__appsPublishPreload=value=>{native('bridge.preload',...encode(value,page,false,true));try{send(page,'expose');}catch{}};
   const contextBridge={exposeInMainWorld(name,value){
     if(!preload)throw new Error('contextBridge requires a preload context');
     name=String(name);let taken=false;
     try{taken=send(page,'expose',0,name);}catch{}
     if(taken)throw new Error('Cannot bind an API on top of an existing property on the window object');
-    call('bridge.expose',name,...encode(value,page,false,true));try{send(page,'expose');}catch{}
+    native('bridge.expose',name,...encode(value,page,false,true));try{send(page,'expose');}catch{}
   }};
   const ipcMain=emitter;
   const ipc=(target,handlers)=>Object.assign(target,{_handlers:handlers,handle(channel,fn){if(handlers.has(channel))throw new Error(`Attempted to register a second handler for '${channel}'`);handlers.set(channel,fn);},handleOnce(channel,fn){this.handle(channel,(...args)=>{handlers.delete(channel);return fn(...args);});},removeHandler:channel=>handlers.delete(channel)});
