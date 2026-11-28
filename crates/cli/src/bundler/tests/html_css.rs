@@ -413,7 +413,8 @@ fn resolved_html_survives_relocation() {
       None,
     )
     .unwrap();
-    assert_eq!(watched.borrow().len(), 5);
+    // Four of them are the `.env` files, which don't exist.
+    assert_eq!(watched.borrow().len(), 9);
     assert_eq!(
       files.keys().filter(|name| name.ends_with(".html")).count(),
       1
