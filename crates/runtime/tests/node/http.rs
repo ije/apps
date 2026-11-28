@@ -274,3 +274,17 @@ fn large_downloads_take_buffered_bytes_in_one_event() {
     "#,
   );
 }
+
+#[test]
+fn fetch_errors_have_node_codes_in_node_contexts() {
+  run(
+    r#"
+        const {assert,net}=__apps,server=__apps.http.createServer();
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));
+        const error=await new Promise(resolve=>{const request=net.request(`http://127.0.0.1:${port}/`);request.on('error',resolve);request.end();});
+        assert.deepStrictEqual([error.code,error.syscall,error.message],['ECONNREFUSED','connect',`connect ECONNREFUSED 127.0.0.1:${port}`]);
+        const failed=await fetch(`http://127.0.0.1:${port}/`).catch(error=>error);
+        assert.ok(failed instanceof TypeError);assert.deepStrictEqual([failed.cause.code,failed.cause.syscall],['ECONNREFUSED','connect']);
+    "#,
+  );
+}

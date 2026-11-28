@@ -258,7 +258,8 @@ pub(crate) async fn connect(
   restricted: bool,
 ) -> std::io::Result<tokio::net::TcpStream> {
   let mut addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-    .await?
+    .await
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?
     .collect();
   if restricted && !LOCAL_NETWORK.load(std::sync::atomic::Ordering::Relaxed) {
     let listening = LISTENING
@@ -626,7 +627,17 @@ impl State {
                         }
                         Ok(())
                     }.await;
-                    if let Err(error) = result { let _ = events_tx.send(json!({"kind": "error", "message": format!("{error:#}")}).into()).await; wake.wake(); }
+                    if let Err(error) = result {
+                        let mut event = json!({"kind": "error", "message": format!("{error:#}")});
+                        // Node contexts get the system error, as the `cause` of Node's fetch has it.
+                        if let Some(io) = error.chain().find_map(|error| error.downcast_ref::<std::io::Error>()).filter(|_| !renderer) {
+                            let lookup = io.kind() == std::io::ErrorKind::NotFound && io.raw_os_error().is_none();
+                            event["code"] = (if lookup { "ENOTFOUND" } else { crate::node::code(io) }).into();
+                            event["errno"] = (if lookup { Some(-3008) } else { crate::node::errno(io) }).into();
+                            event["syscall"] = (if lookup { "getaddrinfo" } else { "connect" }).into();
+                        }
+                        let _ = events_tx.send(event.into()).await; wake.wake();
+                    }
                 }));
         self.next_id += 1;
         self.fetches.insert(

@@ -281,7 +281,11 @@ globalThis.__appsHTTP = (serve, stream, EventEmitter, net) => {
         const raw=[...response.headers].flat(),res=Object.assign(new IncomingMessage(null),{headers:headersOf(raw),rawHeaders:raw,statusCode:response.status,statusMessage:response.statusText||STATUS_CODES[response.status]||'',req:this,_body:response.body});
         this.res=res;res.once('end',()=>queueMicrotask(()=>this.destroy()));res.once('error',error=>this.destroy(error));
         if(!this.emit('response',res))res.resume();
-      },error=>{if(!this.destroyed)this.destroy(error);});
+      },error=>{
+        if(this.destroyed)return;
+        const cause=error?.cause,url=new URL(this._url);
+        this.destroy(cause?.code?net.failure({...cause,address:url.hostname.replace(/^\[|\]$/g,''),hostname:url.hostname,port:+url.port||(url.protocol==='https:'?443:80)}):error);
+      });
       done();
     }
     _destroy(error,done){this._abort.abort();done(error);}

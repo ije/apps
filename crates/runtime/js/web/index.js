@@ -715,7 +715,7 @@ globalThis.__appsWeb = (call, codec) => {
         state.pullDone?.(); state.pullDone = null;
       } else {
         if (event.kind === 'done') state.controller?.deref()?.close();
-        else { const error = new TypeError(event.message); state.reject(error); state.controller?.deref()?.error(error); }
+        else { const error = new TypeError(event.message, event.code ? { cause: Object.assign(new Error(`${event.syscall} ${event.code}`), { code: event.code, errno: event.errno, syscall: event.syscall }) } : undefined); state.reject(error); state.controller?.deref()?.error(error); }
         state.pullDone?.(); cleanup(event.id, state);
       }
     }
