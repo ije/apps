@@ -213,6 +213,7 @@ impl State {
           let stream = crate::web::connect(host, port, renderer).await?;
           let stream: Box<dyn Io> = if url.scheme() == "wss" {
             let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
+            crate::web::load_roots().await;
             Box::new(
               TlsConnector::from(crate::web::tls())
                 .connect(name, stream)

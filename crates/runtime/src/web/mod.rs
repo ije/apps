@@ -70,17 +70,8 @@ impl rustls::client::danger::ServerCertVerifier for NativeRoots {
     ocsp_response: &[u8],
     now: rustls::pki_types::UnixTime,
   ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-    // Loading the OS root certificates takes about 100 ms, so wait for the first TLS handshake.
     self
-      .0
-      .get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-          .build()
-          .ok()
-      })
-      .as_ref()
+      .verifier()
       .ok_or_else(|| rustls::Error::General("No root certificates".into()))?
       .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
   }
@@ -105,6 +96,40 @@ impl rustls::client::danger::ServerCertVerifier for NativeRoots {
 
   fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
     self.1.supported_schemes()
+  }
+}
+
+impl NativeRoots {
+  fn verifier(&self) -> Option<&Arc<rustls::client::WebPkiServerVerifier>> {
+    self
+      .0
+      .get_or_init(|| {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if let Some(pem) =
+          std::env::var_os("NODE_EXTRA_CA_CERTS").and_then(|path| std::fs::read(path).ok())
+        {
+          roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&pem).flatten());
+        }
+        rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+          .build()
+          .ok()
+      })
+      .as_ref()
+  }
+}
+
+// Loading the OS root certificates takes about 100 ms, so it runs on a thread of its own, not on the network thread.
+pub(crate) async fn load_roots() {
+  let roots = roots();
+  if roots.0.get().is_none() {
+    let (done, loaded) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+      roots.verifier();
+      let _ = done.send(());
+    });
+    let _ = loaded.await;
   }
 }
 
@@ -346,9 +371,14 @@ impl tower_service::Service<hyper::Uri> for Connector {
         } else {
           80
         });
-      let stream = tokio::time::timeout(Duration::from_secs(30), connect(host, port, restricted))
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+      let connecting =
+        tokio::time::timeout(Duration::from_secs(30), connect(host, port, restricted));
+      let (stream, ()) = if uri.scheme_str() == Some("https") {
+        tokio::join!(connecting, load_roots())
+      } else {
+        (connecting.await, ())
+      };
+      let stream = stream.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
       Ok(hyper_util::rt::TokioIo::new(stream))
     })
   }

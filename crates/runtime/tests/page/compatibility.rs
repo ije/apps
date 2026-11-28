@@ -1162,7 +1162,7 @@ fn node_tls_connects_upgrades_and_verifies() {
         await assert.rejects(open({{}}),{{code:'DEPTH_ZERO_SELF_SIGNED_CERT',message:'self-signed certificate'}});
         socket=await open({{rejectUnauthorized:false,ALPNProtocols:['x','h2']}});
         assert.deepStrictEqual([socket.authorized,socket.authorizationError,socket.alpnProtocol],[false,'DEPTH_ZERO_SELF_SIGNED_CERT','h2']);socket.destroy();
-        assert.throws(()=>tls.connect({{port,cert:'x',key:'y'}}),{{code:'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'}});
+        assert.throws(()=>tls.connect({{port,pfx:'x'}}),{{code:'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'}});
         const plain=net.connect(port,'localhost'),lookup=new Promise(resolve=>plain.once('lookup',(...args)=>resolve(args)));plain.write('STARTTLS\r\n');
         assert.deepStrictEqual(await lookup,[null,'127.0.0.1',4,'localhost']);
         assert.strictEqual(String(await new Promise(resolve=>plain.once('data',resolve))),'OK\r\n');

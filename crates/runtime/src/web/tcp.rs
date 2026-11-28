@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rustls::{
   CertificateError, ClientConfig,
   client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-  pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+  pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +29,7 @@ enum Command {
 #[derive(Debug)]
 struct Checked {
   verifier: Arc<dyn ServerCertVerifier>,
+  native: bool,
   reject: bool,
   // The Node.js code and message of the last failed check.
   failure: Mutex<Option<(&'static str, String)>>,
@@ -333,6 +334,9 @@ async fn run(
       return Ok(());
     };
     let (config, name, checked) = *upgrade;
+    if checked.native {
+      crate::web::load_roots().await;
+    }
     let plain = reader.unsplit(writer);
     if !events(json!({"kind":"tls","address":plain.address()}).into()).await {
       return Ok(());
@@ -681,13 +685,20 @@ impl State {
             };
             let checked = Arc::new(Checked {
               verifier,
+              native: options["ca"].is_null(),
               reject: options["reject"] != false,
               failure: Mutex::default(),
             });
-            let mut config = ClientConfig::builder()
+            let builder = ClientConfig::builder()
               .dangerous()
-              .with_custom_certificate_verifier(checked.clone())
-              .with_no_client_auth();
+              .with_custom_certificate_verifier(checked.clone());
+            let mut config = match (options["cert"].as_str(), options["key"].as_str()) {
+              (Some(cert), Some(key)) => builder.with_client_auth_cert(
+                CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>()?,
+                PrivateKeyDer::from_pem_slice(key.as_bytes())?,
+              )?,
+              _ => builder.with_no_client_auth(),
+            };
             config.alpn_protocols = serde_json::from_value::<Vec<String>>(options["alpn"].clone())?
               .into_iter()
               .map(String::into_bytes)
@@ -702,10 +713,8 @@ impl State {
           }
           _ => Command::KeepAlive(args[1] == true, args[2].as_u64().unwrap_or(0)),
         };
-        socket
-          .commands
-          .send(command)
-          .map_err(|_| anyhow::anyhow!("Socket is closed"))?;
+        // A task that ended has queued its error and close events, which tell the socket.
+        let _ = socket.commands.send(command);
         Ok(Value::Null)
       }
       "destroy" => {

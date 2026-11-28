@@ -55,7 +55,7 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
       if (options.path === undefined) options.port = port(options.port, 'Port');
       if (listener) this.once('connect', listener);
       this.connecting = true; this.pending = true; this._lookup = options.path === undefined && !call('web.tcp.ip', options.host ??= 'localhost') ? options.host : undefined;
-      this._socket = call('web.tcp.connect', options); sockets.set(this._socket, this);
+      this._socket = call('web.tcp.connect', { host: options.host, port: options.port, path: options.path }); sockets.set(this._socket, this);
       if (options.timeout) this.setTimeout(options.timeout);
       if (options.signal) {
         const abort = () => this.destroy(Object.assign(new Error('The operation was aborted', { cause: options.signal.reason }), { name: 'AbortError', code: 'ABORT_ERR' }));
@@ -77,10 +77,10 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
     setNoDelay(value = true) { if (this._socket !== undefined) call('web.tcp.noDelay', this._socket, !!value); else this.once('connect', () => this.setNoDelay(value)); return this; }
     setKeepAlive(value = false, delay = 0) { if (this._socket !== undefined) call('web.tcp.keepAlive', this._socket, !!value, delay); else this.once('connect', () => this.setKeepAlive(value, delay)); return this; }
     setTimeout(delay, listener) { this._timeout = delay; if (listener) this.once('timeout', listener); this._touch(); return this; }
-    _touch() { clearTimeout(this._timer); if (this._timeout > 0) this._timer = setTimeout(() => this.emit('timeout'), this._timeout); }
+    _touch() { clearTimeout(this._timer); if (this._timeout > 0) { this._timer = setTimeout(() => this.emit('timeout'), this._timeout); if (!this._referenced) this._timer.unref(); } }
     address() { return this.localAddress ? { address: this.localAddress, family: this.localAddress.includes(':') ? 'IPv6' : 'IPv4', port: this.localPort } : {}; }
-    ref() { this._referenced = true; return this; }
-    unref() { this._referenced = false; return this; }
+    ref() { this._referenced = true; this._timer?.ref(); return this; }
+    unref() { this._referenced = false; this._timer?.unref(); return this; }
     get readyState() { return this.destroyed ? 'closed' : this.connecting ? 'opening' : this.readable && this.writable ? 'open' : this.readable ? 'readOnly' : this.writable ? 'writeOnly' : 'closed'; }
   }
   class Server extends EventEmitter {
@@ -176,9 +176,9 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
     constructor(socket, options = {}) {
       const settings = options.secureContext?.context ?? options;
       if (options.isServer) throw unsupported('servers');
-      if (settings.cert || settings.key || settings.pfx) throw unsupported('client certificates');
+      if (settings.pfx) throw unsupported('PFX certificates');
       super(options); this.encrypted = true; this.authorized = false; this.authorizationError = null; this.alpnProtocol = false; this.servername = options.servername || options.host || 'localhost';
-      this._settings = { servername: this.servername, ca: settings.ca && [].concat(settings.ca).join('\n'), alpn: [...options.ALPNProtocols ?? []].map(item => Buffer.from(item).toString('latin1')), reject: !!(options.rejectUnauthorized ?? globalThis.process?.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0') };
+      this._settings = { servername: this.servername, ca: settings.ca && [].concat(settings.ca).join('\n'), cert: settings.cert && [].concat(settings.cert).join('\n'), key: settings.key && [].concat(settings.key).join('\n'), alpn: [...options.ALPNProtocols ?? []].map(item => Buffer.from(item).toString('latin1')), reject: !!(options.rejectUnauthorized ?? globalThis.process?.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0') };
       if (!socket) return;
       if (socket._socket === undefined) throw fail('ERR_SOCKET_CLOSED', 'Socket is closed', Error);
       this._socket = socket._socket; socket._upgrade = this; this.once('close', () => socket.destroy());
