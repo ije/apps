@@ -1081,7 +1081,8 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
           && env.property.name == "env"
           && matches!(env.object.get_inner_expression(), Expression::ImportMeta(_))
         {
-          let code = self.builder.shared.meta_env[member.property.name.as_str()].to_string();
+          let code =
+            self.builder.shared.env(self.builder.realm)[member.property.name.as_str()].to_string();
           *expression = self.parse(if code == "null" { "void 0" } else { &code })?;
           return Ok(());
         }
@@ -1349,7 +1350,10 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
           }
         }
         Expression::ImportMeta(_) => {
-          *expression = self.parse(&format!("({{env:{}}})", self.builder.shared.meta_env))?;
+          *expression = self.parse(&format!(
+            "({{env:{}}})",
+            self.builder.shared.env(self.builder.realm)
+          ))?;
           return Ok(());
         }
         _ => None,

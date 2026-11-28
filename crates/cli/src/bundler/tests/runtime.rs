@@ -982,3 +982,61 @@ fn builtin_table_matches_the_runtime() {
     );
   }
 }
+
+#[test]
+fn env_files_reach_main_and_only_public_names_reach_pages() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    ("package.json", r#"{"env":{"FROM_PACKAGE":"p"}}"#),
+    (
+      ".env",
+      "SECRET=s1\nPUBLIC_A=a\nVITE_B=\"b\\nc\"\n# SECRET=no\nexport Q='q # not a comment' # comment\nMULTI=\"one\ntwo\"\n",
+    ),
+    (".env.local", "PUBLIC_A=local\n"),
+    (".env.production", "PUBLIC_A=prod\n"),
+    (
+      "main.js",
+      "globalThis.result = [import.meta.env.SECRET, import.meta.env.PUBLIC_A, import.meta.env.VITE_B, process.env.SECRET, process.env.Q, process.env.MULTI, import.meta.env.FROM_PACKAGE].join('|');",
+    ),
+    (
+      "page.js",
+      "globalThis.result = [import.meta.env.SECRET, import.meta.env.PUBLIC_A, JSON.stringify(import.meta.env).includes('s1'), import.meta.env.FROM_PACKAGE].join('|');",
+    ),
+  ] {
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  for (entry, realm, production, expected) in [
+    (
+      "main.js",
+      Realm::Main,
+      false,
+      "s1|local|b\nc|s1|q # not a comment|one\ntwo|p",
+    ),
+    (
+      "main.js",
+      Realm::Main,
+      true,
+      "s1|prod|b\nc|s1|q # not a comment|one\ntwo|p",
+    ),
+    ("page.js", Realm::Renderer, false, "|local|false|p"),
+    ("page.js", Realm::Renderer, true, "|prod|false|p"),
+  ] {
+    let files = compile(
+      &dir.path().join(entry),
+      realm,
+      None,
+      Rc::default(),
+      production,
+      None,
+    )
+    .unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "app.js").unwrap();
+    assert_eq!(engine.eval("result", "test").unwrap(), expected);
+  }
+}

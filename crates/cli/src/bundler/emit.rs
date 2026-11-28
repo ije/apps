@@ -663,6 +663,14 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       .sum::<usize>()
       + 64,
   );
+  // Main code gets the variables of `.env` files in `process.env`. The environment of the process wins.
+  if realm == Realm::Main && !builder.shared.dotenv.is_empty() {
+    let _ = writeln!(
+      app,
+      "for(const[k,v]of Object.entries({}))process.env[k]??=v;",
+      ascii_json(&Value::Object(builder.shared.dotenv.clone()))
+    );
+  }
   if classic {
     app.push_str("const $appsChunk=this.__appsChunk,$appsScripts=document.getElementsByTagName('script'),$appsClassic=(name,element)=>{__appsScript($appsScripts[element]);$appsChunk(name)};\n");
   }

@@ -45,6 +45,9 @@ struct Shared {
   files: Rc<RefCell<BTreeSet<PathBuf>>>,
   production: bool,
   meta_env: Value,
+  // `import.meta.env` of preload and page code, without the variables of `.env` files that have no public prefix.
+  page_env: Value,
+  dotenv: serde_json::Map<String, Value>,
   pages: RefCell<BBTreeMap<PathBuf, (String, String)>>,
   manifests: RefCell<BBTreeMap<PathBuf, Rc<Value>>>,
   workers: RefCell<BBTreeMap<(PathBuf, Realm), usize>>,
@@ -86,6 +89,14 @@ struct Loaders {
 }
 
 impl Shared {
+  fn env(&self, realm: Realm) -> &Value {
+    if realm == Realm::Main {
+      &self.meta_env
+    } else {
+      &self.page_env
+    }
+  }
+
   // The code of a page that gives the exports of the package preload to the page.
   fn preload_import(&self) -> Option<String> {
     let preload = self.preload.as_ref()?;
@@ -942,7 +953,57 @@ pub fn compile(
       }
     });
   }
-  let meta_env = meta_env(production, metadata.get("env"));
+  let mode = if production {
+    "production"
+  } else {
+    "development"
+  };
+  let folder = manifest
+    .as_ref()
+    .and_then(|path| path.parent())
+    .unwrap_or(&root);
+  let mut dotenv = serde_json::Map::new();
+  for name in [
+    ".env".to_owned(),
+    ".env.local".to_owned(),
+    format!(".env.{mode}"),
+    format!(".env.{mode}.local"),
+  ] {
+    let path = folder.join(name);
+    if let Ok(text) = fs::read_to_string(&path) {
+      parse_env(&text, &mut dotenv);
+    }
+    files.borrow_mut().insert(path);
+  }
+  // As in Vite, the environment of the build wins over the files.
+  for (key, value) in dotenv.iter_mut() {
+    if let Ok(real) = std::env::var(key) {
+      *value = real.into();
+    }
+  }
+  let mut page_env = meta_env(production, metadata.get("env"));
+  let public = |key: &str| key.starts_with("PUBLIC_") || key.starts_with("VITE_");
+  if let Some(env) = page_env.as_object_mut() {
+    env.extend(
+      dotenv
+        .iter()
+        .filter(|(key, _)| public(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .chain(
+          std::env::vars()
+            .filter(|(key, _)| public(key))
+            .map(|(key, value)| (key, value.into())),
+        ),
+    );
+  }
+  let mut meta_env = page_env.clone();
+  if let Some(env) = meta_env.as_object_mut() {
+    env.extend(
+      dotenv
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone())),
+    );
+  }
   if let Some(cache) = &cache {
     let previous = cache.loaders.replace(loaders.clone());
     // Loader or feature changes must invalidate cached modules.
@@ -964,6 +1025,8 @@ pub fn compile(
     preload,
     loaders,
     meta_env,
+    page_env,
+    dotenv,
     root: root.clone(),
     files,
     production,
@@ -1046,6 +1109,53 @@ fn meta_env(production: bool, values: Option<&Value>) -> Value {
     );
   }
   env
+}
+
+// The variables of a `.env` file, like dotenv: `KEY=value` lines with `#` comments, `export`, and quotes. Double quotes
+// read `\n` as a line break.
+fn parse_env(text: &str, env: &mut serde_json::Map<String, Value>) {
+  let mut rest = text;
+  while !rest.is_empty() {
+    let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+    rest = next;
+    let line = line.trim();
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let Some((key, value)) = line.split_once('=').filter(|_| !line.starts_with('#')) else {
+      continue;
+    };
+    let (key, value) = (key.trim(), value.trim_start());
+    let value = match value
+      .chars()
+      .next()
+      .filter(|c| matches!(c, '"' | '\'' | '`'))
+    {
+      Some(quote) => {
+        // A quoted value can go on over the next lines.
+        let mut body = value[1..].to_owned();
+        while !body.contains(quote) && !rest.is_empty() {
+          let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+          body.push('\n');
+          body.push_str(line.trim_end_matches('\r'));
+          rest = next;
+        }
+        body.truncate(body.find(quote).unwrap_or(body.len()));
+        if quote == '"' {
+          body.replace("\\n", "\n")
+        } else {
+          body
+        }
+      }
+      None => value
+        .split(" #")
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned(),
+    };
+    if !key.is_empty() {
+      env.insert(key.to_owned(), value.into());
+    }
+  }
 }
 
 pub(crate) fn is_asset(extension: &std::ffi::OsStr) -> bool {
