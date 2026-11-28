@@ -543,14 +543,15 @@ export interface Debugger extends EventEmitter<{ detach: [event: Event, reason: 
   sendCommand(method: string, commandParams?: any, sessionId?: string): Promise<any>
 }
 
-interface WebContentsBase extends EventEmitter<WebContentsEvents> {
+/** The members that the web contents of a `BrowserWindow` and of a `WebContentsView` both have. */
+export interface WebContents extends EventEmitter<WebContentsEvents> {
   readonly id: number
   readonly session: Session
   readonly ipc: IpcMain
   readonly mainFrame: WebFrameMain
   readonly focusedFrame: WebFrameMain | null
   readonly navigationHistory: NavigationHistory
-  readonly hostWebContents: WebContents | null
+  readonly hostWebContents: BrowserWindowWebContents | null
   readonly devToolsWebContents: WebContents | null
   readonly debugger: Debugger
   loadFile(filePath: string, options?: LoadFileOptions): Promise<void>
@@ -601,7 +602,8 @@ interface WebContentsBase extends EventEmitter<WebContentsEvents> {
 }
 
 /** The web contents of a `BrowserWindow`. */
-export interface BrowserWindowWebContents extends WebContentsBase {
+export interface BrowserWindowWebContents extends WebContents {
+  getType(): 'window'
   zoomFactor: number
   zoomLevel: number
   toggleDevTools(): void
@@ -624,7 +626,8 @@ export interface BrowserWindowWebContents extends WebContentsBase {
 }
 
 /** The web contents of a `WebContentsView` or a `<webview>`. `send()` does nothing, as the page has no preload. */
-export interface WebContentsViewWebContents extends WebContentsBase {
+export interface WebContentsViewWebContents extends WebContents {
+  getType(): 'browserView' | 'webview'
   canGoBack(): boolean
   canGoForward(): boolean
   goBack(): void
@@ -632,12 +635,10 @@ export interface WebContentsViewWebContents extends WebContentsBase {
   close(): void
 }
 
-export type WebContents = BrowserWindowWebContents | WebContentsViewWebContents
-
 export declare const webContents: {
-  getAllWebContents(): WebContents[]
-  getFocusedWebContents(): WebContents | null
-  fromId(id: number): WebContents | undefined
+  getAllWebContents(): (BrowserWindowWebContents | WebContentsViewWebContents)[]
+  getFocusedWebContents(): BrowserWindowWebContents | null
+  fromId(id: number): BrowserWindowWebContents | WebContentsViewWebContents | undefined
 }
 
 // Sessions
@@ -734,7 +735,8 @@ export interface ClientRequestConstructorOptions {
 // IPC
 
 export interface IpcMainEvent extends Event {
-  sender: WebContents
+  /** Only preload scripts send messages, so this is the web contents of a `BrowserWindow`. */
+  sender: BrowserWindowWebContents
   senderFrame: { url: string; processId: number; routingId: number; send(channel: string, ...args: any[]): void }
   processId: number
   frameId: number
@@ -892,7 +894,7 @@ export declare class MenuItem {
   registerAccelerator: boolean
   submenu: Menu | undefined
   menu: Menu | null
-  click: (event?: KeyboardEvent, window?: BrowserWindow, webContents?: WebContents) => void
+  click: (event?: KeyboardEvent, window?: BrowserWindow, webContents?: BrowserWindowWebContents) => void
 }
 
 export interface PopupOptions {
