@@ -474,7 +474,7 @@ fn closing_hangs_up_the_group_and_frees_the_state() {
   let test = Test::new(40, 4);
   // The leader ignores the hangup and keeps the PTY open. The other sleep is an orphan, so it is reaped
   // when it ends.
-  let line = "trap '' HUP; ((trap - HUP; exec sleep 30) & echo \"bg $!\"); exec sleep 30";
+  let line = "trap '' HUP; ((trap - HUP; exec sleep 30) & echo \"bg $!\"); exec sleep 1000";
   let pid = test.spawn(&["/bin/sh", "-c", line], "");
   let mut sleep = 0;
   test.wait(&mut || {
@@ -499,7 +499,13 @@ fn closing_hangs_up_the_group_and_frees_the_state() {
     assert!(Instant::now() < deadline);
     std::thread::sleep(Duration::from_millis(5));
   }
-  unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+  // The leader gets SIGKILL after a short wait, and the wait thread reaps it.
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while unsafe { libc::kill(pid as i32, 0) } == 0 && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(5));
+  }
+  let ran = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == 0;
+  assert!(!ran, "the leader still runs");
 }
 
 #[cfg(windows)]

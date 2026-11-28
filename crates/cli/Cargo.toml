@@ -21,6 +21,7 @@ oxc_allocator = "=0.158.0"
 oxc_ast = "=0.158.0"
 oxc_ast_visit = "=0.158.0"
 oxc_codegen = "=0.158.0"
+oxc_diagnostics = "=0.158.0"
 oxc_minifier = "=0.158.0"
 oxc_parser = { version = "=0.158.0", default-features = false }
 # Keep this tag in sync with oxc above. crates.io stops at 0.143.0.
@@ -35,6 +36,12 @@ sha2.workspace = true
 tempfile.workspace = true
 url.workspace = true
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
 
 [dev-dependencies]
 apps-media = { path = "../media" }

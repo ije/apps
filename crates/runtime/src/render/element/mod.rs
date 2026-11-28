@@ -30,13 +30,48 @@ use crate::{dom::Document, style::ComputedStyles};
 use renderer::Child;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+// The boxes around a box being built, its parent last. A box adds one link to the path of its parent, so
+// paths share their links.
+#[derive(Clone, Default)]
+pub(crate) struct Path(Option<Rc<(usize, usize, Path)>>);
+
+impl Path {
+  pub(crate) fn push(&self, id: usize) -> Self {
+    Path(Some(Rc::new((id, self.len() + 1, self.clone()))))
+  }
+
+  pub(crate) fn len(&self) -> usize {
+    self.0.as_ref().map_or(0, |link| link.1)
+  }
+
+  pub(crate) fn last(&self) -> Option<usize> {
+    self.0.as_ref().map(|link| link.0)
+  }
+
+  // The path without its last box.
+  pub(crate) fn up(&self) -> &Path {
+    self.0.as_ref().map_or(self, |link| &link.2)
+  }
+
+  // From the last box to the first.
+  pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(self.0.as_deref(), |link| link.2.0.as_deref()).map(|link| link.0)
+  }
+
+  // The place of the last `node` in the path, from the first box.
+  pub(crate) fn place(&self, node: usize) -> Option<usize> {
+    let steps = self.iter().position(|at| at == node)?;
+    Some(self.len() - 1 - steps)
+  }
+}
+
 pub(crate) struct Build<'a> {
   pub(super) doc: &'a Document,
   pub(super) styles: &'a ComputedStyles,
   pub(super) text: &'a renderer::TextSystem,
   pub(super) pixel_ratio: f32,
   pub(super) view: &'a Rc<ViewState>,
-  pub(super) ancestors: Rc<[usize]>,
+  pub(super) ancestors: Path,
   pub(super) flex_parent: bool,
   pub(super) measured: &'a RefCell<super::layout::measure::Measurements>,
   pub(super) perspective: Option<(f32, String)>,
@@ -95,11 +130,7 @@ impl<'a> Build<'a> {
         if node == id {
           Some(self.ancestors.len() + 1)
         } else {
-          self
-            .ancestors
-            .iter()
-            .rposition(|&ancestor| ancestor == node)
-            .map(|index| index + 1)
+          self.ancestors.place(node).map(|index| index + 1)
         }
       })
       .unwrap_or(0)
@@ -145,7 +176,7 @@ impl<'a> Build<'a> {
         let (padding, rtl) = padding_start(styles, parent, width);
         (padding.to_bits(), rtl)
       })),
-      Query::StickyParent => hashed(self.ancestors.last().map(|&parent| {
+      Query::StickyParent => hashed(self.ancestors.last().map(|parent| {
         (
           parent,
           insets(styles, parent, true, width).map(f32::to_bits),
@@ -155,7 +186,7 @@ impl<'a> Build<'a> {
       Query::UserSelect => hashed(styles.user_select[id].0 as u8),
       Query::Positioner(fixed) => hashed(positioner(
         if fixed { "fixed" } else { "absolute" },
-        self.ancestors.iter().rev().copied(),
+        self.ancestors.iter(),
         |ancestor| super::effects::establishes(&styles.values[ancestor]),
       )),
       Query::Backdrop(node) => hashed(backdrop(doc, styles, node as usize)),
@@ -163,7 +194,7 @@ impl<'a> Build<'a> {
         let Some(handles) = dom.map(|dom| &dom.geometry.scroll) else {
           return Replay::Changed;
         };
-        let ancestors = self.ancestors.iter().rev().copied();
+        let ancestors = self.ancestors.iter();
         let scroller = if below {
           scroller(doc, styles, std::iter::once(id).chain(ancestors), escape)
         } else {
@@ -626,11 +657,33 @@ pub(crate) fn repaint(build: &Build<'_>, id: usize) -> Option<renderer::Node> {
   let mut kept = build.view.kept.borrow_mut();
   if kept.get(&id).is_none_or(|record| record.reads != old.reads) {
     for ancestor in ancestors.iter() {
-      kept.remove(ancestor);
+      kept.remove(&ancestor);
     }
   }
   match child {
     Child::Node(node) => Some(*node),
     Child::Kept(_) | Child::Placed(..) => None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::Path;
+
+  #[test]
+  fn paths_share_the_links_of_their_parents() {
+    let root = Path::default().push(0);
+    let [left, right] = [3, 4].map(|id| root.push(2).push(id));
+    assert_eq!(left.iter().collect::<Vec<_>>(), [3, 2, 0]);
+    assert_eq!(
+      (left.len(), left.last(), right.up().last()),
+      (3, Some(3), Some(2))
+    );
+    assert_eq!(
+      (left.place(0), left.place(3), left.place(9)),
+      (Some(0), Some(2), None)
+    );
+    assert_eq!(root.push(5).push(5).place(5), Some(2));
+    assert_eq!(Path::default().up().len(), 0);
   }
 }

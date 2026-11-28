@@ -152,9 +152,11 @@ impl Desktop {
         title: None,
         titled: 0,
         preload: None,
+        script: options["preload"].as_str().map(str::to_owned),
         renderer: None,
         fullscreen: super::HtmlFullscreen::Off,
         focused: true,
+        dropped: false,
       },
     );
     Ok(())
@@ -208,7 +210,7 @@ impl Desktop {
       file = Some(path);
       url
     };
-    let read = || {
+    let mut read = || {
       let missing = (-6, "ERR_FILE_NOT_FOUND");
       if action == "load" {
         return Ok(Document::parse(value));
@@ -223,16 +225,13 @@ impl Desktop {
           None => Err(missing),
         };
       }
-      let path = file.as_deref().unwrap();
-      match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= 64 << 20 => {
-          std::fs::read_to_string(path)
-            .map(|source| Document::parse(&source))
-            .map_err(|_| (-2, "ERR_FAILED"))
-        }
-        Ok(_) => Err((-2, "ERR_FAILED")),
-        Err(_) => Err(missing),
-      }
+      // The page is read from the path with its links resolved, and that path is the one checked for preloads.
+      let path = std::fs::canonicalize(file.as_deref().unwrap()).map_err(|_| missing)?;
+      let source = crate::bundle::read_file(&path, 64 << 20).ok_or((-2, "ERR_FAILED"))?;
+      file = Some(path);
+      String::from_utf8(source)
+        .map(|source| Document::parse(&source))
+        .map_err(|_| (-2, "ERR_FAILED"))
     };
     let loaded = location
       .clone()
@@ -258,12 +257,11 @@ impl Desktop {
     // strings.
     let trusted = location.starts_with("apps:///")
       || !page
-        && file.as_ref().is_some_and(|path| {
-          std::fs::canonicalize(path)
-            .is_ok_and(|path| std::fs::canonicalize(&root).is_ok_and(|root| path.starts_with(root)))
-        });
+        && file
+          .as_ref()
+          .is_some_and(|path| crate::bundle::inside(path, &root).as_ref() == Some(path));
     let bundled = self.host.borrow().app.scripts.clone();
-    let scripts = doc
+    let mut scripts = doc
       .nodes
       .iter()
       .enumerate()
@@ -285,18 +283,37 @@ impl Desktop {
           .and_then(|src| src.strip_prefix("apps:///"))
         else {
           let text = doc.text(id);
-          return (!text.is_empty()).then_some((kind, Cow::Owned(text)));
+          return (!text.is_empty()).then_some((kind, Cow::Owned(text), "apps:page"));
         };
-        let source = bundled
-          .get(name)
-          .and_then(|source| std::str::from_utf8(source).ok())
-          .map(|source| (kind, Cow::Borrowed(source)));
+        // Stacks name the bundled file, so a build's source map of that name applies.
+        let source = bundled.get_key_value(name).and_then(|(name, source)| {
+          Some((
+            kind,
+            Cow::Borrowed(std::str::from_utf8(source).ok()?),
+            name.as_str(),
+          ))
+        });
         if source.is_none() {
           eprintln!("apps: missing bundled script {name}");
         }
         source
       })
       .collect::<Vec<_>>();
+    // The window preload runs after the preload scripts of the page, as Electron runs it after the session preloads.
+    let window_script = self
+      .views
+      .get(&id)
+      .and_then(|view| view.script.clone())
+      .filter(|_| trusted);
+    if let Some(name) = &window_script {
+      match bundled
+        .get(name)
+        .and_then(|source| std::str::from_utf8(source).ok())
+      {
+        Some(source) => scripts.push(("preload", Cow::Borrowed(source), name)),
+        None => eprintln!("apps: missing bundled script {name}"),
+      }
+    }
     {
       let mut host = self.host.borrow_mut();
       host.load_page(id, doc);
@@ -315,7 +332,7 @@ impl Desktop {
     }
     view.preload = None;
     view.renderer = None;
-    let preload = (trusted && scripts.iter().any(|(kind, _)| *kind == "preload"))
+    let preload = (trusted && scripts.iter().any(|(kind, ..)| *kind == "preload"))
       .then(|| JsContext::new(self.api.clone(), self.host.clone(), Role::Preload(id)))
       .transpose()?
       .map(Rc::new);
@@ -325,15 +342,15 @@ impl Desktop {
       Role::Renderer(id),
     )?);
     if cx.is_none() {
-      renderer.eval(
-                    "addEventListener('error', event => queueMicrotask(() => { if (!event.defaultPrevented) __appsTrackModule(Promise.reject(event.error)); }))",
+      renderer.eval_page(
+                    "(s=>addEventListener('error', event => queueMicrotask(() => { if (!event.defaultPrevented) s.__appsTrackModule(Promise.reject(event.error)); })))(this.__appsInternal)",
                     "apps:check",
                 )?;
     }
-    for (kind, script) in &scripts {
+    for (kind, script, name) in &scripts {
       if *kind == "preload"
         && let Some(preload) = &preload
-        && let Err(error) = preload.eval(script, "apps:preload")
+        && let Err(error) = preload.eval(script, name)
       {
         if cx.is_none() {
           return Err(error);
@@ -341,34 +358,31 @@ impl Desktop {
         eprintln!("apps: preload script: {error:#}");
       }
     }
-    renderer.eval(
-      &format!("__appsSetLocation({})", serde_json::json!(location)),
+    renderer.call_logged(
+      "__appsSetLocation",
+      &[&serde_json::json!(location).to_string()],
       "apps:location",
     )?;
     if !view.focused {
-      renderer.eval("__appsDispatch('window:blur',[],{quiet:true})", "apps:blur")?;
+      renderer.call_logged(
+        "__appsDispatch",
+        &["\"window:blur\"", "[]", "{\"quiet\":true}"],
+        "apps:blur",
+      )?;
     }
-    renderer.eval("__appsSyncBridge()", "apps:bridge")?;
-    if let Err(error) = renderer.eval("__appsImages(document)", "apps:images") {
+    renderer.call_logged("__appsSyncBridge", &[], "apps:bridge")?;
+    if let Err(error) = renderer.call_logged("__appsImages", &[], "apps:images") {
       eprintln!("apps: {error}");
     }
-    let page = |source: &str, url: &str| {
-      if source == "__appsLoaded()" {
-        renderer.eval(source, url)
-      } else {
-        renderer.eval_page(source, url)
-      }
-    };
     // Run one page script per __appsNext call so JSC drains microtasks between scripts.
     use crate::host::context::NEXT;
     for (mut source, url) in scripts
       .iter()
-      .filter(|(kind, _)| *kind == "module")
-      .map(|(_, script)| (&**script, "apps:page"))
-      .chain([("__appsLoaded()", "apps:loaded")])
+      .filter(|(kind, ..)| *kind == "module")
+      .map(|(_, script, name)| (&**script, *name))
     {
       loop {
-        let more = match scripted(cx.as_deref_mut(), || page(source, url)) {
+        let more = match scripted(cx.as_deref_mut(), || renderer.eval_page(source, url)) {
           Ok(more) => more == "true",
           Err(error) => {
             if cx.is_none() {
@@ -378,11 +392,19 @@ impl Desktop {
             true
           }
         };
-        if url != "apps:page" || source == NEXT && !more {
+        if source == NEXT && !more {
           break;
         }
         source = NEXT;
       }
+    }
+    if let Err(error) = scripted(cx.as_deref_mut(), || {
+      renderer.call_logged("__appsLoaded", &[], "apps:loaded")
+    }) {
+      if cx.is_none() {
+        return Err(error);
+      }
+      eprintln!("apps: page script: {error:#}");
     }
     if let Some(preload) = &preload {
       let ready = || preload.eval("dispatchEvent(new Event('DOMContentLoaded'))", "apps:ready");

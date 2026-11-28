@@ -38,10 +38,10 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
   };
   const initReadable = (stream, options = {}) => {
     const objectMode = !!(options.objectMode || options.readableObjectMode);
-    stream._readableState = { objectMode, highWaterMark: options.readableHighWaterMark ?? options.highWaterMark ?? marks[+objectMode], buffer: [], length: 0, flowing: null, ended: false, endEmitted: false, reading: false, consumed: false, listening: false, pending: false, draining: false, ending: false, decoder: null, encoding: null, pipes: [], autoDestroy: options.autoDestroy !== false, emitClose: options.emitClose !== false };
+    stream._readableState = { objectMode, highWaterMark: options.readableHighWaterMark ?? options.highWaterMark ?? marks[+objectMode], buffer: [], length: 0, flowing: null, dataEmitted: false, ended: false, endEmitted: false, reading: false, consumed: false, listening: false, pending: false, draining: false, ending: false, decoder: null, encoding: null, pipes: [], autoDestroy: options.autoDestroy !== false, emitClose: options.emitClose !== false };
     stream.destroyed = false; stream.closed = false; stream.errored = null;
-    if (options.read) stream._read = options.read;
-    if (options.destroy) stream._destroy = options.destroy;
+    if (typeof options.read === 'function') stream._read = options.read;
+    if (typeof options.destroy === 'function') stream._destroy = options.destroy;
     if (options.encoding) stream.setEncoding(options.encoding);
     if (options.signal) addAbortSignal(options.signal, stream);
   };
@@ -57,6 +57,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     get readableObjectMode() { return this._readableState.objectMode; }
     get readableEncoding() { return this._readableState.encoding; }
     get readableAborted() { return this.destroyed && !this._readableState.endEmitted; }
+    get readableDidRead() { return this._readableState.dataEmitted; }
     _read() { this.destroy(error(Error, 'ERR_METHOD_NOT_IMPLEMENTED', 'The _read() method is not implemented')); }
     _destroy(reason, callback) { callback(reason); }
     push(chunk, encoding) {
@@ -100,13 +101,13 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
       const state = this._readableState;
       if (state.reading || state.ended || this.destroyed || state.length >= state.highWaterMark) return;
       state.reading = true;
-      this._read(state.highWaterMark);
+      try { this._read(state.highWaterMark); } catch (failure) { this.destroy(failure); }
     }
     _flow() {
       const state = this._readableState;
       if (state.draining) return;
       state.draining = true;
-      try { while (state.flowing && state.buffer.length && !this.destroyed) { const chunk = state.buffer.shift(); state.length -= size(state, chunk); this.emit('data', chunk); } }
+      try { while (state.flowing && state.buffer.length && !this.destroyed) { const chunk = state.buffer.shift(); state.length -= size(state, chunk); state.dataEmitted = true; this.emit('data', chunk); } }
       finally { state.draining = false; }
       this._end();
       if (state.flowing && !state.ended) queueMicrotask(() => this._pull());
@@ -120,6 +121,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     read(count) {
       const state = this._readableState;
       state.consumed = true;
+      this._pull();
       let chunk = null;
       if (state.buffer.length && count !== 0 && !(count > state.length && !state.ended)) {
         if (state.objectMode) chunk = state.buffer.shift();
@@ -130,7 +132,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
         }
         state.length -= size(state, chunk);
       }
-      if (chunk !== null) this.emit('data', chunk);
+      if (chunk !== null) { state.dataEmitted = true; this.emit('data', chunk); }
       if (state.ended) this._end(); else queueMicrotask(() => this._pull());
       return chunk;
     }
@@ -204,9 +206,24 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
         if (!(state.ended && !state.length) && !this.destroyed) this.destroy();
       }
     }
+    map(fn, options) { check(fn, 'fn'); const signal = settings(options), source = this, given = signal ?? new AbortController().signal; return guard(signal, Readable.from((async function* () { for await (const chunk of source) yield await fn(chunk, { signal: given }); })())); }
+    filter(fn, options) { check(fn, 'fn'); const signal = settings(options), source = this, given = signal ?? new AbortController().signal; return guard(signal, Readable.from((async function* () { for await (const chunk of source) if (await fn(chunk, { signal: given })) yield chunk; })())); }
+    take(count, options) { const signal = settings(options), source = this; count = integer(count); return guard(signal, Readable.from((async function* () { for await (const chunk of source) { if (count-- > 0) yield chunk; if (count <= 0) return; } })())); }
+    drop(count, options) { const signal = settings(options), source = this; count = integer(count); return guard(signal, Readable.from((async function* () { for await (const chunk of source) if (count-- <= 0) yield chunk; })())); }
+    async forEach(fn, options) { check(fn, 'fn'); const signal = settings(options), given = signal ?? new AbortController().signal; guard(signal, this); for await (const chunk of this) await fn(chunk, { signal: given }); }
+    async toArray(options) { guard(settings(options), this); const list = []; for await (const chunk of this) list.push(chunk); return list; }
+    async reduce(fn, ...initial) {
+      check(fn, 'reducer');
+      const signal = settings(initial[1]), given = signal ?? new AbortController().signal;
+      guard(signal, this);
+      let empty = !initial.length, value = initial[0];
+      for await (const chunk of this) { value = empty ? chunk : await fn(value, chunk, { signal: given }); empty = false; }
+      if (empty) throw error(TypeError, 'ERR_MISSING_ARGS', 'Reduce of an empty stream requires an initial value');
+      return value;
+    }
     static from(iterable, options) {
       if (typeof iterable === 'string' || iterable instanceof Uint8Array) return new Readable({ objectMode: true, ...options, read() { this.push(iterable); this.push(null); } });
-      const iterator = iterable?.[Symbol.asyncIterator]?.() ?? iterable?.[Symbol.iterator]?.();
+      const asynchronous = typeof iterable?.[Symbol.asyncIterator] === 'function', iterator = iterable?.[Symbol.asyncIterator]?.() ?? iterable?.[Symbol.iterator]?.();
       if (!iterator) throw error(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "iterable" argument must be an instance of Iterable');
       let reading = false;
       return new Readable({ objectMode: true, highWaterMark: 1, ...options,
@@ -216,9 +233,10 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
           (async () => {
             try {
               for (;;) {
-                const next = await iterator.next();
+                // As in Node, a sync iterable pushes in the same call, so read() can return its first value.
+                const next = asynchronous ? await iterator.next() : iterator.next();
                 if (next.done) { this.push(null); break; }
-                const value = await next.value;
+                const value = typeof next.value?.then === 'function' ? await next.value : next.value;
                 if (value === null) throw error(TypeError, 'ERR_STREAM_NULL_VALUES', 'May not write null values to stream');
                 if (!this.push(value)) break;
               }
@@ -237,10 +255,10 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     const objectMode = !!(options.objectMode || options.writableObjectMode);
     stream._writableState = { objectMode, highWaterMark: options.writableHighWaterMark ?? options.highWaterMark ?? marks[+objectMode], buffer: [], length: 0, writing: false, corked: 0, needDrain: false, finishers: [], ending: false, finalCalled: false, finished: false, decodeStrings: options.decodeStrings !== false, defaultEncoding: options.defaultEncoding ?? 'utf8', autoDestroy: options.autoDestroy !== false, emitClose: options.emitClose !== false };
     stream.destroyed = false; stream.closed = false; stream.errored = null;
-    if (options.write) stream._write = options.write;
-    if (options.writev) stream._writev = options.writev;
-    if (options.final) stream._final = options.final;
-    if (options.destroy) stream._destroy = options.destroy;
+    if (typeof options.write === 'function') stream._write = options.write;
+    if (typeof options.writev === 'function') stream._writev = options.writev;
+    if (typeof options.final === 'function') stream._final = options.final;
+    if (typeof options.destroy === 'function') stream._destroy = options.destroy;
     if (options.signal) addAbortSignal(options.signal, stream);
   };
   function Writable(options) { if (!(this instanceof Writable)) return new Writable(options); Stream.call(this, options); initWritable(this, options); }
@@ -346,7 +364,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
   function Transform(options = {}) {
     if (!(this instanceof Transform)) return new Transform(options);
     Duplex.call(this, options);
-    if (options.transform) this._transform = options.transform;
+    if (typeof options.transform === 'function') this._transform = options.transform;
     if (typeof options.flush === 'function') this._flush = options.flush;
   }
   inherit(Transform, Duplex);
@@ -429,6 +447,20 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
   const getDefaultHighWaterMark = objectMode => marks[+!!objectMode];
   const setDefaultHighWaterMark = (objectMode, value) => { if (typeof value !== 'number') throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number. Received type ${typeof value} (${String(value)})`); if (!Number.isInteger(value) || value < 0) throw error(RangeError, 'ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be ${Number.isInteger(value) ? '>= 0 && <= 9007199254740991' : 'an integer'}. Received ${value}`); marks[+!!objectMode] = value; };
   const isErrored = stream => !!(stream && (stream.errored ?? stream._readableState?.errored ?? stream._writableState?.errored));
+  const received = value => value == null ? ` Received ${value}` : typeof value === 'function' ? ` Received function ${value.name}` : typeof value === 'object' ? ` Received an instance of ${value.constructor?.name ?? 'Object'}` : ` Received type ${typeof value} (${typeof value === 'string' ? `'${value}'` : String(value)})`;
+  const check = (fn, name) => { if (typeof fn !== 'function') throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type function.${received(fn)}`); };
+  // Checks the options of a helper and returns its signal.
+  const settings = options => {
+    if (options == null) return;
+    if (typeof options !== 'object') throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${received(options)}`);
+    const { signal, concurrency } = options;
+    if (signal != null && !(signal instanceof AbortSignal)) throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.signal" property must be an instance of AbortSignal.${received(signal)}`);
+    if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1)) throw error(RangeError, 'ERR_OUT_OF_RANGE', `The value of "options.concurrency" is out of range. It must be ${Number.isInteger(concurrency) ? '>= 1 && <= 9007199254740991' : 'an integer'}. Received ${concurrency}`);
+    return signal ?? undefined;
+  };
+  const guard = (signal, stream) => signal ? addAbortSignal(signal, stream) : stream;
+  const integer = count => { count = Number(count); if (Number.isNaN(count)) return 0; if (count < 0) throw error(RangeError, 'ERR_OUT_OF_RANGE', `The value of "number" is out of range. It must be >= 0. Received ${count}`); return count; };
+  const isDisturbed = stream => !!(stream?.readableDidRead || stream?.readableAborted);
   const isReadable = stream => typeof stream?.readable !== 'boolean' ? null : !stream.destroyed && typeof stream.pipe === 'function' && stream.readable && !stream._readableState?.endEmitted;
   const waiting = Symbol('waiting');
   const duplexPair = options => {
@@ -492,5 +524,5 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     json: async stream => JSON.parse((await collect(stream)).toString()),
     blob: async stream => new Blob([await collect(stream)]),
   };
-  return Object.assign(Stream, { Stream, Readable, Writable, Duplex, Transform, PassThrough, finished, pipeline, addAbortSignal, promises, consumers, compose, duplexPair, isErrored, isReadable, getDefaultHighWaterMark, setDefaultHighWaterMark });
+  return Object.assign(Stream, { Stream, Readable, Writable, Duplex, Transform, PassThrough, finished, pipeline, addAbortSignal, promises, consumers, compose, duplexPair, isDisturbed, isErrored, isReadable, getDefaultHighWaterMark, setDefaultHighWaterMark });
 };

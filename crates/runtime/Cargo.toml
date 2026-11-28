@@ -61,7 +61,11 @@ rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "2e7216c20ac2a75d
 brotli-decompressor = { version = "6.3.1", default-features = false }
 wuff = { version = "0.2.10", default-features = false, features = ["z"] }
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
+aes = "0.9.4"
 apps-webgpu = { path = "../webgpu" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

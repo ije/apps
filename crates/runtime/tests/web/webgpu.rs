@@ -10,6 +10,7 @@ use std::{
 
 #[test]
 fn canvas_identity_and_webgl_errors() {
+  apps_runtime::host::context::expose_hooks();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,

@@ -6,7 +6,7 @@ fn main() {
     let mut devtools = false;
     let mut mcp = None;
     let mut directory = None;
-    let mut bundle_stdin = false;
+    let mut bundle_fd = None;
     let mut home = std::env::current_exe()?
       .canonicalize()?
       .parent()
@@ -47,23 +47,23 @@ fn main() {
         devtools = true;
       } else if let Some(port) = arg.strip_prefix("--devtools-mcp=") {
         mcp = Some(port.parse().context("Invalid devtools MCP port")?);
-      } else if arg == "--bundle-stdin" {
-        bundle_stdin = true;
+      } else if let Some(fd) = arg.strip_prefix("--bundle-fd=") {
+        bundle_fd = Some(fd.parse().context("Invalid bundle descriptor")?);
       } else {
         anyhow::ensure!(
           directory.is_none() && !arg.starts_with('-'),
-          "Usage: apps-runtime [directory | --bundle-stdin] [--check] [--devtools] [--devtools-mcp=<port>] [-- <arguments>]"
+          "Usage: apps-runtime [directory | --bundle-fd=<descriptor>] [--check] [--devtools] [--devtools-mcp=<port>] [-- <arguments>]"
         );
         directory = Some(std::path::PathBuf::from(&os));
       }
     }
-    let (bundle, input) = if bundle_stdin {
+    let (bundle, input) = if let Some(fd) = bundle_fd {
       anyhow::ensure!(
         directory.is_none(),
-        "Cannot use a directory with --bundle-stdin"
+        "Cannot use a directory with --bundle-fd"
       );
       let (bundle, input) =
-        apps_runtime::bundle::from_stdin().context("Cannot read the app bundle from stdin")?;
+        apps_runtime::bundle::from_descriptor(fd).context("Cannot read the app bundle")?;
       anyhow::ensure!(bundle.files.contains_key("app.js"), "Missing app.js");
       (bundle, Some(input))
     } else {

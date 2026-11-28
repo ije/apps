@@ -194,7 +194,7 @@ impl State {
     op: &str,
     args: &Value,
     renderer: bool,
-    node: bool,
+    main: bool,
   ) -> Result<Value> {
     match op {
       "connect" => {
@@ -211,6 +211,15 @@ impl State {
             .headers_mut()
             .insert("sec-websocket-protocol", protocols.join(", ").parse()?);
         }
+        if let Some(headers) = args[2].as_object() {
+          ensure!(!renderer, "Pages can't set WebSocket headers");
+          for (name, value) in headers {
+            request.headers_mut().append(
+              hyper::header::HeaderName::from_bytes(name.as_bytes())?,
+              value.as_str().context("Expected a header value")?.parse()?,
+            );
+          }
+        }
         let id = self.start(async move {
           let host = url.host_str().context("Missing WebSocket host")?;
           let port = url
@@ -221,7 +230,7 @@ impl State {
             let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
             crate::web::load_roots().await;
             Box::new(
-              TlsConnector::from(crate::web::tls(node))
+              TlsConnector::from(crate::web::tls(main))
                 .connect(name, stream)
                 .await?,
             )

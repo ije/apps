@@ -152,7 +152,7 @@ fn oversized_windows_open_and_report_their_size() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -221,7 +221,7 @@ fn page_zoom_shrinks_the_viewport_and_survives_reloads() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -262,7 +262,7 @@ fn run_window_test(main: &str, page: &str) -> std::process::Output {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -362,7 +362,7 @@ fn pages_see_the_window_frame_and_levels_apply() {
 #[test]
 #[cfg(target_os = "macos")]
 #[ignore = "requires the macOS window server"]
-fn native_captures_repeat_and_fatal_errors_exit_with_failure() {
+fn native_captures_repeat_and_timer_errors_keep_the_app() {
   let capture = r#"
         const { app, BrowserWindow } = __apps;
         app.whenReady().then(async () => {
@@ -373,15 +373,14 @@ fn native_captures_repeat_and_fatal_errors_exit_with_failure() {
             console.log('CAPTURE_OK'); app.quit();
         });
     "#;
-  let fatal = "__apps.app.whenReady().then(() => { new __apps.BrowserWindow(); setTimeout(() => { throw Error('FATAL_IN_TIMER'); }, 50); });";
-  for (main, success, marker) in [
-    (capture, true, "CAPTURE_OK"),
-    (fatal, false, "FATAL_IN_TIMER"),
-  ] {
+  let timer = "__apps.app.whenReady().then(() => { new __apps.BrowserWindow({ show: false }); setTimeout(() => { throw Error('ERROR_IN_TIMER'); }, 50); setTimeout(() => { console.log('WENT_ON'); __apps.app.quit(); }, 200); });";
+  for (main, marker) in [(capture, "CAPTURE_OK"), (timer, "ERROR_IN_TIMER")] {
     let output = run_window_test(main, "<body style='background:red'>x</body>");
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     assert!(
-      output.status.success() == success && output.status.code().is_some() && text.contains(marker),
+      output.status.success()
+        && text.contains(marker)
+        && (main == capture || text.contains("WENT_ON")),
       "{:?} {text}",
       output.status
     );
@@ -651,7 +650,7 @@ fn native_theme_updates_hidden_renderers_and_cached_styles() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -748,7 +747,7 @@ fn native_browser_window_geometry_state_and_close() {
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -928,7 +927,7 @@ fn native_browser_window_extras_and_child_windows() {
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .env("APPS_WINDOW_LIST", &binary)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -956,4 +955,177 @@ fn native_browser_window_extras_and_child_windows() {
     output.status.success() && stdout.contains("BROWSER_WINDOW_EXTRAS_OK"),
     "{stdout}\n{stderr}"
   );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
+  use std::{
+    io::{BufRead, Write},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+  };
+  let main = r#"
+        const { app, BrowserWindow, ipcMain } = __apps;
+        ipcMain.on('report', (_, ...values) => console.log('REPORT ' + JSON.stringify(values)));
+        app.whenReady().then(() => {
+            new BrowserWindow({ show: false }).loadFile('apps:///index.html');
+            new BrowserWindow({ show: false }).loadFile('apps:///other.html');
+            new BrowserWindow({ show: false }).loadFile('apps:///gone.html');
+            setTimeout(() => process.exit(3), 20000);
+        });
+    "#;
+  let preload = "<script type='preload'>__apps.contextBridge.exposeInMainWorld('report', (...args) => __apps.ipcRenderer.send('report', ...args));</script>";
+  let index = format!(
+    "<style>h1{{color:rgb(1,1,1)}}</style><link rel=stylesheet apps-sheet='p{{color:rgb(2,2,2)}}'><h1>a</h1><p>b</p>{preload}\
+        <script>const id = Math.random(); let last; setInterval(() => {{ const now = ['h1', 'p'].map(tag => getComputedStyle(document.querySelector(tag)).color).join(); if (now !== last) report('index', id, last = now); }}, 20);</script>"
+  );
+  let other = format!(
+    "<b>one</b>{preload}<script>report('other', Math.random(), document.querySelector('b').textContent)</script>"
+  );
+  let gone = format!(
+    "<style>b{{color:rgb(1,1,1)}}</style><b>x</b>{preload}<script>document.querySelector('style').remove(); report('gone', Math.random())</script>"
+  );
+  let doc = apps_runtime::bundle::page(&index);
+  let node = |tag: &str| doc.nodes.iter().position(|node| node.tag == tag).unwrap();
+  let bundle = serde_json::json!({"files": [
+        ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
+        ["index.html", index],
+        ["other.html", &other],
+        ["gone.html", &gone],
+    ], "pages": []});
+  let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .arg("--bundle-fd=0")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut input = child.stdin.take().unwrap();
+  writeln!(input, "{bundle}").unwrap();
+  let (sender, reports) = std::sync::mpsc::channel();
+  let stdout = child.stdout.take().unwrap();
+  std::thread::spawn(move || {
+    for line in std::io::BufReader::new(stdout)
+      .lines()
+      .map_while(Result::ok)
+    {
+      if let Some(report) = line.strip_prefix("REPORT ") {
+        let _ = sender.send(serde_json::from_str::<serde_json::Value>(report).unwrap());
+      }
+    }
+  });
+  let deadline = Instant::now() + Duration::from_secs(15);
+  let next = || {
+    reports
+      .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+      .unwrap_or_else(|_| panic!("Expected a report"))
+  };
+  let mut seen = std::collections::HashMap::new();
+  while seen.len() < 3 {
+    let report = next();
+    seen.insert(report[0].as_str().unwrap().to_owned(), report);
+  }
+  assert_eq!(seen["index"][2], "rgb(1, 1, 1),rgb(2, 2, 2)");
+  let update = serde_json::json!({"files": {}, "pages": {"index.html": [[node("style"), "h1{color:rgb(3,3,3)}"], [node("link"), "p{color:rgb(4,4,4)}"]]}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "index");
+  assert_eq!(report[1], seen["index"][1], "The page reloaded");
+  assert_eq!(report[2], "rgb(3, 3, 3),rgb(4, 4, 4)");
+  let end = other.len() - "<b>one".len();
+  let update = serde_json::json!({"files": {"other.html": ["<b>".len(), end, "two", other.len()]}, "pages": {"other.html": "reload"}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "other");
+  assert_ne!(report[1], seen["other"][1]);
+  assert_eq!(report[2], "two");
+  assert!(
+    reports.recv_timeout(Duration::from_millis(300)).is_err(),
+    "Only the named page reloads"
+  );
+  let style = apps_runtime::bundle::page(&gone)
+    .nodes
+    .iter()
+    .position(|node| node.tag == "style")
+    .unwrap();
+  let update =
+    serde_json::json!({"files": {}, "pages": {"gone.html": [[style, "b{color:rgb(2,2,2)}"]]}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "gone");
+  assert_ne!(
+    report[1], seen["gone"][1],
+    "A sheet that the page removed reloads the page"
+  );
+  child.kill().unwrap();
+  let _ = child.wait();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn late_window_states_keep_the_size_of_set_size() {
+  let main = r#"
+        const { app, BrowserWindow } = __apps;
+        app.whenReady().then(async () => {
+            setTimeout(() => process.exit(3), 8000);
+            const win = new BrowserWindow({ width: 300, height: 200, show: false });
+            await win.loadFile('apps:///index.html');
+            for (let i = 1; i <= 40; i++) {
+                win.setSize(300 + i * 4, 200);
+                await new Promise(resolve => setImmediate(resolve));
+                const [width] = win.getSize();
+                if (width !== 300 + i * 4) throw Error(`getSize() gave ${width} after setSize(${300 + i * 4})`);
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (win.getSize()[0] !== 460) throw Error('Final size ' + win.getSize());
+            console.log('SIZE_OK'); app.quit();
+        });
+    "#;
+  let output = run_window_test(main, "<body></body>");
+  let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+  assert!(
+    output.status.success() && text.contains("SIZE_OK"),
+    "{text}"
+  );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn session_data_works_without_a_web_view_and_stays_on_disk() {
+  let common = r#"
+        const { app, session, webContents } = __apps;
+        const cookies = session.defaultSession.cookies, url = 'https://apps-session-test.example/';
+        const names = async () => (await cookies.get({ url })).map(cookie => cookie.name).sort().join();
+        const check = (ok, what) => { if (!ok) { console.error('SESSION_FAIL ' + what); process.exit(2); } };
+        app.whenReady().then(async () => {
+            setTimeout(() => process.exit(3), 8000);
+    "#;
+  let first = r#"
+            await cookies.set({ url, name: 'kept', value: '1', expirationDate: Date.now() / 1000 + 600 });
+            await cookies.set({ url, name: 'gone', value: '2', expirationDate: Date.now() / 1000 + 600 });
+            await cookies.remove(url, 'gone');
+            check(await names() === 'kept', 'first run ' + await names());
+            check(webContents.getAllWebContents().length === 0, 'web contents');
+            console.log('SESSION_OK'); app.quit();
+        });
+    "#;
+  let second = r#"
+            check(await names() === 'kept', 'second run ' + await names());
+            await session.defaultSession.clearStorageData();
+            check(await names() === '', 'cleared ' + await names());
+            console.log('SESSION_OK'); app.quit();
+        });
+    "#;
+  for main in [first, second] {
+    let output = run_window_test(&format!("{common}{main}"), "<body></body>");
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(
+      output.status.success() && text.contains("SESSION_OK"),
+      "{text}"
+    );
+  }
 }

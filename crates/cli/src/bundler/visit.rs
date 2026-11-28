@@ -1,12 +1,13 @@
 use super::{
-  Builder, Cached, Realm, attributed,
+  Builder, Cached, Realm, Transform, attributed,
   css::css,
   expand_braces, glob, is_asset,
   module::{Awaits, Export, Import, Imports, Module, TopLevelAwait, Writes},
-  property,
+  property, report,
   resolve::{
-    ELECTRON, PACKAGES, entry_fields, in_packages, is_remote, native_specifier, resolve_file,
+    ELECTRON, EMPTY, PACKAGES, entry_fields, in_packages, is_remote, native_specifier, resolve_file,
   },
+  web_view_tag,
 };
 use anyhow::{Context, Result, bail, ensure};
 use oxc_allocator::{Allocator, ArenaVec};
@@ -17,7 +18,7 @@ use oxc_parser::Parser;
 use oxc_react_compiler::{CompileResult, PluginOptions};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
-use oxc_transformer::{TransformOptions, Transformer};
+use oxc_transformer::{JsxRuntime, TransformOptions, Transformer};
 use serde_json::{Value, json};
 use std::{
   collections::{BTreeSet, HashMap},
@@ -53,8 +54,9 @@ impl Builder {
       );
       return Ok(id);
     }
-    let dependency =
-      in_packages(&path) || self.package_roots.iter().any(|root| path.starts_with(root));
+    let dependency = in_packages(&path)
+      || path == Path::new(EMPTY)
+      || self.package_roots.iter().any(|root| path.starts_with(root));
     if inline.is_none()
       && path
         .extension()
@@ -83,13 +85,21 @@ impl Builder {
       .then(|| fs::metadata(&path).ok())
       .flatten()
       .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let config = if dependency || !path.is_absolute() {
+      None
+    } else {
+      self.shared.tsconfig(folder)?
+    };
+    let transform = config.map_or_else(Transform::default, |config| config.transform.clone());
     let cached = self
       .graph
       .modules
       .get(&id)
-      .filter(|cached| Some(cached.stamp) == stamp)
-      .map(|cached| (cached.line.clone(), cached.requests.clone()));
-    if let Some((line, requests)) = cached {
+      .filter(|cached| Some(cached.stamp) == stamp && cached.transform == transform)
+      .map(|cached| (cached.line.clone(), cached.requests.clone(), cached.webview));
+    if let Some((line, requests, webview)) = cached {
+      self.shared.webview.set(self.shared.webview.get() | webview);
       self.shared.files.borrow_mut().insert(path.clone());
       let mut valid = true;
       for (base, specifier, require, dep) in &requests {
@@ -122,6 +132,8 @@ impl Builder {
       });
     let source = if let Some(source) = inline {
       source
+    } else if path == Path::new(EMPTY) {
+      "module.exports={};".into()
     } else if let Some((index, module, loaders)) = loader {
       self.shared.files.borrow_mut().insert(path.clone());
       let (code, source_type, map) = (|| -> Result<_> {
@@ -189,6 +201,23 @@ impl Builder {
         }
         "css" if self.realm == Realm::Renderer => {
           let text = json!(css(&path, None, &mut Vec::new(), &self.shared)?);
+          // `apps run` finds the sheets of a page in this code, to swap their text.
+          if !self.shared.production {
+            self.requests = outer;
+            self.define(
+              id,
+              Module {
+                code: format!(
+                  "const $appsDefault=$appsImport.style({});",
+                  json!([path.to_string_lossy(), text])
+                ),
+                exports: vec![("default".into(), Export::Local("$appsDefault".into()))],
+                linked: true,
+                ..Module::default()
+              },
+            );
+            return Ok(id);
+          }
           format!(
             "const sheet=document.createElement('style');sheet.textContent={text};document.head.append(sheet);export default {text};"
           )
@@ -223,12 +252,9 @@ impl Builder {
       SourceType::from_path(&path).unwrap_or(SourceType::mjs())
     };
     let parsed = Parser::new(&allocator, &source, source_type).parse();
-    ensure!(
-      parsed.diagnostics.is_empty(),
-      "Invalid source in {}: {:?}",
-      path.display(),
-      parsed.diagnostics
-    );
+    if !parsed.diagnostics.is_empty() {
+      return Err(report(parsed.diagnostics, &path, &source));
+    }
     let mut program = parsed.program;
     let react = self.realm == Realm::Renderer
       && !dependency
@@ -240,12 +266,9 @@ impl Builder {
       .with_enum_eval(true)
       .with_build_nodes(react)
       .build(&program);
-    ensure!(
-      semantic.diagnostics.is_empty(),
-      "Invalid source in {}: {:?}",
-      path.display(),
-      semantic.diagnostics
-    );
+    if !semantic.diagnostics.is_empty() {
+      return Err(report(semantic.diagnostics, &path, &source));
+    }
     // The React Compiler must run on the program as parsed, before any other transform.
     let compiled = react.then(|| {
       oxc_react_compiler::compile(
@@ -268,10 +291,9 @@ impl Builder {
           .semantic
           .into_scoping();
       }
-      Some(CompileResult::Fatal { diagnostics }) => bail!(
-        "Cannot compile React in {}: {diagnostics:?}",
-        path.display()
-      ),
+      Some(CompileResult::Fatal { diagnostics }) => {
+        return Err(report(diagnostics, &path, &source));
+      }
       _ => {}
     }
     for name in scoping.symbol_names().chain(
@@ -302,14 +324,27 @@ impl Builder {
     let mut options = TransformOptions::default();
     options.jsx.development = !self.shared.production;
     options.typescript.only_remove_type_imports = true;
+    if transform.classic {
+      options.jsx.runtime = JsxRuntime::Classic;
+      options.jsx.pragma = transform.factory.clone();
+      options.jsx.pragma_frag = transform.fragment.clone();
+      if let Some(factory) = &transform.factory {
+        options.typescript.jsx_pragma = factory.clone().into();
+      }
+      if let Some(fragment) = &transform.fragment {
+        options.typescript.jsx_pragma_frag = fragment.clone().into();
+      }
+    }
+    options.jsx.import_source = transform.import_source.clone();
+    options.decorator.legacy = transform.legacy_decorators;
+    options.decorator.emit_decorator_metadata = transform.decorator_metadata;
+    options.assumptions.set_public_class_fields = transform.assign_fields;
+    options.typescript.remove_class_fields_without_initializer = transform.assign_fields;
     let transformed =
       Transformer::new(&allocator, &path, &options).build_with_scoping(scoping, &mut program);
-    ensure!(
-      transformed.diagnostics.is_empty(),
-      "Cannot transform {}: {:?}",
-      path.display(),
-      transformed.diagnostics
-    );
+    if !transformed.diagnostics.is_empty() {
+      return Err(report(transformed.diagnostics, &path, &source));
+    }
     let esm = program.body.iter().any(Statement::is_module_declaration);
     let references = transformed.scoping.root_unresolved_references();
     let commonjs = !esm
@@ -323,7 +358,6 @@ impl Builder {
     let mut asynchronous = TopLevelAwait(0);
     asynchronous.visit_program(&program);
     let asynchronous = asynchronous.0;
-    let folder = path.parent().unwrap_or(Path::new("."));
     let mut linker = Linker {
       builder: self,
       allocator: &allocator,
@@ -338,19 +372,31 @@ impl Builder {
       required: Vec::new(),
       requires: Vec::new(),
       aliases: Vec::new(),
+      paths: HashMap::new(),
+      followed: false,
+      views: Vec::new(),
       resolved: serde_json::Map::new(),
       error: None,
+      webview: (!in_packages(&path) && !path.to_string_lossy().starts_with("apps:"))
+        .then_some(false),
     };
+    for statement in &program.body {
+      if let Statement::VariableDeclaration(declaration) = statement {
+        linker.record(declaration);
+      }
+    }
     linker.visit_program(&mut program);
     if let Some(error) = linker.error {
       return Err(error);
     }
-    let (cacheable, imported, mut required, resolved) = (
+    let (cacheable, imported, mut required, resolved, webview) = (
       linker.cacheable,
       linker.imported,
       linker.required,
       linker.resolved,
+      linker.webview == Some(true),
     );
+    self.shared.webview.set(self.shared.webview.get() | webview);
     let ast = AstBuilder::new(&allocator);
     let mut imports = Vec::new();
     let mut exports = Vec::new();
@@ -618,7 +664,7 @@ impl Builder {
     let output = Codegen::new()
       .with_options(CodegenOptions {
         ascii_only: true,
-        source_map_path: (!self.shared.production).then(|| path.clone()),
+        source_map_path: (!self.shared.production || self.shared.source_maps).then(|| path.clone()),
         ..CodegenOptions::default()
       })
       .build(&program);
@@ -716,6 +762,8 @@ impl Builder {
           id,
           Cached {
             stamp,
+            transform,
+            webview,
             line: line.clone(),
             requests,
           },
@@ -741,7 +789,14 @@ struct Linker<'a, 'b> {
   resolved: serde_json::Map<String, Value>,
   requires: Vec<oxc_semantic::SymbolId>,
   aliases: Vec<(oxc_semantic::SymbolId, &'static str)>,
+  // The paths that `const` bindings hold, and the options of system web views, which run no preload.
+  paths: HashMap<oxc_semantic::SymbolId, PathBuf>,
+  followed: bool,
+  views: Vec<oxc_span::Span>,
   error: Option<anyhow::Error>,
+  // Whether app code names a system web view. Packages are left out, because React DOM and others name all
+  // HTML tags.
+  webview: Option<bool>,
 }
 
 impl<'a> Linker<'a, '_> {
@@ -767,6 +822,21 @@ impl<'a> Linker<'a, '_> {
     )
     .parse_expression()
     .map_err(|_| anyhow::anyhow!("Cannot rewrite {code} in {}", self.path.display()))
+  }
+
+  // Keeps the paths of `const` bindings, so code can name them before or after.
+  fn record(&mut self, declaration: &VariableDeclaration<'a>) {
+    if declaration.kind != VariableDeclarationKind::Const {
+      return;
+    }
+    for declarator in &declaration.declarations {
+      if let (BindingPattern::BindingIdentifier(name), Some(init)) =
+        (&declarator.id, declarator.init.as_ref())
+        && let Some(path) = self.local_path(init)
+      {
+        self.paths.insert(name.symbol_id(), path);
+      }
+    }
   }
 
   fn local_path(&mut self, expression: &Expression<'a>) -> Option<PathBuf> {
@@ -798,6 +868,15 @@ impl<'a> Linker<'a, '_> {
         "__dirname" => Some(folder),
         _ => None,
       },
+      Expression::Identifier(name) => {
+        let symbol = self
+          .scoping
+          .get_reference(name.reference_id())
+          .symbol_id()?;
+        let path = self.paths.get(&symbol).cloned();
+        self.followed |= path.is_some();
+        path
+      }
       Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
         "url" | "filename" if meta(&member.object) => Some(file()),
         "dirname" if meta(&member.object) => Some(folder),
@@ -901,14 +980,52 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
     walk_mut::walk_variable_declarator(self, declarator);
   }
 
+  fn visit_variable_declaration(&mut self, declaration: &mut VariableDeclaration<'a>) {
+    self.record(declaration);
+    walk_mut::walk_variable_declaration(self, declaration);
+  }
+
   fn visit_import_specifier(&mut self, specifier: &mut ImportSpecifier<'a>) {
     let imported = specifier.imported.name();
+    if imported == "WebContentsView"
+      && let Some(webview) = &mut self.webview
+    {
+      *webview = true;
+    }
     if specifier.local.name != imported
       && let Some(name) = ["Worker", "fork"]
         .into_iter()
         .find(|name| imported == *name)
     {
       self.aliases.push((specifier.local.symbol_id(), name));
+    }
+  }
+
+  fn visit_identifier_name(&mut self, name: &mut IdentifierName<'a>) {
+    if name.name == "WebContentsView"
+      && let Some(webview) = &mut self.webview
+    {
+      *webview = true;
+    }
+  }
+
+  fn visit_identifier_reference(&mut self, name: &mut IdentifierReference<'a>) {
+    if name.name == "WebContentsView"
+      && let Some(webview) = &mut self.webview
+    {
+      *webview = true;
+    }
+  }
+
+  fn visit_string_literal(&mut self, literal: &mut StringLiteral<'a>) {
+    if let Some(webview) = &mut self.webview {
+      *webview |= literal.value.as_str().is_some_and(web_view_tag);
+    }
+  }
+
+  fn visit_template_element(&mut self, element: &mut TemplateElement<'a>) {
+    if let Some(webview) = &mut self.webview {
+      *webview |= web_view_tag(&element.value.raw);
     }
   }
 
@@ -928,6 +1045,7 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
     let result = (|| -> Result<()> {
       let span = expression.span();
       if self.builder.realm == Realm::Renderer
+        && !is_remote(self.path)
         && let Some(value) = match &*expression {
           Expression::StringLiteral(literal) => literal.value.as_str(),
           Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
@@ -938,17 +1056,54 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
             .and_then(|v| v.as_str()),
           _ => None,
         }
-        && let Some(file) = value.strip_prefix('/')
-        && Path::new(file).extension().is_some_and(is_asset)
-        && !is_remote(self.path)
-        && let Ok(path) = self.builder.shared.root.join(file).canonicalize()
-        && path.starts_with(&self.builder.shared.root)
-        && let Some(url) = self.builder.url_of(&path)?
+        && value.starts_with('/')
       {
-        self.cacheable = false;
-        let value = self.allocator.alloc_str(&url);
-        *expression = Expression::new_string_literal(span, value, None, &self.ast);
-        return Ok(());
+        // A root-relative path of an app file names the bundled file. A `srcset` list of such paths, each with a
+        // density or width, names each one.
+        let builder = &mut self.builder;
+        let mut asset = |file: &str, sheets: bool| -> Result<Option<String>> {
+          let Some(file) = file.strip_prefix('/') else {
+            return Ok(None);
+          };
+          if !Path::new(file)
+            .extension()
+            .is_some_and(|extension| is_asset(extension) || sheets && extension == "css")
+          {
+            return Ok(None);
+          }
+          match builder.shared.root.join(file).canonicalize() {
+            Ok(path) if path.starts_with(&builder.shared.root) => builder.url_of(&path),
+            _ => Ok(None),
+          }
+        };
+        let mut urls = asset(value, true)?.unwrap_or_default();
+        if urls.is_empty() {
+          let mut candidates = Vec::new();
+          for candidate in value.split(',') {
+            let url = match candidate.split_whitespace().collect::<Vec<_>>()[..] {
+              [file, descriptor]
+                if descriptor
+                  .strip_suffix(['x', 'w'])
+                  .is_some_and(|number| number.parse::<f32>().is_ok_and(|number| number > 0.)) =>
+              {
+                asset(file, false)?.map(|url| candidate.replacen(file, &url, 1))
+              }
+              _ => None,
+            };
+            let Some(url) = url else {
+              candidates.clear();
+              break;
+            };
+            candidates.push(url);
+          }
+          urls = candidates.join(",");
+        }
+        if !urls.is_empty() {
+          self.cacheable = false;
+          let value = self.allocator.alloc_str(&urls);
+          *expression = Expression::new_string_literal(span, value, None, &self.ast);
+          return Ok(());
+        }
       }
       let (scoping, aliases) = (self.scoping, &self.aliases);
       let name = |callee: &Expression<'a>| match callee.get_inner_expression() {
@@ -960,6 +1115,17 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
             .map_or(name.name.as_str(), |alias| alias.1),
         ),
         Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
+        _ => None,
+      };
+      let view = match &*expression {
+        Expression::NewExpression(view)
+          if matches!(name(&view.callee), Some("WebContentsView" | "BrowserView")) =>
+        {
+          match view.arguments.first() {
+            Some(Argument::ObjectExpression(options)) => Some(options.span),
+            _ => None,
+          }
+        }
         _ => None,
       };
       let script = match expression {
@@ -975,21 +1141,84 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
         }
         _ => None,
       };
+      self.followed = false;
       if let Some(arguments) = script
         && let Some(source) = arguments.first().and_then(Argument::as_expression)
         && let Some(path) = self.local_path(source)
-      {
-        let path = resolve_file(
+        // A missing file behind a `const` keeps the code as written, as before the build followed them.
+        && let Some(path) = match resolve_file(
           &path,
           entry_fields(self.builder.realm == Realm::Renderer, false),
-        )
-        .with_context(|| format!("Cannot find the worker {}", path.display()))?;
+        ) {
+          Ok(path) => Some(path),
+          Err(_) if self.followed => None,
+          Err(error) => {
+            return Err(error.context(format!("Cannot find the worker {}", path.display())));
+          }
+        }
+      {
         self.cacheable = false;
         let index = self.builder.script_chunk(path)?;
         let value = self
           .allocator
           .alloc_str(&format!("apps:///script-{index}.js"));
         arguments[0] = Expression::new_string_literal(source.span(), value, None, &self.ast).into();
+      }
+      fn named<'e, 'a>(
+        object: &'e mut ObjectExpression<'a>,
+        name: &str,
+      ) -> Option<&'e mut Expression<'a>> {
+        object
+          .properties
+          .iter_mut()
+          .find_map(|property| match property {
+            ObjectPropertyKind::ObjectProperty(property)
+              if property.key.is_specific_static_name(name) =>
+            {
+              Some(&mut property.value)
+            }
+            _ => None,
+          })
+      }
+      self.views.extend(view);
+      if self.builder.realm == Realm::Main
+        && let Expression::ObjectExpression(options) = &mut *expression
+        && !self.views.contains(&options.span)
+        && let Some(Expression::ObjectExpression(preferences)) = named(options, "webPreferences")
+        && let Some(preload) = named(preferences, "preload")
+        && !preload.is_null()
+        && !preload.is_undefined()
+      {
+        let app = !self
+          .path
+          .components()
+          .any(|part| part.as_os_str() == "node_modules");
+        match self
+          .local_path(preload)
+          .map(|path| (resolve_file(&path, entry_fields(false, false)), path))
+        {
+          Some((Ok(path), _)) => {
+            self.cacheable = false;
+            let index = self.builder.shared.chunk(path, Realm::Preload)?;
+            let value = self
+              .allocator
+              .alloc_str(&format!("apps:///script-{index}.js"));
+            *preload = Expression::new_string_literal(preload.span(), value, None, &self.ast);
+          }
+          Some((Err(error), path)) if app => {
+            return Err(error.context(format!("Cannot find the preload {}", path.display())));
+          }
+          None
+            if app
+              && !matches!(preload, Expression::StringLiteral(literal) if literal.value.starts_with("apps:///")) =>
+          {
+            eprintln!(
+              "apps: warning: the build can't read the webPreferences.preload path in {}, so it does not run",
+              self.path.display()
+            )
+          }
+          _ => {}
+        }
       }
       if let Expression::NewExpression(url) = expression
         && url.callee.is_specific_id("URL")

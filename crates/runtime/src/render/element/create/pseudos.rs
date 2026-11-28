@@ -292,12 +292,12 @@ pub(super) fn pseudo_elements(
         true => Some(id),
         false => self::positioner(
           if fixed { "fixed" } else { "absolute" },
-          ancestors.iter().rev().copied(),
+          ancestors.iter(),
           |ancestor| crate::render::effects::establishes(&styles.values[ancestor]),
         ),
       };
       let scope = block
-        .and_then(|block| ancestors.iter().rposition(|&a| a == block))
+        .and_then(|block| ancestors.place(block))
         .map_or(1, |index| index + 1);
       if !gives {
         reader.log(Query::Positioner(fixed), scope, hashed(block));

@@ -205,7 +205,7 @@ impl PageState {
         } else {
           wuff::decompress_woff2_with_custom_brotli(&bytes, &mut |data, size| {
             let mut font = Vec::with_capacity(size);
-            crate::node::system::Brotli::new()?.decode(data, &mut font, size as u64)?;
+            crate::node::system::Brotli::new()?.decode(data, &mut font, size + 1)?;
             Ok(font)
           })
         }
@@ -244,7 +244,7 @@ impl PageState {
       None => info.style,
     };
     database.push_face_info(info);
-    self.fonts_changed();
+    self.fonts_changed(family);
     Ok(name)
   }
 
@@ -252,12 +252,13 @@ impl PageState {
   fn add_face(&mut self, family: &str, name: &str, rules: renderer::FaceRules, order: usize) {
     let system = self.fonts.system.as_ref();
     if system.is_some_and(|system| system.add_face(family, name, rules, order)) {
-      self.fonts_changed();
+      self.fonts_changed(family);
     }
   }
 
-  fn fonts_changed(&mut self) {
+  fn fonts_changed(&mut self, family: &str) {
     self.fonts.loads += 1;
+    self.fonts.families.push(family.to_owned());
     style::FONT_NAMES.with(|names| *names.borrow_mut() = Default::default());
     // Invalidate only font-dependent values. A new style cache loses constructed and CSSOM-edited sheets.
     self.styles.cache.environment.metrics = None;
@@ -278,7 +279,7 @@ impl PageState {
     let same = found.eq_ignore_ascii_case(family);
     if !same && !self.fonts.aliases.contains_key(family) {
       self.fonts.aliases.insert(family.to_owned(), found);
-      self.fonts_changed();
+      self.fonts_changed(family);
     }
     true
   }

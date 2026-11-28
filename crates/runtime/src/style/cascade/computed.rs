@@ -129,6 +129,24 @@ impl ComputedStyles {
     self.extras(id).generated.as_ref()
   }
 
+  // The style of a node and the styles of all its pseudo-elements.
+  pub(crate) fn every(&self, id: usize) -> impl Iterator<Item = &Style> {
+    let extras = self.extras(id);
+    let lists = (extras.text.iter().flat_map(|list| list.iter()))
+      .chain(extras.scrollbars.iter().flat_map(|list| list.iter()))
+      .flatten();
+    let own = [
+      &extras.selection,
+      &extras.backdrop,
+      &extras.backdrop_start,
+      &extras.starting,
+    ];
+    std::iter::once(&*self.values[id])
+      .chain(self.generated(id).into_iter().flat_map(|pair| pair.iter()))
+      .chain(lists)
+      .chain(own.into_iter().flatten().map(|style| &**style))
+  }
+
   // Puts the values of an animation frame in place of the cascade ones, and the cascade ones in the lists. A
   // second call with the same lists puts them back. Pseudo-elements without cascade styles are dropped.
   pub(crate) fn swap_frame(

@@ -1,4 +1,4 @@
-globalThis.__appsNodeCompat = (EventEmitter, stream) => {
+globalThis.__appsNodeCompat = (EventEmitter, stream, EventSource) => {
   // JSC cannot hook await. Stores cover synchronous run() calls and functions from bind() or snapshot().
   let current = new Map();
   const within = (context, fn, self, args) => { const saved = current; current = context; try { return Reflect.apply(fn, self, args); } finally { current = saved; } };
@@ -119,7 +119,7 @@ globalThis.__appsNodeCompat = (EventEmitter, stream) => {
   class Pool extends Client {}
   let global = new Agent();
   const undici = {
-    Dispatcher, Agent, Client, Pool, Headers, Request, Response, FormData, WebSocket: globalThis.WebSocket, fetch: (...args) => fetch(...args), getGlobalDispatcher: () => global, setGlobalDispatcher: value => { global = value; },
+    Dispatcher, Agent, Client, Pool, Headers, Request, Response, FormData, WebSocket: globalThis.WebSocket, EventSource, fetch: (...args) => fetch(...args), getGlobalDispatcher: () => global, setGlobalDispatcher: value => { global = value; },
     request: (url, options = {}) => { const target = new URL(url); return (options.dispatcher ?? global).request({ ...options, origin: target.origin, path: options.path ?? target.pathname + target.search }); },
   };
   const v8 = {
