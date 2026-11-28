@@ -899,6 +899,7 @@
       if (parented) forgetRemoved();
       if (removal) change(removal);
       if (observed) change({ type: 'childList', target: this, addedNodes: listOf(NodeList, [child]), previousSibling: child.previousSibling, nextSibling: child.nextSibling });
+      if (this._m.tag === 'picture' && (kid.tag === 'img' || kid.tag === 'source')) for (const rec of this._m.kids) if (rec.tag === 'img') of(rec)._loadImage();
       if (kid.tag === 'link' && kid.attrs.has('href') && child.isConnected) { if (/(^|\s)(preload|modulepreload)(\s|$)/i.test(kid.attrs.get('rel') ?? '')) setTimeout(() => dispatch(child, new Event('error'))); else child._loadSheet(true); }
       return child;
     }
@@ -912,6 +913,7 @@
       if (this._m.tag === 'select' || this._m.tag === 'optgroup') revalidate(this._m.tag === 'select' ? this : this.parentElement); else if (requiredSelects) optionsChanged(this._m);
       if (connected) reactions(kid, 'disconnectedCallback');
       forgetRemoved(this, this._m.kids[i] ?? null);
+      if (this._m.tag === 'picture' && (kid.tag === 'img' || kid.tag === 'source')) for (const image of kid.tag === 'img' ? [child] : this._m.kids.filter(rec => rec.tag === 'img').map(of)) image._loadImage();
       if (record) change(record);
       return child;
     }
@@ -1947,16 +1949,6 @@
     cloneNode(deep = false) { const clone = super.cloneNode(false); if (deep) clone.content.append(this.content.cloneNode(true)); return clone; }
   }
   const imageTypes = /^image\/(png|jpeg|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)$/i;
-  // The width of `sizes`: the length of the first entry whose condition matches, or 100vw.
-  const sourceSize = sizes => {
-    for (const entry of (sizes ?? '').split(',')) {
-      const text = entry.trim(), at = text.search(/\S+$/), length = /^(\d*\.?\d+)(px|vw|vh|em|rem)?$/i.exec(text.slice(at));
-      if (!length || !length[2] && +length[1] !== 0 || at > 0 && !matchMedia(text.slice(0, at)).matches) continue;
-      const unit = length[2]?.toLowerCase();
-      return +length[1] * (unit === 'vw' ? innerWidth / 100 : unit === 'vh' ? innerHeight / 100 : unit === 'em' || unit === 'rem' ? 16 : 1);
-    }
-    return innerWidth;
-  };
   // The source of an image and its density. As in Chrome, the smallest density that is at least the device pixel
   // ratio wins, or else the largest.
   const pickImage = image => {
@@ -1964,7 +1956,7 @@
     if (image.parentNode?.localName === 'picture') for (const source of image.parentNode.children) {
       if (source === image) break;
       const media = source.getAttribute('media'), type = source.getAttribute('type');
-      if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchMedia(media).matches || type && !imageTypes.test(type.trim())) continue;
+      if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchMedia(media).matches || type && !imageTypes.test(type.split(';')[0].trim())) continue;
       set = source.getAttribute('srcset'); sizes = source.getAttribute('sizes'); fallback = null; break;
     }
     const candidates = []; let widths = false;
@@ -1976,10 +1968,12 @@
       if (url.endsWith(',')) url = url.replace(/,+$/, '');
       else { const comma = text.indexOf(',', end); descriptor = text.slice(end, comma < 0 ? text.length : comma).trim(); end = comma < 0 ? text.length : comma + 1; }
       at = end;
-      const value = /(?:^|\s)(\d*\.?\d+(?:e[+-]?\d+)?)([xw])(?:\s|$)/i.exec(descriptor);
-      if (descriptor && !value) continue;
-      if (value?.[2].toLowerCase() === 'w') widths = true;
-      candidates.push([url, !value ? 1 : value[2].toLowerCase() === 'w' ? value[1] / (sizes === null ? innerWidth : sourceSize(sizes)) : +value[1]]);
+      // As in Chrome, a candidate has at most one density or width, and an `h` only beside a width.
+      const parts = descriptor ? descriptor.toLowerCase().split(/\s+/) : [], kinds = parts.map(part => /^\d+w$/.test(part) ? 'w' : /^\d+h$/.test(part) ? 'h' : /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?x$/.test(part) ? 'x' : '');
+      const value = parseFloat(parts.find((_, i) => kinds[i] !== 'h') ?? '1'), kind = kinds.filter(kind => kind !== 'h');
+      if (kinds.includes('') || kind.length > 1 || kinds.includes('h') && kind[0] !== 'w' || !(value > 0)) continue;
+      if (kind[0] === 'w') widths = true;
+      candidates.push([url, kind[0] === 'w' ? value / (sizes === null ? innerWidth : host('dom.sizes', sizes)) : value]);
     }
     if (fallback && !widths && !candidates.some(candidate => candidate[1] === 1)) candidates.push([fallback, 1]);
     if (!candidates.length) return [fallback === null ? '' : resolved(fallback), 1];
@@ -1991,14 +1985,22 @@
     get naturalWidth() { return Math.floor((this._dimensions?.[0] ?? 0) / this._density); } get naturalHeight() { return Math.floor((this._dimensions?.[1] ?? 0) / this._density); }
     get width() { return Number(this.getAttribute('width') ?? this.naturalWidth); } set width(value) { this.setAttribute('width',value); }
     get height() { return Number(this.getAttribute('height') ?? this.naturalHeight); } set height(value) { this.setAttribute('height',value); }
-    get complete() { return !(this.src || this.srcset) || !!this._complete; }
+    get complete() { return this._complete ?? !(this.src || this.srcset); }
     get currentSrc() { return this._source ?? ''; }
     setAttribute(name,value) { super.setAttribute(name,value); if (name === 'src' || name === 'srcset' || name === 'sizes') this._loadImage(); }
+    removeAttribute(name) { super.removeAttribute(name); if (name === 'src' || name === 'srcset' || name === 'sizes') this._loadImage(); }
+    // As in Chrome, the image chooses its source in a microtask, so changes in one task start one load.
     _loadImage() {
-      const [source, density] = pickImage(this), load = this._load = {}, current = () => this._load === load && this._source === source; this._complete = false; if (this._bits & 32) flag(this, 32, false);
+      this._complete = false; if (this._bits & 32) flag(this, 32, false);
+      if (this._queued) return;
+      this._queued = true;
+      (this._loading = Promise.resolve().then(() => { this._queued = false; return this._update(); })).catch(() => {});
+    }
+    _update() {
+      const [source, density] = pickImage(this), load = this._load = {}, current = () => this._load === load && this._source === source;
       this._source = source; this._density = density;
-      if (!source) { this._loading = null; this._complete = true; return; }
-      this._loading = (async () => {
+      if (!source) { this._complete = true; return; }
+      const loading = (async () => {
         const data = await resource(source, 'Image');
         if (!current()) return;
         const result = await decode(this, data, density);
@@ -2006,7 +2008,8 @@
         if (typeof result === 'string') throw new Error(result);
         this._dimensions=result; this._complete=true; dispatch(this, new Event('load'));
       })();
-      this._loading.catch(()=>{ if (current()) {this._complete=true; flag(this, 32, true); dispatch(this, new Event('error'));} });
+      loading.catch(()=>{ if (current()) {this._complete=true; flag(this, 32, true); dispatch(this, new Event('error'));} });
+      return loading;
     }
     decode() { if (!this._loading && (this.src || this.srcset)) this._loadImage(); return this._loading ?? Promise.resolve(); }
   }
@@ -3884,7 +3887,7 @@
     define('img link script', 'fetchPriority=auto', keyword(['high', 'low']));
     define('button input', 'formMethod', keyword(['get', 'post', 'dialog'])); define('button input', 'formEnctype', keyword(['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain']));
     define('track', 'kind=subtitles', keyword(['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'])); define('area', 'shape', string);
-    define('img', 'alt sizes srcset useMap', string); define('img', 'isMap', boolean);
+    define('img', 'alt sizes srcset useMap', string); define('source', 'srcset sizes media type', string); define('img', 'isMap', boolean);
     define('img', 'loading=auto', keyword(['lazy', 'eager'])); define('img', 'decoding=auto', keyword(['sync', 'async']));
     define('img script link video audio', 'crossOrigin', attr => ({ get() { const value = this.getAttribute(attr); return value === null ? null : value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous'; }, set(value) { if (value === null) this.removeAttribute(attr); else this.setAttribute(attr, value); } }));
     define('input textarea', 'maxLength=-1 minLength=-1', long(0)); define('input', 'size=20', long(1));

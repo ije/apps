@@ -53,6 +53,7 @@ pub fn call(
     "dom.easing" => css::easing(args),
     "dom.animation" => css::animation(args, doc, state),
     "dom.mediaMatches" => css::media_matches(args, state, viewport),
+    "dom.sizes" => css::sizes(args, state, viewport),
     "dom.properties" => css::properties(),
     "dom.aliases" => css::aliases(),
     "dom.keyword" => css::keyword(args),
