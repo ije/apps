@@ -689,7 +689,7 @@ impl State {
           bytes(&args[1])?,
           args[2].as_u64().unwrap_or(0),
           ended,
-          args[3].as_u64().unwrap_or(16384).max(64) as usize,
+          args[3].as_u64().unwrap_or(16384) as usize,
         )?;
         Ok(json!({"bytes":crate::jsc::payload::write(output),"ended":*ended,"read":read}))
       }

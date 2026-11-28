@@ -1559,7 +1559,9 @@ fn node_zlib_streams_give_output_in_chunks_and_wait_for_readers() {
         const data=crypto.randomBytes(1<<20),deflate=zlib.createDeflate(),inflate=zlib.createInflate({chunkSize:1000}),sizes=[],parts=[];
         deflate.on('data',chunk=>sizes.push(chunk.length));inflate.on('data',chunk=>parts.push(chunk));deflate.pipe(inflate);deflate.end(data);
         await new Promise(resolve=>inflate.on('end',resolve));
-        assert.ok(Math.max(...sizes)===16384&&Math.max(...parts.map(part=>part.length))===1000,'chunk sizes');assert.ok(Buffer.concat(parts).equals(data),'round trip');
+        assert.ok(Math.max(...sizes)===16384&&Math.max(...parts.map(part=>part.length))===1000,'chunk sizes');
+        assert.throws(()=>zlib.createGzip({chunkSize:10}),{name:'RangeError',code:'ERR_OUT_OF_RANGE',message:'The value of "options.chunkSize" is out of range. It must be >= 64. Received 10'});
+        assert.throws(()=>zlib.createGzip({chunkSize:'a'}),{code:'ERR_INVALID_ARG_TYPE'});assert.ok(Buffer.concat(parts).equals(data),'round trip');
     "#,
   );
 }

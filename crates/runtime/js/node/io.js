@@ -10,6 +10,9 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
   class Zlib extends stream.Transform {
     #format; #inflate; #options; #id = null; #ended = false; #head = null;
     constructor(format, inflate, o = {}) {
+      const size = o.chunkSize ?? 16384;
+      if (typeof size !== 'number') throw Object.assign(new TypeError(`The "options.chunkSize" property must be of type number. Received type ${typeof size} (${typeof size === 'string' ? `'${size}'` : String(size)})`), { code: 'ERR_INVALID_ARG_TYPE' });
+      if (!(size >= 64)) throw Object.assign(new RangeError(`The value of "options.chunkSize" is out of range. It must be >= 64. Received ${size}`), { code: 'ERR_OUT_OF_RANGE' });
       super({ ...o, objectMode: false, readableObjectMode: false, writableObjectMode: false });
       this.#format = format; this.#inflate = inflate; this.#options = o; this.bytesWritten = 0;
       this._defaultFlushFlag = o.flush ?? zlib.constants.Z_NO_FLUSH; this._finishFlushFlag = o.finishFlush ?? zlib.constants.Z_FINISH;
@@ -25,7 +28,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
         codecs.register(this, this.#id, this);
       }
       // Output comes in pieces of `chunkSize` bytes. A full piece can have more after it, which waits while the readable side is full.
-      for (const size = Math.max(this.#options.chunkSize ?? 16384, 64); ;) {
+      for (const size = this.#options.chunkSize ?? 16384; ;) {
         let result;
         try { result = sync('zlib.write', this.#id, chunk, flush, size); } catch (error) { return callback(zlibError(error)); }
         this.#ended = result.ended;
