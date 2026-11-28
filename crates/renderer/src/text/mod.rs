@@ -405,6 +405,7 @@ impl Fonts {
 
 /// The value of a variation axis that makes a face. Each value makes a face, so values that look the same
 /// share one: whole numbers for `wght` and `wdth`, and 256 steps on other axes.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn axis_value(tag: [u8; 4], value: f32, min: f32, max: f32) -> f32 {
   match &tag {
     b"wght" | b"wdth" => value.round(),
