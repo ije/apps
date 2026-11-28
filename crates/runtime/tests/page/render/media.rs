@@ -418,3 +418,23 @@ fn svg_grid_items_size_by_their_view_box_like_chrome() {
   // Chrome's values: the CSS size and the view box ratio give the other side.
   assert_eq!(sizes, "128x128 60x30 40x20 20x10 30x20");
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn srcset_densities_size_images_like_chrome() {
+  let (text, rects) = picture_rects(
+    "srcset.html",
+    "<body style='margin:0'><style>img{display:block}</style><div class=w><img id=x srcset='PICTURE 2x'></div>\
+     <div class=w><img id=w srcset='PICTURE 100w' sizes='(min-width: 1px) 20px, 5px'></div>\
+     <div class=w><picture><source srcset='PICTURE 4x'><img id=p src='missing.png'></picture></div>\
+     <div class=w><img id=s src='PICTURE' srcset='PICTURE 0.5x'></div></body>",
+  );
+  for (id, rect) in [
+    ("x", "0,0,25,20"),
+    ("w", "0,0,10,8"),
+    ("p", "0,0,12.5,10"),
+    ("s", "0,0,50,40"),
+  ] {
+    assert_eq!(rects[id], rect, "{id}: {text}");
+  }
+}

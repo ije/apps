@@ -672,3 +672,66 @@ fn images_decode_on_workers_and_load_after_a_wake() {
   assert_eq!(host.pages[&1].state.media.retired.len(), 1);
   assert!(host.pages[&1].state.media.images.contains_key(&id));
 }
+
+#[test]
+fn srcset_picks_a_source_for_the_pixel_ratio_like_chrome() {
+  let (wake, woken) = std::sync::mpsc::channel();
+  apps_runtime::jsc::Waker::install(move || {
+    let _ = wake.send(());
+  });
+  let directory = tempfile::tempdir().unwrap();
+  for (name, width, height) in [
+    ("a", 101, 51),
+    ("b", 200, 100),
+    ("c", 300, 150),
+    ("d", 400, 200),
+  ] {
+    image::RgbaImage::new(width, height)
+      .save(directory.path().join(format!("{name}.png")))
+      .unwrap();
+  }
+  let html = r#"<body>
+    <img id=i1 srcset="a.png 2x">
+    <img id=i2 src="b.png" srcset="c.png 1.5x, d.png 2x">
+    <img id=i3 srcset="b.png 200w, d.png 400w" sizes="(max-width: 10px) 50px, 100px">
+    <img id=i4 src="b.png" srcset="c.png 3x">
+    <picture><source srcset="d.png 2x" media="(min-width: 1px)"><img id=i5 src="b.png"></picture>
+    <picture><source srcset="d.png" type="image/x-none"><img id=i6 src="b.png"></picture>
+    <img id=i7 srcset="b.png 200w"></body>"#;
+  let host = Rc::new(RefCell::new(Host::default()));
+  let mut page = Page {
+    doc: Document::parse(html),
+    ..Default::default()
+  };
+  let base = url::Url::from_directory_path(directory.path())
+    .unwrap()
+    .join("index.html")
+    .unwrap();
+  page.state.base = Some(base.clone());
+  page.state.pixel_ratio = 2.;
+  host.borrow().store.borrow_mut().pages.insert(1, page);
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .eval(
+      &format!("__appsSetLocation('{base}'); __appsImages(document); globalThis.images = [...document.images];"),
+      "test",
+    )
+    .unwrap();
+  let started = std::time::Instant::now();
+  while engine
+    .eval("images.every(image => image.complete)", "test")
+    .unwrap()
+    != "true"
+  {
+    let _ = woken.recv_timeout(std::time::Duration::from_millis(10));
+    engine.tick().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+  }
+  // The values of Chrome with a device scale factor of 2.
+  assert_eq!(
+    engine
+      .eval("images.map(i => [i.id, i.currentSrc.split('/').pop(), i.naturalWidth, i.naturalHeight].join()).join(' ')", "test")
+      .unwrap(),
+    "i1,a.png,50,25 i2,d.png,200,100 i3,b.png,100,50 i4,c.png,100,50 i5,d.png,200,100 i6,b.png,200,100 i7,b.png,800,400"
+  );
+}

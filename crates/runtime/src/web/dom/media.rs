@@ -44,6 +44,7 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
       continue;
     }
     state.media.decoding.remove(&id);
+    let density = state.media.densities.get(&id).copied().unwrap_or(1.);
     state.dirty |= result.is_ok();
     if result.is_ok() {
       state.layout.relayout(id);
@@ -53,9 +54,10 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
       match result {
         Ok(Ok(image)) => {
           let size = image.size();
-          state
-            .layout
-            .set_natural(id, [size.width as u32 as f32, size.height as u32 as f32]);
+          state.layout.set_natural(
+            id,
+            [size.width as u32 as f32, size.height as u32 as f32].map(|side| side / density),
+          );
           state.media.svg_images.remove(&id);
           state
             .media
@@ -64,6 +66,7 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
           json!([size.width as u32, size.height as u32])
         }
         Ok(Err((text, size))) => {
+          let size = size.map(|side| side / density);
           state.layout.set_natural(id, size);
           state.media.retired.extend(state.media.images.remove(&id));
           state.media.svg_images.insert(id, (text.into(), size));
@@ -368,6 +371,7 @@ pub(super) fn canvas_bind(id: usize, args: &Value, state: &mut PageState) -> Res
 
 pub(super) fn image(id: usize, args: &Value, state: &mut PageState) -> Result<Value> {
   let bytes = crate::web::bytes(&args[1])?;
+  state.media.set_density(id, &args[2]);
   Ok(state.media.load_image(id, move || Ok(bytes)))
 }
 

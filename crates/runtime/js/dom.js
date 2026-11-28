@@ -1946,39 +1946,83 @@
     get innerHTML() { return serialize(this.content._m, true); } set innerHTML(value) { setHTML(this.content, value, true); }
     cloneNode(deep = false) { const clone = super.cloneNode(false); if (deep) clone.content.append(this.content.cloneNode(true)); return clone; }
   }
+  const imageTypes = /^image\/(png|jpeg|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)$/i;
+  // The width of `sizes`: the length of the first entry whose condition matches, or 100vw.
+  const sourceSize = sizes => {
+    for (const entry of (sizes ?? '').split(',')) {
+      const text = entry.trim(), at = text.search(/\S+$/), length = /^(\d*\.?\d+)(px|vw|vh|em|rem)?$/i.exec(text.slice(at));
+      if (!length || !length[2] && +length[1] !== 0 || at > 0 && !matchMedia(text.slice(0, at)).matches) continue;
+      const unit = length[2]?.toLowerCase();
+      return +length[1] * (unit === 'vw' ? innerWidth / 100 : unit === 'vh' ? innerHeight / 100 : unit === 'em' || unit === 'rem' ? 16 : 1);
+    }
+    return innerWidth;
+  };
+  // The source of an image and its density. As in Chrome, the smallest density that is at least the device pixel
+  // ratio wins, or else the largest.
+  const pickImage = image => {
+    let set = image.getAttribute('srcset'), sizes = image.getAttribute('sizes'), fallback = image.getAttribute('src');
+    if (image.parentNode?.localName === 'picture') for (const source of image.parentNode.children) {
+      if (source === image) break;
+      const media = source.getAttribute('media'), type = source.getAttribute('type');
+      if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchMedia(media).matches || type && !imageTypes.test(type.trim())) continue;
+      set = source.getAttribute('srcset'); sizes = source.getAttribute('sizes'); fallback = null; break;
+    }
+    const candidates = []; let widths = false;
+    for (let at = 0, text = set ?? ''; at < text.length;) {
+      while (at < text.length && /[\s,]/.test(text[at])) at++;
+      let end = at; while (end < text.length && !/\s/.test(text[end])) end++;
+      if (end === at) break;
+      let url = text.slice(at, end), descriptor = '';
+      if (url.endsWith(',')) url = url.replace(/,+$/, '');
+      else { const comma = text.indexOf(',', end); descriptor = text.slice(end, comma < 0 ? text.length : comma).trim(); end = comma < 0 ? text.length : comma + 1; }
+      at = end;
+      const value = /(?:^|\s)(\d*\.?\d+(?:e[+-]?\d+)?)([xw])(?:\s|$)/i.exec(descriptor);
+      if (descriptor && !value) continue;
+      if (value?.[2].toLowerCase() === 'w') widths = true;
+      candidates.push([url, !value ? 1 : value[2].toLowerCase() === 'w' ? value[1] / (sizes === null ? innerWidth : sourceSize(sizes)) : +value[1]]);
+    }
+    if (fallback && !widths && !candidates.some(candidate => candidate[1] === 1)) candidates.push([fallback, 1]);
+    if (!candidates.length) return [fallback === null ? '' : resolved(fallback), 1];
+    candidates.sort((a, b) => a[1] - b[1]);
+    const [url, density] = candidates.find(candidate => candidate[1] >= devicePixelRatio) ?? candidates.at(-1);
+    return [resolved(url), density];
+  };
   class HTMLImageElement extends HTMLElement {
-    get naturalWidth() { return this._dimensions?.[0] ?? 0; } get naturalHeight() { return this._dimensions?.[1] ?? 0; }
+    get naturalWidth() { return Math.floor((this._dimensions?.[0] ?? 0) / this._density); } get naturalHeight() { return Math.floor((this._dimensions?.[1] ?? 0) / this._density); }
     get width() { return Number(this.getAttribute('width') ?? this.naturalWidth); } set width(value) { this.setAttribute('width',value); }
     get height() { return Number(this.getAttribute('height') ?? this.naturalHeight); } set height(value) { this.setAttribute('height',value); }
-    get complete() { return !this.src || !!this._complete; }
-    get currentSrc() { return this.src; }
-    setAttribute(name,value) { super.setAttribute(name,value); if (name === 'src') this._loadImage(); }
+    get complete() { return !(this.src || this.srcset) || !!this._complete; }
+    get currentSrc() { return this._source ?? ''; }
+    setAttribute(name,value) { super.setAttribute(name,value); if (name === 'src' || name === 'srcset' || name === 'sizes') this._loadImage(); }
     _loadImage() {
-      const raw = this.getAttribute('src'), source = this.src, load = this._load = {}, current = () => this._load === load && this.getAttribute('src') === raw; this._complete = false; if (this._bits & 32) flag(this, 32, false);
+      const [source, density] = pickImage(this), load = this._load = {}, current = () => this._load === load && this._source === source; this._complete = false; if (this._bits & 32) flag(this, 32, false);
+      this._source = source; this._density = density;
+      if (!source) { this._loading = null; this._complete = true; return; }
       this._loading = (async () => {
         const data = await resource(source, 'Image');
         if (!current()) return;
-        const result = await decode(this, data);
+        const result = await decode(this, data, density);
         if (!current()) return;
         if (typeof result === 'string') throw new Error(result);
         this._dimensions=result; this._complete=true; dispatch(this, new Event('load'));
       })();
       this._loading.catch(()=>{ if (current()) {this._complete=true; flag(this, 32, true); dispatch(this, new Event('error'));} });
     }
-    decode() { if (!this._loading && this.src) this._loadImage(); return this._loading ?? Promise.resolve(); }
+    decode() { if (!this._loading && (this.src || this.srcset)) this._loadImage(); return this._loading ?? Promise.resolve(); }
   }
+  HTMLImageElement.prototype._density = 1;
   const resource = async (source, kind) => {
     if (source.startsWith('data:')) { const comma = source.indexOf(','), payload = source.slice(comma + 1); return source.slice(0, comma).endsWith(';base64') ? Uint8Array.fromBase64(payload) : new TextEncoder().encode(decodeURIComponent(payload)); }
     if (/^(apps|file):$/.test(new URL(source, globalThis.location?.href).protocol)) return source;
     const response = await fetch(source); if (!response.ok) throw new Error(`${kind} request failed: ${response.status}`); return new Uint8Array(await response.arrayBuffer());
   };
-  const decode = (node, data) => new Promise(resolve => decodes.set(call(typeof data === 'string' ? 'dom.imageURL' : 'dom.image', node._id, data), resolve));
+  const decode = (node, data, density = 1) => new Promise(resolve => decodes.set(call(typeof data === 'string' ? 'dom.imageURL' : 'dom.image', node._id, data, density), resolve));
   const decodes = new Map();
   globalThis.__appsDecoded = () => {
     if (decodes.size) for (const [request, result] of host('dom.decoded')) { decodes.get(request)?.(result); decodes.delete(request); }
     if (placeholders) for (const [node, width, height] of call('dom.frames')) { const canvas = wrap(node); if (canvas.width !== width) canvas.setAttribute('width', width); if (canvas.height !== height) canvas.setAttribute('height', height); }
   };
-  globalThis.__appsImages = root => { find(root._m, rec => { if (rec.tag === 'img' && rec.attrs.has('src')) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
+  globalThis.__appsImages = root => { find(root._m, rec => { if (rec.tag === 'img' && (rec.attrs.has('src') || rec.attrs.has('srcset'))) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
   // Retain playing media after page code drops it, as browsers do.
   const players = new Map(), playing = new Set(), mediaFeature = globalThis.__appsMedia;
   // Node ids can come back, so a collected element closes its player only when no live element has the id.

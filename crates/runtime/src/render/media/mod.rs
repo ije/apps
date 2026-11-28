@@ -55,6 +55,8 @@ pub struct Media {
   pub(crate) frames: Frames,
   pub(crate) placeholders: rustc_hash::FxHashMap<usize, Placeholder>,
   pub(crate) decoding: rustc_hash::FxHashMap<usize, u64>,
+  // The density of an `<img>` source from `srcset`, when it is not 1: the image has that many pixels per CSS pixel.
+  pub(crate) densities: rustc_hash::FxHashMap<usize, f32>,
   pub(crate) svg_sources: rustc_hash::FxHashMap<usize, Rc<str>>,
   pub(crate) svg_images: rustc_hash::FxHashMap<usize, (Rc<str>, [f32; 2])>,
   // The last drawing of each drawable element of a canvas, with its device pixels per CSS pixel.
@@ -75,6 +77,16 @@ impl Media {
     }
   }
 
+  pub(crate) fn set_density(&mut self, id: usize, density: &serde_json::Value) {
+    match density
+      .as_f64()
+      .filter(|density| *density > 0. && *density != 1.)
+    {
+      Some(density) => self.densities.insert(id, density as f32),
+      None => self.densities.remove(&id),
+    };
+  }
+
   pub(crate) fn forget(&mut self, id: usize) {
     self.retired.extend(self.images.remove(&id));
     self.retired.extend(
@@ -90,6 +102,7 @@ impl Media {
     self.svg_images.remove(&id);
     self.sources.get_mut().remove(&id);
     self.decoding.remove(&id);
+    self.densities.remove(&id);
   }
 
   pub(crate) fn source_pixels(

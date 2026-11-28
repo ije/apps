@@ -971,6 +971,7 @@ impl Host {
           args[1].as_str().context("Expected a URL")?,
         )?
         .context("Image is not a bundled asset or local file")?;
+        state.media.set_density(node, &args[2]);
         return Ok(state.media.load_image(node, move || {
           let metadata = std::fs::metadata(&path)?;
           ensure!(
