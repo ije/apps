@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   const internal = globalThis.__appsInternal;
   const host = globalThis.__appsDOM, eventState = globalThis.__appsEventState, droppedFiles = globalThis.__appsFiles, drainMicrotasks = globalThis.__appsDrain, microtask = queueMicrotask, json = JSON.parse;
@@ -3912,20 +3913,22 @@
   globalThis.Option = function Option(text = '', value, defaultSelected = false, selected = false) { const option = document.createElement('option'); if (text !== '') option.text = text; if (value !== undefined) option.value = value; option.defaultSelected = defaultSelected; option.selected = selected; return option; };
   const handlers = new WeakMap();
   const handler = (target, name) => Object.defineProperty(target, 'on' + name, { configurable: true, enumerable: true,
-    get() { return handlers.get(this)?.[name]?.value ?? null; },
+    // Like Chrome, a bare `onerror` in a script reads the handler of the window.
+    get() { return handlers.get(this ?? globalThis)?.[name]?.value ?? null; },
     set(value) {
-      let own = handlers.get(this); if (!own) handlers.set(this, own = { __proto__: null });
+      const target = this ?? globalThis;
+      let own = handlers.get(target); if (!own) handlers.set(target, own = { __proto__: null });
       value = typeof value === 'function' || value !== null && typeof value === 'object' ? value : null;
       const entry = own[name];
       if (entry && value) { entry.value = value; return; }
-      if (entry) { this.removeEventListener(name, entry.listener); delete own[name]; }
+      if (entry) { target.removeEventListener(name, entry.listener); delete own[name]; }
       if (!value) return;
       const created = own[name] = { value, listener(event) {
         const fn = created.value; if (typeof fn !== 'function') return;
         if (name === 'error' && this === globalThis && event instanceof ErrorEvent) { if (fn.call(this, event.message, event.filename, event.lineno, event.colno, event.error) === true) event.preventDefault(); }
         else if (fn.call(this, event) === false) event.preventDefault();
       } };
-      this.addEventListener(name, created.listener);
+      target.addEventListener(name, created.listener);
     } });
   const globalHandlers = 'abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contentvisibilityautostatechange contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend scrollsnapchange scrollsnapchanging securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel animationstart animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel gotpointercapture lostpointercapture pointerdown pointermove pointerrawupdate pointerup pointercancel pointerover pointerout pointerenter pointerleave'.split(' ');
   for (const name of globalHandlers) for (const target of [HTMLElement.prototype, SVGElement.prototype, Document.prototype]) handler(target, name);

@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   const internal = globalThis.__appsInternal;
   const handles = new WeakMap(), accesses = new WeakMap(), writers = new WeakMap();

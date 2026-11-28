@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsWeb = (call, codec) => {
   const internal = globalThis.__appsInternal;
   const disturbed = globalThis.__appsStreamDisturbed;

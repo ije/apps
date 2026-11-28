@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsBrowserEnvironment = (call, task) => {
   const internal = globalThis.__appsInternal;
   const codec = globalThis.__appsStorageClone, retries = globalThis.__appsRetries;

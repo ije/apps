@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
   const internal = globalThis.__appsInternal;
   const pending=new Map(),functions=new Map(),functionIds=new WeakMap(),handlers=new Map(),queue=[],refs=new Map(),refIds=new WeakMap(),facades=new Map(),emitter=EventEmitter?new EventEmitter():null;

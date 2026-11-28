@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsCrypto = (call, decodeBytes, base) => {
   const internal = globalThis.__appsInternal;
   const keys = new WeakMap();

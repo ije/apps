@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   const internal = globalThis.__appsInternal;
   const native = globalThis.__appsNative, clock = globalThis.__appsNow, codec = globalThis.__appsEncoding;
@@ -241,7 +242,7 @@
       session.dispatchEvent(Object.assign(new Event(terminalEvents[kind] ?? kind), kind === 'exit' ? { exitCode: values[0], signal: values[1] } : kind === 'data' ? { data: values[0] } : null));
     }
   };
-  const hooks = { blob: pollWeb.blob, session: sessionId, adopt }, bridge = globalThis.__appsBridge(call, role, globalThis.__appsEvents?.EventEmitter, hooks);
+  const hooks = { __proto__: null, blob: pollWeb.blob, session: sessionId, adopt }, bridge = globalThis.__appsBridge(call, role, globalThis.__appsEvents?.EventEmitter, hooks);
   delete globalThis.__appsBridge;
   internal.__appsSyncBridge();
   internal.__appsPending = () => modulesPending > 0 || moduleErrors.length > 0 || (children?.pending() ?? false) || (node?.poll.pending() ?? false) || (pty?.poll.pending() ?? false) || bridge.poll.pending() || workers.pending() || (net?.pending() ?? false);

@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   const internal = globalThis.__appsInternal;
   // `json` skips the search for bytes in the arguments. Only `binary` values hold bytes, and `wire` notes them.

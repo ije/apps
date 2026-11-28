@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsExecute) => {
   const internal = globalThis.__appsInternal;
   const cryptoCodec = globalThis.__appsCryptoCodec, { decode: decodeBytes } = globalThis.__appsBytes;

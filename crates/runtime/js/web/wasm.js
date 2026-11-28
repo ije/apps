@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   if (typeof WebAssembly === 'undefined') return;
   const { Module, Instance } = WebAssembly;
