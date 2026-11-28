@@ -428,7 +428,9 @@ fn window_preload_runs_after_the_package_preload() {
     import {app, BrowserWindow} from 'electron';
     import path from 'node:path';
     import {fileURLToPath} from 'node:url';
+    function early() { return new BrowserWindow({webPreferences: {preload: later}}); }
     const preload = path.join(__dirname, 'preload.js');
+    const later = path.join(__dirname, 'preload.ts');
     const preloadPath = fileURLToPath(new URL('./preload.ts', import.meta.url));
     app.whenReady().then(async () => {
       const options = {show: false, webPreferences: {sandbox: true, preload: path.join(__dirname, 'preload')}};
@@ -438,6 +440,7 @@ fn window_preload_runs_after_the_package_preload() {
         new BrowserWindow({webPreferences: {preload: fileURLToPath(new URL('./preload.ts', import.meta.url))}}),
         new BrowserWindow({webPreferences: {preload}}),
         new BrowserWindow({webPreferences: {preload: preloadPath}}),
+        early(),
       ];
       for (const win of windows) await win.loadFile('./index.html', {query: {preload: '1'}});
       await windows[0].loadURL('data:text/html,<script type="module">if("api" in window)throw Error("HTML string")</script>');
@@ -464,7 +467,7 @@ fn missing_preloads_fail_only_app_windows() {
   let module = dir.path().join("node_modules/pkg");
   fs::create_dir_all(&module).unwrap();
   fs::write(module.join("package.json"), r#"{"main":"index.js"}"#).unwrap();
-  fs::write(module.join("index.js"), "import path from 'node:path';export const options={webPreferences:{preload:path.join(__dirname,'missing.js')}};").unwrap();
+  fs::write(module.join("index.js"), "import path from 'node:path';export const options={webPreferences:{preload:path.join(__dirname,'missing.js')}};const workerPath=path.join(__dirname,'dist','worker.js');export const start=()=>new Worker(workerPath);").unwrap();
   let entry = dir.path().join("main.ts");
   for (code, fails) in [
     (
@@ -480,15 +483,21 @@ fn missing_preloads_fail_only_app_windows() {
       "let file = process.argv[0]; new BrowserWindow({webPreferences: {preload: file}});",
       false,
     ),
+    (
+      "const file = path.join(__dirname, 'dist', 'worker.js'); new Worker(file);",
+      false,
+    ),
+    (
+      "new Worker(path.join(__dirname, 'dist', 'worker.js'));",
+      true,
+    ),
+    ("import {start} from 'pkg'; start();", false),
   ] {
     fs::write(&entry, format!("import {{BrowserWindow, WebContentsView}} from 'electron'; import path from 'node:path'; {code}")).unwrap();
     let result = compile(&entry, Realm::Main, None, Rc::default(), false, None);
     assert_eq!(result.is_err(), fails, "{code}");
     if let Err(error) = result {
-      assert!(
-        error.to_string().contains("Cannot find the preload"),
-        "{error:#}"
-      );
+      assert!(error.to_string().contains("Cannot find the"), "{error:#}");
     }
   }
 }

@@ -339,10 +339,16 @@ impl Builder {
       requires: Vec::new(),
       aliases: Vec::new(),
       paths: HashMap::new(),
+      followed: false,
       views: Vec::new(),
       resolved: serde_json::Map::new(),
       error: None,
     };
+    for statement in &program.body {
+      if let Statement::VariableDeclaration(declaration) = statement {
+        linker.record(declaration);
+      }
+    }
     linker.visit_program(&mut program);
     if let Some(error) = linker.error {
       return Err(error);
@@ -745,6 +751,7 @@ struct Linker<'a, 'b> {
   aliases: Vec<(oxc_semantic::SymbolId, &'static str)>,
   // The paths that `const` bindings hold, and the options of system web views, which run no preload.
   paths: HashMap<oxc_semantic::SymbolId, PathBuf>,
+  followed: bool,
   views: Vec<oxc_span::Span>,
   error: Option<anyhow::Error>,
 }
@@ -772,6 +779,21 @@ impl<'a> Linker<'a, '_> {
     )
     .parse_expression()
     .map_err(|_| anyhow::anyhow!("Cannot rewrite {code} in {}", self.path.display()))
+  }
+
+  // Keeps the paths of `const` bindings, so code can name them before or after.
+  fn record(&mut self, declaration: &VariableDeclaration<'a>) {
+    if declaration.kind != VariableDeclarationKind::Const {
+      return;
+    }
+    for declarator in &declaration.declarations {
+      if let (BindingPattern::BindingIdentifier(name), Some(init)) =
+        (&declarator.id, declarator.init.as_ref())
+        && let Some(path) = self.local_path(init)
+      {
+        self.paths.insert(name.symbol_id(), path);
+      }
+    }
   }
 
   fn local_path(&mut self, expression: &Expression<'a>) -> Option<PathBuf> {
@@ -803,15 +825,15 @@ impl<'a> Linker<'a, '_> {
         "__dirname" => Some(folder),
         _ => None,
       },
-      Expression::Identifier(name) => self
-        .paths
-        .get(
-          &self
-            .scoping
-            .get_reference(name.reference_id())
-            .symbol_id()?,
-        )
-        .cloned(),
+      Expression::Identifier(name) => {
+        let symbol = self
+          .scoping
+          .get_reference(name.reference_id())
+          .symbol_id()?;
+        let path = self.paths.get(&symbol).cloned();
+        self.followed |= path.is_some();
+        path
+      }
       Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
         "url" | "filename" if meta(&member.object) => Some(file()),
         "dirname" if meta(&member.object) => Some(folder),
@@ -916,16 +938,7 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
   }
 
   fn visit_variable_declaration(&mut self, declaration: &mut VariableDeclaration<'a>) {
-    if declaration.kind == VariableDeclarationKind::Const {
-      for declarator in &declaration.declarations {
-        if let (BindingPattern::BindingIdentifier(name), Some(init)) =
-          (&declarator.id, declarator.init.as_ref())
-          && let Some(path) = self.local_path(init)
-        {
-          self.paths.insert(name.symbol_id(), path);
-        }
-      }
-    }
+    self.record(declaration);
     walk_mut::walk_variable_declaration(self, declaration);
   }
 
@@ -1014,15 +1027,22 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
         }
         _ => None,
       };
+      self.followed = false;
       if let Some(arguments) = script
         && let Some(source) = arguments.first().and_then(Argument::as_expression)
         && let Some(path) = self.local_path(source)
-      {
-        let path = resolve_file(
+        // A missing file behind a `const` keeps the code as written, as before the build followed them.
+        && let Some(path) = match resolve_file(
           &path,
           entry_fields(self.builder.realm == Realm::Renderer, false),
-        )
-        .with_context(|| format!("Cannot find the worker {}", path.display()))?;
+        ) {
+          Ok(path) => Some(path),
+          Err(_) if self.followed => None,
+          Err(error) => {
+            return Err(error.context(format!("Cannot find the worker {}", path.display())));
+          }
+        }
+      {
         self.cacheable = false;
         let index = self.builder.script_chunk(path)?;
         let value = self
