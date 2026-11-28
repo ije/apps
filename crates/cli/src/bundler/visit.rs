@@ -196,7 +196,7 @@ impl Builder {
               id,
               Module {
                 code: format!(
-                  "const $appsDefault=__appsStyle({});",
+                  "const $appsDefault=$appsImport.style({});",
                   json!([path.to_string_lossy(), text])
                 ),
                 exports: vec![("default".into(), Export::Local("$appsDefault".into()))],

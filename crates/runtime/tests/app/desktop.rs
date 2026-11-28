@@ -973,6 +973,7 @@ fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
         app.whenReady().then(() => {
             new BrowserWindow({ show: false }).loadFile('apps:///index.html');
             new BrowserWindow({ show: false }).loadFile('apps:///other.html');
+            new BrowserWindow({ show: false }).loadFile('apps:///gone.html');
             setTimeout(() => process.exit(3), 20000);
         });
     "#;
@@ -984,12 +985,16 @@ fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
   let other = format!(
     "<b>one</b>{preload}<script>report('other', Math.random(), document.querySelector('b').textContent)</script>"
   );
+  let gone = format!(
+    "<style>b{{color:rgb(1,1,1)}}</style><b>x</b>{preload}<script>document.querySelector('style').remove(); report('gone', Math.random())</script>"
+  );
   let doc = apps_runtime::bundle::page(&index);
   let node = |tag: &str| doc.nodes.iter().position(|node| node.tag == tag).unwrap();
   let bundle = serde_json::json!({"files": [
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
         ["index.html", index],
         ["other.html", &other],
+        ["gone.html", &gone],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
     .arg("--bundle-fd=0")
@@ -1019,7 +1024,7 @@ fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
       .unwrap_or_else(|_| panic!("Expected a report"))
   };
   let mut seen = std::collections::HashMap::new();
-  while seen.len() < 2 {
+  while seen.len() < 3 {
     let report = next();
     seen.insert(report[0].as_str().unwrap().to_owned(), report);
   }
@@ -1040,6 +1045,20 @@ fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
   assert!(
     reports.recv_timeout(Duration::from_millis(300)).is_err(),
     "Only the named page reloads"
+  );
+  let style = apps_runtime::bundle::page(&gone)
+    .nodes
+    .iter()
+    .position(|node| node.tag == "style")
+    .unwrap();
+  let update =
+    serde_json::json!({"files": {}, "pages": {"gone.html": [[style, "b{color:rgb(2,2,2)}"]]}});
+  writeln!(input, "{update}").unwrap();
+  let report = next();
+  assert_eq!(report[0], "gone");
+  assert_ne!(
+    report[1], seen["gone"][1],
+    "A sheet that the page removed reloads the page"
   );
   child.kill().unwrap();
   let _ = child.wait();

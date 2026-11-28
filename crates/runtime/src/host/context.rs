@@ -391,10 +391,18 @@ impl JsContext {
       "apps:rejections",
     )?;
     if matches!(role, Role::Renderer(_)) {
+      let dev = crate::bundle::DEV.load(std::sync::atomic::Ordering::Relaxed);
+      if dev {
+        engine.eval("globalThis.__appsDev=true", "apps:dev")?;
+      }
       for (url, source) in runtime_sources(Runtime::Page) {
         if *url != "apps:gpu" || features.has(crate::bundle::Feature::WebGpu) {
           engine.run(source(), url)?;
         }
+      }
+      // Development CSS modules reach this only through their module loader.
+      if dev {
+        engine.eval_page("this.__appsStyle=__appsSheets.style", "apps:dev")?;
       }
       if !features.has(crate::bundle::Feature::JsExecute) {
         engine

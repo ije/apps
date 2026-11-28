@@ -612,7 +612,7 @@ fn update(
                 serde_json::from_str::<[Value; 2]>(
                   module["code"]
                     .as_str()?
-                    .strip_prefix("const $appsDefault=__appsStyle(")?
+                    .strip_prefix("const $appsDefault=$appsImport.style(")?
                     .strip_suffix(");")?,
                 )
                 .ok()

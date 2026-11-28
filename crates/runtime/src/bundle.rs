@@ -472,9 +472,13 @@ pub fn write(
   Ok(bytes.len())
 }
 
+// Pages of `apps run` get the hooks that swap sheets.
+pub(crate) static DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // `apps run` sends the bundle and its updates on this descriptor, a Windows handle on Windows. Children of the
 // app must not get it: they could read bundles or keep the pipe open.
 pub fn from_descriptor(fd: usize) -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
+  DEV.store(true, std::sync::atomic::Ordering::Relaxed);
   #[cfg(unix)]
   let input = unsafe {
     use std::os::fd::FromRawFd;

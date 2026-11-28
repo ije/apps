@@ -405,7 +405,7 @@ impl Desktop {
                   _ if url.scheme() != "apps" => continue,
                   serde_json::Value::Null => continue,
                   serde_json::Value::Array(sheets) => {
-                    serde_json::json!(["deliver", id, "sheets", [sheets]])
+                    serde_json::json!(["sheets", id, url.as_str(), sheets])
                   }
                   _ => serde_json::json!(["loadFile", id, url.as_str(), "page"]),
                 };
@@ -440,7 +440,6 @@ impl Desktop {
               Some("webviewReply") => "__appsWebviewReply",
               Some("filesPicked") => "__appsFilesPicked",
               Some("selectPicked") => "__appsSelectPicked",
-              Some("sheets") => "__appsSheets",
               _ => continue,
             };
             if let Some(renderer) = self.views[&id].renderer.clone() {
@@ -454,6 +453,22 @@ impl Desktop {
               if let Err(error) = scripted(cx.as_deref_mut(), || renderer.call(name, &values)) {
                 eprintln!("apps: page script: {error:#}");
               }
+            }
+          }
+          "sheets" => {
+            let renderer = self.views[&id].renderer.clone();
+            let sheets = args[3].to_string();
+            let swapped = renderer.is_some_and(|renderer| {
+              scripted(cx.as_deref_mut(), || {
+                renderer.call("__appsSheets", &[&sheets])
+              })
+              .is_ok_and(|swapped| swapped == "true")
+            });
+            if !swapped {
+              self.link.page(ToPage::Window(
+                id,
+                serde_json::json!({"op":"window","args":["loadFile", id, args[2], "page"]}),
+              ));
             }
           }
           "edit" => {

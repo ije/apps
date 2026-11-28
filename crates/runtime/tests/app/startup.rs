@@ -63,7 +63,7 @@ fn runs_runtime_scripts_and_app_code_from_bundled_bytecode() {
   let files = bbtree::unsync::BBTreeMap::from([
         ("app.js".into(), define("__apps.app.whenReady().then(() => new __apps.BrowserWindow().loadFile('apps:///page.html'));")),
         ("page.html".into(), "<h1>Bytecode</h1><script type='preload' src='apps:///script-1.js'></script><script type='module' src='apps:///script-0.js'></script>".into()),
-        ("script-0.js".into(), chunk("if(document.querySelector('h1').textContent!=='Bytecode'||new URL('a','https://b.c/').href!=='https://b.c/a')throw Error('renderer');")),
+        ("script-0.js".into(), chunk("if(document.querySelector('h1').textContent!=='Bytecode'||new URL('a','https://b.c/').href!=='https://b.c/a'||typeof __appsSheets+typeof __appsStyle!=='undefinedundefined')throw Error('renderer');")),
         ("script-1.js".into(), chunk("if(!new TextEncoder().encode('x').length)throw Error('preload');")),
     ]);
   let main = apps_runtime::jsc::script_source(&files, true);
