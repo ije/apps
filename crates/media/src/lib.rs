@@ -769,11 +769,22 @@ struct Shared {
 }
 
 impl Shared {
-  // An idle player parks its decoder and its thread ends, so a new thread takes it back here.
+  // An idle player parks its decoder and its thread ends, so a new thread takes it back here when the
+  // player has work. A paused player keeps it parked.
   fn wake(self: &Arc<Self>, state: &mut State) {
-    match state.parked.take() {
-      Some(decoder) => spawn(self, state, move |shared| run(shared, decoder)),
-      None => self.signal.notify_one(),
+    if state.parked.is_none() {
+      return self.signal.notify_one();
+    }
+    let busy = state.closed
+      || state.playing
+      || state.seek.is_some()
+      || state.speed.is_some()
+      || state.show && !state.frames.is_empty();
+    if let Some(decoder) = state
+      .parked
+      .take_if(|decoder| busy || decoder.target.is_some())
+    {
+      spawn(self, state, move |shared| run(shared, decoder));
     }
   }
 
@@ -1728,7 +1739,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
       }
     };
-    wait(&|state| state.parked.is_some());
+    wait(&|state| state.parked.is_some() && state.ready);
+    // A paused player starts no thread for frames and controls.
+    for _ in 0..100 {
+      let mut frame = unsafe { std::mem::zeroed() };
+      assert!(!unsafe { apps_media_frame(media, 1, &mut frame) });
+      unsafe { apps_media_control(media, 1, VOLUME, 0.5) };
+      assert!(lock(&shared.state).parked.is_some());
+    }
     // Freed bytes would get these values.
     let reused: Vec<_> = (0..64).map(|_| vec![0x55u8; bytes.len()]).collect();
     unsafe { apps_media_control(media, 1, PLAY, 0.) };
