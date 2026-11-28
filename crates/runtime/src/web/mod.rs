@@ -24,8 +24,11 @@ use tokio::sync::mpsc::{self, Receiver, Sender, error::TryRecvError};
 use url::{Url, quirks};
 
 static NETWORK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-static ROOTS: OnceLock<Arc<NativeRoots>> = OnceLock::new();
+static TLS: [OnceLock<Arc<rustls::ClientConfig>>; 2] = [OnceLock::new(), OnceLock::new()];
+static ROOTS: [OnceLock<Arc<NativeRoots>>; 2] = [OnceLock::new(), OnceLock::new()];
+type Verifier = Option<Arc<rustls::client::WebPkiServerVerifier>>;
+// The OS roots, and the OS roots with NODE_EXTRA_CA_CERTS for Node APIs.
+static LOADED: OnceLock<[Verifier; 2]> = OnceLock::new();
 
 // Boxed, so all network tasks share one compiled task.
 pub(crate) fn boxed(
@@ -56,10 +59,7 @@ pub(crate) fn network() -> Result<&'static tokio::runtime::Runtime> {
 }
 
 #[derive(Debug)]
-pub(crate) struct NativeRoots(
-  OnceLock<Option<Arc<rustls::client::WebPkiServerVerifier>>>,
-  rustls::crypto::WebPkiSupportedAlgorithms,
-);
+pub(crate) struct NativeRoots(bool, rustls::crypto::WebPkiSupportedAlgorithms);
 
 impl rustls::client::danger::ServerCertVerifier for NativeRoots {
   fn verify_server_cert(
@@ -101,56 +101,68 @@ impl rustls::client::danger::ServerCertVerifier for NativeRoots {
 
 impl NativeRoots {
   fn verifier(&self) -> Option<&Arc<rustls::client::WebPkiServerVerifier>> {
-    self
-      .0
-      .get_or_init(|| {
-        use rustls::pki_types::{CertificateDer, pem::PemObject};
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        if let Some(pem) =
-          std::env::var_os("NODE_EXTRA_CA_CERTS").and_then(|path| std::fs::read(path).ok())
-        {
-          roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&pem).flatten());
-        }
+    LOADED.get_or_init(|| {
+      use rustls::pki_types::{CertificateDer, pem::PemObject};
+      let mut roots = rustls::RootCertStore::empty();
+      roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+      let build = |roots| {
         rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
           .build()
           .ok()
-      })
-      .as_ref()
+      };
+      let plain = build(roots.clone());
+      let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS") else {
+        return [plain.clone(), plain];
+      };
+      match std::fs::read(&path) {
+        Ok(pem) => {
+          roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&pem).flatten());
+          [plain, build(roots)]
+        }
+        Err(error) => {
+          eprintln!(
+            "Warning: Ignoring extra certs from `{}`, load failed: {error}",
+            path.display()
+          );
+          [plain.clone(), plain]
+        }
+      }
+    })[usize::from(self.0)]
+    .as_ref()
   }
 }
 
 // Loading the OS root certificates takes about 100 ms, so it runs on a thread of its own, not on the network thread.
 pub(crate) async fn load_roots() {
-  let roots = roots();
-  if roots.0.get().is_none() {
+  if LOADED.get().is_none() {
     let (done, loaded) = tokio::sync::oneshot::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-      roots.verifier();
+      roots(false).verifier();
       let _ = done.send(());
     });
     let _ = loaded.await;
   }
 }
 
-pub(crate) fn roots() -> Arc<NativeRoots> {
-  ROOTS
+/// `node` adds the certificates of NODE_EXTRA_CA_CERTS, as Node.js does for its APIs.
+pub(crate) fn roots(node: bool) -> Arc<NativeRoots> {
+  ROOTS[usize::from(node)]
     .get_or_init(|| {
       Arc::new(NativeRoots(
-        OnceLock::new(),
+        node,
         rustls::crypto::ring::default_provider().signature_verification_algorithms,
       ))
     })
     .clone()
 }
 
-pub(crate) fn tls() -> Arc<rustls::ClientConfig> {
-  TLS
+pub(crate) fn tls(node: bool) -> Arc<rustls::ClientConfig> {
+  TLS[usize::from(node)]
     .get_or_init(|| {
       Arc::new(
         rustls::ClientConfig::builder()
           .dangerous()
-          .with_custom_certificate_verifier(roots())
+          .with_custom_certificate_verifier(roots(node))
           .with_no_client_auth(),
       )
     })
@@ -161,7 +173,7 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
   let client: Client<_, http_body_util::Empty<bytes::Bytes>> =
     Client::builder(hyper_util::rt::TokioExecutor::new()).build(hyper_rustls::HttpsConnector::new(
       Connector(false),
-      tls(),
+      tls(false),
       false,
       Arc::new(hyper_rustls::DefaultServerNameResolver::default()),
     ));
@@ -530,7 +542,7 @@ impl State {
               .pool_timer(hyper_util::rt::TokioTimer::new())
               .build(hyper_rustls::HttpsConnector::new(
                 Connector(renderer),
-                tls(),
+                tls(!renderer),
                 false,
                 Arc::new(hyper_rustls::DefaultServerNameResolver::default()),
               ))

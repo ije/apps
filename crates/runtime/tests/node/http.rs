@@ -288,3 +288,22 @@ fn fetch_errors_have_node_codes_in_node_contexts() {
     "#,
   );
 }
+
+#[test]
+fn tls_calls_check_server_identity_and_net_honors_lookup() {
+  let port = tls_server(CERT, KEY, None);
+  run(
+    &(format!("const port={port},ca=`{CERT}`;")
+      + r#"
+        const {assert,https,crypto}=__apps,net=__apps.module.createRequire()('net');
+        const get=options=>new Promise((resolve,reject)=>https.get({host:'127.0.0.1',port,ca,agent:false,...options},res=>{res.resume();res.on('end',()=>resolve('ok'));}).on('error',reject));
+        let seen;
+        assert.strictEqual(await get({checkServerIdentity:(host,cert)=>{seen=[host,cert.fingerprint256===crypto.createHash('sha256').update(cert.raw).digest('hex').toUpperCase().match(/../g).join(':')];}}),'ok');
+        assert.deepStrictEqual(seen,['127.0.0.1',true]);
+        await assert.rejects(get({checkServerIdentity:()=>Object.assign(new Error('pinned'),{code:'ERR_PIN'})}),{code:'ERR_PIN'});
+        const looked=[],socket=net.connect({host:'example.test',port,lookup:(host,options,callback)=>{looked.push(host);callback(null,'127.0.0.1',4);}});
+        await new Promise((resolve,reject)=>{socket.on('connect',resolve);socket.on('error',reject);});
+        assert.deepStrictEqual([looked,socket.remoteAddress],[['example.test'],'127.0.0.1']);socket.destroy();
+    "#),
+  );
+}

@@ -215,7 +215,7 @@ impl State {
             let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
             crate::web::load_roots().await;
             Box::new(
-              TlsConnector::from(crate::web::tls())
+              TlsConnector::from(crate::web::tls(!renderer))
                 .connect(name, stream)
                 .await?,
             )

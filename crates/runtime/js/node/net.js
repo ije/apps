@@ -28,7 +28,7 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
       super({ ...options, emitClose: false }); this.connecting = false; this.pending = true; this.bytesRead = 0; this.bytesWritten = 0; this._referenced = true; this.allowHalfOpen = !!options.allowHalfOpen;
       this._read = () => { if (this._paused && !this.destroyed) { this._paused = false; call('web.tcp.pause', this._socket, false); } };
       this._write = (chunk, _encoding, callback) => {
-        if (this._socket === undefined) { callback(fail('ERR_SOCKET_CLOSED', 'Socket is closed', Error)); return; }
+        if (this._socket === undefined) { if (this.connecting) this._pending = () => this._write(chunk, _encoding, callback); else callback(fail('ERR_SOCKET_CLOSED', 'Socket is closed', Error)); return; }
         this._written = callback;
         try { call('web.tcp.write', this._socket, chunk); } catch (error) { this._written = null; callback(error); }
       };
@@ -46,7 +46,7 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
         };
         next();
       };
-      this._final = callback => { this._finished = callback; if (this._socket === undefined) callback(); else call('web.tcp.end', this._socket); };
+      this._final = callback => { if (this._socket === undefined && this.connecting) { this._pending = () => this._final(callback); return; } this._finished = callback; if (this._socket === undefined) callback(); else call('web.tcp.end', this._socket); };
       if (options.fd !== undefined) { this._socket = call('web.tcp.open', options.fd); sockets.set(this._socket, this); this.pending = false; }
     }
     connect(...args) {
@@ -55,13 +55,26 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
       if (options.path === undefined) options.port = port(options.port, 'Port');
       if (listener) this.once('connect', listener);
       this.connecting = true; this.pending = true; this._lookup = options.path === undefined && !call('web.tcp.ip', options.host ??= 'localhost') ? options.host : undefined;
-      this._socket = call('web.tcp.connect', { host: options.host, port: options.port, path: options.path }); sockets.set(this._socket, this);
+      if (typeof options.lookup === 'function' && this._lookup) {
+        this._lookup = undefined;
+        options.lookup(options.host, { family: options.family ?? 0, hints: options.hints ?? 0, all: false }, (error, address, family) => {
+          if (Array.isArray(address)) ({ address, family } = address[0] ?? {});
+          this.emit('lookup', error, address, family, options.host);
+          if (this.destroyed) return;
+          if (error) this.destroy(error); else this._open({ ...options, host: address });
+        });
+      } else this._open(options);
       if (options.timeout) this.setTimeout(options.timeout);
       if (options.signal) {
         const abort = () => this.destroy(Object.assign(new Error('The operation was aborted', { cause: options.signal.reason }), { name: 'AbortError', code: 'ABORT_ERR' }));
         if (options.signal.aborted) queueMicrotask(abort); else { options.signal.addEventListener('abort', abort, { once: true }); this.once('close', () => options.signal.removeEventListener('abort', abort)); }
       }
       return this;
+    }
+    _open(options) {
+      this._socket = call('web.tcp.connect', { host: options.host, port: options.port, path: options.path }); sockets.set(this._socket, this);
+      this._opened?.();
+      const pending = this._pending; this._pending = null; pending?.();
     }
     _destroy(error, callback) {
       // The callbacks of a batch in flight fail, like the queued writes that destroy() fails.
@@ -179,12 +192,13 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
       if (settings.pfx) throw unsupported('PFX certificates');
       super(options); this.encrypted = true; this.authorized = false; this.authorizationError = null; this.alpnProtocol = false; this.servername = options.servername || options.host || 'localhost';
       this._settings = { servername: this.servername, ca: settings.ca && [].concat(settings.ca).join('\n'), cert: settings.cert && [].concat(settings.cert).join('\n'), key: settings.key && [].concat(settings.key).join('\n'), alpn: [...options.ALPNProtocols ?? []].map(item => Buffer.from(item).toString('latin1')), reject: !!(options.rejectUnauthorized ?? globalThis.process?.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0') };
+      this._check = typeof options.checkServerIdentity === 'function' ? options.checkServerIdentity : null;
       if (!socket) return;
       if (socket._socket === undefined) throw fail('ERR_SOCKET_CLOSED', 'Socket is closed', Error);
       this._socket = socket._socket; socket._upgrade = this; this.once('close', () => socket.destroy());
       call('web.tcp.tls', this._socket, this._settings);
     }
-    connect(...args) { super.connect(...args); call('web.tcp.tls', this._socket, this._settings); return this; }
+    connect(...args) { this._opened = () => call('web.tcp.tls', this._socket, this._settings); return super.connect(...args); }
     getProtocol() { return this._secure?.protocol ?? null; }
     getCipher() {
       const { cipher, protocol } = this._secure ?? {};
@@ -192,7 +206,7 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
       const standardName = 'TLS_' + (cipher >> 8 === 0x13 ? '' : `ECDHE_${[0xc02f, 0xc030, 0xcca8].includes(cipher) ? 'RSA' : 'ECDSA'}_WITH_`) + ([0x1301, 0xc02b, 0xc02f].includes(cipher) ? 'AES_128_GCM_SHA256' : [0x1302, 0xc02c, 0xc030].includes(cipher) ? 'AES_256_GCM_SHA384' : 'CHACHA20_POLY1305_SHA256');
       return { name: protocol === 'TLSv1.3' ? standardName : standardName.slice(4).replace('_WITH_', '_').replace(/AES_(\d+)/, 'AES$1').replace('POLY1305_SHA256', 'POLY1305').replaceAll('_', '-'), standardName, version: protocol };
     }
-    getPeerCertificate() { return this._secure ? { raw: this._secure.raw } : {}; }
+    getPeerCertificate() { const { raw, fingerprint, fingerprint256 } = this._secure ?? {}; return raw ? { raw, fingerprint, fingerprint256 } : {}; }
   }
   class TLSServer extends Server { constructor() { super(); throw unsupported('servers'); } }
   const tls = {
@@ -226,7 +240,10 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
         else if (event.kind === 'data') { const data = Buffer.from(decode(event.bytes).buffer); socket.bytesRead += data.length; socket._touch(); if (!socket.push(data) && !socket._paused) { socket._paused = true; call('web.tcp.pause', event.id, true); } }
         else if (event.kind === 'written') { socket.bytesWritten += event.bytes; socket._touch(); const callback = socket._written; socket._written = null; callback?.(); }
         else if (event.kind === 'tls') { const next = socket._upgrade; if (next) { sockets.set(event.id, next); Object.assign(next, event.address, { connecting: false, pending: false, _paused: socket._paused }); socket._socket = undefined; socket._paused = false; } }
-        else if (event.kind === 'secure') { socket.authorized = !event.error; socket.authorizationError = event.error ?? null; socket.alpnProtocol = event.alpn ?? false; socket._secure = { ...event, raw: Buffer.from(decode(event.bytes).buffer) }; socket.emit('secureConnect'); }
+        else if (event.kind === 'secure') { socket.authorized = !event.error; socket.authorizationError = event.error ?? null; socket.alpnProtocol = event.alpn ?? false; socket._secure = { ...event, raw: Buffer.from(decode(event.bytes).buffer) };
+          const mismatch = !event.error && socket._check?.(socket.servername, socket.getPeerCertificate());
+          if (mismatch) { socket.authorized = false; socket.authorizationError = mismatch.code ?? mismatch.message; if (socket._settings.reject) { socket.destroy(mismatch); continue; } }
+          socket.emit('secureConnect'); }
         else if (event.kind === 'finish') { const callback = socket._finished; socket._finished = null; callback?.(); }
         else if (event.kind === 'end') { socket.push(null); if (!socket.allowHalfOpen && socket.writable) socket.end(); }
         else if (event.kind === 'error') socket.destroy(failure(event));

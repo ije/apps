@@ -400,7 +400,7 @@ async fn run(
       })?;
     let (_, session) = secure.get_ref();
     let modern = session.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
-    let event = json!({
+    let mut event = json!({
         "kind": "secure",
         "protocol": if modern { "TLSv1.3" } else { "TLSv1.2" },
         "cipher": session.negotiated_cipher_suite().map(|suite| u16::from(suite.suite())),
@@ -411,6 +411,19 @@ async fn run(
       .peer_certificates()
       .and_then(|certs| certs.first())
       .map_or(Vec::new(), |cert| cert.to_vec());
+    for (name, algorithm) in [
+      ("fingerprint", &ring::digest::SHA1_FOR_LEGACY_USE_ONLY),
+      ("fingerprint256", &ring::digest::SHA256),
+    ] {
+      let digest = ring::digest::digest(algorithm, &cert);
+      event[name] = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+        .into();
+    }
     if !events(Payload::with_bytes(event, "bytes", cert)).await {
       return Ok(());
     }
@@ -709,7 +722,7 @@ impl State {
                 }
                 rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build()?
               }
-              None => crate::web::roots(),
+              None => crate::web::roots(true),
             };
             let checked = Arc::new(Checked {
               verifier,
