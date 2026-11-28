@@ -547,3 +547,42 @@ fn preload_fetch_does_not_trust_extra_certificates() {
     "#),
   );
 }
+
+#[test]
+fn brotli_streams_give_output_in_chunk_size_pieces() {
+  run(
+    r#"
+        const {assert,zlib}=__apps,br=Buffer.from('W5JfgV9gB2ysXbhKk8+CgEdXARh7AQ==','base64'),sizes=[];
+        const stream=zlib.createBrotliDecompress({chunkSize:1024});let text='';
+        stream.on('data',chunk=>{sizes.push(chunk.length);text+=chunk;});
+        await new Promise((resolve,reject)=>{stream.on('end',resolve);stream.on('error',reject);stream.end(br);});
+        assert.strictEqual(text,'abc'.repeat(30000)+'end');
+        assert.ok(sizes.slice(0,-1).every(size=>size===1024)&&sizes.at(-1)<=1024,String(sizes.slice(0,3)));
+    "#,
+  );
+}
+
+#[test]
+fn stream_options_that_are_not_functions_keep_the_defaults() {
+  run(
+    r#"
+        const {assert,stream}=__apps;
+        for(const [Type,name] of [[stream.Readable,'read'],[stream.Readable,'destroy'],[stream.Writable,'write'],[stream.Writable,'writev'],[stream.Writable,'final'],[stream.Transform,'transform'],[stream.Transform,'flush']])
+            assert.strictEqual(new Type({[name]:2})['_'+name],Type.prototype['_'+name],name);
+    "#,
+  );
+}
+
+#[test]
+fn ws_clients_send_their_headers() {
+  run(
+    r#"
+        const {assert,http,ws}=__apps,server=http.createServer(),wss=new ws.WebSocketServer({server});let seen;
+        wss.on('connection',(socket,req)=>{seen=req.headers['x-token'];socket.on('message',data=>socket.send(data));});
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const client=new ws.WebSocket(`ws://127.0.0.1:${server.address().port}/`,{headers:{'X-Token':'secret'}});
+        await new Promise((resolve,reject)=>{client.on('open',()=>client.send('hi'));client.on('message',resolve);client.on('error',reject);});
+        assert.strictEqual(seen,'secret');client.close();wss.close();server.close();
+    "#,
+  );
+}
