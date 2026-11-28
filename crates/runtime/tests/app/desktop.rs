@@ -985,3 +985,41 @@ fn late_window_states_keep_the_size_of_set_size() {
     "{text}"
   );
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn session_data_works_without_a_web_view_and_stays_on_disk() {
+  let common = r#"
+        const { app, session, webContents } = __apps;
+        const cookies = session.defaultSession.cookies, url = 'https://apps-session-test.example/';
+        const names = async () => (await cookies.get({ url })).map(cookie => cookie.name).sort().join();
+        const check = (ok, what) => { if (!ok) { console.error('SESSION_FAIL ' + what); process.exit(2); } };
+        app.whenReady().then(async () => {
+            setTimeout(() => process.exit(3), 8000);
+    "#;
+  let first = r#"
+            await cookies.set({ url, name: 'kept', value: '1', expirationDate: Date.now() / 1000 + 600 });
+            await cookies.set({ url, name: 'gone', value: '2', expirationDate: Date.now() / 1000 + 600 });
+            await cookies.remove(url, 'gone');
+            check(await names() === 'kept', 'first run ' + await names());
+            check(webContents.getAllWebContents().length === 0, 'web contents');
+            console.log('SESSION_OK'); app.quit();
+        });
+    "#;
+  let second = r#"
+            check(await names() === 'kept', 'second run ' + await names());
+            await session.defaultSession.clearStorageData();
+            check(await names() === '', 'cleared ' + await names());
+            console.log('SESSION_OK'); app.quit();
+        });
+    "#;
+  for main in [first, second] {
+    let output = run_window_test(&format!("{common}{main}"), "<body></body>");
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(
+      output.status.success() && text.contains("SESSION_OK"),
+      "{text}"
+    );
+  }
+}

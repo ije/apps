@@ -36,7 +36,7 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
     #open = null;
     constructor(options = {}) {
       super();
-      Object.defineProperty(this, 'id', { value: call('browser.create', { partition: options.partition || 'persist:default', javascript: options.javascript ?? true, inspectable: options.devTools ?? true, navigation: true, ...(options.show ? { show: true } : {}) }) });
+      Object.defineProperty(this, 'id', { value: call('browser.create', { partition: options.partition || 'persist:default', javascript: options.javascript ?? true, inspectable: options.devTools ?? true, navigation: true, ...(options.show ? { show: true } : {}), ...(options.store ? { store: true } : {}) }) });
       this.#devTools = options.devTools !== false;
       this.#partition = options.partition;
       contents.set(this.id, this);
@@ -292,9 +292,9 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       super();
       this.#partition = partition;
       this.cookies = Object.assign(new EventEmitter(), {
-        get: (filter = {}) => this.#live()?._request('cookies.get', { filter }) ?? Promise.resolve([]),
+        get: (filter = {}) => this.#data('cookies.get', { filter }, []),
         set: details => this.#contents()._request('cookies.set', { details }),
-        remove: (url, name) => this.#live()?._request('cookies.remove', { filter: { url: String(url), name: String(name) } }) ?? Promise.resolve(),
+        remove: (url, name) => this.#data('cookies.remove', { filter: { url: String(url), name: String(name) } }),
         flushStore: async () => {},
       });
       const noop = () => {};
@@ -302,12 +302,14 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       this.serviceWorkers = new EventEmitter();
       this.protocol = globalThis.__apps?.protocol;
     }
-    #contents() { return this.#live() ?? partitions.set(this.#partition, new WebContents({ partition: this.#partition })).get(this.#partition); }
-    // A hidden web view costs a WebKit process, so reads and clears start none.
+    // On macOS the data store works without a view. Elsewhere a hidden web view holds it, so a partition in
+    // memory, which has no data before its first view, starts none.
+    #contents() { return this.#live() ?? partitions.set(this.#partition, new WebContents({ partition: this.#partition, store: true })).get(this.#partition); }
     #live() { if (partitions.has(this.#partition)) return partitions.get(this.#partition); for (const item of contents.values()) if (item.session === this) return item; }
+    #data(operation, arguments_, empty = null) { return this.#live() || process.platform === 'darwin' || this.isPersistent() ? this.#contents()._request(operation, arguments_) : Promise.resolve(empty); }
     get storagePath() { return null; }
     get availableSpellCheckerLanguages() { return []; }
-    clearStorageData() { return this.#live()?._request('clearStorage', {}) ?? Promise.resolve(); }
+    clearStorageData() { return this.#data('clearStorage', {}); }
     clearCache() { return this.clearStorageData(); }
     clearAuthCache() { return Promise.resolve(); }
     clearHostResolverCache() { return Promise.resolve(); }

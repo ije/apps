@@ -8,6 +8,8 @@ typedef void (*AppsCallback)(void *, const char *);
 
 @interface AppsBrowser : NSObject <WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate, NSWindowDelegate>
 @property(nonatomic, strong) WKWebView *view;
+// A browser with `store` has no view: it reads and clears the data of its partition.
+@property(nonatomic, strong) WKWebsiteDataStore *store;
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic) AppsCallback callback;
 @property(nonatomic) void *context;
@@ -126,6 +128,8 @@ void *apps_browser_create(void *parent, const char *optionsJSON, const char *scr
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     WKWebsiteDataStore *store = AppsDataStore(options[@"partition"] ?: @"");
     if (!store) return NULL;
+    owner.store = store;
+    if ([options[@"store"] boolValue]) return (__bridge_retained void *)owner;
     configuration.websiteDataStore = store;
     WKWebpagePreferences *preferences = [WKWebpagePreferences new];
     preferences.allowsContentJavaScript = options[@"javascript"] ? [options[@"javascript"] boolValue] : YES;
@@ -259,7 +263,7 @@ char *apps_browser_command(void *handle, const char *operation, const char *argu
         }];
     } else if ([op hasPrefix:@"cookies."]) {
         NSNumber *request = args[@"id"];
-        WKHTTPCookieStore *store = view.configuration.websiteDataStore.httpCookieStore;
+        WKHTTPCookieStore *store = owner.store.httpCookieStore;
         if ([op isEqualToString:@"cookies.set"]) {
             NSDictionary *details = args[@"details"];
             NSURL *url = [NSURL URLWithString:details[@"url"]];
@@ -295,7 +299,7 @@ char *apps_browser_command(void *handle, const char *operation, const char *argu
         }
     } else if ([op isEqualToString:@"clearStorage"]) {
         NSNumber *request = args[@"id"];
-        [view.configuration.websiteDataStore removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast completionHandler:^{ AppsEmit(owner, @{ @"type": @"evaluation", @"id": request, @"value": [NSNull null] }); }];
+        [owner.store removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast completionHandler:^{ AppsEmit(owner, @{ @"type": @"evaluation", @"id": request, @"value": [NSNull null] }); }];
     } else if ([op isEqualToString:@"capture"]) {
         NSNumber *request = args[@"id"];
         WKSnapshotConfiguration *configuration = [WKSnapshotConfiguration new];

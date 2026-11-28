@@ -1084,20 +1084,6 @@ fn focus_ready_to_show_and_late_states_follow_electron() {
 }
 
 #[test]
-fn session_reads_start_no_hidden_web_view() {
-  let code = "globalThis.result=[];__apps.app.whenReady().then(()=>{const session=__apps.session.defaultSession;session.cookies.get({}).then(value=>result.push(JSON.stringify(value)),()=>result.push('error'));session.clearStorageData().then(()=>result.push('cleared'),()=>result.push('error'));globalThis.id=new __apps.BrowserWindow().webContents.id})";
-  let desktop = app(code, &[], std::path::PathBuf::new());
-  desktop.js().tick().unwrap();
-  assert_eq!(
-    desktop
-      .js()
-      .eval("result.join('|') + '|' + id", "test")
-      .unwrap(),
-    "[]|cleared|1"
-  );
-}
-
-#[test]
 fn uncaught_exceptions_of_main_log_and_go_on() {
   let code = "setTimeout(()=>{throw Error('timer failure')});queueMicrotask(()=>{throw Error('task failure')});setImmediate(()=>{throw Error('immediate failure')});setTimeout(()=>globalThis.after=1,5)";
   let desktop = app(code, &[], std::path::PathBuf::new());
