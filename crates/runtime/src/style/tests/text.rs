@@ -1389,3 +1389,39 @@ fn a_change_under_a_reversed_list_counts_its_items_again() {
   let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
   assert_eq!([out.list_items[&a], out.list_items[&d]], [4, 1]);
 }
+
+#[test]
+fn a_new_sheet_with_counter_rules_counts_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p::before{{content:counter(s)}}</style><div class=c><p>a</p><p id=b>b</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let b = element(&doc, "#b");
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"0\"")
+  );
+  let head = element(&doc, "head");
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "style".into(),
+    text: ".c p{counter-increment:s 2}".into(),
+    parent: Some(head),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(head).unwrap().children.push(added);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"4\"")
+  );
+  doc.nodes[added].text = ".c p{counter-increment:s 3}".into();
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"6\"")
+  );
+}
