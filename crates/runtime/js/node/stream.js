@@ -40,8 +40,8 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     const objectMode = !!(options.objectMode || options.readableObjectMode);
     stream._readableState = { objectMode, highWaterMark: options.readableHighWaterMark ?? options.highWaterMark ?? marks[+objectMode], buffer: [], length: 0, flowing: null, dataEmitted: false, ended: false, endEmitted: false, reading: false, consumed: false, listening: false, pending: false, draining: false, ending: false, decoder: null, encoding: null, pipes: [], autoDestroy: options.autoDestroy !== false, emitClose: options.emitClose !== false };
     stream.destroyed = false; stream.closed = false; stream.errored = null;
-    if (options.read) stream._read = options.read;
-    if (options.destroy) stream._destroy = options.destroy;
+    if (typeof options.read === 'function') stream._read = options.read;
+    if (typeof options.destroy === 'function') stream._destroy = options.destroy;
     if (options.encoding) stream.setEncoding(options.encoding);
     if (options.signal) addAbortSignal(options.signal, stream);
   };
@@ -255,10 +255,10 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     const objectMode = !!(options.objectMode || options.writableObjectMode);
     stream._writableState = { objectMode, highWaterMark: options.writableHighWaterMark ?? options.highWaterMark ?? marks[+objectMode], buffer: [], length: 0, writing: false, corked: 0, needDrain: false, finishers: [], ending: false, finalCalled: false, finished: false, decodeStrings: options.decodeStrings !== false, defaultEncoding: options.defaultEncoding ?? 'utf8', autoDestroy: options.autoDestroy !== false, emitClose: options.emitClose !== false };
     stream.destroyed = false; stream.closed = false; stream.errored = null;
-    if (options.write) stream._write = options.write;
-    if (options.writev) stream._writev = options.writev;
-    if (options.final) stream._final = options.final;
-    if (options.destroy) stream._destroy = options.destroy;
+    if (typeof options.write === 'function') stream._write = options.write;
+    if (typeof options.writev === 'function') stream._writev = options.writev;
+    if (typeof options.final === 'function') stream._final = options.final;
+    if (typeof options.destroy === 'function') stream._destroy = options.destroy;
     if (options.signal) addAbortSignal(options.signal, stream);
   };
   function Writable(options) { if (!(this instanceof Writable)) return new Writable(options); Stream.call(this, options); initWritable(this, options); }
@@ -364,8 +364,8 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
   function Transform(options = {}) {
     if (!(this instanceof Transform)) return new Transform(options);
     Duplex.call(this, options);
-    if (options.transform) this._transform = options.transform;
-    if (options.flush) this._flush = options.flush;
+    if (typeof options.transform === 'function') this._transform = options.transform;
+    if (typeof options.flush === 'function') this._flush = options.flush;
   }
   inherit(Transform, Duplex);
   define(Transform, class {

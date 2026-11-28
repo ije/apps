@@ -246,9 +246,9 @@ globalThis.__appsWeb = (call, codec, node) => {
     }
     sort() { params.get(this).list.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); updateParams(this); }
     *entries() { for (let i = 0; i < params.get(this).list.length; i++) yield params.get(this).list[i].slice(); }
-    *keys() { for (const [key] of this) yield key; }
-    *values() { for (const [, value] of this) yield value; }
-    forEach(fn, thisArg) { for (const [key, value] of this) fn.call(thisArg, value, key, this); }
+    *keys() { for (let i = 0; i < params.get(this).list.length; i++) yield params.get(this).list[i][0]; }
+    *values() { for (let i = 0; i < params.get(this).list.length; i++) yield params.get(this).list[i][1]; }
+    forEach(fn, thisArg) { for (let i = 0; i < params.get(this).list.length; i++) { const [key, value] = params.get(this).list[i]; fn.call(thisArg, value, key, this); } }
     [Symbol.iterator]() { return this.entries(); }
     toString() { return params.get(this).list.map(([name, value]) => `${form(name)}=${form(value)}`).join('&'); }
   }
@@ -799,7 +799,7 @@ globalThis.__appsWeb = (call, codec, node) => {
         state.pullDone?.(); state.pullDone = null;
       } else {
         if (event.kind === 'done') state.controller?.deref()?.close();
-        else { const error = new TypeError(event.message); if (event.blocked) blocked.add(error); state.reject(error); state.controller?.deref()?.error(error); }
+        else { const error = new TypeError(event.message, event.code ? { cause: Object.assign(new Error(`${event.syscall} ${event.code}`), { code: event.code, errno: event.errno, syscall: event.syscall }) } : undefined); if (event.blocked) blocked.add(error); state.reject(error); state.controller?.deref()?.error(error); }
         state.pullDone?.(); cleanup(event.id, state);
       }
     }

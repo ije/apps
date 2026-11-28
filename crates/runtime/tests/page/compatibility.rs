@@ -1139,7 +1139,7 @@ fn node_http_classes_ports_and_errors() {
         assert.strictEqual(inUse.message,`listen EADDRINUSE: address already in use 127.0.0.1:${port}`);assert.ok(inUse.code==='EADDRINUSE'&&inUse.syscall==='listen'&&inUse.port===port);
         await new Promise(resolve=>server.close(resolve));
         assert.strictEqual(await new Promise(resolve=>server.close(resolve)).then(error=>error.code),'ERR_SERVER_NOT_RUNNING');
-        const refused=await new Promise(resolve=>http.get(`http://127.0.0.1:${port}/`).on('error',resolve));
+        const refused=await new Promise(resolve=>http.get(`http://127.0.0.1:${port}/`,{agent:false}).on('error',resolve));
         assert.ok(refused.code==='ECONNREFUSED'&&refused.syscall==='connect'&&refused.message===`connect ECONNREFUSED 127.0.0.1:${port}`);
         const tcp=net.createServer(socket=>socket.end('bye'));await new Promise(resolve=>tcp.listen(String(port),'127.0.0.1',resolve));
         assert.deepStrictEqual(tcp.address(),{address:'127.0.0.1',family:'IPv4',port});
@@ -1294,7 +1294,7 @@ fn node_tls_connects_upgrades_and_verifies() {
         await assert.rejects(open({{}}),{{code:'DEPTH_ZERO_SELF_SIGNED_CERT',message:'self-signed certificate'}});
         socket=await open({{rejectUnauthorized:false,ALPNProtocols:['x','h2']}});
         assert.deepStrictEqual([socket.authorized,socket.authorizationError,socket.alpnProtocol],[false,'DEPTH_ZERO_SELF_SIGNED_CERT','h2']);socket.destroy();
-        assert.throws(()=>tls.connect({{port,cert:'x',key:'y'}}),{{code:'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'}});
+        assert.throws(()=>tls.connect({{port,pfx:'x'}}),{{code:'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'}});
         const plain=net.connect(port,'localhost'),lookup=new Promise(resolve=>plain.once('lookup',(...args)=>resolve(args)));plain.write('STARTTLS\r\n');
         assert.deepStrictEqual(await lookup,[null,'127.0.0.1',4,'localhost']);
         assert.strictEqual(String(await new Promise(resolve=>plain.once('data',resolve))),'OK\r\n');

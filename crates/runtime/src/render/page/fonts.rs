@@ -203,7 +203,11 @@ impl PageState {
         let font = if magic == b"wOFF" {
           wuff::decompress_woff1(&bytes)
         } else {
-          wuff::decompress_woff2(&bytes)
+          wuff::decompress_woff2_with_custom_brotli(&bytes, &mut |data, size| {
+            let mut font = Vec::with_capacity(size);
+            crate::node::system::Brotli::new()?.decode(data, &mut font, size + 1)?;
+            Ok(font)
+          })
         }
         .map_err(|_| anyhow::anyhow!("Invalid WOFF font"))?;
         ensure!(font.len() <= LIMIT, "Font exceeds 32 MB limit");

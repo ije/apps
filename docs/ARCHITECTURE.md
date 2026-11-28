@@ -98,7 +98,7 @@ On macOS, the main thread owns AppKit and each `BrowserWindow` has a render thre
 | Per-window render | Page and preload contexts, their JavaScriptCore VM, event loop, DOM, CSS, layout, and Metal frames |
 | Rust handler pool | `ipcRenderer.invoke()` handlers registered with `App::handle()`, on up to four threads |
 | Shared blocking pool | Async file, DNS lookup, crypto, zlib, and Node-API work, on up to four threads, or as many as `UV_THREADPOOL_SIZE` says |
-| Network | A shared Tokio runtime for HTTP, WebSocket, TCP, and server I/O |
+| Network | A shared Tokio runtime for HTTP, WebSocket, TCP, and server I/O. The OS root certificates load on a thread of their own, so the first TLS handshake doesn't stop other I/O |
 | JavaScript workers | One thread and JavaScriptCore VM per worker. A shared worker is one thread for all pages that connect to it, and each connection has its own port |
 | Standard input | One thread per context that reads `process.stdin`, from its first read |
 | Terminal programs | Three threads per program of a terminal session: one reads its output into the terminal, one writes its input, and one waits for its exit |
@@ -287,7 +287,7 @@ With `APPS_TRACE_FCP=1`, the first frame with text or images prints its time. [f
 
 `ELECTRON_RUN_AS_NODE=1` selects the [headless script runner](../crates/runtime/src/script.rs). It runs JavaScript with the supported Node APIs and no desktop windows. This also lets an app launch a bundled server chunk as a child process. `child_process.fork()` and `utilityProcess.fork()` start such a child with a JSON message channel on an extra descriptor.
 
-The runtime implements Node compatibility through [JavaScript modules](../crates/runtime/js/node) and [Rust services](../crates/runtime/src/node). Node-API addons and `node:ffi` call native code in the same process. There is no Node.js or libuv runtime.
+The runtime implements Node compatibility through [JavaScript modules](../crates/runtime/js/node) and [Rust services](../crates/runtime/src/node). As in Node.js, the `http` client is JavaScript on `net` and `tls` sockets, while `fetch()` uses hyper. Node-API addons and `node:ffi` call native code in the same process. There is no Node.js or libuv runtime.
 
 `--devtools` opens the [developer tools](../crates/runtime/src/desktop/panel.rs): a panel at the left side of the window with a tree of layers and a console. The panel is a system web view beside the page view, so the page gets the rest of the window. Its styles are Tailwind classes that the runtime's own Tailwind compiler turns into CSS when the panel opens. A script in the page reads the DOM and the logged values for the panel, and the renderer draws the box of the selected node. The panel page and this script are in the devtools library, which the runtime loads when the tools first open. On Windows and Linux the panel has a separate window. The shortcuts are those of Chrome, and a button in the panel shows the FPS HUD.
 

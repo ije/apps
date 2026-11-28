@@ -304,6 +304,7 @@ impl JsContext {
       sqlite: RefCell::default(),
       web: RefCell::new(crate::web::State::new(
         matches!(role, Role::Renderer(_)),
+        role == Role::Main,
         host.borrow().app.assets.clone(),
         super::worker::run,
       )),

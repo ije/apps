@@ -96,7 +96,7 @@ impl Drop for WakeOnDrop {
 
 pub(crate) type Source = (&'static str, fn() -> &'static str);
 
-const NODE_SCRIPTS: [Source; 14] = [
+const NODE_SCRIPTS: [Source; 15] = [
   ("apps:ffi", || js!("node/ffi.js")),
   ("apps:sqlite", || js!("node/sqlite.js")),
   ("apps:events", || js!("events.js")),
@@ -106,6 +106,7 @@ const NODE_SCRIPTS: [Source; 14] = [
   ("apps:node-streams", || js!("node/stream.js")),
   ("apps:node-io", || js!("node/io.js")),
   ("apps:node-http", || js!("node/http.js")),
+  ("node:https", || js!("node/https.js")),
   ("apps:net", || js!("node/net.js")),
   ("apps:pty", || js!("node/pty.js")),
   ("apps:node-compat", || js!("node/compat.js")),

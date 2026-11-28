@@ -388,8 +388,8 @@
   globalThis.setImmediate = (fn, ...args) => { callable(fn, 'callback'); const immediate = new Immediate(); immediates.set(immediate, [fn, args]); return immediate; };
   globalThis.clearImmediate = immediate => { immediates.delete(immediate); };
   const once = make => { let made; return () => made ??= make(); };
-  const { __appsFFI: installFFI, __appsFFINative: ffiNative, __appsSQLite: installSQLite, __appsNodeStreams: installStreams, __appsChildProcess: installChildren, __appsNodeIO: installIO, __appsNet: installNet, __appsHTTP: installHTTP, __appsPty: installPty, __appsNodeCompat: installCompat, __appsIsProxy: isProxy } = globalThis;
-  for (const name of ['__appsFFI', '__appsFFINative', '__appsSQLite', '__appsNodeStreams', '__appsChildProcess', '__appsNodeIO', '__appsNet', '__appsHTTP', '__appsPty', '__appsNodeCompat', '__appsIsProxy']) delete globalThis[name];
+  const { __appsFFI: installFFI, __appsFFINative: ffiNative, __appsSQLite: installSQLite, __appsNodeStreams: installStreams, __appsChildProcess: installChildren, __appsNodeIO: installIO, __appsNet: installNet, __appsHTTP: installHTTP, __appsHTTPS: installHTTPS, __appsPty: installPty, __appsNodeCompat: installCompat, __appsIsProxy: isProxy } = globalThis;
+  for (const name of ['__appsFFI', '__appsFFINative', '__appsSQLite', '__appsNodeStreams', '__appsChildProcess', '__appsNodeIO', '__appsNet', '__appsHTTP', '__appsHTTPS', '__appsPty', '__appsNodeCompat', '__appsIsProxy']) delete globalThis[name];
   const ffi = once(() => installFFI(ffiNative, codec)), sqlite = once(() => installSQLite(call));
   const events = globalThis.__appsEvents;
   delete globalThis.__appsEvents;
@@ -409,13 +409,13 @@
   const bytes = globalThis.__appsBytes;
   delete globalThis.__appsBytes;
   const netModule = once(() => net = installNet(call, events.EventEmitter, stream(), node.Buffer, bytes));
-  const http = once(() => installHTTP(servers.serve, stream(), events.EventEmitter, netModule()));
-  const clientRequest = once(() => class ClientRequest extends http().http.ClientRequest {
+  const http = once(() => installHTTP(servers.serve, stream(), events.EventEmitter, netModule(), installHTTPS));
+  const clientRequest = once(() => class ClientRequest extends http().FetchRequest {
     constructor(options) {
       options = typeof options === 'string' ? { url: options } : { ...options };
       if (!['follow', 'error'].includes(options.redirect ??= 'follow')) throw new TypeError(`Unsupported redirect mode: ${options.redirect}`);
-      super(options.url ?? `${options.protocol ?? 'http:'}//${options.host ?? (options.hostname ?? 'localhost') + (options.port ? ':' + options.port : '')}${options.path ?? '/'}`, { method: options.method, headers: options.headers });
-      Object.assign(this, { _redirect: options.redirect, chunkedEncoding: false });
+      super(options.url ?? `${options.protocol ?? 'http:'}//${options.host ?? (options.hostname ?? 'localhost') + (options.port ? ':' + options.port : '')}${options.path ?? '/'}`, options);
+      this.chunkedEncoding = false;
     }
     followRedirect() {}
     getUploadProgress() { const total = this._chunks.reduce((size, chunk) => size + chunk.length, 0); return { active: this.headersSent && !this.res, started: this.headersSent, current: this.res ? total : 0, total }; }
@@ -476,6 +476,7 @@
       queueMicrotask(() => { process.emit('warning', warning); if (!process.noProcessWarnings) console.error(`(node:${info.pid}) ${warning.code ? `[${warning.code}] ` : ''}${warning.name}: ${warning.message}`); });
     },
   });
+  Object.defineProperty(process, Symbol.toStringTag, { value: 'process', configurable: true });
   Object.assign(process, {
     resourceUsage: () => call('node.process.resourceUsage'),
     abort() { call('node.process.abort'); },

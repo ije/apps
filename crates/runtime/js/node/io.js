@@ -5,7 +5,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
   const encoded = (data, encoding) => encoding && encoding !== 'buffer' ? data.toString(encoding) : data;
 
   const zlibError = error => Object.assign(error, /^Cannot create a Buffer/.test(error.message) ? { code: 'ERR_BUFFER_TOO_LARGE' } : /^unexpected end of file/.test(error.message) ? { code: 'Z_BUF_ERROR', errno: -5 } : { code: 'Z_DATA_ERROR', errno: -3 });
-  const zlib = { constants: { Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_BUF_ERROR: -5, Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1, Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0 } };
+  const zlib = { constants: { Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_BUF_ERROR: -5, Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1, Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0, BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3 } };
   const codecs = new FinalizationRegistry(id => { try { sync('zlib.free', id); } catch {} }), flushes = new WeakMap();
   class Zlib extends stream.Transform {
     #format; #inflate; #options; #id = null; #ended = false; #head = null;
@@ -61,7 +61,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
     for (let i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
     return ~crc >>> 0;
   };
-  for (const [name, format, inflate] of [['Gzip', 'gzip', false], ['Gunzip', 'gzip', true], ['Deflate', 'deflate', false], ['Inflate', 'deflate', true], ['DeflateRaw', 'deflate-raw', false], ['InflateRaw', 'deflate-raw', true], ['Unzip', 'unzip', true]]) {
+  for (const [name, format, inflate] of [['Gzip', 'gzip', false], ['Gunzip', 'gzip', true], ['Deflate', 'deflate', false], ['Inflate', 'deflate', true], ['DeflateRaw', 'deflate-raw', false], ['InflateRaw', 'deflate-raw', true], ['Unzip', 'unzip', true], ['BrotliDecompress', 'brotli', true]]) {
     const method = name[0].toLowerCase() + name.slice(1), args = (data, o) => [format, inflate, input(data), o?.level ?? -1, o?.maxOutputLength, o?.windowBits, o?.dictionary ? input(o.dictionary) : null];
     zlib[method + 'Sync'] = (data, o) => { try { return output(sync('zlib', ...args(data, o))); } catch (error) { throw zlibError(error); } };
     zlib[method] = (data, o, callback) => { if (typeof o === 'function') { callback = o; o = {}; } asyncCall('zlib', ...args(data, o)).then(result => callback(null, output(result)), error => callback(zlibError(error))); };

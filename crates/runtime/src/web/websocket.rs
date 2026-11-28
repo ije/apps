@@ -189,7 +189,13 @@ impl State {
     })
   }
 
-  pub(crate) fn call(&mut self, op: &str, args: &Value, renderer: bool) -> Result<Value> {
+  pub(crate) fn call(
+    &mut self,
+    op: &str,
+    args: &Value,
+    renderer: bool,
+    main: bool,
+  ) -> Result<Value> {
     match op {
       "connect" => {
         ensure!(self.sockets.len() < 256, "Too many WebSockets");
@@ -222,8 +228,9 @@ impl State {
           let stream = crate::web::connect(host, port, renderer).await?;
           let stream: Box<dyn Io> = if url.scheme() == "wss" {
             let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
+            crate::web::load_roots().await;
             Box::new(
-              TlsConnector::from(crate::web::tls())
+              TlsConnector::from(crate::web::tls(main))
                 .connect(name, stream)
                 .await?,
             )
