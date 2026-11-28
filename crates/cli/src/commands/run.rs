@@ -116,7 +116,6 @@ pub fn run(
   let dev_bundle = dev_folder
     .as_ref()
     .map(|folder| folder.path().join("bundle.json"));
-  let stacks = crate::stack::Stacks::default();
   let result = (|| -> Result<i32> {
     let mut fresh = true;
     let mut failed = bundle.is_none();
@@ -195,11 +194,8 @@ pub fn run(
             .env("APPS_JSC_LIBRARY", &library)
             .current_dir(root)
             .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()?,
         );
-        stacks.update(&files);
-        stacks.forward(child.as_mut().unwrap().stderr.take().unwrap());
         let stdin = child.as_mut().unwrap().stdin.take().unwrap();
         let dev_bundle = dev_bundle.clone();
         running = watch.then(|| files.clone());
@@ -374,7 +370,6 @@ pub fn run(
                   && input.write_all(b"\n").and_then(|()| input.flush()).is_ok()
               });
               if sent {
-                stacks.update(&next.files);
                 running = Some(next.files);
                 println!(
                   "apps: reloaded pages in {} ms",

@@ -270,8 +270,6 @@ The allocator belongs to `apps-runtime`, so a Rust app cannot define another glo
 
 `apps run` compiles a development bundle and sends it to the app over stdin as a JSON line. With `--watch`, changes to pages and chunks used only by pages reload the open bundled pages. Main code, shared chunks, and other bundle changes restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable.
 
-`apps run` reads the stderr of the app and maps places like `file:///app/main.ts:3:24` to the lines of the source files, with the source map of that module in the dev bundle. It reads a map only when a line names its module.
-
 `apps build --sourcemap` writes a source map for each script of the app, like `app.js.map` and `script-3.js.map`, to the output folder beside the app package, which doesn't hold them. They map the places in the stacks of the built app, like `app.js:3:88`, to the lines of the source files.
 
 With `APPS_TRACE_FCP=1`, the first frame with text or images prints its time. [fcp.mjs](../scripts/fcp.mjs) starts a built app several times and prints the median time from process start to that frame.
