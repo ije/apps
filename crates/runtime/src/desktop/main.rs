@@ -83,7 +83,7 @@ pub(crate) struct Main {
   wake: Cell<Option<Instant>>,
   driving: Cell<bool>,
   ended: Cell<bool>,
-  quiet: Cell<bool>,
+  shrink: Cell<Option<Instant>>,
 }
 
 impl Main {
@@ -108,7 +108,7 @@ impl Main {
       wake: Cell::new(None),
       driving: Cell::new(false),
       ended: Cell::new(false),
-      quiet: Cell::new(false),
+      shrink: Cell::new(None),
     });
     MAIN.set(Rc::downgrade(&main));
     crate::host::link::set_receive_main(receive_main);
@@ -727,8 +727,10 @@ impl Main {
       crate::host::context::stop_pages();
       renderer::quit();
     }
-    if self.api.shrink_pending() && !self.quiet.replace(true) {
-      self.shrink_when_quiet();
+    if let Some(at) = self.api.shrink_at()
+      && self.shrink.get().is_none_or(|armed| at < armed)
+    {
+      self.shrink_when_quiet(at);
     }
     crate::jsc::idle(true);
   }
@@ -795,18 +797,20 @@ impl Main {
     Ok((delay != i64::MAX).then(|| delay.clamp(0, 1 << 31) as u64))
   }
 
-  fn shrink_when_quiet(self: &Rc<Self>) {
+  fn shrink_when_quiet(self: &Rc<Self>, at: Instant) {
     let main = Rc::downgrade(self);
-    renderer::post_main_after(Duration::from_secs(1), move || {
-      if let Some(main) = main.upgrade() {
-        if main.api.shrink_due() {
-          main.quiet.set(false);
-          main.api.shrink();
-          #[cfg(target_os = "macos")]
-          crate::malloc::flush();
-        } else {
-          main.shrink_when_quiet();
-        }
+    self.shrink.set(Some(at));
+    renderer::post_main_after(at.saturating_duration_since(Instant::now()), move || {
+      let Some(main) = main.upgrade().filter(|main| main.shrink.get() == Some(at)) else {
+        return;
+      };
+      main.shrink.set(None);
+      if main.api.shrink_due() {
+        main.api.shrink();
+        #[cfg(target_os = "macos")]
+        crate::malloc::flush();
+      } else if let Some(next) = main.api.shrink_at() {
+        main.shrink_when_quiet(next);
       }
     });
   }

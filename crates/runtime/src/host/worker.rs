@@ -66,18 +66,20 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
       break;
     }
     crate::jsc::idle(true);
-    let wait = if api.shrink_pending() && !(0..1000).contains(&delay) {
-      1000
-    } else {
-      delay
-    };
-    let message = if wait < 0 {
-      job
+    let shrink = api
+      .shrink_at()
+      .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+    let wait = (delay >= 0)
+      .then(|| Duration::from_millis(delay as u64))
+      .into_iter()
+      .chain(shrink)
+      .min();
+    let message = match wait {
+      Some(wait) => job.inbox.recv_timeout(wait),
+      None => job
         .inbox
         .recv()
-        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-    } else {
-      job.inbox.recv_timeout(Duration::from_millis(wait as u64))
+        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     };
     if api.shrink_due() {
       api.shrink();

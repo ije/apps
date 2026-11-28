@@ -81,8 +81,8 @@ pub struct Desktop {
   quit: bool,
   wake: Option<(Instant, renderer::Timer)>,
   scheduled: bool,
-  // A shrink of the engine waits for a quiet second.
-  shrinking: Rc<std::cell::Cell<bool>>,
+  // The deadline of the armed shrink timer of the engine.
+  shrinking: Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 thread_local! {
@@ -896,8 +896,10 @@ impl Desktop {
       let app = runtime.borrow();
       (app.api.clone(), app.shrinking.clone())
     };
-    if api.shrink_pending() && !shrinking.replace(true) {
-      shrink_when_quiet(runtime.clone(), cx);
+    if let Some(at) = api.shrink_at()
+      && shrinking.get().is_none_or(|armed| at < armed)
+    {
+      shrink_when_quiet(runtime.clone(), cx, at);
     }
     match result {
       Ok(Some(delay)) => {
@@ -1175,7 +1177,7 @@ fn scripted<R>(cx: Option<&mut App>, f: impl FnOnce() -> R) -> R {
   }
 }
 
-fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App) {
+fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App, at: Instant) {
   let (api, shrinking) = {
     let app = runtime.borrow();
     (app.api.clone(), app.shrinking.clone())
@@ -1191,15 +1193,25 @@ fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App) {
       .filter_map(|handle| cx.update_window(handle, |window, _| window.frames_drawn()))
       .sum()
   };
-  let before = frames(&runtime, cx);
-  cx.timer(Duration::from_secs(1), move |cx| {
+  let (before, start) = (frames(&runtime, cx), Instant::now());
+  shrinking.set(Some(at));
+  cx.timer(at.saturating_duration_since(start), move |cx| {
+    if shrinking.get() != Some(at) {
+      return;
+    }
+    shrinking.set(None);
     // Defer GC during animation: it blocks rendering. Allow caret-only frames so focused fields cannot
     // prevent GC.
-    let drawing = frames(&runtime, cx).saturating_sub(before) > 4;
-    if drawing || !api.shrink_due() {
-      return shrink_when_quiet(runtime, cx);
+    let drawn = frames(&runtime, cx).saturating_sub(before) as u128;
+    if drawn * 1000 > 4 * start.elapsed().as_millis().max(1000) {
+      return shrink_when_quiet(runtime, cx, Instant::now() + Duration::from_secs(1));
     }
-    shrinking.set(false);
+    if !api.shrink_due() {
+      if let Some(next) = api.shrink_at() {
+        shrink_when_quiet(runtime, cx, next);
+      }
+      return;
+    }
     api.shrink();
     if let Ok(app) = runtime.try_borrow() {
       for view in app.views.values() {

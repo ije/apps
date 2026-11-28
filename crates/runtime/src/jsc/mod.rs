@@ -148,7 +148,7 @@ pub struct JavaScriptCore {
   busy: std::cell::Cell<std::time::Duration>,
   busy_mark: std::cell::Cell<(std::time::Instant, std::time::Duration)>,
   burst: std::cell::Cell<bool>,
-  quiet: std::cell::Cell<u32>,
+  quiet: std::cell::Cell<std::time::Instant>,
   shrunk: std::cell::Cell<std::time::Instant>,
   ticks: std::cell::Cell<(std::time::Duration, u32)>,
   inspectable: unsafe extern "C" fn(Ptr, bool),
@@ -457,7 +457,7 @@ impl JavaScriptCore {
         busy: Default::default(),
         busy_mark: std::cell::Cell::new((std::time::Instant::now(), Default::default())),
         burst: Default::default(),
-        quiet: Default::default(),
+        quiet: std::cell::Cell::new(std::time::Instant::now()),
         shrunk: std::cell::Cell::new(std::time::Instant::now()),
         ticks: Default::default(),
         create: *library.get(b"JSGlobalContextCreateInGroup\0")?,
@@ -639,8 +639,27 @@ impl JavaScriptCore {
     Terminator(self.group as usize, self.terminate)
   }
 
+  fn quiet_deadline(&self) -> std::time::Instant {
+    self.quiet.get() + std::time::Duration::from_secs(if self.burst.get() { 5 } else { 30 })
+  }
+
   pub(crate) fn shrink_pending(&self) -> bool {
     self.busy.get() >= std::time::Duration::from_millis(20)
+  }
+
+  // When `shrink_due` can be true next, if no script runs before. A run first needs a sample 1 s after the last.
+  pub(crate) fn shrink_at(&self) -> Option<std::time::Instant> {
+    use std::time::Duration;
+    if !self.shrink_pending() {
+      return None;
+    }
+    let (at, before) = self.busy_mark.get();
+    let next = at + Duration::from_secs(1);
+    if self.busy.get() > before {
+      return Some(next);
+    }
+    let late = self.shrunk.get() + Duration::from_secs(300);
+    Some(next.max(late.min(self.quiet_deadline())))
   }
 
   // JSC's GC timers never fire here. Ignore idle polls and timers when scheduling costly collections that
@@ -657,22 +676,20 @@ impl JavaScriptCore {
     self
       .burst
       .set(self.burst.get() || ran >= Duration::from_millis(100));
+    let late = now.duration_since(self.shrunk.get()) >= Duration::from_secs(300);
     if ran >= Duration::from_millis(20) {
-      self.quiet.set(0);
-      return ran < Duration::from_millis(100)
-        && now.duration_since(self.shrunk.get()) >= Duration::from_secs(300);
+      self.quiet.set(now);
+      return ran < Duration::from_millis(100) && late;
     }
-    // Short runs like clicks recompile code and leave garbage. Without a burst, shrink after 30 s of quiet.
-    self.quiet.set(self.quiet.get() + 1);
-    self.quiet.get() >= if self.burst.get() { 5 } else { 30 }
-      || now.duration_since(self.shrunk.get()) >= Duration::from_secs(300)
+    now >= self.quiet_deadline() || late
   }
 
   pub(crate) fn shrink(&self) {
+    let now = std::time::Instant::now();
     self.busy.set(Default::default());
+    self.busy_mark.set((now, Default::default()));
     self.burst.set(false);
-    self.quiet.set(0);
-    self.shrunk.set(std::time::Instant::now());
+    self.shrunk.set(now);
     unsafe { (self.shrink)(self.group) };
   }
 }
@@ -1034,5 +1051,28 @@ mod tests {
       ["a\u{fffd}", "\\ud83d", "\n\u{fffd}", "\u{1f}"]
     );
     assert!(!in_place(b"heap"));
+  }
+
+  #[test]
+  fn an_idle_engine_sleeps_until_its_shrink_can_be_due() {
+    use std::time::{Duration, Instant};
+    let api = JavaScriptCore::load().unwrap();
+    let sleep = |at: Instant| std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    assert_eq!(api.shrink_at(), None);
+    api.timed(|| std::thread::sleep(Duration::from_millis(30)));
+    sleep(api.shrink_at().unwrap());
+    assert!(!api.shrink_due());
+    assert_eq!(
+      api.shrink_at().unwrap(),
+      api.quiet.get() + Duration::from_secs(30)
+    );
+    api.timed(|| std::thread::sleep(Duration::from_millis(120)));
+    sleep(api.shrink_at().unwrap());
+    assert!(!api.shrink_due());
+    let at = api.shrink_at().unwrap().duration_since(Instant::now());
+    assert!(
+      at > Duration::from_millis(4800) && at <= Duration::from_secs(5),
+      "{at:?}"
+    );
   }
 }

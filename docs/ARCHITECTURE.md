@@ -250,7 +250,7 @@ The runtime reuses data across frames and releases temporary resources after act
 
 - Runtime JavaScript sources inflate once from compressed build data. VMs share those sources and cached bytecode.
 - Detached DOM nodes remain alive while JavaScript wrappers retain them. The runtime releases unreferenced nodes during event loop cleanup.
-- Each VM schedules heap cleanup after quiet periods because JavaScriptCore's generic event loop does not drive its GC timers. Cleanup also discards compiled code.
+- Each VM schedules heap cleanup after quiet periods because JavaScriptCore's generic event loop does not drive its GC timers. A thread arms one timer for the time when cleanup can be due, so an idle app doesn't wake each second. Cleanup also discards compiled code, so the next run of a function compiles it again.
 - macOS startup sets `MallocSpaceEfficient=1`. A global allocator caches small blocks per thread and returns them during idle cleanup.
 - After about one second without frames, a window releases spare GPU resources. Its last frame remains visible.
 - An inline SVG rasters at the size that its transforms show, and keeps its raster while that size stays within half of it, so an animated transform doesn't raster it in each frame. Boxes with the same mask inputs and size share one mask image.

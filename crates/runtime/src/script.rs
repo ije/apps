@@ -44,17 +44,19 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
       continue;
     }
     crate::jsc::idle(true);
-    let wait = if api.shrink_pending() && !(0..1000).contains(&delay) {
-      1000
-    } else {
-      delay
-    };
-    let _ = if wait < 0 {
-      wakes
+    let shrink = api
+      .shrink_at()
+      .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+    let wait = (delay >= 0)
+      .then(|| Duration::from_millis(delay as u64))
+      .into_iter()
+      .chain(shrink)
+      .min();
+    let _ = match wait {
+      Some(wait) => wakes.recv_timeout(wait),
+      None => wakes
         .recv()
-        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-    } else {
-      wakes.recv_timeout(Duration::from_millis(wait as u64))
+        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     };
     if api.shrink_due() {
       api.shrink();
