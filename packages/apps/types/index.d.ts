@@ -222,8 +222,11 @@ export interface BrowserWindowConstructorOptions {
   vibrancy?: VibrancyType
   /** `active` keeps vibrancy and glass active while the window has no focus. */
   visualEffectState?: 'followWindow' | 'active' | 'inactive'
+  webPreferences?: WebPreferences & {
+    /** Runs in the bundled pages of the window, after the `package.json` preload. The build must read the path from the code, like `path.join(__dirname, 'preload.ts')`. */
+    preload?: string
+  }
   // Ignored, as they only tune Chromium.
-  webPreferences?: WebPreferences
   autoHideMenuBar?: boolean
   disableAutoHideCursor?: boolean
   titleBarOverlay?: boolean | object

@@ -835,14 +835,17 @@ impl Host {
           "Window is closed"
         );
         let url = args[0].as_str().context("Expected navigation URL")?;
-        ensure!(
-          url.starts_with("apps:///") || url.starts_with("file:///"),
-          "Pages can only navigate to bundled or local files"
-        );
-        self.command(
-          Target::Window(id),
-          json!({"op":"window", "args":["loadFile",id,url,"page"]}),
-        );
+        let allowed = url.starts_with("apps:///") || url.starts_with("file:///");
+        // Main gets `will-navigate` first, but not for a reload, as in Electron.
+        let args = if args[2] != true && self.navigating.contains(&id) {
+          json!(["navigate", id, url, allowed])
+        } else if allowed {
+          json!(["loadFile", id, url, "page"])
+        } else {
+          eprintln!("apps: a page can't go to {url}");
+          return Ok(Value::Null);
+        };
+        self.command(Target::Window(id), json!({"op":"window", "args":args}));
         return Ok(Value::Null);
       }
       if op == "dom.fullscreen" {

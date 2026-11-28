@@ -23,6 +23,7 @@ pub(crate) enum ToMain {
   Window(u64, WindowId, WindowControl),
   Native(Value),
   OpenTools,
+  Navigate(u64, Value),
 }
 
 pub(crate) enum Target {

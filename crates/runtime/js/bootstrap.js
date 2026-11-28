@@ -661,8 +661,14 @@
       this.emit('did-fail-load', event(), failure.errno, failure.code, url, true, info.pid, 1);
       return Promise.reject(failure);
     }
-    #input = false;
-    #listen() { const on = this.listenerCount('before-input-event') > 0; if (on !== this.#input && !this.isDestroyed()) { this.#input = on; call('window', 'input', pages.get(this).win, on); } return this; }
+    #input = false; #navigate = false;
+    #listen() {
+      if (this.isDestroyed()) return this;
+      const input = this.listenerCount('before-input-event') > 0, navigate = this.listenerCount('will-navigate') > 0, { win } = pages.get(this);
+      if (input !== this.#input) { this.#input = input; call('window', 'input', win, input); }
+      if (navigate !== this.#navigate) { this.#navigate = navigate; call('window', 'willNavigate', win, navigate); }
+      return this;
+    }
     static { for (const method of ['on', 'addListener', 'prependListener', 'removeListener', 'removeAllListeners']) this.prototype[method] = function(...args) { events.EventEmitter.prototype[method].apply(this, args); return this.#listen(); }; }
     getType() { return 'window'; }
     get session() { return browsers.session.defaultSession; }
@@ -809,7 +815,7 @@
       Object.assign(options, result.overrideBrowserWindowOptions);
       const win = new BrowserWindow(options);
       states.get(win).opener = id;
-      win.loadFile(url).catch(() => {});
+      call('window', 'loadFile', win.id, url, 'page');
       opener.webContents.emit('did-create-window', win, { ...details, options });
       return String(win.id);
     } catch (error) { hooks.report(error); return 'null'; }
@@ -835,6 +841,7 @@
   const materials = { 'appearance-based': 0, titlebar: 3, selection: 4, menu: 5, popover: 6, sidebar: 7, header: 10, sheet: 11, window: 12, hud: 13, 'fullscreen-ui': 15, tooltip: 17, content: 18, 'under-window': 21, 'under-page': 22 };
   const material = type => { if (!type) return null; if (!Object.hasOwn(materials, type)) throw new TypeError(`Invalid vibrancy type: ${type}`); return materials[type]; };
   const effectStates = ['followWindow', 'active', 'inactive'];
+  const warned = new Set();
   const levels = { floating: 3, 'torn-off-menu': 3, 'modal-panel': 8, 'main-menu': 24, status: 25, 'pop-up-menu': 101, 'screen-saver': 1000 };
   // A parent destroys or keeps its children natively, so they leave it before it closes.
   const orphan = win => { for (const child of win.getChildWindows()) { states.get(child).parent = 0; call('window', 'parent', child.id, null); } };
@@ -860,6 +867,12 @@
       super();
       if (!ready) throw Error('Call app.whenReady() before creating a window');
       options = { ...options, title: String(options.title ?? name) };
+      const { preload, ...preferences } = options.webPreferences ?? {};
+      // Preloads always have the Node.js APIs, so `sandbox: false` changes nothing.
+      const warn = (key, text) => { if (!info.isPackaged && !warned.has(key)) { warned.add(key); console.warn(text); } };
+      for (const key in preferences) if (key !== 'webviewTag' && key !== 'sandbox' && Object.hasOwn(browsers.safe, key) && preferences[key] !== undefined && preferences[key] !== browsers.safe[key]) warn(key, `apps: webPreferences.${key}: ${preferences[key]} is ignored. Pages always run with ${key}: ${browsers.safe[key]}`);
+      if (/^apps:\/\/\/script-\d+\.js$/.test(preload)) options.preload = preload.slice(8);
+      else if (preload != null) warn('preload', `apps: webPreferences.preload ${preload} does not run, because the build can't read its path. Use a form like path.join(__dirname, 'preload.ts')`);
       for (const key of ['webPreferences', 'autoHideMenuBar', 'disableAutoHideCursor', 'titleBarOverlay', 'enableLargerThanScreen', 'tabbingIdentifier', 'acceptFirstMouse', 'thickFrame', 'paintWhenInitiallyHidden', 'roundedCorners']) delete options[key];
       if (typeof options.backgroundColor === 'string') options.backgroundColor = argb(options.backgroundColor);
       if (options.parent != null && !(options.parent instanceof BrowserWindow)) throw new TypeError('Expected a BrowserWindow for parent');
@@ -1152,6 +1165,14 @@
       if (!updated.defaultPrevented) { states.get(win).title = data; call('window', 'title', id, data); }
     }
     else if (name === 'loaded' || name === 'failed') { win?.webContents._event(name, data); if (name === 'loaded' && win && !states.get(win).shown) { states.get(win).shown = true; win.emit('ready-to-show'); } }
+    else if (name === 'navigate') {
+      if (!win) return;
+      const { url } = data, frame = win.webContents.mainFrame, details = Object.assign(event(), { url, isSameDocument: false, isMainFrame: true, frame, initiator: frame });
+      try { win.webContents.emit('will-navigate', details, url, false, true, info.pid, 1); } catch (error) { hooks.report(error); }
+      if (details.defaultPrevented || win.isDestroyed()) return;
+      if (data.allowed) call('window', 'loadFile', id, url, 'page');
+      else console.warn(`apps: a page can't go to ${url}. Call shell.openExternal() in a will-navigate listener`);
+    }
     else if (name === 'context-menu') win?.webContents.emit('context-menu', event(), { ...data, frame: win.webContents.mainFrame });
     else if (name === 'input-event') win?.webContents.emit('input-event', event(), data);
     else if (name === 'file-picker') { if (win) pickFiles(win, data); }

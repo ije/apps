@@ -461,9 +461,12 @@
       else if ((type === 'submit' || type === 'image') && activator.form) activator.form.requestSubmit(activator);
       else if (type === 'file') pickFiles(activator);
       else if (tag === 'button' || tag === 'input') { if (type === 'reset' && activator.form) activator.form.reset(); invoke(activator, target); }
-      else if ((tag === 'a' || tag === 'area') && !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? '')) openWindow(activator.href, activator.getAttribute('target'));
-      // Pages can only go to app pages and local files, so links to other URLs do nothing.
-      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && /^(apps|file):$/.test(activator.protocol)) location.assign(activator.href);
+      // As in Chrome, a modifier click opens the link in a new window. On macOS Ctrl makes it a context menu click.
+      else if ((tag === 'a' || tag === 'area') && (event.metaKey || event.shiftKey || event.ctrlKey && !navigator.platform.includes('Mac') || !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? ''))) {
+        const tab = event.metaKey || event.ctrlKey, name = activator.getAttribute('target') ?? '';
+        openWindow(activator.href, /^_(self|top|parent)$/i.test(name) ? '' : name, '', tab ? event.shiftKey ? 'foreground-tab' : 'background-tab' : event.shiftKey ? 'new-window' : 'foreground-tab');
+      }
+      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && activator.protocol !== 'javascript:') location.assign(activator.href);
     }
     return allowed;
   };
@@ -5351,11 +5354,11 @@
     const state = editingState(), ranged = state ? state.start !== state.end : !selection.isCollapsed, writable = !!state && !active.readOnly && !disabled(active);
     return (command === 'selectAll' || (command === 'undo' || command === 'redo' ? !!histories.get(active)?.[command].length : command === 'copy' ? ranged : writable && (command !== 'cut' || ranged))) && (!/^(copy|cut|paste)$/.test(command) || native > 0);
   };
-  const openWindow = globalThis.open = (url = '', target = '', features = '') => {
+  const openWindow = globalThis.open = (url = '', target = '', features = '', disposition = features ? 'new-window' : 'foreground-tab') => {
     [url, target, features] = [url, target, features].map(String);
     try { url = url && new URL(url, document.baseURI).href; } catch { throw new DOMException(`Invalid URL '${url}'`, 'SyntaxError'); }
     if (/^_(self|top|parent)$/i.test(target)) { if (url) location.assign(url); return globalThis; }
-    const id = call('dom.open', 'open', url, target, features, features ? 'new-window' : 'foreground-tab');
+    const id = call('dom.open', 'open', url, target, features, disposition);
     return id === null ? null : Object.freeze({ get closed() { return call('dom.open', 'closed', id); }, close() { call('dom.open', 'close', id); } });
   };
   Object.assign(Document.prototype, {
@@ -5809,7 +5812,7 @@
     if (ended) { pointerCapture = null; settleCapture(data); }
     if (name === 'pointerup' && press?.button === button) {
       const down = path(press.target), common = path(target).find(node => node.nodeType === 1 && down.includes(node)), detail = press.detail;
-      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))); }
+      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else if (dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))) && button === 1) { const link = path(common).find(node => /^(a|area)$/.test(node.localName) && node.hasAttribute('href')); if (link) openWindow(link.href, '', '', 'background-tab'); } }
     }
     if (ended) { selectionDrag = null; press = null; }
     // The press changes its own state, so only later changes check the hover.

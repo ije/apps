@@ -39,7 +39,7 @@ flowchart LR
 
 The [bundler](../crates/cli/src/bundler/mod.rs) uses Oxc to parse, transform, and minify JavaScript, TypeScript, and JSX. It resolves dependencies separately for main, preload, and page code. It also processes HTML, CSS, assets, workers, native addons, and custom loaders.
 
-The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal `import.meta.resolve()` calls identify pages or script chunks. A `new Worker()` or `fork()` call with a path that the bundler can read from the code makes that file a script chunk. Literal `loadFile()` calls in main code also include the target HTML and its dependencies in the bundle.
+The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal `import.meta.resolve()` calls identify pages or script chunks. A `new Worker()` or `fork()` call with a path that the bundler can read from the code makes that file a script chunk. So does `webPreferences.preload` in an object literal of main code, as a chunk for the preload realm. Literal `loadFile()` calls in main code also include the target HTML and its dependencies in the bundle.
 
 JavaScript apps use `apps-runtime` as their executable and `app.js` as their main entry. Apps with `"type": "rust"` use a Cargo binary linked to `pierre-apps`, which exposes the `apps-runtime` app API. Their entry calls `app::run()`, creates windows, and registers native handlers through the [Rust app API](../crates/runtime/src/desktop/app.rs).
 
@@ -110,7 +110,7 @@ IPC, `contextBridge`, workers and `structuredClone()` use one structured clone, 
 
 Synchronous page calls, such as `ipcRenderer.sendSync()` and `window.open()`, can wait for main. On macOS, native input and IME queries wait at most 100 ms for a page. Live resize waits at most 8 ms for a frame. Main continues native work during these waits.
 
-Window commands execute on main. Close and quit requests interrupt page JavaScript so a hung page script cannot prevent shutdown. Native calls and addons still execute on the thread that calls them.
+Window commands execute on main. While main listens for `will-navigate`, a page that goes to another page asks main first: main emits the event and then loads the page. A reload, and a page without such a listener, load at once. A nested loop of main defers the event like other events. Close and quit requests interrupt page JavaScript so a hung page script cannot prevent shutdown. Native calls and addons still execute on the thread that calls them.
 
 Main dispatch uses common run loop modes, so native work continues inside modal dialogs and menus. A nested loop defers events that require re-entry into main JavaScript. `before-input-event` also skips main JavaScript during such a loop.
 
@@ -123,7 +123,7 @@ The runtime defines three [roles](../crates/runtime/src/jsc/mod.rs): main, prelo
 - Page code gets Web APIs and APIs that its preload explicitly exposes. It has no direct Node or native bridge access.
 - A worker gets the access of the context that creates it. Workers of main and preload code get the Node APIs, and the bundler builds their chunks for main. Page workers get Web APIs only, and the native bridge rejects a page's request for more.
 
-Preloads run only for bundled pages and files inside the app directory. HTML strings and external files receive no preload. A page reaches its preload through the context bridge, and the preload reaches main through IPC.
+Preloads run only for bundled pages and files inside the app directory. HTML strings and external files receive no preload. A window with `webPreferences.preload` runs its chunk in the preload context after the preload scripts of the page. A page reaches its preload through the context bridge, and the preload reaches main through IPC.
 
 The `features` array in `package.json` controls optional behavior. Each entry of `Feature` in [bundle.rs](../crates/runtime/src/bundle.rs) is off unless `package.json` turns it on.
 

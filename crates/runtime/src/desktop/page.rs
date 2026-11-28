@@ -152,6 +152,7 @@ impl Desktop {
         title: None,
         titled: 0,
         preload: None,
+        script: options["preload"].as_str().map(str::to_owned),
         renderer: None,
         fullscreen: super::HtmlFullscreen::Off,
         focused: true,
@@ -264,7 +265,7 @@ impl Desktop {
             .is_ok_and(|path| std::fs::canonicalize(&root).is_ok_and(|root| path.starts_with(root)))
         });
     let bundled = self.host.borrow().app.scripts.clone();
-    let scripts = doc
+    let mut scripts = doc
       .nodes
       .iter()
       .enumerate()
@@ -298,6 +299,21 @@ impl Desktop {
         source
       })
       .collect::<Vec<_>>();
+    // The window preload runs after the preload scripts of the page, as Electron runs it after the session preloads.
+    if let Some(name) = self
+      .views
+      .get(&id)
+      .and_then(|view| view.script.as_ref())
+      .filter(|_| trusted)
+    {
+      match bundled
+        .get(name)
+        .and_then(|source| std::str::from_utf8(source).ok())
+      {
+        Some(source) => scripts.push(("preload", Cow::Borrowed(source))),
+        None => eprintln!("apps: missing bundled script {name}"),
+      }
+    }
     {
       let mut host = self.host.borrow_mut();
       host.load_page(id, doc);

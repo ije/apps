@@ -35,6 +35,8 @@ pub(crate) struct View {
   // The document revision that `title` was read at.
   titled: u64,
   preload: Option<Rc<JsContext>>,
+  // The bundled chunk of `webPreferences.preload`.
+  script: Option<String>,
   renderer: Option<Rc<JsContext>>,
   fullscreen: HtmlFullscreen,
   focused: bool,
@@ -527,6 +529,18 @@ impl Desktop {
                 Some(serde_json::json!({"request":request,"data":data})),
                 "apps:executed",
               );
+            }
+          }
+          "navigate" => self.link.main(ToMain::Navigate(
+            id,
+            serde_json::json!({"url":args[2],"allowed":args[3]}),
+          )),
+          "willNavigate" => {
+            let mut host = self.host.borrow_mut();
+            if args[2] == true {
+              host.navigating.insert(id);
+            } else {
+              host.navigating.remove(&id);
             }
           }
           "htmlFullscreen" => {

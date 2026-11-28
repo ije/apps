@@ -238,7 +238,11 @@ impl Main {
         && self.engine.is_some()
         && matches!(
           message,
-          ToMain::Event(..) | ToMain::Bridge(_) | ToMain::Sync(..) | ToMain::Open(..)
+          ToMain::Event(..)
+            | ToMain::Bridge(_)
+            | ToMain::Sync(..)
+            | ToMain::Open(..)
+            | ToMain::Navigate(..)
         )
       {
         later.push_back(message);
@@ -298,7 +302,17 @@ impl Main {
             Err(error) => eprintln!("apps: developer tools: {error:#}"),
           }
         }
-        (ToMain::OpenTools, None) => {}
+        (ToMain::Navigate(id, data), Some(engine)) => {
+          let args = [&id.to_string(), &data.to_string()];
+          if let Err(error) = engine.call_logged(
+            "__appsEvent",
+            &["\"navigate\"", args[0], args[1]],
+            "apps:navigate",
+          ) {
+            eprintln!("apps: {error}");
+          }
+        }
+        (ToMain::OpenTools | ToMain::Navigate(..), None) => {}
         (ToMain::Event(..) | ToMain::Sync(..) | ToMain::Open(..), None) => {}
       }
     }
@@ -925,6 +939,39 @@ mod tests {
       assert_eq!(reply.try_recv().is_ok(), id == 902);
     }
     assert_eq!(runs(), "event,open902");
+  }
+
+  #[test]
+  fn nested_loops_defer_navigations_until_main_can_ask_its_listener() {
+    let api = JavaScriptCore::load().unwrap();
+    let host = Rc::new(RefCell::new(Host::default()));
+    let engine = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+    engine
+      .eval(
+        "globalThis.runs=[];globalThis.__appsEvent=(name,id,data)=>runs.push(name+id+data.url)",
+        "test",
+      )
+      .unwrap();
+    let link = Link::new();
+    let main = Main::new(Some(engine), host, link.clone(), api);
+    let runs = || {
+      main
+        .engine
+        .as_ref()
+        .unwrap()
+        .eval("runs.join()", "test")
+        .unwrap()
+    };
+    main.driving.set(true);
+    link.main(ToMain::Navigate(
+      7,
+      json!({"url":"apps:///a.html","allowed":true}),
+    ));
+    main.receive();
+    assert!(runs().is_empty() && link.main_pending() && !link.shared_queue().pending());
+    main.driving.set(false);
+    main.receive();
+    assert_eq!(runs(), "navigate7apps:///a.html");
   }
 
   #[test]
