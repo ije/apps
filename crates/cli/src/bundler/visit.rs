@@ -1045,6 +1045,7 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
     let result = (|| -> Result<()> {
       let span = expression.span();
       if self.builder.realm == Realm::Renderer
+        && !is_remote(self.path)
         && let Some(value) = match &*expression {
           Expression::StringLiteral(literal) => literal.value.as_str(),
           Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
@@ -1055,17 +1056,54 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
             .and_then(|v| v.as_str()),
           _ => None,
         }
-        && let Some(file) = value.strip_prefix('/')
-        && Path::new(file).extension().is_some_and(is_asset)
-        && !is_remote(self.path)
-        && let Ok(path) = self.builder.shared.root.join(file).canonicalize()
-        && path.starts_with(&self.builder.shared.root)
-        && let Some(url) = self.builder.url_of(&path)?
+        && value.starts_with('/')
       {
-        self.cacheable = false;
-        let value = self.allocator.alloc_str(&url);
-        *expression = Expression::new_string_literal(span, value, None, &self.ast);
-        return Ok(());
+        // A root-relative path of an app file names the bundled file. A `srcset` list of such paths, each with a
+        // density or width, names each one.
+        let builder = &mut self.builder;
+        let mut asset = |file: &str, sheets: bool| -> Result<Option<String>> {
+          let Some(file) = file.strip_prefix('/') else {
+            return Ok(None);
+          };
+          if !Path::new(file)
+            .extension()
+            .is_some_and(|extension| is_asset(extension) || sheets && extension == "css")
+          {
+            return Ok(None);
+          }
+          match builder.shared.root.join(file).canonicalize() {
+            Ok(path) if path.starts_with(&builder.shared.root) => builder.url_of(&path),
+            _ => Ok(None),
+          }
+        };
+        let mut urls = asset(value, true)?.unwrap_or_default();
+        if urls.is_empty() {
+          let mut candidates = Vec::new();
+          for candidate in value.split(',') {
+            let url = match candidate.split_whitespace().collect::<Vec<_>>()[..] {
+              [file, descriptor]
+                if descriptor
+                  .strip_suffix(['x', 'w'])
+                  .is_some_and(|number| number.parse::<f32>().is_ok_and(|number| number > 0.)) =>
+              {
+                asset(file, false)?.map(|url| candidate.replacen(file, &url, 1))
+              }
+              _ => None,
+            };
+            let Some(url) = url else {
+              candidates.clear();
+              break;
+            };
+            candidates.push(url);
+          }
+          urls = candidates.join(",");
+        }
+        if !urls.is_empty() {
+          self.cacheable = false;
+          let value = self.allocator.alloc_str(&urls);
+          *expression = Expression::new_string_literal(span, value, None, &self.ast);
+          return Ok(());
+        }
       }
       let (scoping, aliases) = (self.scoping, &self.aliases);
       let name = |callee: &Expression<'a>| match callee.get_inner_expression() {

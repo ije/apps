@@ -170,7 +170,7 @@ impl Desktop {
                       Some(Err(_)) => return false,
                       None => next_pages.remove(name),
                     };
-                  } else if name.starts_with("script-") {
+                  } else if name.starts_with("script-") || name.starts_with("sheet-") {
                     match new {
                       Some(new) => next_scripts.insert(name.clone(), new.into()),
                       None => next_scripts.remove(name),

@@ -154,7 +154,8 @@
     resolved.then(() => { try { fn(); } catch (error) { try { fail(error); } catch (error) { moduleErrors.push(error); } } });
   };
   const ticks = [], immediates = new Map();
-  let phase = 0, now = 0, checks = [], checked = 0;
+  // True after a wake that brought storage events or channel messages.
+  let phase = 0, now = 0, checks = [], checked = 0, woken = false;
   const fail = error => { if (!uncaught(error)) { if (role === 'main') throw error; console.error(error); } };
   const runTicks = () => {
     for (let i = 0; i < ticks.length; i++) { const [fn, args] = ticks[i]; try { fn(...args); } catch (error) { ticks.splice(0, i + 1); i = -1; fail(error); } }
@@ -180,7 +181,7 @@
   let children, servers, node, pty, browsers, net, nativeShell, uncaught = () => false;
   const workers = globalThis.__appsWorkers(call, nodeRole, task, fail, pollWeb.blob, value => native('web.buffer.take', value), !disabled.has('jsExecute'));
   delete globalThis.__appsWorkers;
-  globalThis.__appsBrowserEnvironment(call, task);
+  const storagePoll = globalThis.__appsBrowserEnvironment(call, task);
   delete globalThis.__appsBrowserEnvironment;
   // A terminal session is a terminal with its program. A preload script creates it, and a `<terminal>` element of
   // the page shows it. The page and the preload script each have their own object for a session, and the
@@ -269,7 +270,9 @@
         node?.poll();
         pty?.poll();
         browsers?.poll();
-        workers.poll();
+        workers.poll(woken);
+        storagePoll(woken);
+        woken = false;
         net?.poll();
         nativeShell?.poll?.();
       } catch (error) { fail(error); }
@@ -290,7 +293,7 @@
     return internal.__appsDelay();
   };
   // Yield -2 within about 1 s to avoid the page watchdog. Check time every 8 tasks to limit clock overhead.
-  internal.__appsTick = () => { const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1000)) return delay; codec.drain(); } };
+  internal.__appsTick = events => { if (events) woken = true; const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1000)) return delay; codec.drain(); } };
   internal.__appsDelay = () => {
     if (ticks.length || immediates.size || bridge.poll.queued()) return 0;
     const at = earliest(), delay = at === Infinity ? -1 : Math.max(0, at - clock());
@@ -1268,7 +1271,7 @@
     });
   };
   const perf_hooks = { performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceObserver, PerformanceObserverEntryList, createHistogram: () => new RecordableHistogram(), monitorEventLoopDelay };
-  const compat = once(() => installCompat(events.EventEmitter, stream));
+  const compat = once(() => installCompat(events.EventEmitter, stream, pollWeb.EventSource));
   const crypto = once(() => ({ ...internal.__appsNodeCrypto, ...io().crypto }));
   const lazy = (target, key, get) => Object.defineProperty(target, key, { get, enumerable: true, configurable: true });
   // The keys keep their order, which `builtinModules` lists.

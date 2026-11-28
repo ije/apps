@@ -425,3 +425,145 @@ fn runtime_imports_follow_features() {
     .contains("Cannot import")
   );
 }
+
+#[test]
+fn storage_events_and_broadcast_channels_reach_other_windows() {
+  if std::env::var_os("APPS_STORAGE_TEST_CHILD").is_none() {
+    let root = std::env::temp_dir().join(format!("apps-storage-events-{}", std::process::id()));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args([
+        "--exact",
+        "storage_events_and_broadcast_channels_reach_other_windows",
+        "--nocapture",
+      ])
+      .env("APPS_STORAGE_TEST_CHILD", "1")
+      .env("APPS_DATA_DIR", &root)
+      .output()
+      .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+      output.status.success(),
+      "{}\n{}",
+      String::from_utf8_lossy(&output.stdout),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    return;
+  }
+  let api = JavaScriptCore::load().unwrap();
+  let page = |id| {
+    let host = Rc::new(RefCell::new(Host::default()));
+    host.borrow().store.borrow_mut().pages.insert(
+      id,
+      Page {
+        doc: apps_runtime::dom::Document::parse("<html><body></body></html>"),
+        dirty: false,
+        ..Default::default()
+      },
+    );
+    JsContext::new(api.clone(), host, Role::Renderer(id)).unwrap()
+  };
+  let (first, second, quiet) = (page(1), page(2), page(3));
+  let main = JsContext::new(api.clone(), Rc::default(), Role::Main).unwrap();
+  second
+    .eval(
+      "globalThis.seen=[];globalThis.messages=[];onstorage=event=>seen.push([event.key,event.oldValue,event.newValue,event.url,event.storageArea===localStorage,event instanceof StorageEvent].join());\
+       new BroadcastChannel('sync').onmessage=event=>messages.push(event.data.n);",
+      "listen",
+    )
+    .unwrap();
+  quiet
+    .eval("globalThis.messages=[];new BroadcastChannel('other').onmessage=event=>messages.push(event.data);", "quiet")
+    .unwrap();
+  first
+    .eval(
+      "globalThis.own=[];addEventListener('storage',event=>own.push(event.key));\
+       localStorage.setItem('k','1');localStorage.setItem('k','1');localStorage.k='2';localStorage.removeItem('k');localStorage.removeItem('k');\
+       localStorage.clear();localStorage.setItem('x','y');localStorage.clear();sessionStorage.setItem('s','1');\
+       const channel=new BroadcastChannel('sync');channel.postMessage({n:1});",
+      "write",
+    )
+    .unwrap();
+  main
+    .eval(
+      "localStorage.setItem('m','1');new BroadcastChannel('sync').postMessage({n:2});",
+      "main",
+    )
+    .unwrap();
+  for _ in 0..20 {
+    for engine in [&first, &second, &quiet, &main] {
+      engine.tick().unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(
+    second.eval("seen.join('|')", "seen").unwrap(),
+    "k,,1,apps://app/,true,true|k,1,2,apps://app/,true,true|k,2,,apps://app/,true,true|x,,y,apps://app/,true,true|,,,apps://app/,true,true|m,,1,apps://app/,true,true"
+  );
+  assert_eq!(second.eval("messages.join()", "messages").unwrap(), "1");
+  assert_eq!(first.eval("own.join()", "own").unwrap(), "m");
+  assert_eq!(quiet.eval("messages.length", "quiet").unwrap(), "0");
+  // A window that removed its last listener gets nothing, also when it listens again later.
+  second
+    .eval("onstorage = null; seen.length = 0; const stop = new AbortController(); addEventListener('storage', () => seen.push('signal'), { signal: stop.signal }); stop.abort(); ''", "unlisten")
+    .unwrap();
+  first
+    .eval("localStorage.setItem('gone', '1'); ''", "write")
+    .unwrap();
+  second
+    .eval(
+      "addEventListener('storage', event => seen.push(event.key), { once: true }); ''",
+      "listen",
+    )
+    .unwrap();
+  first
+    .eval("localStorage.setItem('back', '1'); ''", "write")
+    .unwrap();
+  for _ in 0..5 {
+    second.tick().unwrap();
+  }
+  first
+    .eval("localStorage.setItem('after', '1'); ''", "write")
+    .unwrap();
+  for _ in 0..5 {
+    second.tick().unwrap();
+  }
+  assert_eq!(second.eval("seen.join()", "seen").unwrap(), "back");
+  for engine in [&main, &second] {
+    assert_eq!(
+      engine
+        .eval("Object.getOwnPropertyNames(globalThis).filter(name => /storage/i.test(name) && name.startsWith('__')).join()", "globals")
+        .unwrap(),
+      ""
+    );
+  }
+}
+
+#[test]
+fn page_event_sources_follow_the_private_network_rule() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let host = Rc::new(RefCell::new(Host::default()));
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: apps_runtime::dom::Document::parse("<html><body></body></html>"),
+      dirty: false,
+      ..Default::default()
+    },
+  );
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .eval(
+      &format!(
+        "globalThis.state='pending';const source=new EventSource('http://{}/');source.onerror=()=>setTimeout(()=>state=String(source.readyState),100);",
+        listener.local_addr().unwrap()
+      ),
+      "source",
+    )
+    .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while engine.eval("state", "state").unwrap() == "pending" && Instant::now() < deadline {
+    engine.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(engine.eval("state", "state").unwrap(), "2");
+}

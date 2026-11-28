@@ -520,7 +520,9 @@ fn main_files<'a>(
   chunks: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = (&'a String, &'a String)> {
   files.iter().filter(|(name, _)| {
-    !name.ends_with(".html") && (!name.starts_with("script-") || chunks.contains(*name))
+    !name.ends_with(".html")
+      && !name.starts_with("sheet-")
+      && (!name.starts_with("script-") || chunks.contains(*name))
   })
 }
 
@@ -593,6 +595,13 @@ fn update(
     let mut files = reach(old, page);
     files.extend(reach(new, page));
     files.insert(page.clone());
+    // Any page can load a `<link>` sheet that a page script names.
+    files.extend(
+      patch
+        .keys()
+        .filter(|name| name.starts_with("sheet-"))
+        .cloned(),
+    );
     if !assets && !files.iter().any(|name| patch.contains_key(name)) {
       continue;
     }
@@ -603,7 +612,10 @@ fn update(
           .filter(|name| patch.contains_key(*name))
           .try_fold(Vec::new(), |mut sheets, name| {
             let (a, b) = (old.get(name)?, new.get(name)?);
-            if name.ends_with(".html") {
+            if name.starts_with("sheet-") {
+              sheets.push(json!([name, b]));
+              Some(sheets)
+            } else if name.ends_with(".html") {
               let (mut a, mut b) = (Document::parse(a), Document::parse(b));
               if a.nodes.len() != b.nodes.len() {
                 return None;

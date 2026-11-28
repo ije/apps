@@ -184,7 +184,7 @@
       const tag = rec.tag; if (tag.includes('-')) customTags.add(tag);
       if (tag === 'base' || tag === 'title') rare[tag]++;
       if (tag === 'template' && end > i + 5 && rec.attrs.has('shadowrootmode')) (declarative ??= []).push(rec);
-      media ||= tag === 'img' || tag === 'video' || tag === 'audio';
+      media ||= tag === 'img' || tag === 'video' || tag === 'audio' || tag === 'link';
       if (tag === 'webview') (parsedWebviews ??= []).push(rec);
       if (readers) noteNode(rec, up);
       if (tag === 'input' && end > i + 5 && rec.attrs.has('checked')) (radios ??= []).push(rec);
@@ -918,7 +918,8 @@
       if (parented) forgetRemoved();
       if (removal) change(removal);
       if (observed) change({ type: 'childList', target: this, addedNodes: listOf(NodeList, [child]), previousSibling: child.previousSibling, nextSibling: child.nextSibling });
-      if (kid.tag === 'link' && kid.attrs.has('href') && /(^|\s)(stylesheet|preload|modulepreload)(\s|$)/i.test(kid.attrs.get('rel') ?? '') && child.isConnected) setTimeout(() => dispatch(child, new Event('error')));
+      if (this._m.tag === 'picture' && (kid.tag === 'img' || kid.tag === 'source')) for (const rec of this._m.kids) if (rec.tag === 'img') of(rec)._loadImage();
+      if (kid.tag === 'link' && kid.attrs.has('href') && child.isConnected) { if (/(^|\s)(preload|modulepreload)(\s|$)/i.test(kid.attrs.get('rel') ?? '')) setTimeout(() => dispatch(child, new Event('error'))); else child._loadSheet(true); }
       return child;
     }
     removeChild(child) {
@@ -931,6 +932,7 @@
       if (this._m.tag === 'select' || this._m.tag === 'optgroup') revalidate(this._m.tag === 'select' ? this : this.parentElement); else if (requiredSelects) optionsChanged(this._m);
       if (connected) reactions(kid, 'disconnectedCallback');
       forgetRemoved(this, this._m.kids[i] ?? null);
+      if (this._m.tag === 'picture' && (kid.tag === 'img' || kid.tag === 'source')) for (const image of kid.tag === 'img' ? [child] : this._m.kids.filter(rec => rec.tag === 'img').map(of)) image._loadImage();
       if (record) change(record);
       return child;
     }
@@ -1965,39 +1967,84 @@
     get innerHTML() { return serialize(this.content._m, true); } set innerHTML(value) { setHTML(this.content, value, true); }
     cloneNode(deep = false) { const clone = super.cloneNode(false); if (deep) clone.content.append(this.content.cloneNode(true)); return clone; }
   }
+  const imageTypes = /^image\/(png|jpeg|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)$/i;
+  // The source of an image and its density. As in Chrome, the smallest density that is at least the device pixel
+  // ratio wins, or else the largest.
+  const pickImage = image => {
+    let set = image.getAttribute('srcset'), sizes = image.getAttribute('sizes'), fallback = image.getAttribute('src');
+    if (image.parentNode?.localName === 'picture') for (const source of image.parentNode.children) {
+      if (source === image) break;
+      const media = source.getAttribute('media'), type = source.getAttribute('type');
+      if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchMedia(media).matches || type && !imageTypes.test(type.split(';')[0].trim())) continue;
+      set = source.getAttribute('srcset'); sizes = source.getAttribute('sizes'); fallback = null; break;
+    }
+    const candidates = []; let widths = false, size;
+    for (let at = 0, text = set ?? ''; at < text.length;) {
+      while (at < text.length && /[\s,]/.test(text[at])) at++;
+      let end = at; while (end < text.length && !/\s/.test(text[end])) end++;
+      if (end === at) break;
+      let url = text.slice(at, end), descriptor = '';
+      if (url.endsWith(',')) url = url.replace(/,+$/, '');
+      else { const comma = text.indexOf(',', end); descriptor = text.slice(end, comma < 0 ? text.length : comma).trim(); end = comma < 0 ? text.length : comma + 1; }
+      at = end;
+      // As in Chrome, a candidate has at most one density or width, and an `h` only beside a width.
+      const parts = descriptor ? descriptor.toLowerCase().split(/\s+/) : [], kinds = parts.map(part => /^\d+w$/.test(part) ? 'w' : /^\d+h$/.test(part) ? 'h' : /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?x$/.test(part) ? 'x' : '');
+      const value = parseFloat(parts.find((_, i) => kinds[i] !== 'h') ?? '1'), kind = kinds.filter(kind => kind !== 'h');
+      if (kinds.includes('') || kind.length > 1 || kinds.includes('h') && kind[0] !== 'w' || !(value > 0)) continue;
+      if (kind[0] === 'w') widths = true;
+      candidates.push([url, kind[0] === 'w' ? value / (size ??= sizes === null ? innerWidth : host('dom.sizes', sizes)) : value]);
+    }
+    if (fallback && !widths && !candidates.some(candidate => candidate[1] === 1)) candidates.push([fallback, 1]);
+    if (!candidates.length) return [fallback === null ? '' : resolved(fallback), 1];
+    candidates.sort((a, b) => a[1] - b[1]);
+    const ratio = devicePixelRatio, [url, density] = candidates.find(candidate => candidate[1] >= ratio) ?? candidates.at(-1);
+    return [resolved(url), density];
+  };
   class HTMLImageElement extends HTMLElement {
-    get naturalWidth() { return this._dimensions?.[0] ?? 0; } get naturalHeight() { return this._dimensions?.[1] ?? 0; }
+    get naturalWidth() { return Math.floor((this._dimensions?.[0] ?? 0) / this._density); } get naturalHeight() { return Math.floor((this._dimensions?.[1] ?? 0) / this._density); }
     get width() { return Number(this.getAttribute('width') ?? this.naturalWidth); } set width(value) { this.setAttribute('width',value); }
     get height() { return Number(this.getAttribute('height') ?? this.naturalHeight); } set height(value) { this.setAttribute('height',value); }
-    get complete() { return !this.src || !!this._complete; }
-    get currentSrc() { return this.src; }
-    setAttribute(name,value) { super.setAttribute(name,value); if (name === 'src') this._loadImage(); }
+    get complete() { return this._complete ?? !(this.src || this.srcset); }
+    get currentSrc() { return this._source ?? ''; }
+    setAttribute(name,value) { super.setAttribute(name,value); if (name === 'src' || name === 'srcset' || name === 'sizes') this._loadImage(); }
+    removeAttribute(name) { super.removeAttribute(name); if (name === 'src' || name === 'srcset' || name === 'sizes') this._loadImage(); }
+    // As in Chrome, the image chooses its source in a microtask, so changes in one task start one load.
     _loadImage() {
-      const raw = this.getAttribute('src'), source = this.src, load = this._load = {}, current = () => this._load === load && this.getAttribute('src') === raw; this._complete = false; if (this._bits & 32) flag(this, 32, false);
-      this._loading = (async () => {
+      this._complete = false; if (this._bits & 32) flag(this, 32, false);
+      if (this._queued) return;
+      this._queued = true;
+      (this._loading = Promise.resolve().then(() => { this._queued = false; return this._update(); })).catch(() => {});
+    }
+    _update() {
+      const [source, density] = pickImage(this), load = this._load = {}, current = () => this._load === load && this._source === source;
+      this._source = source; this._density = density;
+      if (!source) { this._complete = true; return; }
+      const loading = (async () => {
         const data = await resource(source, 'Image');
         if (!current()) return;
-        const result = await decode(this, data);
+        const result = await decode(this, data, density);
         if (!current()) return;
         if (typeof result === 'string') throw new Error(result);
         this._dimensions=result; this._complete=true; dispatch(this, new Event('load'));
       })();
-      this._loading.catch(()=>{ if (current()) {this._complete=true; flag(this, 32, true); dispatch(this, new Event('error'));} });
+      loading.catch(()=>{ if (current()) {this._complete=true; flag(this, 32, true); dispatch(this, new Event('error'));} });
+      return loading;
     }
-    decode() { if (!this._loading && this.src) this._loadImage(); return this._loading ?? Promise.resolve(); }
+    decode() { if (!this._loading && (this.src || this.srcset)) this._loadImage(); return this._loading ?? Promise.resolve(); }
   }
+  HTMLImageElement.prototype._density = 1;
   const resource = async (source, kind) => {
     if (source.startsWith('data:')) { const comma = source.indexOf(','), payload = source.slice(comma + 1); return source.slice(0, comma).endsWith(';base64') ? Uint8Array.fromBase64(payload) : new TextEncoder().encode(decodeURIComponent(payload)); }
     if (/^(apps|file):$/.test(new URL(source, globalThis.location?.href).protocol)) return source;
     const response = await fetch(source); if (!response.ok) throw new Error(`${kind} request failed: ${response.status}`); return new Uint8Array(await response.arrayBuffer());
   };
-  const decode = (node, data) => new Promise(resolve => decodes.set(call(typeof data === 'string' ? 'dom.imageURL' : 'dom.image', node._id, data), resolve));
+  const decode = (node, data, density = 1) => new Promise(resolve => decodes.set(call(typeof data === 'string' ? 'dom.imageURL' : 'dom.image', node._id, data, density), resolve));
   const decodes = new Map();
   internal.__appsDecoded = () => {
     if (decodes.size) for (const [request, result] of host('dom.decoded')) { decodes.get(request)?.(result); decodes.delete(request); }
     if (placeholders) for (const [node, width, height] of call('dom.frames')) { const canvas = wrap(node); if (canvas.width !== width) canvas.setAttribute('width', width); if (canvas.height !== height) canvas.setAttribute('height', height); }
   };
-  internal.__appsImages = (root = document) => { find(root._m, rec => { if (rec.tag === 'img' && rec.attrs.has('src')) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
+  internal.__appsImages = (root = document) => { find(root._m, rec => { if (rec.tag === 'img' && (rec.attrs.has('src') || rec.attrs.has('srcset'))) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); else if (rec.tag === 'link' && rec.attrs.has('href')) of(rec)._loadSheet(true); return false; }); };
   // Retain playing media after page code drops it, as browsers do.
   const players = new Map(), playing = new Set(), mediaFeature = globalThis.__appsMedia;
   // Node ids can come back, so a collected element closes its player only when no live element has the id.
@@ -3859,7 +3906,7 @@
     define('img link script', 'fetchPriority=auto', keyword(['high', 'low']));
     define('button input', 'formMethod', keyword(['get', 'post', 'dialog'])); define('button input', 'formEnctype', keyword(['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain']));
     define('track', 'kind=subtitles', keyword(['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'])); define('area', 'shape', string);
-    define('img', 'alt sizes srcset useMap', string); define('img', 'isMap', boolean);
+    define('img', 'alt sizes srcset useMap', string); define('source', 'srcset sizes media type', string); define('img', 'isMap', boolean);
     define('img', 'loading=auto', keyword(['lazy', 'eager'])); define('img', 'decoding=auto', keyword(['sync', 'async']));
     define('img script link video audio', 'crossOrigin', attr => ({ get() { const value = this.getAttribute(attr); return value === null ? null : value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous'; }, set(value) { if (value === null) this.removeAttribute(attr); else this.setAttribute(attr, value); } }));
     define('input textarea', 'maxLength=-1 minLength=-1', long(0)); define('input', 'size=20', long(1));
@@ -3919,23 +3966,54 @@
   globalThis.window = globalThis.self = globalThis.top = globalThis.parent = globalThis.frames = globalThis;
   selection = new Selection(); attachDeclarative();
   for (const name of ['addEventListener', 'removeEventListener', 'dispatchEvent']) globalThis[name] = Node.prototype[name].bind(globalThis);
+  // Other windows wake this one with `storage` events only while it has a listener for them.
+  const listen = globalThis.addEventListener, unlisten = globalThis.removeEventListener;
+  let storing = false;
+  const storage = () => { const on = (events.get(globalThis)?.get('storage')?.length ?? 0) > 0; if (on !== storing) host('web.storage.local.listen', storing = on); };
+  globalThis.addEventListener = function addEventListener(name, fn, options) { listen(name, fn, options); if (String(name) === 'storage') { storage(); options?.signal?.addEventListener?.('abort', storage, { once: true }); } };
+  globalThis.removeEventListener = function removeEventListener(name, fn, options) { unlisten(name, fn, options); if (String(name) === 'storage') storage(); };
   Object.assign(globalThis, { CSSPositionTryRule, CSSPositionTryDescriptors, ContentVisibilityAutoStateChangeEvent, SnapEvent, ElementImage, CanvasPaintEvent, ElementGeometryUpdateEvent, ImageBitmap, ImageBitmapRenderingContext, OffscreenCanvas, OffscreenCanvasRenderingContext2D, Screen, ScreenOrientation, CanvasGradient, Path2D, CanvasPattern, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, TextMetrics, AudioContext, OfflineAudioContext, AudioNode, AudioParam, AudioScheduledSourceNode, GainNode, BiquadFilterNode, OscillatorNode, PeriodicWave, AudioBuffer, AudioBufferSourceNode, AudioDestinationNode, Node, CharacterData, Text, Comment, DocumentType, Attr, NamedNodeMap, NodeList, HTMLCollection, DOMTokenList, Element, HTMLElement, SVGElement, SVGSVGElement, SVGAnimatedString, HTMLSlotElement, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLOptionElement, HTMLOptGroupElement, HTMLOptionsCollection, HTMLButtonElement, HTMLFieldSetElement, HTMLOutputElement, HTMLFormElement, HTMLFormControlsCollection, HTMLDialogElement, HTMLDetailsElement, HTMLLabelElement, ValidityState, DOMRectList, WheelEvent, ToggleEvent, CommandEvent, SubmitEvent, HTMLDocument: Document, HTMLImageElement, HTMLCanvasElement, HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, Audio, MediaError, TimeRanges, HTMLTemplateElement, Document, DocumentFragment, TreeWalker, NodeIterator, XMLSerializer, Range, Selection, DOMRect, DOMRectReadOnly: DOMRect, MutationObserver, ResizeObserver, IntersectionObserver, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CompositionEvent, CanvasRenderingContext2D, ImageData, DataTransfer, FileList, ClipboardEvent, DragEvent, StaticRange, customElements, ShadowRoot, CSSStyleSheet, DOMParser, CSS, StyleSheet, StyleSheetList, MediaList, CSSRule, CSSRuleList, CSSGroupingRule, CSSStyleRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSPropertyRule, CSSImportRule, CSSStyleDeclaration, AnimationEvent, BeforeUnloadEvent, CustomStateSet, Highlight, HighlightRegistry, XMLDocument, CDATASection, ProcessingInstruction, ElementInternals, FormDataEvent, HashChangeEvent, PageTransitionEvent, PopStateEvent, RadioNodeList, StorageEvent, TransitionEvent });
   Object.defineProperty(ShadowRoot.prototype, 'adoptedStyleSheets', adoptedProperty);
   Object.defineProperty(Document.prototype, 'adoptedStyleSheets', adoptedProperty);
   Object.defineProperty(Document.prototype, 'styleSheets', { configurable: true, get() { return styleSheetsOf(this); } });
   const ownSheet = node => { let inert = !node.isConnected; for (let rec = node._m.up; rec && !inert; rec = rec.up) inert = rec.tag === 'template' || rec.tag === 'noscript'; return inert ? node._sheet = null : node._sheet ??= new CSSStyleSheet({}, node); };
   Object.defineProperty(HTMLStyleElement.prototype, 'sheet', { configurable: true, get() { return ownSheet(this); } });
+  // A stylesheet link loads a sheet of the build, a local file, or a remote sheet with the httpImport feature. With
+  // `keep`, a link that has a sheet keeps it.
+  HTMLLinkElement.prototype._loadSheet = function (keep = false) {
+    // A detached link loads nothing, but drops the sheet of its old `href`, so it loads the new one when it joins.
+    if (!this.isConnected) { if (!keep) call('dom.link', this._id, null); return; }
+    const href = this.getAttribute('href'), rel = this.getAttribute('rel') ?? '';
+    // As in Chrome, a link that stops being a stylesheet drops its sheet, but its load still fires its event.
+    if (!href || !/(^|\s)stylesheet(\s|$)/i.test(rel) || /(^|\s)alternate(\s|$)/i.test(rel)) { call('dom.link', this._id, null); return; }
+    const load = this._sheetLoad = {}, url = resolved(href), current = () => load === this._sheetLoad && this.isConnected;
+    (async () => {
+      let done = call('dom.link', this._id, url, null, keep);
+      if (done?.request !== undefined) done = await new Promise(resolve => decodes.set(done.request, resolve));
+      else if (done === 'remote') { const response = await fetch(url), text = response.ok && await response.text(); done = text !== false && current() && call('dom.link', this._id, url, text); }
+      return done;
+    })().catch(() => false).then(done => { if (keep) this._pageSheet ??= url; if (current()) this._sheetUrl = done ? url : null; this._linked = undefined; this._sheet = null; setTimeout(() => { if (current()) dispatch(this, new Event(done ? 'load' : 'error')); }); });
+  };
+  HTMLLinkElement.prototype.setAttribute = function (name, value) { HTMLElement.prototype.setAttribute.call(this, name, value); if (name === 'href' || name === 'rel') this._loadSheet(); };
+  HTMLLinkElement.prototype.removeAttribute = function (name) { HTMLElement.prototype.removeAttribute.call(this, name); if (name === 'href' || name === 'rel') this._loadSheet(); };
   Object.defineProperty(HTMLLinkElement.prototype, 'sheet', { configurable: true, get() { return /(^|\s)stylesheet(\s|$)/i.test(this.getAttribute('rel') ?? '') && (this._linked ??= call('dom.css', this._id) !== null) ? ownSheet(this) : null; } });
   // `apps run` swaps the text of changed sheets: page `<style>` and `<link>` elements that the parser made, by node,
   // and CSS modules by file. The hook returns false when a sheet is gone, and the page reloads.
   if (internal.__appsDev) {
     const parsed = new Map(), modules = new Map();
     for (const rec of records) if (rec?.tag === 'style' || rec?.tag === 'link') parsed.set(rec.id, rec);
+    // A sheet of a `<link>` is kept by URL: every link that shows it takes the new text, also later ones.
+    const linkSwap = (url, text, own) => {
+      const links = [...document.querySelectorAll('link')].filter(link => link._sheetUrl === url || link === own && link._sheetUrl === undefined);
+      call('dom.linkSwap', url, text, links.map(link => link._id));
+      for (const link of links) { link._linked = undefined; link._sheet = null; }
+    };
     internal.__appsSheets = list => list.every(([key, text]) => {
+      if (typeof key === 'string' && key.startsWith('sheet-')) { linkSwap(resolved('/' + key.slice(6)), text); return true; }
       const rec = typeof key === 'number' ? parsed.get(key) : modules.get(key)?._m;
       if (!rec || typeof key === 'number' && records[key] !== rec || !of(rec).isConnected) return false;
       if (rec.tag === 'style') of(rec).textContent = text;
-      else { call('dom.sheet', rec.id, 'text', text); if (of(rec)._sheet) of(rec)._sheet._text = null; }
+      else linkSwap(of(rec)._pageSheet ?? resolved(rec.attrs.get('href') ?? ''), text, of(rec));
       return true;
     });
     internal.__appsStyle = ([file, text]) => { const sheet = document.createElement('style'); sheet.textContent = text; document.head.append(sheet); modules.set(file, sheet); return text; };

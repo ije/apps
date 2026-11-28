@@ -457,6 +457,68 @@ mod process {
   }
 
   #[test]
+  fn watch_swaps_a_sheet_that_a_page_script_names_without_a_restart() {
+    let mut app = App::new();
+    let reloads = app.directory.path().join("reloads");
+    fs::write(
+            app.directory.path().join("runtime"),
+            "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexec cat <&$fd > \"$APPS_RUN_RELOADS\"\n",
+        )
+        .unwrap();
+    fs::write(
+      app.root.join("index.js"),
+      "import {BrowserWindow} from 'electron'; new BrowserWindow().loadFile('index.html'); new BrowserWindow().loadFile('other.html');",
+    )
+    .unwrap();
+    fs::create_dir(app.root.join("themes")).unwrap();
+    fs::write(app.root.join("themes/dark.css"), "p{color:red}").unwrap();
+    fs::write(app.root.join("themes/light.css"), "p{color:black}").unwrap();
+    fs::write(
+      app.root.join("index.html"),
+      "<link id=theme rel=stylesheet href=themes/light.css><script type=module src=./page.js></script>",
+    )
+    .unwrap();
+    fs::write(app.root.join("other.html"), "<p>other</p>").unwrap();
+    fs::write(
+      app.root.join("page.js"),
+      "document.getElementById('theme').href = '/themes/dark.css';",
+    )
+    .unwrap();
+    app.child = Some(
+      app
+        .command()
+        .arg("--watch")
+        .env("APPS_RUN_RELOADS", &reloads)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    let bundle = fs::read_to_string(app.directory.path().join("bundle.json")).unwrap();
+    assert!(bundle.contains("sheet-themes/dark.css"), "{bundle}");
+    fs::write(app.root.join("themes/dark.css"), "p{color:blue}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let update = loop {
+      let text = fs::read_to_string(&reloads).unwrap_or_default();
+      if let Some(line) = text.lines().next().filter(|_| text.ends_with('\n')) {
+        break serde_json::from_str::<serde_json::Value>(line).unwrap();
+      }
+      assert!(Instant::now() < deadline, "Expected an update");
+      std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+      update["files"]["sheet-themes/dark.css"].is_array(),
+      "{update}"
+    );
+    for page in ["index.html", "other.html"] {
+      let sheets = &update["pages"][page];
+      assert_eq!(sheets[0][0], "sheet-themes/dark.css", "{update}");
+      assert!(sheets[0][1].as_str().unwrap().contains("blue"), "{update}");
+    }
+    assert_eq!(app.launches().lines().count(), 1);
+  }
+
+  #[test]
   fn the_bundle_pipe_keeps_descriptors_that_the_cli_inherited() {
     let app = App::new();
     fs::write(

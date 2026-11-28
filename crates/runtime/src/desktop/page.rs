@@ -210,7 +210,7 @@ impl Desktop {
       file = Some(path);
       url
     };
-    let read = || {
+    let mut read = || {
       let missing = (-6, "ERR_FILE_NOT_FOUND");
       if action == "load" {
         return Ok(Document::parse(value));
@@ -225,16 +225,13 @@ impl Desktop {
           None => Err(missing),
         };
       }
-      let path = file.as_deref().unwrap();
-      match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= 64 << 20 => {
-          std::fs::read_to_string(path)
-            .map(|source| Document::parse(&source))
-            .map_err(|_| (-2, "ERR_FAILED"))
-        }
-        Ok(_) => Err((-2, "ERR_FAILED")),
-        Err(_) => Err(missing),
-      }
+      // The page is read from the path with its links resolved, and that path is the one checked for preloads.
+      let path = std::fs::canonicalize(file.as_deref().unwrap()).map_err(|_| missing)?;
+      let source = crate::bundle::read_file(&path, 64 << 20).ok_or((-2, "ERR_FAILED"))?;
+      file = Some(path);
+      String::from_utf8(source)
+        .map(|source| Document::parse(&source))
+        .map_err(|_| (-2, "ERR_FAILED"))
     };
     let loaded = location
       .clone()
@@ -260,10 +257,9 @@ impl Desktop {
     // strings.
     let trusted = location.starts_with("apps:///")
       || !page
-        && file.as_ref().is_some_and(|path| {
-          std::fs::canonicalize(path)
-            .is_ok_and(|path| std::fs::canonicalize(&root).is_ok_and(|root| path.starts_with(root)))
-        });
+        && file
+          .as_ref()
+          .is_some_and(|path| crate::bundle::inside(path, &root).as_ref() == Some(path));
     let bundled = self.host.borrow().app.scripts.clone();
     let mut scripts = doc
       .nodes

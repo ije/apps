@@ -550,6 +550,8 @@ globalThis.__appsWeb = (call, codec, node) => {
     constructor(type, options = {}) { super(type, options); this.code = options.code ?? 0; this.reason = options.reason ?? ''; this.wasClean = !!options.wasClean; }
   }
   const sockets = new Map(), acceptSocket = Symbol();
+  // Fetch errors of addresses that the private-network rule blocks.
+  const blocked = new WeakSet();
   class WebSocket extends EventTarget {
     constructor(url, protocols = []) {
       super();
@@ -592,6 +594,71 @@ globalThis.__appsWeb = (call, codec, node) => {
     Object.defineProperty(WebSocket, name, { value }); Object.defineProperty(WebSocket.prototype, name, { value });
   }
   internal.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
+  // A stream that ends or breaks connects again after `retry` ms. A wrong response, a blocked address or `close()`
+  // ends the source.
+  class EventSource extends EventTarget {
+    #controller = null; #timer = 0; #retry = 3000; #last = ''; #origin; #url; #credentials; #state = 0;
+    constructor(url, options) {
+      super();
+      let address; try { address = new URL(url, globalThis.location?.href); } catch { throw new DOMException('Invalid EventSource URL', 'SyntaxError'); }
+      this.#url = address.href; this.#origin = address.origin; this.#credentials = !!options?.withCredentials; this.onopen = this.onmessage = this.onerror = null;
+      this.#connect();
+    }
+    get url() { return this.#url; }
+    get withCredentials() { return this.#credentials; }
+    get readyState() { return this.#state; }
+    close() { this.#state = 2; clearTimeout(this.#timer); this.#controller?.abort(); this.#controller = null; }
+    #end(again) {
+      this.#controller = null; this.#state = again ? 0 : 2;
+      this.dispatchEvent(new Event('error'));
+      if (again && this.#state === 0) this.#timer = setTimeout(() => this.#connect(), this.#retry);
+    }
+    async #connect() {
+      const controller = this.#controller = new AbortController(), live = () => controller === this.#controller;
+      try {
+        const response = await fetch(this.#url, { headers: this.#last ? { accept: 'text/event-stream', 'last-event-id': this.#last } : { accept: 'text/event-stream' }, cache: 'no-store', credentials: this.#credentials ? 'include' : 'same-origin', signal: controller.signal });
+        if (!live()) return;
+        if (response.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(response.headers.get('content-type') ?? '')) { response.body?.cancel().catch(() => {}); return this.#end(false); }
+        this.#state = 1; this.dispatchEvent(new Event('open'));
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader(), breaks = /\r\n?|\n/g, parts = [];
+        // `skip` is true after a CR at the end of a chunk: an LF at the start of the next chunk ends no line.
+        let data = '', type = '', id = this.#last, skip = false;
+        const line = text => {
+          if (!text) {
+            this.#last = id;
+            if (data) this.dispatchEvent(new MessageEvent(type || 'message', { data: data.slice(0, -1), origin: this.#origin, lastEventId: id }));
+            data = type = '';
+            return;
+          }
+          const colon = text.indexOf(':'), field = colon < 0 ? text : text.slice(0, colon);
+          let value = colon < 0 ? '' : text.slice(colon + 1); if (value[0] === ' ') value = value.slice(1);
+          if (field === 'data') data += value + '\n';
+          else if (field === 'event') type = value;
+          else if (field === 'id') { if (!value.includes('\0')) id = value; }
+          else if (field === 'retry' && /^\d+$/.test(value)) this.#retry = +value;
+        };
+        while (live()) {
+          const { value, done } = await reader.read();
+          if (done || !live()) break;
+          let at = skip && value[0] === '\n' ? 1 : 0;
+          skip = false;
+          while (live()) {
+            breaks.lastIndex = at;
+            const found = breaks.exec(value);
+            if (!found) { if (at < value.length) parts.push(value.slice(at)); break; }
+            parts.push(value.slice(at, found.index)); at = breaks.lastIndex;
+            skip = found[0] === '\r' && at === value.length;
+            line(parts.join('')); parts.length = 0;
+          }
+        }
+        if (!live()) { reader.cancel().catch(() => {}); return; }
+        this.#end(true);
+      } catch (error) { if (live()) this.#end(!blocked.has(error)); }
+    }
+  }
+  for (const [name, value] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSED: 2 })) {
+    Object.defineProperty(EventSource, name, { value }); Object.defineProperty(EventSource.prototype, name, { value });
+  }
   const pending = new Map(), queued = [], reads = new Map();
   let localRead = 0;
   const waiting = () => { for (const state of pending.values()) if (state.waiting) return true; return false; };
@@ -732,7 +799,7 @@ globalThis.__appsWeb = (call, codec, node) => {
         state.pullDone?.(); state.pullDone = null;
       } else {
         if (event.kind === 'done') state.controller?.deref()?.close();
-        else { const error = new TypeError(event.message); state.reject(error); state.controller?.deref()?.error(error); }
+        else { const error = new TypeError(event.message); if (event.blocked) blocked.add(error); state.reject(error); state.controller?.deref()?.error(error); }
         state.pullDone?.(); cleanup(event.id, state);
       }
     }
@@ -857,5 +924,8 @@ globalThis.__appsWeb = (call, codec, node) => {
   }
   Object.assign(globalThis, { FileReader, ProgressEvent, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, DOMException, Event, CustomEvent, ErrorEvent, EventTarget, AbortSignal, AbortController, TextEncoder, TextDecoder, TextEncoderStream,
     TextDecoderStream, URL, URLSearchParams, crypto, Headers, Request, Response, Blob, File, FormData, fetch, WebSocket, MessageEvent, CloseEvent });
+  // Like Node.js and Electron, the main process has no global `EventSource`, only the one of `undici`.
+  if (!node) globalThis.EventSource = EventSource;
+  poll.EventSource = EventSource;
   return poll;
 };

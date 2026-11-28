@@ -328,29 +328,29 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     _referenced = true;
     constructor(name) {
       super(); this.#name = String(name);
-      if (!channels.has(this.#name)) { channels.set(this.#name, new Set()); if (nativeAccess) call('web.worker.channel.subscribe', subscriber ??= call('web.worker.channel.open'), this.#name, true); }
+      if (!channels.has(this.#name)) { channels.set(this.#name, new Set()); call('web.worker.channel.subscribe', subscriber ??= call('web.worker.channel.open'), this.#name, true); }
       channels.get(this.#name).add(this);
     }
     get name() { return this.#name; }
     postMessage(value) {
       if (this.#closed) throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
       dispatch(this.#name, value, this);
-      if (nativeAccess) call('web.worker.channel.post', subscriber, this.#name, ...message(value, undefined, 'many'));
+      call('web.worker.channel.post', subscriber, this.#name, ...message(value, undefined, 'many'));
     }
     close() {
       if (this.#closed) return;
       this.#closed = true;
       const set = channels.get(this.#name);
       set.delete(this);
-      if (!set.size) { channels.delete(this.#name); if (nativeAccess) call('web.worker.channel.subscribe', subscriber, this.#name, false); }
+      if (!set.size) { channels.delete(this.#name); call('web.worker.channel.subscribe', subscriber, this.#name, false); }
     }
     ref() { this._referenced = true; return this; }
     unref() { this._referenced = false; return this; }
   }
   Object.assign(globalThis, { Worker, MessageChannel, MessagePort, BroadcastChannel });
   return {
-    poll() {
-      if (subscriber !== null && channels.size) for (const event of call('web.worker.channel.poll', subscriber)) { const [text, ...buffers] = event.data; for (const channel of channels.get(event.name) ?? []) channel.dispatchEvent(new MessageEvent('message', { data: decode(parse(text), () => buffers) })); }
+    poll(woken) {
+      if (woken && channels.size) for (const event of call('web.worker.channel.poll', subscriber)) { const [text, ...buffers] = event.data; for (const channel of channels.get(event.name) ?? []) channel.dispatchEvent(new MessageEvent('message', { data: decode(parse(text), () => buffers) })); }
       if (!workers.size && !links.size) return;
       for (const event of call('web.worker.poll')) {
         const link = links.get(event.id);

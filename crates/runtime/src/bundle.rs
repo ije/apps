@@ -328,14 +328,14 @@ impl AppInfo {
     Ok(app)
   }
 
-  // Adds the native addons and script chunks of a development bundle.
+  // Adds the native addons, script chunks and style sheets of a development bundle.
   pub fn install(&mut self, files: &BBTreeMap<String, String>) -> Result<()> {
     let paths: HashMap<String, std::path::PathBuf> =
       serde_json::from_str(files.get("native.json").map_or("{}", String::as_str))?;
     self.native_modules.extend(paths);
     let mut scripts = files
       .iter()
-      .filter(|(name, _)| name.starts_with("script-"))
+      .filter(|(name, _)| name.starts_with("script-") || name.starts_with("sheet-"))
       .peekable();
     if scripts.peek().is_some() {
       std::sync::Arc::make_mut(&mut self.scripts)
@@ -359,6 +359,34 @@ pub(crate) fn local_path(
     }
     _ => None,
   }
+}
+
+// The path of `path` with its links resolved, when it is in `folder`. Read this path, not the one checked.
+pub(crate) fn inside(path: &Path, folder: &Path) -> Option<std::path::PathBuf> {
+  let path = std::fs::canonicalize(path).ok()?;
+  path
+    .starts_with(std::fs::canonicalize(folder).ok()?)
+    .then_some(path)
+}
+
+// Reads a regular file of at most `limit` bytes. The checks are on the open file, so a file that became a link, a
+// pipe or a device after an earlier check is not read.
+pub(crate) fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(unix)]
+  std::os::unix::fs::OpenOptionsExt::custom_flags(
+    &mut options,
+    libc::O_NOFOLLOW | libc::O_NONBLOCK,
+  );
+  let mut file = options.open(path).ok()?;
+  let metadata = file.metadata().ok()?;
+  if !metadata.is_file() || metadata.len() > limit {
+    return None;
+  }
+  let mut bytes = Vec::with_capacity(metadata.len() as usize);
+  std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, limit + 1), &mut bytes).ok()?;
+  (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 pub(crate) fn local_file(
@@ -439,7 +467,7 @@ pub fn write(
       ));
     } else {
       ensure!(
-        name.ends_with(".js") || name == "package.json",
+        name.ends_with(".js") || name.starts_with("sheet-") || name == "package.json",
         "Unsupported bundle file: {name}"
       );
       bundle.files.push((name.as_str(), source.as_bytes()));
@@ -583,7 +611,7 @@ pub fn read(directory: &Path) -> Result<Bundle> {
   for (name, source) in mapped.files {
     let duplicate = if name == "app.js" {
       bundle.main.replace(bytes.slice_ref(source)).is_some()
-    } else if name.starts_with("script-") || name.ends_with(".node") {
+    } else if name.starts_with("script-") || name.starts_with("sheet-") || name.ends_with(".node") {
       bundle
         .scripts
         .insert(name, bytes.slice_ref(source))
@@ -714,6 +742,31 @@ pub(crate) mod map {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn file_reads_take_only_regular_files_and_no_last_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let [file, link, pipe] = ["a.css", "b.css", "c.css"].map(|name| directory.path().join(name));
+    fs::write(&file, "a").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(
+      std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert_eq!(read_file(&file, 1).as_deref(), Some(&b"a"[..]));
+    assert_eq!(read_file(&file, 0), None);
+    assert_eq!(read_file(&link, 1), None);
+    assert_eq!(read_file(&pipe, 1), None);
+    assert_eq!(read_file(directory.path(), 1), None);
+    assert_eq!(
+      inside(&link, directory.path()),
+      Some(fs::canonicalize(&file).unwrap())
+    );
+    assert_eq!(inside(&file, &directory.path().join("missing")), None);
+  }
+
   use super::*;
   use crate::{host::Host, jsc::Role, render::Page, style};
   use serde_json::json;

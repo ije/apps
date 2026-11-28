@@ -44,5 +44,5 @@ v8 globalThis.__apps.v8 getHeapStatistics getHeapSnapshot writeHeapSnapshot setF
 worker_threads globalThis.__apps.worker_threads Worker MessageChannel MessagePort BroadcastChannel isMainThread parentPort workerData threadId SHARE_ENV receiveMessageOnPort
 zlib globalThis.__apps.zlib constants crc32 gzipSync gzip Gzip createGzip gunzipSync gunzip Gunzip createGunzip deflateSync deflate Deflate createDeflate inflateSync inflate Inflate createInflate deflateRawSync deflateRaw DeflateRaw createDeflateRaw inflateRawSync inflateRaw InflateRaw createInflateRaw unzipSync unzip Unzip createUnzip
 node-pty globalThis.__apps.pty spawn
-undici globalThis.__apps.undici Dispatcher Agent Client Pool Headers Request Response FormData WebSocket fetch getGlobalDispatcher setGlobalDispatcher request
+undici globalThis.__apps.undici Dispatcher Agent Client Pool Headers Request Response FormData WebSocket EventSource fetch getGlobalDispatcher setGlobalDispatcher request
 ws globalThis.__apps.ws CONNECTING OPEN CLOSING CLOSED WebSocket WebSocketServer Server

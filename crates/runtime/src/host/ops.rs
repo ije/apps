@@ -290,6 +290,9 @@ pub(super) unsafe extern "C" fn call(
   api.make_undefined(ctx)
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static HOST_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
 pub(super) fn dispatch(
   binding: &Binding,
   ctx: Ptr,
@@ -305,6 +308,8 @@ pub(super) fn dispatch(
     ..
   } = binding;
   let role = *role;
+  #[cfg(test)]
+  HOST_CALLS.with(|calls| calls.set(calls.get() + 1));
   let values = &args;
   if let Some(op) = op.strip_prefix("browser.") {
     anyhow::ensure!(
@@ -982,6 +987,102 @@ impl Host {
         page.dirty |= std::mem::take(&mut state.dirty);
         return Ok(json!(loaded));
       }
+      // The sheet of a `<link>`: a sheet of the build, a local file, or the text of a remote sheet.
+      if op == "dom.link" {
+        let node = args[0].as_u64().context("Invalid node")? as usize;
+        ensure!(
+          page
+            .doc
+            .nodes
+            .get(node)
+            .is_some_and(|node| node.tag == "link"),
+          "Invalid link"
+        );
+        if args[3] == true
+          && let Some(sheet) = page.doc.nodes[node].stylesheet.clone()
+        {
+          // The page links its HTML sheets before its scripts run, so these are the sheets of the page HTML.
+          if let Some(url) = args[1]
+            .as_str()
+            .zip(state.base.as_ref())
+            .and_then(|(url, base)| base.join(url).ok())
+          {
+            state.linked.entry(url.into()).or_insert(sheet);
+          }
+          return Ok(json!(true));
+        }
+        state.media.decoding.remove(&node);
+        let http = self.app.features.has(crate::bundle::Feature::HttpImport);
+        let parse = |text: &str| std::rc::Rc::new(crate::css::sheet::Stylesheet::parse(text));
+        let sheet = match (args[1].as_str(), args[2].as_str()) {
+          (_, Some(text)) => http.then(|| parse(text)),
+          (None, _) => None,
+          (Some(url), _) => {
+            let base = state.base.as_ref().context("Missing page URL")?;
+            let url = base.join(url)?;
+            if let Some(sheet) = state.linked.get(url.as_str()) {
+              Some(sheet.clone())
+            } else if matches!(url.scheme(), "http" | "https") {
+              if http {
+                return Ok(json!("remote"));
+              }
+              None
+            } else if url.scheme() == "apps" {
+              let text = self.app.scripts.get(&format!("sheet-{}", &url.path()[1..]));
+              text.map(|text| parse(&String::from_utf8_lossy(text)))
+            } else {
+              // A local page links only the files in its own folder.
+              let folder = base.to_file_path().ok();
+              let folder = folder.as_deref().and_then(std::path::Path::parent);
+              match crate::bundle::local_path(&self.app.assets, base, &url)
+                .zip(folder)
+                .and_then(|(path, folder)| crate::bundle::inside(&path, folder))
+              {
+                Some(path) => return Ok(state.media.load_sheet(node, path)),
+                None => None,
+              }
+            }
+          }
+        };
+        let found = sheet.is_some();
+        if sheet.is_some() || page.doc.nodes[node].stylesheet.is_some() {
+          page.doc.nodes[node].stylesheet = sheet;
+          state.styles.cache.cssom.remove(&node);
+          state.styles.invalidate();
+          page.dirty = true;
+        }
+        return Ok(json!(found));
+      }
+      // `apps run` swaps the text of a link sheet: the page keeps it for its URL, and the links that show it take it.
+      if op == "dom.linkSwap" {
+        let sheet = std::rc::Rc::new(crate::css::sheet::Stylesheet::parse(
+          args[1].as_str().unwrap_or_default(),
+        ));
+        state.linked.insert(
+          args[0].as_str().context("Expected a URL")?.into(),
+          sheet.clone(),
+        );
+        for node in args[2]
+          .as_array()
+          .into_iter()
+          .flatten()
+          .filter_map(Value::as_u64)
+        {
+          let node = node as usize;
+          if page
+            .doc
+            .nodes
+            .get(node)
+            .is_some_and(|node| node.tag == "link")
+          {
+            page.doc.nodes[node].stylesheet = Some(sheet.clone());
+            state.styles.cache.cssom.remove(&node);
+          }
+        }
+        state.styles.invalidate();
+        page.dirty = true;
+        return Ok(Value::Null);
+      }
       if op == "dom.imageURL" {
         let node = args[0].as_u64().context("Invalid node")? as usize;
         ensure!(node < page.doc.nodes.len(), "Invalid node id");
@@ -991,6 +1092,7 @@ impl Host {
           args[1].as_str().context("Expected a URL")?,
         )?
         .context("Image is not a bundled asset or local file")?;
+        state.media.set_density(node, &args[2]);
         return Ok(state.media.load_image(node, move || {
           let metadata = std::fs::metadata(&path)?;
           ensure!(

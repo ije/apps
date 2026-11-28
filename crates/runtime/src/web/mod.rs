@@ -225,6 +225,27 @@ impl Drop for Listening {
 pub(crate) static LOCAL_NETWORK: std::sync::atomic::AtomicBool =
   std::sync::atomic::AtomicBool::new(false);
 
+// The error of an address that the private-network rule blocks.
+#[derive(Debug)]
+pub(crate) struct PrivateNetwork;
+impl std::fmt::Display for PrivateNetwork {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Pages cannot access private networks")
+  }
+}
+impl std::error::Error for PrivateNetwork {}
+impl PrivateNetwork {
+  // Only this rule ends an `EventSource`. Other permission errors, like a sandbox or a firewall, let it connect again.
+  fn caused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+      cause
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .is_some_and(|inner| inner.is::<PrivateNetwork>())
+    })
+  }
+}
+
 // Check every resolved address, including redirects. Permit private networks only on loopback ports bound by
 // this app.
 pub(crate) async fn connect(
@@ -251,7 +272,7 @@ pub(crate) async fn connect(
     if addresses.is_empty() {
       return Err(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
-        "Pages cannot access private networks",
+        PrivateNetwork,
       ));
     }
   }
@@ -369,6 +390,8 @@ impl Drop for Fetch {
 
 pub struct State {
   renderer: bool,
+  // Set by other contexts when they queue a storage event or a channel message for this one.
+  pub(crate) events: Arc<std::sync::atomic::AtomicBool>,
   platform: crate::web::platform::State,
   servers: crate::web::serve::State,
   sockets: crate::web::websocket::State,
@@ -426,14 +449,16 @@ impl State {
     assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     run_worker: crate::web::worker::Run,
   ) -> Self {
+    let events = Arc::<std::sync::atomic::AtomicBool>::default();
     Self {
       renderer,
       platform: Default::default(),
       servers: Default::default(),
       sockets: Default::default(),
-      workers: crate::web::worker::State::new(run_worker),
+      workers: crate::web::worker::State::new(run_worker, renderer, events.clone()),
       tcp: Default::default(),
-      storage: Default::default(),
+      storage: crate::web::storage::State::new(events.clone()),
+      events,
       next_id: 0,
       fetches: HashMap::new(),
       agent: None,
@@ -650,7 +675,11 @@ impl State {
                         }
                         Ok(())
                     }.await;
-                    if let Err(error) = result { let _ = events_tx.send(json!({"kind": "error", "message": format!("{error:#}")}).into()).await; wake.wake(); }
+                    if let Err(error) = result {
+                        let blocked = PrivateNetwork::caused(&error);
+                        let _ = events_tx.send(json!({"kind": "error", "message": format!("{error:#}"), "blocked": blocked}).into()).await;
+                        wake.wake();
+                    }
                 }));
         self.next_id += 1;
         self.fetches.insert(
@@ -784,4 +813,21 @@ pub(crate) unsafe extern "C" fn url_parts(
     }
     Ok(api.array(ctx, &items))
   })
+}
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn only_the_private_network_rule_blocks() {
+    let blocked = |inner: std::io::Error| {
+      super::PrivateNetwork::caused(&anyhow::Error::new(inner).context("Fetch failed"))
+    };
+    let denied = std::io::ErrorKind::PermissionDenied;
+    assert!(blocked(std::io::Error::new(denied, super::PrivateNetwork)));
+    assert!(!blocked(std::io::Error::new(
+      denied,
+      "Operation not permitted"
+    )));
+    assert!(!blocked(std::io::Error::from(denied)));
+  }
 }

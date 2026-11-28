@@ -112,6 +112,9 @@ fn buffers(items: Option<&[Value]>) -> Result<Vec<bytes::Bytes>> {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Subscriber {
+  // Pages and their workers reach only each other, and native contexts only each other.
+  page: bool,
+  events: Arc<AtomicBool>,
   names: Vec<String>,
   queue: Vec<(String, Payload)>,
   wake: crate::jsc::Waker,
@@ -207,6 +210,8 @@ pub(crate) struct State {
   workers: HashMap<u64, Link>,
   app: crate::bundle::AppInfo,
   channels: Vec<u64>,
+  page: bool,
+  events: Arc<AtomicBool>,
   run: Run,
 }
 
@@ -223,11 +228,13 @@ impl Drop for State {
 }
 
 impl State {
-  pub(crate) fn new(run: Run) -> Self {
+  pub(crate) fn new(run: Run, page: bool, events: Arc<AtomicBool>) -> Self {
     Self {
       workers: HashMap::new(),
       app: crate::bundle::AppInfo::default(),
       channels: Vec::new(),
+      page,
+      events,
       run,
     }
   }
@@ -398,6 +405,8 @@ impl State {
           .insert(
             id,
             Subscriber {
+              page: self.page,
+              events: self.events.clone(),
               names: Vec::new(),
               queue: Vec::new(),
               wake: crate::jsc::Waker::current(),
@@ -443,7 +452,7 @@ impl State {
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .iter_mut()
         {
-          if *other == id || !subscriber.names.contains(&name) {
+          if *other == id || subscriber.page != self.page || !subscriber.names.contains(&name) {
             continue;
           }
           // A reader that fell this far behind misses new messages until it reads. It stays
@@ -451,6 +460,7 @@ impl State {
           if subscriber.queue.len() < 4096 {
             subscriber.queue.push((name.clone(), message.clone()));
           }
+          subscriber.events.store(true, Ordering::Release);
           subscriber.wake.wake();
         }
         Ok(Value::Null)
@@ -644,7 +654,7 @@ impl State {
 mod tests {
   #[test]
   fn dropped_contexts_remove_their_channel_subscribers() {
-    let mut state = super::State::new(|_| Ok(()));
+    let mut state = super::State::new(|_| Ok(()), false, Default::default());
     let id = state
       .call("channel.open", &mut serde_json::Value::Null)
       .unwrap()
@@ -657,7 +667,7 @@ mod tests {
 
   #[test]
   fn a_worker_thread_that_panics_reports_an_error_and_its_exit() {
-    let mut state = super::State::new(|_| panic!("test panic"));
+    let mut state = super::State::new(|_| panic!("test panic"), false, Default::default());
     let mut start = serde_json::json!(["", true, false, false, null]);
     state.call("start", &mut start).unwrap();
     let mut events = String::new();
