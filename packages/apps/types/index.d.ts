@@ -283,7 +283,7 @@ export declare class BrowserWindow extends EventEmitter<BrowserWindowEvents> {
   static fromId(id: number): BrowserWindow | null
   static fromWebContents(webContents: WebContents): BrowserWindow | null
   readonly id: number
-  readonly webContents: WebContents
+  readonly webContents: BrowserWindowWebContents
   readonly contentView: View
   /** Loads an HTML string. It gets no preload. */
   load(html: string): Promise<void>
@@ -413,8 +413,8 @@ export interface WebPreferences {
 
 /** Shows a page in the system web view (WKWebView, WebView2 or WebKitGTK) above the window. */
 export declare class WebContentsView extends View {
-  constructor(options?: { webPreferences?: WebPreferences; webContents?: WebContents })
-  readonly webContents: WebContents
+  constructor(options?: { webPreferences?: WebPreferences; webContents?: WebContentsViewWebContents })
+  readonly webContents: WebContentsViewWebContents
 }
 
 // Web contents
@@ -490,7 +490,8 @@ export interface WebContentsEvents {
   'did-fail-load': [event: Event, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean, frameProcessId: number, frameRoutingId: number]
   'page-title-updated': [event: Event, title: string, explicitSet: boolean]
   'page-favicon-updated': [event: Event, favicons: string[]]
-  'did-create-window': [window: WebContents, details: HandlerDetails]
+  /** A `BrowserWindow` page gets the new window, a `WebContentsView` page its web contents. */
+  'did-create-window': [window: BrowserWindow | WebContentsViewWebContents, details: HandlerDetails]
   'console-message': [event: Event<{ level: 'info' | 'warning' | 'error' | 'debug'; message: string; lineNumber: number; sourceId: string }>, level: number, message: string, line: number, sourceId: string]
   'ipc-message': [event: Event, channel: string, ...args: any[]]
   'render-process-gone': [event: Event, details: { reason: string; exitCode: number }]
@@ -498,7 +499,7 @@ export interface WebContentsEvents {
   'input-event': [event: Event, inputEvent: object]
   'context-menu': [event: Event, params: ContextMenuParams]
   'will-attach-webview': [event: Event, webPreferences: WebPreferences, params: Record<string, string>]
-  'did-attach-webview': [event: Event, webContents: WebContents]
+  'did-attach-webview': [event: Event, webContents: WebContentsViewWebContents]
   destroyed: []
 }
 
@@ -542,6 +543,7 @@ export interface Debugger extends EventEmitter<{ detach: [event: Event, reason: 
   sendCommand(method: string, commandParams?: any, sessionId?: string): Promise<any>
 }
 
+/** The members that the web contents of a `BrowserWindow` and of a `WebContentsView` both have. */
 export interface WebContents extends EventEmitter<WebContentsEvents> {
   readonly id: number
   readonly session: Session
@@ -549,11 +551,9 @@ export interface WebContents extends EventEmitter<WebContentsEvents> {
   readonly mainFrame: WebFrameMain
   readonly focusedFrame: WebFrameMain | null
   readonly navigationHistory: NavigationHistory
-  readonly hostWebContents: WebContents | null
+  readonly hostWebContents: BrowserWindowWebContents | null
   readonly devToolsWebContents: WebContents | null
   readonly debugger: Debugger
-  zoomFactor: number
-  zoomLevel: number
   loadFile(filePath: string, options?: LoadFileOptions): Promise<void>
   loadURL(url: string, options?: LoadURLOptions): Promise<void>
   getType(): 'backgroundPage' | 'window' | 'browserView' | 'remote' | 'webview' | 'offscreen'
@@ -568,12 +568,6 @@ export interface WebContents extends EventEmitter<WebContentsEvents> {
   stop(): void
   reload(): void
   reloadIgnoringCache(): void
-  canGoBack(): boolean
-  canGoForward(): boolean
-  goBack(): void
-  goForward(): void
-  /** Closes a `WebContentsView` page. */
-  close(): void
   getUserAgent(): string
   setUserAgent(userAgent: string): void
   setBackgroundThrottling(allowed: boolean): void
@@ -584,26 +578,13 @@ export interface WebContents extends EventEmitter<WebContentsEvents> {
   isCurrentlyAudible(): boolean
   openDevTools(options?: { mode?: 'left' | 'right' | 'bottom' | 'undocked' | 'detach'; activate?: boolean }): void
   closeDevTools(): void
-  toggleDevTools(): void
   isDevToolsOpened(): boolean
   send(channel: string, ...args: any[]): void
-  /** Runs in the page, though page code can't run strings itself. */
   executeJavaScript(code: string, userGesture?: boolean): Promise<any>
   executeJavaScriptInIsolatedWorld(worldId: number, scripts: { code: string; url?: string }[], userGesture?: boolean): Promise<any>
   insertCSS(css: string, options?: { cssOrigin?: 'user' | 'author' }): Promise<string>
-  removeInsertedCSS(key: string): Promise<void>
   /** Opens only bundled pages and local files. Open other URLs with `shell.openExternal()`. */
   setWindowOpenHandler(handler: ((details: HandlerDetails) => WindowOpenHandlerResponse) | null): void
-  undo(): void
-  redo(): void
-  cut(): void
-  copy(): void
-  paste(): void
-  pasteAndMatchStyle(): void
-  delete(): void
-  selectAll(): void
-  unselect(): void
-  replace(text: string): void
   replaceMisspelling(text: string): void
   insertText(text: string): Promise<void>
   /** Rejects frames with Liquid Glass. */
@@ -616,17 +597,48 @@ export interface WebContents extends EventEmitter<WebContentsEvents> {
   setZoomLevel(level: number): void
   getZoomLevel(): number
   setVisualZoomLevelLimits(minimumLevel: number, maximumLevel: number): Promise<void>
-  getFrameRate(): number
-  setFrameRate(fps: number): void
-  getProcessMemoryInfo(): Promise<{ residentSet: number; private: number; shared: number }>
   getOSProcessId(): number
   getProcessId(): number
 }
 
+/** The web contents of a `BrowserWindow`. */
+export interface BrowserWindowWebContents extends WebContents {
+  getType(): 'window'
+  zoomFactor: number
+  zoomLevel: number
+  toggleDevTools(): void
+  /** Runs in the page, though page code can't run strings itself. */
+  executeJavaScript(code: string, userGesture?: boolean): Promise<any>
+  removeInsertedCSS(key: string): Promise<void>
+  undo(): void
+  redo(): void
+  cut(): void
+  copy(): void
+  paste(): void
+  pasteAndMatchStyle(): void
+  delete(): void
+  selectAll(): void
+  unselect(): void
+  replace(text: string): void
+  getFrameRate(): number
+  setFrameRate(fps: number): void
+  getProcessMemoryInfo(): Promise<{ residentSet: number; private: number; shared: number }>
+}
+
+/** The web contents of a `WebContentsView` or a `<webview>`. `send()` does nothing, as the page has no preload. */
+export interface WebContentsViewWebContents extends WebContents {
+  getType(): 'browserView' | 'webview'
+  canGoBack(): boolean
+  canGoForward(): boolean
+  goBack(): void
+  goForward(): void
+  close(): void
+}
+
 export declare const webContents: {
-  getAllWebContents(): WebContents[]
-  getFocusedWebContents(): WebContents | null
-  fromId(id: number): WebContents | undefined
+  getAllWebContents(): (BrowserWindowWebContents | WebContentsViewWebContents)[]
+  getFocusedWebContents(): BrowserWindowWebContents | null
+  fromId(id: number): BrowserWindowWebContents | WebContentsViewWebContents | undefined
 }
 
 // Sessions
@@ -723,7 +735,8 @@ export interface ClientRequestConstructorOptions {
 // IPC
 
 export interface IpcMainEvent extends Event {
-  sender: WebContents
+  /** Only preload scripts send messages, so this is the web contents of a `BrowserWindow`. */
+  sender: BrowserWindowWebContents
   senderFrame: { url: string; processId: number; routingId: number; send(channel: string, ...args: any[]): void }
   processId: number
   frameId: number
@@ -881,7 +894,7 @@ export declare class MenuItem {
   registerAccelerator: boolean
   submenu: Menu | undefined
   menu: Menu | null
-  click: (event?: KeyboardEvent, window?: BrowserWindow, webContents?: WebContents) => void
+  click: (event?: KeyboardEvent, window?: BrowserWindow, webContents?: BrowserWindowWebContents) => void
 }
 
 export interface PopupOptions {

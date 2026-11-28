@@ -622,13 +622,26 @@ impl Shared {
           }
         }
         WindowChange::Show(true) => self.activate(),
+        // As on macOS, an inactive show also brings the window to the top.
         WindowChange::Show(false) => {
           let _ = ShowWindow(hwnd, SW_SHOWNA);
+          place(HWND_TOP);
         }
         WindowChange::Hide => {
           let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        WindowChange::Blur => place(HWND_BOTTOM),
+        // As in Electron, the next visible window below takes the focus.
+        WindowChange::Blur if IsWindowVisible(hwnd).as_bool() => {
+          let mut next = GetWindow(hwnd, GW_HWNDNEXT);
+          while let Ok(window) = next {
+            if IsWindowVisible(window).as_bool() {
+              let _ = SetForegroundWindow(window);
+              break;
+            }
+            next = GetWindow(window, GW_HWNDNEXT);
+          }
+        }
+        WindowChange::Blur => {}
         WindowChange::Restore => {
           let _ = ShowWindow(hwnd, SW_RESTORE);
         }

@@ -367,6 +367,7 @@
   const info = call('info');
   if (info.rustMain && typeof role === 'object' && 'preload' in role) {
     bridge.ipcRenderer.invoke = (channel, ...args) => new Promise(resolve => resolve(bridge.rpc('main', { kind: 'rust', channel, args: stringify(args) })));
+    bridge.ipcRenderer.send = bridge.ipcRenderer.sendSync = () => { throw new Error('A Rust main answers only ipcRenderer.invoke()'); };
   }
   globalThis.global = globalThis;
   const capture = Error.captureStackTrace;
@@ -506,10 +507,17 @@
     childProcess().connect(fd, port);
   }
   if (info.platform !== 'win32') Object.assign(process, { getuid: () => node.details().ids[0], geteuid: () => node.details().ids[1], getgid: () => node.details().ids[2], getegid: () => node.details().ids[3] });
+  // As in Electron, the main process of an app logs an uncaught exception and goes on. A packaged app on macOS
+  // also shows it in a message box.
+  const desktop = role === 'main' && !info.node && workers.api.isMainThread;
   uncaught = error => {
     process.emit('uncaughtExceptionMonitor', error, 'uncaughtException');
-    if (!process.listenerCount('uncaughtException')) return false;
-    process.emit('uncaughtException', error, 'uncaughtException');
+    if (process.listenerCount('uncaughtException')) process.emit('uncaughtException', error, 'uncaughtException');
+    else if (!desktop) return false;
+    else {
+      console.error('Uncaught Exception:', error);
+      if (info.isPackaged && info.platform === 'darwin') try { nativeShell.dialog.showErrorBox('A JavaScript error occurred in the main process', `Uncaught Exception:\n${error}\n${error?.stack ?? ''}`); } catch {}
+    }
     return true;
   };
   hooks.report = error => { if (!uncaught(error)) console.error(error); };
@@ -837,12 +845,13 @@
   const resize = (win, next, content) => {
     const windowState = state(win), { bounds, content: inner } = windowState, base = content ? inner : bounds, target = { ...base };
     for (const key of ['x', 'y', 'width', 'height']) if (next?.[key] !== undefined) target[key] = int(next[key], key);
-    if (info.platform !== 'darwin' && (target.x !== base.x || target.y !== base.y)) throw Error('Moving a window is only available on macOS');
+    const moved = target.x !== base.x || target.y !== base.y;
+    if (info.platform === 'linux' && moved) throw Error('Moving a window is not supported on Linux');
     const [dx, dy, dw, dh] = [inner.x - bounds.x, inner.y - bounds.y, bounds.width - inner.width, bounds.height - inner.height];
     if (content) Object.assign(target, { x: target.x - dx, y: target.y - dy, width: target.width + dw, height: target.height + dh });
     target.width = Math.min(Math.max(target.width, windowState.min[0], 1), windowState.max[0] || 16384);
     target.height = Math.min(Math.max(target.height, windowState.min[1], 1), windowState.max[1] || 16384);
-    call('window', 'bounds', win.id, target.x, target.y, target.width, target.height);
+    call('window', 'bounds', win.id, target.x, target.y, target.width, target.height, ++windowState.sized, moved);
     windowState.bounds = target;
     if (win.isNormal()) windowState.normal = { ...target };
     windowState.content = { x: target.x + dx, y: target.y + dy, width: target.width - dw, height: target.height - dh };
@@ -869,7 +878,7 @@
       states.set(this, { bounds: { x, y, width, height }, content: { x, y, width, height }, normal: { x, y, width, height }, minimized: false, maximized: false, fullscreen: false, visible: options.show !== false, focused: false,
         title: options.title, min: [options.minWidth ?? 0, options.minHeight ?? 0], max: [options.maxWidth ?? 0, options.maxHeight ?? 0], alwaysOnTop: options.alwaysOnTop === true,
         resizable: options.resizable !== false, movable: options.movable !== false, minimizable: options.minimizable !== false, maximizable: options.maximizable !== false, closable: options.closable !== false, native: null, closing: false,
-        opacity: options.opacity ?? 1, shadow: options.hasShadow !== false, focusable: options.focusable !== false, contentProtection: false, workspaces: false, attention: -1,
+        opacity: options.opacity ?? 1, sized: 0, shadow: options.hasShadow !== false, focusable: options.focusable !== false, contentProtection: false, workspaces: false, attention: -1,
         parent: options.parent ?? 0, modal: !!options.parent && options.modal === true, background: options.backgroundColor, transparent: options.transparent === true, effect });
       windows.set(this.id, this);
       Object.defineProperty(this, 'contentView', { value: browsers.contentView(this, options), enumerable: true });
@@ -958,11 +967,12 @@
     getNormalBounds() { const windowState = state(this); return { ...(this.isNormal() ? windowState.bounds : windowState.normal) }; }
     setFullScreen(flag) { state(this).fullscreen = !!flag; call('window', 'fullscreen', this.id, !!flag); }
     isFullScreen() { return state(this).fullscreen; }
-    show() { Object.assign(state(this), { visible: true, focused: true }); call('window', 'show', this.id); }
+    #focus() { state(this); for (const win of windows.values()) states.get(win).focused = win === this; states.get(this).visible = true; }
+    show() { this.#focus(); call('window', 'show', this.id); }
     showInactive() { state(this).visible = true; call('window', 'showInactive', this.id); }
     hide() { Object.assign(state(this), { visible: false, focused: false }); call('window', 'hide', this.id); }
     isVisible() { return state(this).visible; }
-    focus() { Object.assign(state(this), { visible: true, focused: true }); call('window', 'focus', this.id); }
+    focus() { this.#focus(); call('window', 'focus', this.id); }
     blur() { state(this).focused = false; call('window', 'blur', this.id); }
     isFocused() { return state(this).focused; }
     setOpacity(opacity) { const windowState = state(this), value = Math.min(Math.max(num(opacity, 'opacity'), 0), 1); call('window', 'opacity', this.id, value); windowState.opacity = value; }
@@ -1014,8 +1024,8 @@
   }
   if (info.platform !== 'darwin') {
     const win32 = info.platform === 'win32';
-    for (const method of ['center', 'unmaximize', 'showInactive', 'moveTop', 'hide', 'blur', 'setMinimumSize', 'setMaximumSize', 'setResizable', 'setMovable', 'setMinimizable', 'setMaximizable', 'setClosable', 'setAlwaysOnTop',
-      'setHasShadow', 'setIgnoreMouseEvents', 'setFocusable', 'setAspectRatio', 'setProgressBar', 'flashFrame', 'setSkipTaskbar', 'setIcon', 'setMenu', 'removeMenu', win32 ? 'setOpacity' : 'setVisibleOnAllWorkspaces'])
+    for (const method of [...win32 ? ['setOpacity'] : ['center', 'unmaximize', 'showInactive', 'moveTop', 'hide', 'blur', 'setMinimumSize', 'setMaximumSize', 'setResizable', 'setMovable', 'setMinimizable', 'setMaximizable', 'setClosable', 'setAlwaysOnTop', 'setVisibleOnAllWorkspaces'],
+      'setHasShadow', 'setIgnoreMouseEvents', 'setFocusable', 'setAspectRatio', 'setProgressBar', 'flashFrame', 'setSkipTaskbar', 'setIcon', 'setMenu', 'removeMenu'])
       BrowserWindow.prototype[method] = () => { throw Error(`BrowserWindow.${method}() is not supported on ${info.platform}`); };
     Object.assign(BrowserWindow.prototype, { setVibrancy() { state(this); } }, win32
       ? { setVisibleOnAllWorkspaces() { state(this); }, isVisibleOnAllWorkspaces() { state(this); return false; } }
@@ -1119,7 +1129,9 @@
       if (!windowState) return;
       const old = windowState.native ?? { ...data, focused: false }, [x, y, width, height] = data.frame, [left, top, innerWidth, innerHeight] = data.content;
       windowState.native = data;
-      Object.assign(windowState, { bounds: { x, y, width, height }, content: { x: left, y: top, width: innerWidth, height: innerHeight }, minimized: data.minimized, maximized: data.maximized, fullscreen: data.fullscreen, visible: data.visible, focused: data.focused });
+      // A state from before the last setBounds() keeps the bounds of that call.
+      if (!(data.sized < windowState.sized)) Object.assign(windowState, { bounds: { x, y, width, height }, content: { x: left, y: top, width: innerWidth, height: innerHeight } });
+      Object.assign(windowState, { minimized: data.minimized, maximized: data.maximized, fullscreen: data.fullscreen, visible: data.visible, focused: data.focused });
       const resized = old.frame[2] !== width || old.frame[3] !== height;
       // Record normal bounds only on moves or completed live resizes. Zoom and fullscreen transitions report
       // intermediate frames.
@@ -1141,7 +1153,7 @@
       win.emit('page-title-updated', updated, data, true);
       if (!updated.defaultPrevented) { states.get(win).title = data; call('window', 'title', id, data); }
     }
-    else if (name === 'loaded' || name === 'failed') { win?.webContents._event(name, data); if (name === 'loaded') win?.emit('ready-to-show'); }
+    else if (name === 'loaded' || name === 'failed') { win?.webContents._event(name, data); if (name === 'loaded' && win && !states.get(win).shown) { states.get(win).shown = true; win.emit('ready-to-show'); } }
     else if (name === 'context-menu') win?.webContents.emit('context-menu', event(), { ...data, frame: win.webContents.mainFrame });
     else if (name === 'input-event') win?.webContents.emit('input-event', event(), data);
     else if (name === 'file-picker') { if (win) pickFiles(win, data); }

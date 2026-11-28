@@ -38,6 +38,8 @@ pub(crate) struct View {
   renderer: Option<Rc<JsContext>>,
   fullscreen: HtmlFullscreen,
   focused: bool,
+  // A message to the page was dropped and the developer was told.
+  dropped: bool,
 }
 
 // The fullscreen that the page asked for. `restore` leaves the window fullscreen mode on exit, and `seen` is set
@@ -331,10 +333,26 @@ impl Desktop {
       for message in messages {
         let (id, command) = match message {
           ToPage::Bridge(id, message) => {
-            if let Some(preload) = self.views.get(&id).and_then(|v| v.preload.clone())
-              && let Err(error) = scripted(cx.as_deref_mut(), || preload.deliver(message))
-            {
-              eprintln!("apps: {error:#}");
+            let Some(view) = self.views.get_mut(&id) else {
+              continue;
+            };
+            match view.preload.clone() {
+              Some(preload) => {
+                if let Err(error) = scripted(cx.as_deref_mut(), || preload.deliver(message)) {
+                  eprintln!("apps: {error:#}");
+                }
+              }
+              None
+                if !view.dropped
+                  && message.value["kind"] == "event"
+                  && !self.host.borrow().app.packaged =>
+              {
+                view.dropped = true;
+                eprintln!(
+                  "apps: a message from main to window {id} does nothing: its page has no preload script"
+                );
+              }
+              None => {}
             }
             continue;
           }

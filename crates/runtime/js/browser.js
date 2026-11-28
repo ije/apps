@@ -36,7 +36,7 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
     #open = null;
     constructor(options = {}) {
       super();
-      Object.defineProperty(this, 'id', { value: call('browser.create', { partition: options.partition || 'persist:default', javascript: options.javascript ?? true, inspectable: options.devTools ?? true, navigation: true, ...(options.show ? { show: true } : {}) }) });
+      Object.defineProperty(this, 'id', { value: call('browser.create', { partition: options.partition || 'persist:default', javascript: options.javascript ?? true, inspectable: options.devTools ?? true, navigation: true, ...(options.show ? { show: true } : {}), ...(options.store ? { store: true } : {}) }) });
       this.#devTools = options.devTools !== false;
       this.#partition = options.partition;
       contents.set(this.id, this);
@@ -292,9 +292,9 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       super();
       this.#partition = partition;
       this.cookies = Object.assign(new EventEmitter(), {
-        get: (filter = {}) => this.#contents()._request('cookies.get', { filter }),
+        get: (filter = {}) => this.#data('cookies.get', { filter }, []),
         set: details => this.#contents()._request('cookies.set', { details }),
-        remove: (url, name) => this.#contents()._request('cookies.remove', { filter: { url: String(url), name: String(name) } }),
+        remove: (url, name) => this.#data('cookies.remove', { filter: { url: String(url), name: String(name) } }),
         flushStore: async () => {},
       });
       const noop = () => {};
@@ -302,10 +302,14 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       this.serviceWorkers = new EventEmitter();
       this.protocol = globalThis.__apps?.protocol;
     }
-    #contents() { if (!partitions.has(this.#partition)) partitions.set(this.#partition, new WebContents({ partition: this.#partition })); return partitions.get(this.#partition); }
+    // On macOS the data store works without a view, and only the network process of WebKit starts. Elsewhere a
+    // hidden web view holds it, so a partition in memory, which has no data before its first view, starts none.
+    #contents() { return this.#live() ?? partitions.set(this.#partition, new WebContents({ partition: this.#partition, store: true })).get(this.#partition); }
+    #live() { if (partitions.has(this.#partition)) return partitions.get(this.#partition); for (const item of contents.values()) if (item.session === this) return item; }
+    #data(operation, arguments_, empty = null) { return this.#live() || process.platform === 'darwin' || this.isPersistent() ? this.#contents()._request(operation, arguments_) : Promise.resolve(empty); }
     get storagePath() { return null; }
     get availableSpellCheckerLanguages() { return []; }
-    clearStorageData() { return this.#contents()._request('clearStorage', {}); }
+    clearStorageData() { return this.#data('clearStorage', {}); }
     clearCache() { return this.clearStorageData(); }
     clearAuthCache() { return Promise.resolve(); }
     clearHostResolverCache() { return Promise.resolve(); }
@@ -359,12 +363,14 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     nativeApp = app;
     focused = focusedWindow;
     let ownsInstance = false, badge = '', badgeCount = 0;
+    // Windows and Linux have no lock yet, so each instance owns it.
+    const darwin = process.platform === 'darwin';
     app.requestSingleInstanceLock = (additionalData = null) => {
-      ownsInstance = native('app.singleInstance', { id: String(identifier), argv: process.argv, cwd: process.cwd(), data: additionalData });
-      observeApp = true; return ownsInstance;
+      ownsInstance = !darwin || native('app.singleInstance', { id: String(identifier), argv: process.argv, cwd: process.cwd(), data: additionalData });
+      observeApp ||= darwin; return ownsInstance;
     };
     app.hasSingleInstanceLock = () => ownsInstance;
-    app.releaseSingleInstanceLock = () => { native('app.releaseInstance'); ownsInstance = false; };
+    app.releaseSingleInstanceLock = () => { if (darwin) native('app.releaseInstance'); ownsInstance = false; };
     app.setAsDefaultProtocolClient = scheme => process.platform === 'darwin' && native('app.protocolClient', { action: 'set', scheme: String(scheme) });
     app.isDefaultProtocolClient = scheme => process.platform === 'darwin' && native('app.protocolClient', { action: 'is', scheme: String(scheme) });
     app.removeAsDefaultProtocolClient = () => false;
@@ -558,7 +564,8 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     }
     static setApplicationMenu(menu) {
       if (menu != null && !(menu instanceof Menu)) throw new TypeError('Expected a Menu');
-      if (menuReady || nativeApp?.isReady()) { applicationItems = new Map(); native('menu.set', menu ? serialize(menu, applicationItems) : null); menuReady = true; }
+      // Windows and Linux windows have no menu bar yet, so they keep the menu only.
+      if (process.platform === 'darwin' && (menuReady || nativeApp?.isReady())) { applicationItems = new Map(); native('menu.set', menu ? serialize(menu, applicationItems) : null); menuReady = true; }
       applicationMenu = menu ?? null;
       menuActive = menuReady && [...applicationItems.values()].some(item => !item.submenu && item.type !== 'separator' && (!item.role || /^((force)?reload|resetzoom|zoomin|zoomout)$/i.test(item.role)));
     }
