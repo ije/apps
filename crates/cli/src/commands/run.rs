@@ -111,6 +111,8 @@ pub fn run(
   let mut writer = None;
   let mut input: Option<ChildStdin> = None;
   let mut running: Option<BBTreeMap<String, String>> = None;
+  // The variables of the `.env` files that the app started with. The real environment wins.
+  let mut env = std::collections::BTreeMap::new();
   // A private folder (0700), so no other user can read the bundle or the devtools token, or plant a link. Drop
   // removes it.
   let dev_folder = (rust.is_none() || mcp.is_some())
@@ -201,6 +203,12 @@ pub fn run(
         if let Some(path) = &dev_bundle {
           cmd.env("APPS_DEV_BUNDLE", path);
         }
+        env = bundler::env_files(root, false).0;
+        cmd.envs(
+          env
+            .iter()
+            .filter(|(key, _)| std::env::var_os(key).is_none()),
+        );
         child = Some(
           cmd
             .args(args)
@@ -343,6 +351,7 @@ pub fn run(
             // Main keeps its code. Only page-exclusive code can change without a restart.
             let (assets, addons) = (std::mem::take(&mut asset), std::mem::take(&mut addon));
             let pages = !addons
+              && bundler::env_files(root, false).0 == env
               && child.is_some()
               && binary.is_some()
               && running.as_ref().is_some_and(|running| {

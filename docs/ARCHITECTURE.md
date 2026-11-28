@@ -41,6 +41,12 @@ The [bundler](../crates/cli/src/bundler/mod.rs) uses Oxc to parse, transform, an
 
 The bundler maps `electron` and `@pierre/apps` imports to runtime APIs. Literal `import.meta.resolve()` calls identify pages or script chunks. A `new Worker()` or `fork()` call with a path that the bundler can read from the code makes that file a script chunk. So does `webPreferences.preload` in an object literal of main code, as a chunk for the preload realm. Literal `loadFile()` calls in main code also include the target HTML and its dependencies in the bundle.
 
+Package `exports` and `imports` match the conditions `browser` in page code or `node`, `module-sync` and `node-addons` in other code, `import` or `require`, `module`, `development` or `production` by the build mode, and `default`. The order of the package decides. In page code, the object form of the `browser` field of the nearest `package.json`, also the one of the app, replaces files and modules. `false` gives an empty CommonJS module, so its named imports are `undefined`, as in esbuild. A value resolves without the maps, so they can't loop.
+
+App code takes `paths`, `baseUrl`, `jsx`, `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`, `experimentalDecorators`, `emitDecoratorMetadata` and `useDefineForClassFields` from its nearest `tsconfig.json`, also through `extends` of files, packages and arrays. As in tsc and esbuild, a `target` before ES2022 without `useDefineForClassFields` assigns class fields in the constructor and drops fields that have no value, so such a config changes the class fields of existing code. A `tsconfig.json` that can't be read or parsed, and an `extends` that is missing or loops, only give a warning. The bundler doesn't lower standard decorators, and JavaScriptCore can't parse them, so only `experimentalDecorators` works.
+
+`import.meta.env` has `MODE`, `DEV`, `PROD`, `SSR`, `BASE_URL`, the `env` object of `package.json`, and the variables whose names start with `PUBLIC_` or `VITE_`, from the `.env`, `.env.local`, `.env.[mode]` and `.env.[mode].local` files beside `package.json` and from the environment of the build. A later file wins, and the environment wins over the files. No other variable goes into a bundle, so secrets in these files stay out of the app. `apps run` starts the app with all variables of the files in its environment, where the real environment wins, so main code, its workers and child processes read them in `process.env`. A built app reads the environment of the machine that runs it. The files are read as dotenv 17 reads them, without `${NAME}` expansion.
+
 JavaScript apps use `apps-runtime` as their executable and `app.js` as their main entry. Apps with `"type": "rust"` use a Cargo binary linked to `pierre-apps`, which exposes the `apps-runtime` app API. Their entry calls `app::run()`, creates windows, and registers native handlers through the [Rust app API](../crates/runtime/src/desktop/app.rs).
 
 ### Module execution
@@ -267,6 +273,8 @@ The allocator belongs to `apps-runtime`, so a Rust app cannot define another glo
 ## Development and distribution
 
 `apps run` compiles a development bundle and sends it to the app over stdin as a JSON line. With `--watch`, changes to pages and chunks used only by pages reload the open bundled pages. Main code, shared chunks, and other bundle changes restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable.
+
+`apps build --sourcemap` writes a source map for each script of the app, like `app.js.map` and `script-3.js.map`, to the output folder beside the app package, which doesn't hold them. They map the places in the stacks of the built app, like `app.js:3:88` or `script-1.js:2:93`, to the lines of the source files: stacks of page, preload and worker scripts name their bundled file. `--sourcemap` can't be combined with `--aot`, whose stacks name its compiled entry files.
 
 With `APPS_TRACE_FCP=1`, the first frame with text or images prints its time. [fcp.mjs](../scripts/fcp.mjs) starts a built app several times and prints the median time from process start to that frame.
 

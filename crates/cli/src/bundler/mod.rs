@@ -8,11 +8,11 @@ use bbtree::unsync::BBTreeMap;
 use emit::bundle;
 use module::Module;
 use oxc_ast::ast::*;
-use resolve::{entry_fields, native_specifier, remote_base, resolve_file, tsconfig_paths};
+use resolve::{entry_fields, native_specifier, remote_base, resolve_file, tsconfig};
 use serde_json::{Value, json};
 use std::{
   cell::{Cell, RefCell},
-  collections::{BTreeSet, HashMap},
+  collections::{BTreeMap, BTreeSet, HashMap},
   fmt::Write,
   fs,
   path::{Path, PathBuf},
@@ -36,6 +36,8 @@ struct Builder {
   inlined: usize,
   package_roots: BTreeSet<PathBuf>,
   dynamic: BTreeSet<usize>,
+  // A value of a `browser` map resolves without the maps.
+  browsing: bool,
   shared: Rc<Shared>,
 }
 
@@ -56,12 +58,30 @@ struct Shared {
   loaders: Option<Rc<Loaders>>,
   process_entries: RefCell<BTreeSet<PathBuf>>,
   names: RefCell<HashMap<String, PathBuf>>,
-  tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsPaths>>>>,
+  tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsConfig>>>>,
+  browsers: RefCell<HashMap<PathBuf, resolve::Browser>>,
+  webview: Cell<bool>,
+  source_maps: bool,
+  // The source maps of the scripts of a production build, by file name.
+  maps: RefCell<BBTreeMap<String, String>>,
 }
 
-struct TsPaths {
+struct TsConfig {
   base: PathBuf,
   paths: serde_json::Map<String, Value>,
+  transform: Transform,
+}
+
+// The tsconfig.json options that change the code of a module.
+#[derive(Clone, Default, PartialEq)]
+struct Transform {
+  classic: bool,
+  factory: Option<String>,
+  fragment: Option<String>,
+  import_source: Option<String>,
+  legacy_decorators: bool,
+  decorator_metadata: bool,
+  assign_fields: bool,
 }
 
 struct Loaders {
@@ -72,6 +92,21 @@ struct Loaders {
 }
 
 impl Shared {
+  // Keeps the map of a bundle that `script_source()` wraps.
+  fn keep_map(&self, name: String, map: Option<String>) {
+    if let Some(map) = map.and_then(|map| serde_json::from_str::<Value>(&map).ok()) {
+      let mut map = map;
+      let rows = script_source(&BBTreeMap::new(), true).matches('\n').count() - 1;
+      map["mappings"] = format!(
+        "{}{}",
+        ";".repeat(rows),
+        map["mappings"].as_str().unwrap_or_default()
+      )
+      .into();
+      self.maps.borrow_mut().insert(name, map.to_string());
+    }
+  }
+
   // The code of a page that gives the exports of the package preload to the page.
   fn preload_import(&self) -> Option<String> {
     let preload = self.preload.as_ref()?;
@@ -152,7 +187,8 @@ impl Shared {
     // Reserve the index first: the chunk can reach itself again.
     let index = self.script(String::new());
     self.workers.borrow_mut().insert(key.clone(), index);
-    let app = bundle(vec![(key.0, None)], key.1, self.clone())?;
+    let (app, map) = bundle(vec![(key.0, None)], key.1, self.clone())?;
+    self.keep_map(format!("script-{index}.js"), map);
     self.scripts.borrow_mut()[index] =
       script_source(&BBTreeMap::from([("app.js".into(), app)]), true);
     Ok(index)
@@ -161,11 +197,13 @@ impl Shared {
   // The source of a bundled page, with its scripts bundled.
   fn html(self: &Rc<Self>, path: &Path) -> Result<String> {
     html::html(path, self)?.finish(|entries, realm| {
-      let app = bundle(entries, realm, self.clone())?;
-      Ok(self.script(script_source(
+      let (app, map) = bundle(entries, realm, self.clone())?;
+      let index = self.script(script_source(
         &BBTreeMap::from([("app.js".into(), app)]),
         true,
-      )))
+      ));
+      self.keep_map(format!("script-{index}.js"), map);
+      Ok(index)
     })
   }
 
@@ -305,7 +343,7 @@ impl Shared {
       files.insert(format!("script-{index}.js"), code);
     }
     let sources = &mut *self.files.borrow_mut();
-    let mut native = std::collections::BTreeMap::new();
+    let mut native = BTreeMap::new();
     for path in sources.iter().filter(|path| {
       path
         .extension()
@@ -397,7 +435,7 @@ impl Shared {
       if let Some(features) = package.get("features") {
         metadata["features"] = features.clone();
       }
-      if sources.iter().any(|path| embeds_web_view(path)) {
+      if self.webview.get() {
         metadata["webview"] = true.into();
       }
       files.insert("package.json".into(), metadata.to_string());
@@ -425,14 +463,14 @@ impl Shared {
   }
 
   // Like TypeScript, only the nearest tsconfig.json counts, even when it has no paths.
-  fn tsconfig(&self, directory: &Path) -> Result<Option<Rc<TsPaths>>> {
+  fn tsconfig(&self, directory: &Path) -> Result<Option<Rc<TsConfig>>> {
     if let Some(found) = self.tsconfigs.borrow().get(directory) {
       return Ok(found.clone());
     }
     let file = directory.join("tsconfig.json");
     let found = if file.is_file() {
       let mut read = Vec::new();
-      let result = tsconfig_paths(&file, 0, &mut read);
+      let result = tsconfig(&file, 0, &mut read);
       // Watch the whole `extends` chain, also when it has no `paths` or is invalid.
       for file in &mut read {
         if let Ok(path) = file.canonicalize() {
@@ -443,13 +481,45 @@ impl Shared {
         cache.tsconfigs.borrow_mut().extend(read.iter().cloned());
       }
       self.files.borrow_mut().extend(read);
-      let (paths, base) = result?;
-      paths.map(|(directory, paths)| {
-        Rc::new(TsPaths {
-          base: base.unwrap_or(directory),
-          paths,
-        })
-      })
+      let (paths, base, options) = result.unwrap_or_else(|error| {
+        eprintln!("apps: warning: {error:#}");
+        Default::default()
+      });
+      let text = |key: &str| options.get(key).and_then(Value::as_str).map(str::to_owned);
+      let flag = |key: &str| options.get(key).and_then(Value::as_bool);
+      // Like esbuild, without `useDefineForClassFields` a target before ES2022 assigns class fields.
+      let target = text("target").unwrap_or_default().to_ascii_lowercase();
+      let (directory, paths) = paths.unwrap_or_else(|| (directory.to_owned(), Default::default()));
+      Some(Rc::new(TsConfig {
+        base: base.unwrap_or(directory),
+        paths,
+        transform: Transform {
+          classic: text("jsx").as_deref() == Some("react"),
+          factory: text("jsxFactory"),
+          fragment: text("jsxFragmentFactory"),
+          import_source: text("jsxImportSource"),
+          legacy_decorators: flag("experimentalDecorators") == Some(true),
+          decorator_metadata: flag("emitDecoratorMetadata") == Some(true),
+          assign_fields: flag("useDefineForClassFields").map_or_else(
+            || {
+              matches!(
+                target.as_str(),
+                "es3"
+                  | "es5"
+                  | "es6"
+                  | "es2015"
+                  | "es2016"
+                  | "es2017"
+                  | "es2018"
+                  | "es2019"
+                  | "es2020"
+                  | "es2021"
+              )
+            },
+            |define| !define,
+          ),
+        },
+      }))
     } else {
       match directory.parent() {
         Some(parent) => self.tsconfig(parent)?,
@@ -488,6 +558,8 @@ struct Graph {
 
 struct Cached {
   stamp: (std::time::SystemTime, u64),
+  transform: Transform,
+  webview: bool,
   line: Rc<str>,
   requests: Vec<(PathBuf, String, bool, usize)>,
 }
@@ -593,40 +665,9 @@ impl Builder {
   }
 }
 
-// Packages are left out, because React DOM and others name all HTML tags.
-fn embeds_web_view(path: &Path) -> bool {
-  const MARKS: [&str; 9] = [
-    "WebContentsView",
-    "<iframe",
-    "<webview",
-    "'iframe'",
-    "'webview'",
-    "\"iframe\"",
-    "\"webview\"",
-    "`iframe`",
-    "`webview`",
-  ];
-  !resolve::in_packages(path)
-    && path.extension().is_some_and(|extension| {
-      matches!(
-        extension.to_str(),
-        Some(
-          "ts"
-            | "tsx"
-            | "mts"
-            | "cts"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "html"
-            | "htm"
-            | "vue"
-            | "svelte"
-        )
-      )
-    })
-    && fs::read_to_string(path).is_ok_and(|source| MARKS.iter().any(|mark| source.contains(mark)))
+// Text that makes a system web view: a tag name or HTML with such a tag.
+fn web_view_tag(text: &str) -> bool {
+  matches!(text, "iframe" | "webview") || text.contains("<iframe") || text.contains("<webview")
 }
 
 fn app_relative(root: &Path, path: &Path) -> PathBuf {
@@ -713,6 +754,54 @@ fn expand_braces(pattern: &str) -> Vec<String> {
   }
 }
 
+// Oxc diagnostics with the file, line and column in characters, and the line of each label. A long line shows only
+// the part around its label.
+fn report(diagnostics: oxc_diagnostics::Diagnostics, name: &Path, source: &str) -> anyhow::Error {
+  const AROUND: usize = 60;
+  let mut text = String::new();
+  for diagnostic in diagnostics.iter() {
+    let _ = writeln!(text, "  x {}", diagnostic.message);
+    for label in &diagnostic.labels {
+      let start = (label.span().start as usize).min(source.len());
+      let end = (label.span().end as usize).clamp(start, source.len());
+      let Some(line_start) = source
+        .get(..start)
+        .map(|before| before.rfind('\n').map_or(0, |at| at + 1))
+      else {
+        continue;
+      };
+      let line_end = source[start..]
+        .find('\n')
+        .map_or(source.len(), |at| start + at);
+      let line = &source[line_start..line_end];
+      let row = source[..line_start].matches('\n').count() + 1;
+      let column = source[line_start..start].chars().count();
+      let width = source[start..end.min(line_end)].chars().count().max(1);
+      let skip = column.saturating_sub(AROUND);
+      let shown: String = line
+        .chars()
+        .skip(skip)
+        .take(2 * AROUND + width.min(AROUND))
+        .collect();
+      let cut = |cut: bool| if cut { "..." } else { "" };
+      let more = line.chars().count() > skip + shown.chars().count();
+      let _ = writeln!(text, "   ,-[{}:{row}:{}]", name.display(), column + 1);
+      let _ = writeln!(text, " {row} | {}{shown}{}", cut(skip > 0), cut(more));
+      let _ = writeln!(
+        text,
+        "   : {}{} {}",
+        " ".repeat(column - skip + cut(skip > 0).len()),
+        "^".repeat(width.min(AROUND)),
+        label.label().unwrap_or_default()
+      );
+    }
+    if let Some(help) = &diagnostic.help {
+      let _ = writeln!(text, "  help: {help}");
+    }
+  }
+  anyhow::anyhow!("{}", text.trim_end())
+}
+
 // JSC keeps a whole script as UTF-16 when it has one non-ASCII character.
 fn ascii_json(value: &Value) -> String {
   let json = value.to_string();
@@ -736,6 +825,19 @@ pub fn compile(
   files: Rc<RefCell<BTreeSet<PathBuf>>>,
   production: bool,
   cache: Option<Rc<Cache>>,
+) -> Result<BBTreeMap<String, String>> {
+  compile_with_maps(entry, realm, inline, files, production, cache, false)
+}
+
+// Like `compile()`. A production build with `maps` also has a `<script>.map` file for each script.
+pub fn compile_with_maps(
+  entry: &Path,
+  realm: Realm,
+  inline: Option<String>,
+  files: Rc<RefCell<BTreeSet<PathBuf>>>,
+  production: bool,
+  cache: Option<Rc<Cache>>,
+  maps: bool,
 ) -> Result<BBTreeMap<String, String>> {
   let root = entry.parent().context("Missing entry directory")?;
   let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
@@ -856,7 +958,8 @@ pub fn compile(
         vec![(entry.clone(), Some(code))],
         Realm::Main,
         shared.clone(),
-      )?,
+      )?
+      .0,
     )]);
     shared.finish(&mut output, entry.parent())?;
     let cached = cache
@@ -883,7 +986,20 @@ pub fn compile(
       }
     });
   }
-  let meta_env = meta_env(production, metadata.get("env"));
+  let (dotenv, paths) = env_files(&root, production);
+  files.borrow_mut().extend(paths);
+  // Bundles get only public names. As in Vite, the environment of the build wins over the files.
+  let public = |key: &str| key.starts_with("PUBLIC_") || key.starts_with("VITE_");
+  let mut meta_env = meta_env(production, metadata.get("env"));
+  if let Some(env) = meta_env.as_object_mut() {
+    env.extend(
+      dotenv
+        .into_iter()
+        .chain(std::env::vars())
+        .filter(|(key, _)| public(key))
+        .map(|(key, value)| (key, value.into())),
+    );
+  }
   if let Some(cache) = &cache {
     let previous = cache.loaders.replace(loaders.clone());
     // Loader or feature changes must invalidate cached modules.
@@ -909,6 +1025,7 @@ pub fn compile(
     files,
     production,
     cache,
+    source_maps: maps && production,
     ..Shared::default()
   });
   shared
@@ -961,13 +1078,15 @@ pub fn compile(
     }
     Some(root.as_path())
   } else {
-    output.insert(
-      "app.js".into(),
-      bundle(vec![(entry.to_owned(), inline)], realm, shared.clone())?,
-    );
+    let (app, map) = bundle(vec![(entry.to_owned(), inline)], realm, shared.clone())?;
+    output.insert("app.js".into(), app);
+    shared.keep_map("app.js".into(), map);
     entry.parent().filter(|_| realm == Realm::Main)
   };
   shared.finish(&mut output, main)?;
+  for (name, map) in std::mem::take(&mut *shared.maps.borrow_mut()) {
+    output.insert(format!("{name}.map"), map);
+  }
   Ok(output)
 }
 
@@ -987,6 +1106,92 @@ fn meta_env(production: bool, values: Option<&Value>) -> Value {
     );
   }
   env
+}
+
+// The variables of the `.env`, `.env.local`, `.env.[mode]` and `.env.[mode].local` files beside the nearest
+// package.json, where a later file wins, and the paths of these files.
+pub fn env_files(folder: &Path, production: bool) -> (BTreeMap<String, String>, Vec<PathBuf>) {
+  let folder = folder
+    .ancestors()
+    .find(|folder| folder.join("package.json").is_file())
+    .unwrap_or(folder);
+  let mode = if production {
+    "production"
+  } else {
+    "development"
+  };
+  let mut env = BTreeMap::new();
+  let paths: Vec<_> = [
+    ".env".to_owned(),
+    ".env.local".to_owned(),
+    format!(".env.{mode}"),
+    format!(".env.{mode}.local"),
+  ]
+  .into_iter()
+  .map(|name| folder.join(name))
+  .collect();
+  for path in &paths {
+    if let Ok(text) = fs::read_to_string(path) {
+      parse_env(&text, &mut env);
+    }
+  }
+  (env, paths)
+}
+
+// A `.env` file, as dotenv 17 reads it.
+fn parse_env(text: &str, env: &mut BTreeMap<String, String>) {
+  let text = text
+    .trim_start_matches('\u{feff}')
+    .replace("\r\n", "\n")
+    .replace('\r', "\n");
+  let mut rest = text.as_str();
+  while !rest.is_empty() {
+    let line = rest.trim_start();
+    let line = line
+      .strip_prefix("export")
+      .filter(|after| after.starts_with([' ', '\t']))
+      .map_or(line, str::trim_start);
+    let key = line
+      .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+      .unwrap_or(line.len());
+    let (name, after) = line.split_at(key);
+    let after = after.trim_start_matches([' ', '\t']);
+    let value = match after.strip_prefix('=') {
+      Some(value) => Some(value),
+      None => after
+        .strip_prefix(':')
+        .filter(|value| value.starts_with([' ', '\t'])),
+    };
+    let (Some(value), false) = (value, name.is_empty()) else {
+      rest = line.split_once('\n').map_or("", |(_, next)| next);
+      continue;
+    };
+    let value = value.trim_start_matches([' ', '\t']);
+    // A quoted value can span lines and holds escaped quotes. Without its closing quote, it is read unquoted.
+    let quoted = value
+      .chars()
+      .next()
+      .filter(|c| matches!(c, '"' | '\'' | '`'))
+      .and_then(|quote| {
+        let mut escaped = false;
+        let end = value[1..].char_indices().find_map(|(at, c)| {
+          let end = c == quote && !escaped;
+          escaped = c == '\\' && !escaped;
+          end.then_some(at + 1)
+        })?;
+        Some((quote, &value[1..end], &value[end + 1..]))
+      });
+    let (value, after) = match quoted {
+      Some(('"', body, after)) => (body.replace("\\n", "\n").replace("\\r", "\r"), after),
+      Some((_, body, after)) => (body.to_owned(), after),
+      None => {
+        let end = value.find(['#', '\n']).unwrap_or(value.len());
+        (value[..end].trim().to_owned(), &value[end..])
+      }
+    };
+    env.insert(name.to_owned(), value);
+    rest = after.split_once('\n').map_or("", |(_, next)| next);
+  }
 }
 
 pub(crate) fn is_asset(extension: &std::ffi::OsStr) -> bool {

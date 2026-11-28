@@ -1,7 +1,8 @@
 use super::{
   Entry, Realm, Shared,
   css::{css, urls},
-  resolve::remote,
+  report,
+  resolve::{in_packages, remote},
 };
 use anyhow::{Context, Result};
 use apps_runtime::dom::Document;
@@ -24,6 +25,14 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
   let http = shared.enabled(apps_runtime::bundle::Feature::HttpImport);
   let mut blocking = Vec::new();
   let mut scripts: [Vec<(usize, Entry)>; 2] = Default::default();
+  if !in_packages(path)
+    && doc
+      .nodes
+      .iter()
+      .any(|node| matches!(node.tag.as_str(), "iframe" | "webview"))
+  {
+    shared.webview.set(true);
+  }
   for index in 0..doc.nodes.len() {
     let text = matches!(doc.nodes[index].tag.as_str(), "style" | "script")
       .then(|| doc.text(index))
@@ -126,15 +135,44 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
         scripts[usize::from(preload)].push((index, entry));
         continue;
       }
-      let source = match entry {
-        (_, Some(source)) => source,
+      let (file, source) = match entry {
+        (file, Some(source)) => (file, source),
         (file, None) => {
           let source =
             fs::read_to_string(&file).with_context(|| format!("Cannot read {}", file.display()))?;
-          shared.files.borrow_mut().insert(file);
-          source
+          shared.files.borrow_mut().insert(file.clone());
+          (file, source)
         }
       };
+      // Classic scripts don't go through the module visit, so their marks come from the text.
+      if !in_packages(&file)
+        && [
+          "WebContentsView",
+          "<iframe",
+          "<webview",
+          "iframe'",
+          "iframe\"",
+          "iframe`",
+          "webview'",
+          "webview\"",
+          "webview`",
+        ]
+        .iter()
+        .any(|mark| source.contains(mark))
+      {
+        shared.webview.set(true);
+      }
+      let allocator = oxc_allocator::Allocator::default();
+      let parsed =
+        oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script()).parse();
+      // In dev, only this script fails when it runs, as in a browser.
+      if !parsed.diagnostics.is_empty() {
+        let error = report(parsed.diagnostics, &file, &source);
+        if shared.production {
+          return Err(error);
+        }
+        eprintln!("apps: warning: {error:#}");
+      }
       let chunk = shared.script(source);
       let entry = (PathBuf::from(format!("apps:///script-{chunk}.js")), None);
       if deferred {

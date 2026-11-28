@@ -183,6 +183,8 @@ impl Drop for Worker {
 pub(crate) struct Job {
   pub(crate) app: crate::bundle::AppInfo,
   pub(crate) source: bytes::Bytes,
+  // The name of the script in stacks: its bundled file, so a build's source map of that name applies.
+  pub(crate) url: String,
   // Main process and preload workers get the Node.js APIs.
   pub(crate) native: bool,
   // Ends when it has no work left, like a worker of `node:worker_threads`.
@@ -235,14 +237,14 @@ impl State {
   }
 
   // The script of a new worker: a bundled script for its URL, or the text of a data: or blob: URL.
-  fn source(&self, source: &Value, bundled: bool, native: bool) -> Result<bytes::Bytes> {
+  fn source(&self, source: &Value, bundled: bool, native: bool) -> Result<(bytes::Bytes, String)> {
     let source = source.as_str().context("Expected worker source")?;
     ensure!(
       native || bundled || self.app.features.has(crate::bundle::Feature::JsExecute),
       "Page workers from data: and blob: URLs need the jsExecute feature"
     );
     if !bundled {
-      return Ok(source.to_owned().into());
+      return Ok((source.to_owned().into(), "apps:worker".into()));
     }
     let name = source
       .strip_prefix("apps:///")
@@ -251,13 +253,13 @@ impl State {
       .app
       .scripts
       .get(name)
-      .cloned()
+      .map(|script| (script.clone(), name.to_owned()))
       .with_context(|| format!("Missing bundled worker: {name}"))
   }
 
   fn spawn(
     &self,
-    source: bytes::Bytes,
+    (source, url): (bytes::Bytes, String),
     native: bool,
     ends: bool,
     data: Payload,
@@ -283,6 +285,7 @@ impl State {
     let job = Job {
       app,
       source,
+      url,
       native,
       ends,
       stop: cancelled.clone(),
