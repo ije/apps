@@ -494,6 +494,56 @@ fn missing_preloads_fail_only_app_windows() {
 }
 
 #[test]
+fn window_open_and_modifier_clicks_ask_the_open_handler() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("preload.ts"),
+    "import {contextBridge} from 'electron';contextBridge.exposeInMainWorld('api',{ok:1});",
+  )
+  .unwrap();
+  fs::write(dir.path().join("index.html"), "<a id='link' href='./child.html'>child</a><script type='module'>const link=document.getElementById('link');link.dispatchEvent(new MouseEvent('click',{metaKey:true,bubbles:true,cancelable:true}));link.dispatchEvent(new MouseEvent('click',{shiftKey:true,bubbles:true,cancelable:true}));open('./child.html');open(new URLSearchParams(location.search).get('file'));</script>").unwrap();
+  fs::write(
+    dir.path().join("child.html"),
+    "<script type='module'>if(window.api?.ok!==1)throw Error('child preload');</script>",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("plain.html"),
+    "<script type='module'>if('api' in window)throw Error('file child');</script>",
+  )
+  .unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, r#"
+    import {app, BrowserWindow} from 'electron';
+    import path from 'node:path';
+    import {pathToFileURL} from 'node:url';
+    const dispositions = [], seen = [], child = import.meta.resolve('./child.html');
+    let loads = 0;
+    app.whenReady().then(() => {
+      const win = new BrowserWindow({show: false});
+      win.webContents.on('will-navigate', (_event, url) => seen.push(url));
+      win.webContents.setWindowOpenHandler(({disposition}) => {
+        dispositions.push(disposition);
+        return {action: 'allow', overrideBrowserWindowOptions: {show: false, webPreferences: {preload: path.join(__dirname, 'preload.ts')}}};
+      });
+      app.on('web-contents-created', (_event, contents) => contents.on('did-finish-load', () => {
+        if (++loads < 4) return;
+        app.exit(dispositions.join() === 'background-tab,new-window,foreground-tab,foreground-tab' && !seen.length ? 7 : 3);
+      }));
+      win.loadFile('./index.html', {query: {file: pathToFileURL(path.join(__dirname, 'plain.html')).href}});
+    });
+  "#).unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert_eq!(
+    apps_runtime::desktop::Desktop::new(&files)
+      .unwrap()
+      .check()
+      .unwrap(),
+    7
+  );
+}
+
+#[test]
 fn will_navigate_lets_main_open_other_urls() {
   let dir = tempfile::tempdir().unwrap();
   fs::write(dir.path().join("index.html"), "<a id='out' href='https://example.com/'>out</a><a id='script' href='javascript:void 0'>script</a><a id='next' href='./next.html'>next</a><script type='module'>for(const id of ['out','script','next'])document.getElementById(id).click();</script>").unwrap();

@@ -809,7 +809,7 @@
       Object.assign(options, result.overrideBrowserWindowOptions);
       const win = new BrowserWindow(options);
       states.get(win).opener = id;
-      win.loadFile(url).catch(() => {});
+      call('window', 'loadFile', win.id, url, 'page');
       opener.webContents.emit('did-create-window', win, { ...details, options });
       return String(win.id);
     } catch (error) { hooks.report(error); return 'null'; }

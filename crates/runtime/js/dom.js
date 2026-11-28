@@ -447,7 +447,11 @@
       else if ((type === 'submit' || type === 'image') && activator.form) activator.form.requestSubmit(activator);
       else if (type === 'file') pickFiles(activator);
       else if (tag === 'button' || tag === 'input') { if (type === 'reset' && activator.form) activator.form.reset(); invoke(activator, target); }
-      else if ((tag === 'a' || tag === 'area') && !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? '')) openWindow(activator.href, activator.getAttribute('target'));
+      // As in Chrome, a modifier or middle click opens the link in a new window.
+      else if ((tag === 'a' || tag === 'area') && (event.metaKey || event.ctrlKey || event.shiftKey || event.button === 1 || !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? ''))) {
+        const tab = event.metaKey || event.ctrlKey || event.button === 1, name = activator.getAttribute('target') ?? '';
+        openWindow(activator.href, /^_(self|top|parent)$/i.test(name) ? '' : name, '', tab ? event.shiftKey ? 'foreground-tab' : 'background-tab' : event.shiftKey ? 'new-window' : 'foreground-tab');
+      }
       else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && activator.protocol !== 'javascript:') location.assign(activator.href);
     }
     return allowed;
@@ -5336,11 +5340,11 @@
     const state = editingState(), ranged = state ? state.start !== state.end : !selection.isCollapsed, writable = !!state && !active.readOnly && !disabled(active);
     return (command === 'selectAll' || (command === 'undo' || command === 'redo' ? !!histories.get(active)?.[command].length : command === 'copy' ? ranged : writable && (command !== 'cut' || ranged))) && (!/^(copy|cut|paste)$/.test(command) || native > 0);
   };
-  const openWindow = globalThis.open = (url = '', target = '', features = '') => {
+  const openWindow = globalThis.open = (url = '', target = '', features = '', disposition = features ? 'new-window' : 'foreground-tab') => {
     [url, target, features] = [url, target, features].map(String);
     try { url = url && new URL(url, document.baseURI).href; } catch { throw new DOMException(`Invalid URL '${url}'`, 'SyntaxError'); }
     if (/^_(self|top|parent)$/i.test(target)) { if (url) location.assign(url); return globalThis; }
-    const id = call('dom.open', 'open', url, target, features, features ? 'new-window' : 'foreground-tab');
+    const id = call('dom.open', 'open', url, target, features, disposition);
     return id === null ? null : Object.freeze({ get closed() { return call('dom.open', 'closed', id); }, close() { call('dom.open', 'close', id); } });
   };
   Object.assign(Document.prototype, {

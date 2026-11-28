@@ -879,6 +879,26 @@ fn web_contents_zoom_css_and_edit_commands() {
 }
 
 #[test]
+fn window_open_children_of_page_files_get_no_preload() {
+  let dir = tempfile::tempdir().unwrap();
+  for name in ["index.html", "child.html"] {
+    std::fs::write(dir.path().join(name), "<body>page</body>").unwrap();
+  }
+  let code = "__apps.app.whenReady().then(()=>{const webPreferences={preload:'apps:///script-0.js'};globalThis.win=new __apps.BrowserWindow({webPreferences});win.webContents.setWindowOpenHandler(()=>({action:'allow',overrideBrowserWindowOptions:{webPreferences}}));win.loadFile('index.html')})";
+  let mut desktop = app(
+    code,
+    &[("script-0.js", "globalThis.ran=1")],
+    dir.path().to_path_buf(),
+  );
+  assert!(desktop.views[&1].preload.is_some());
+  let renderer = desktop.views[&1].renderer.clone().unwrap();
+  renderer.eval("open('child.html')", "test").unwrap();
+  desktop.pump(None, None).unwrap();
+  let child = &desktop.views[&2];
+  assert!(child.renderer.is_some() && child.script.is_some() && child.preload.is_none());
+}
+
+#[test]
 fn window_open_asks_the_open_handler() {
   let dir = tempfile::tempdir().unwrap();
   std::fs::write(dir.path().join("child.html"), "<title>child</title>").unwrap();
