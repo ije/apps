@@ -46,7 +46,7 @@
     if (!lists.length) return;
     version++;
     for (const rec of records) if (rec?.kids.length) rec.kids = [];
-    shape++;
+    shape++; slotEpoch++;
     ids.clear();
     for (const list of lists) {
       for (let i = 0; i < list.length;) {
@@ -65,9 +65,12 @@
   // Replace trailing lone high surrogates with U+FFFD before concatenation, or adjacent strings can pair them
   // and change UTF-16 lengths.
   const alone = value => { const last = value.charCodeAt(value.length - 1); return last >= 0xd800 && last < 0xdc00 ? value.slice(0, -1) + '\u{fffd}' : value; };
+  // A change of a shadow tree that can add or remove a slot drops the slot map of its root.
+  let slotEpoch = 0;
+  const dropSlots = rec => { while (rec.up) rec = rec.up; const root = rec.host && rec.ref?.deref(); if (root) root._slots = null; };
   const op = (code, a, b = 0, c = 0) => {
     if (size === codes.length) { const grown = new Int32Array(size * 2); grown.set(codes); codes = grown; }
-    changed = stale = true; staleAt = geometry[2]; version++; if (code === 2 || code === 3) { shape++; if (readers) { const kid = records[b]; if (code === 2 && kid.up) noteTree(kid, kid.up); noteTree(kid, records[a], code === 3); } } codes[size] = code; codes[size + 1] = a; codes[size + 2] = typeof b === 'string' ? (texts.push(alone(b)), b.length) : b; codes[size + 3] = typeof c === 'string' ? (texts.push(alone(c)), c.length) : c; size += 4;
+    changed = stale = true; staleAt = geometry[2]; version++; if (code === 2 || code === 3) { shape++; if (shadows) { const kid = records[b]; if (kid.tag === 'slot' || kid.kids.length) { dropSlots(records[a]); if (code === 2 && kid.up) dropSlots(kid.up); } } if (readers) { const kid = records[b]; if (code === 2 && kid.up) noteTree(kid, kid.up); noteTree(kid, records[a], code === 3); } } codes[size] = code; codes[size + 1] = a; codes[size + 2] = typeof b === 'string' ? (texts.push(alone(b)), b.length) : b; codes[size + 3] = typeof c === 'string' ? (texts.push(alone(c)), c.length) : c; size += 4;
     if (!scheduled) { scheduled = true; microtask(drain); } else if (size > 1 << 18) flush();
   };
   // Parsed `<webview>` records wait for a wrapper until the next layout. A wrapper registers its guest.
@@ -207,19 +210,21 @@
     (node._lists ??= [null, null])[i] = list[listRef] ??= new WeakRef(list);
     return list;
   };
+  // The page can write to these arrays. A list that is not as expected around the change is made again.
   const listInsert = (node, kid, at) => {
     const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1), kids = node._m.kids;
-    if (nodes) if (at === kids.length - 1) nodes.push(of(kid)); else nodes.splice(at, 0, of(kid));
-    if (elements) {
-      let next = at + 1;
-      while (next < kids.length && kids[next].tag[0] === '#') next++;
-      if (next === kids.length) elements.push(of(kid)); else elements.splice(elements.indexOf(of(kids[next])), 0, of(kid));
-    }
+    let next = at + 1;
+    if (elements) while (next < kids.length && kids[next].tag[0] === '#') next++;
+    const i = elements && next < kids.length ? elements.indexOf(of(kids[next])) : 0;
+    if (nodes && (nodes.length !== kids.length - 1 || at < nodes.length && nodes[at] !== of(kids[at + 1])) || i < 0) return relist(node._m);
+    if (nodes) if (at === nodes.length) nodes.push(of(kid)); else nodes.splice(at, 0, of(kid));
+    if (elements) if (next === kids.length) elements.push(of(kid)); else elements.splice(i, 0, of(kid));
   };
   const listRemove = (node, kid, at) => {
-    const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1);
+    const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1), i = elements ? elements.indexOf(of(kid)) : 0;
+    if (nodes && (nodes.length !== node._m.kids.length + 1 || nodes[at] !== of(kid)) || i < 0) return relist(node._m);
     if (nodes) nodes.splice(at, 1);
-    if (elements) elements.splice(elements.indexOf(of(kid)), 1);
+    if (elements) elements.splice(i, 1);
   };
   const relist = rec => {
     const node = rec.ref?.deref();
@@ -244,7 +249,7 @@
   const own = rec => rec.text ??= host('dom.source', rec.id);
   const text = root => { let value = ''; const stack = [root]; while (stack.length) { const rec = stack.pop(); if (rec !== root && (rec.tag === '#comment' || rec.tag === '#doctype')) continue; value += own(rec); for (let i = rec.kids.length; i--;) stack.push(rec.kids[i]); } return value; };
   const find = (root, test) => { const stack = []; for (let i = root.kids.length; i--;) stack.push(root.kids[i]); while (stack.length) { const rec = stack.pop(); if (test(rec)) return of(rec); if (rec.tag !== 'template') for (let i = rec.kids.length; i--;) stack.push(rec.kids[i]); } return null; };
-  const detach = rec => { version++; shape++; if (rec.kids.length) { if (readers) for (const kid of rec.kids) noteTree(kid, rec); for (const kid of rec.kids) kid.up = null; rec.kids = []; detached = true; relist(rec); } rec.text = ''; };
+  const detach = rec => { version++; shape++; if (rec.kids.length) { if (shadows) dropSlots(rec); if (readers) for (const kid of rec.kids) noteTree(kid, rec); for (const kid of rec.kids) kid.up = null; rec.kids = []; detached = true; relist(rec); } rec.text = ''; };
   const unhold = child => { const parent = child._parent; if (!parent) return; const last = parent._held.pop(); if (last !== child) { parent._held[child._slot] = last; last._slot = child._slot; } };
   const hold = (parent, child) => { unhold(child); child._parent = parent; child._slot = (parent._held ??= []).push(child) - 1; };
   const release = node => { if (node._held) for (const child of node._held) child._parent = null; node._held = null; };
@@ -264,10 +269,19 @@
   const XHTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg';
   const listOf = (Type, items) => Object.setPrototypeOf(items, Type.prototype);
   const quote = value => '"' + String(value).replace(/["\\]/g, '\\$&') + '"';
+  // The first slot of each name in a shadow tree. A change of its tree or of a slot name makes the map again.
+  const slotNamed = (root, name) => {
+    let slots = root._slots;
+    if (root._slotsAt !== slotEpoch || !slots) {
+      slots = root._slots = new Map(); root._slotsAt = slotEpoch;
+      find(root._m, rec => { if (rec.tag === 'slot') { const key = rec.attrs.get('name') ?? ''; if (!slots.has(key)) slots.set(key, rec); } return false; });
+    }
+    return of(slots.get(name));
+  };
   const assignedSlot = (node, parent = node.parentNode) => {
     if (!parent?._shadow) return null;
-    const rec = node._m, name = rec.attrs?.get('slot') ?? '';
-    return rec.tag[0] !== '#' || rec.tag === '#text' ? find(parent._shadow._m, slot => slot.tag === 'slot' && (slot.attrs.get('name') ?? '') === name) : null;
+    const rec = node._m;
+    return rec.tag[0] !== '#' || rec.tag === '#text' ? slotNamed(parent._shadow, rec.attrs?.get('slot') ?? '') : null;
   };
   const path = node => { const result = []; while (node) { result.push(node); const parent = node.parentNode; node = assignedSlot(node, parent) ?? parent ?? (node instanceof ShadowRoot ? node.host : null); } return result; };
   // Use WeakRefs for observer targets and global sets so forgotten observers cannot retain removed trees.
@@ -409,7 +423,7 @@
     if (name === 'type' && element.localName === 'input' && element._files && element.type !== 'file') element._files = null;
     if (name === 'type' && element.localName === 'input' && selectable(element)) { const old = (oldValue ?? '').toLowerCase(); if (!/^(text|search|tel|url|password)$/.test(inputTypes.has(old) ? old : 'text')) { element._start = element._end = 0; element._direction = 'none'; if (active === element) call('dom.selection', element._id, 0, 0); } }
     if (shadows && name === 'slot') { signal(element.parentNode, element, oldValue ?? ''); signal(element.parentNode, element); }
-    else if (shadows && name === 'name' && element.localName === 'slot') { const root = element.getRootNode(); if (root instanceof ShadowRoot && (slotted(root.host, oldValue ?? '') || slotted(root.host, value ?? ''))) queueSlot(element); }
+    else if (shadows && name === 'name' && element.localName === 'slot') { const root = element.getRootNode(); if (root instanceof ShadowRoot) root._slots = null; if (root instanceof ShadowRoot && (slotted(root.host, oldValue ?? '') || slotted(root.host, value ?? ''))) queueSlot(element); }
     else if (name === 'popover' && element._popover && popoverState(oldValue) !== popoverState(value)) hidePopover(element, true, true);
     else if (name === 'open' && element.localName === 'dialog' && value === null) closeDialog(element);
     else if (name === 'checked' && element.localName === 'input' && !element._dirty && (oldValue === null) !== (value === null)) setChecked(element, value !== null);
@@ -449,9 +463,12 @@
       else if ((type === 'submit' || type === 'image') && activator.form) activator.form.requestSubmit(activator);
       else if (type === 'file') pickFiles(activator);
       else if (tag === 'button' || tag === 'input') { if (type === 'reset' && activator.form) activator.form.reset(); invoke(activator, target); }
-      else if ((tag === 'a' || tag === 'area') && !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? '')) openWindow(activator.href, activator.getAttribute('target'));
-      // Pages can only go to app pages and local files, so links to other URLs do nothing.
-      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && /^(apps|file):$/.test(activator.protocol)) location.assign(activator.href);
+      // As in Chrome, a modifier click opens the link in a new window. On macOS Ctrl makes it a context menu click.
+      else if ((tag === 'a' || tag === 'area') && (event.metaKey || event.shiftKey || event.ctrlKey && !navigator.platform.includes('Mac') || !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? ''))) {
+        const tab = event.metaKey || event.ctrlKey, name = activator.getAttribute('target') ?? '';
+        openWindow(activator.href, /^_(self|top|parent)$/i.test(name) ? '' : name, '', tab ? event.shiftKey ? 'foreground-tab' : 'background-tab' : event.shiftKey ? 'new-window' : 'foreground-tab');
+      }
+      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && activator.protocol !== 'javascript:') location.assign(activator.href);
     }
     return allowed;
   };
@@ -541,7 +558,7 @@
   const slotted = (host, name) => host._m.kids.some(kid => (kid.attrs?.get('slot') ?? '') === name && (kid.tag[0] !== '#' || kid.tag === '#text'));
   const signal = (host, child, name = child._m.attrs?.get('slot') ?? '') => {
     if (!host?._shadow || child._m.tag[0] === '#' && child._m.tag !== '#text') return;
-    const slot = find(host._shadow._m, slot => slot.tag === 'slot' && (slot.attrs.get('name') ?? '') === name);
+    const slot = slotNamed(host._shadow, name);
     if (slot) queueSlot(slot);
   };
   const slotsIn = (root, rec, self = false) => {
@@ -644,7 +661,7 @@
   });
   const setHTML = (node, value, inert = false) => replaceAll(node, removed => {
     const list = json(node.nodeType === 1 ? call('dom.html', node._id, String(value), contextTag(node)) : call('dom.html', node._id, String(value)));
-    release(node); detach(node._m); const media = load(list); relist(node._m); removed();
+    release(node); detach(node._m); const media = load(list); relist(node._m); if (shadows) dropSlots(node._m); removed();
     if (!inert) { if (media) internal.__appsImages(node); if (node._select && !node._network) node._select(); if (definitions.size) for (const kid of node._m.kids) reactions(kid); }
   });
   class List extends Array { static get [Symbol.species]() { return Array; } item(index) { return this[index] ?? null; } toString() { return Object.prototype.toString.call(this); } }
@@ -1283,7 +1300,7 @@
       return this._style = declaration({ read: () => { const now = this.getAttribute('style') ?? ''; if (now !== text) { text = now; list = declare(now); keys = null; } return list; }, write });
     }
     set style(value) { this.style.cssText = value; }
-    get innerHTML() { return inXML(this) ? [...this.childNodes].map(kid => new XMLSerializer().serializeToString(kid)).join('') : serialize(this._m, true) || own(this._m); }
+    get innerHTML() { return inXML(this) ? this._m.kids.map(of).map(kid => new XMLSerializer().serializeToString(kid)).join('') : serialize(this._m, true) || own(this._m); }
     set innerHTML(value) { setHTML(this, value); }
     get outerHTML() { return inXML(this) ? new XMLSerializer().serializeToString(this) : serialize(this._m); }
     set outerHTML(value) { const parent = this.parentNode; if (!parent) return; if (parent.nodeType === 9) throw new DOMException('Cannot replace the document element', 'NoModificationAllowedError'); reactionDepth++; try { this.replaceWith(parseFragment(value, parent.nodeType === 1 ? parent : null)); } finally { leave(); } }
@@ -2055,7 +2072,7 @@
       if (this.localName === 'video' && source && !(this._ready > 1)) resource(resolved(source), 'Poster').then(data => this._posterToken === token && decode(this, data)).catch(() => {});
     }
     _select(force = false) {
-      const element = this.getAttribute('src') === null ? [...this.children].find(child => child.localName === 'source' && child.hasAttribute('src') && (!child.type || this.canPlayType(child.type))) : this;
+      const element = this.getAttribute('src') === null ? this._m.kids.map(of).find(child => child.localName === 'source' && child.hasAttribute('src') && (!child.type || this.canPlayType(child.type))) : this;
       if (!element && !this._network) return;
       this._close();
       const token = this._token = {};
@@ -2641,11 +2658,11 @@
           else if (space !== ns && !attrs.has('xmlns')) out += ' xmlns="' + xmlText(space ?? '', true) + '"';
           for (const [key, space] of node._spaces ?? []) { const prefix = key.slice(0, key.indexOf(':')); if (attrs.has(key) && key.includes(':') && prefix !== 'xml' && prefix !== 'xmlns' && prefixes[prefix] !== space) { prefixes[prefix] = space; out += ' xmlns:' + prefix + '="' + xmlText(space, true) + '"'; } }
           for (const [key, value] of attrs) out += ' ' + key + '="' + xmlText(value, true) + '"';
-          const kids = (html && name === 'template' ? node.content : node).childNodes;
+          const kids = (html && name === 'template' ? node.content : node)._m.kids.map(of);
           if (!kids.length && (!html || voids.test(name))) { out += html ? ' />' : '/>'; continue; }
           out += '>'; stack.push('</' + name + '>');
           for (let i = kids.length; i--;) stack.push([kids[i], node.prefix ? attrs.get('xmlns') ?? ns : space, prefixes]);
-        } else { const kids = node.childNodes; for (let i = kids.length; i--;) stack.push([kids[i], ns, outer]); }
+        } else { const kids = node._m.kids; for (let i = kids.length; i--;) stack.push([of(kids[i]), ns, outer]); }
       }
       return out;
     }
@@ -2929,7 +2946,7 @@
       const range = this.ranges[0], caret = !!range?.collapsed && !!active?.isContentEditable && active.contains(range.startContainer);
       if (!range) return;
       const nodes = rangeNodes(range).map(({node,start,end}) => [node._id,start,end]);
-      if (caret && !nodes.length) { const { startContainer: parent, startOffset: offset } = range, child = parent.nodeType === 1 ? parent.childNodes[offset] ?? parent.lastChild : null; if (child?.localName === 'br') nodes.push([child._id, 0, 0]); }
+      if (caret && !nodes.length) { const { startContainer: parent, startOffset: offset } = range, child = parent.nodeType === 1 ? of(parent._m.kids[offset]) ?? parent.lastChild : null; if (child?.localName === 'br') nodes.push([child._id, 0, 0]); }
       call('dom.selection', 0, nodes, caret, sync);
     }
     addRange(range) { if (!this.rangeCount && range.startContainer.isConnected) this._setRange(range); }
@@ -5087,7 +5104,7 @@
     if (block === host) {
       let top = range.startContainer; while (top.parentNode !== host) top = top.parentNode;
       let next = top === host ? null : top.nextSibling; while (next && !/^(div|p|li|h[1-6]|blockquote|pre|ul|ol|table)$/.test(next.localName)) next = next.nextSibling;
-      if (next) tail.setEndBefore(next); else tail.setEnd(host, host.childNodes.length);
+      if (next) tail.setEndBefore(next); else tail.setEnd(host, host._m.kids.length);
       // Warning: the new line goes into the page before its content, so that undo records where the content went.
       const fragment = extract(), line = document.createElement('div'); host.insertBefore(line, next); line.append(fragment);
       if (!line.textContent && !line.querySelector('br')) line.replaceChildren(document.createElement('br'));
@@ -5103,7 +5120,7 @@
   const insertText = (range, text) => {
     const node = range.startContainer, at = range.startOffset;
     if (node.nodeType === 3) { node.insertData(at, text); return [node, at]; }
-    const before = node.childNodes[at - 1], after = node.childNodes[at], created = document.createTextNode(text);
+    const before = of(node._m.kids[at - 1]), after = of(node._m.kids[at]), created = document.createTextNode(text);
     if (before?.nodeType === 3) { const length = before.length; before.appendData(text); return [before, length]; }
     if (after?.nodeType === 3) { after.insertData(0, text); return [after, 0]; }
     const placeholder = [after, before].find(br => br?.localName === 'br' && !br.nextSibling && !br.previousSibling);
@@ -5199,9 +5216,9 @@
           if (last !== first && !last.contains(first) && last.isConnected && start.isConnected) {
             // Like Chrome, the <br> that ends the last block stays behind.
             if (last.lastChild?.localName === 'br') last.lastChild.remove();
-            const moved = [...last.childNodes]; let gone = last;
-            while (gone.parentNode !== target && !gone.parentNode.contains(first) && gone.parentNode.childNodes.every(node => node === gone || node.nodeType === 3 && !/[^ \t\n\r]/.test(node.data))) gone = gone.parentNode;
-            let after = start.nodeType === 3 ? start : start.childNodes[offset - 1];
+            const moved = last._m.kids.map(of); let gone = last;
+            while (gone.parentNode !== target && !gone.parentNode.contains(first) && gone.parentNode._m.kids.map(of).every(node => node === gone || node.nodeType === 3 && !/[^ \t\n\r]/.test(node.data))) gone = gone.parentNode;
+            let after = start.nodeType === 3 ? start : of(start._m.kids[offset - 1]);
             while (after && !after.nextSibling && after.parentNode !== first && after.parentNode !== target) after = after.parentNode;
             // Warning: move the nodes before the block goes, so that undo records the move.
             if (after) after.after(...moved); else start.prepend(...moved);
@@ -5214,10 +5231,10 @@
           // Text and inline elements that the delete emptied go, and the caret moves into the text beside them.
           let node = range.startContainer, at = range.startOffset;
           while (node !== target && (node.nodeType === 3 ? !node.length : emptyInline(node))) { at = index(node._m); const parent = node.parentNode; node.remove(); node = parent; }
-          for (let next = node.nodeType === 1 ? node.childNodes[at] : node.nextSibling; next && (emptyInline(next) || next.nodeType === 3 && !next.length);) { const gone = next; next = next.nextSibling; gone.remove(); }
+          for (let next = node.nodeType === 1 ? of(node._m.kids[at]) : node.nextSibling; next && (emptyInline(next) || next.nodeType === 3 && !next.length);) { const gone = next; next = next.nextSibling; gone.remove(); }
           // Like Chrome, a block that the delete emptied keeps a <br> for its line.
           if (node !== target && node.nodeType === 1 && blockTag.test(node.localName) && !node.firstChild) node.append(document.createElement('br'));
-          let before = node.nodeType === 1 && node.childNodes[at - 1], after = node.nodeType === 1 && node.childNodes[at];
+          let before = node.nodeType === 1 && of(node._m.kids[at - 1]), after = node.nodeType === 1 && of(node._m.kids[at]);
           while (before?.nodeType === 1 && !blockTag.test(before.localName) && before.lastChild) before = before.lastChild;
           while (after?.nodeType === 1 && !blockTag.test(after.localName) && after.firstChild) after = after.firstChild;
           if (before?.nodeType === 3) [node, at] = [before, before.length]; else if (after?.nodeType === 3) [node, at] = [after, 0];
@@ -5235,7 +5252,7 @@
           if (inside && lead) first.replaceData(0, lead === first.length ? 0 : lead, ' ');
           selection.collapse(first, inside ? 0 : lead);
         }
-        else if (inputType === 'insertLineBreak' && !plain) { const br = document.createElement('br'); range.insertNode(br); if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.data && !br.nextSibling.nextSibling) br.after(document.createElement('br')); selection.collapse(br.parentNode, br.parentNode.childNodes.indexOf(br) + 1); style = []; }
+        else if (inputType === 'insertLineBreak' && !plain) { const br = document.createElement('br'); range.insertNode(br); if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.data && !br.nextSibling.nextSibling) br.after(document.createElement('br')); selection.collapse(br.parentNode, index(br._m) + 1); style = []; }
         else {
           let [node, at] = text ? insertText(range, text) : [range.startContainer, range.startOffset];
           if (node.nodeType === 3 && !plain && !mark) {
@@ -5341,11 +5358,11 @@
     const state = editingState(), ranged = state ? state.start !== state.end : !selection.isCollapsed, writable = !!state && !active.readOnly && !disabled(active);
     return (command === 'selectAll' || (command === 'undo' || command === 'redo' ? !!histories.get(active)?.[command].length : command === 'copy' ? ranged : writable && (command !== 'cut' || ranged))) && (!/^(copy|cut|paste)$/.test(command) || native > 0);
   };
-  const openWindow = globalThis.open = (url = '', target = '', features = '') => {
+  const openWindow = globalThis.open = (url = '', target = '', features = '', disposition = features ? 'new-window' : 'foreground-tab') => {
     [url, target, features] = [url, target, features].map(String);
     try { url = url && new URL(url, document.baseURI).href; } catch { throw new DOMException(`Invalid URL '${url}'`, 'SyntaxError'); }
     if (/^_(self|top|parent)$/i.test(target)) { if (url) location.assign(url); return globalThis; }
-    const id = call('dom.open', 'open', url, target, features, features ? 'new-window' : 'foreground-tab');
+    const id = call('dom.open', 'open', url, target, features, disposition);
     return id === null ? null : Object.freeze({ get closed() { return call('dom.open', 'closed', id); }, close() { call('dom.open', 'close', id); } });
   };
   Object.assign(Document.prototype, {
@@ -5394,7 +5411,7 @@
     const id=++nextPick,list=[],items=[],rect=select.getBoundingClientRect();let selected=-1;
     const add=(option,group)=>{if(option.hidden)return;if(option._current)selected=items.length;list[items.length]=option;items.push([(group?'  ':'')+option.label,+disabled(option)]);};
     selectedness(select);
-    for(const kid of select.children){if(kid.localName==='option')add(kid);else if(kid.localName==='hr')items.push(null);else if(kid.localName==='optgroup'&&!kid.hidden){items.push([kid.label,1]);for(const option of kid.children)if(option.localName==='option')add(option,true);}}
+    for(const kid of select._m.kids.map(of)){if(kid.localName==='option')add(kid);else if(kid.localName==='hr')items.push(null);else if(kid.localName==='optgroup'&&!kid.hidden){items.push([kid.label,1]);for(const option of kid._m.kids.map(of))if(option.localName==='option')add(option,true);}}
     picks.set(id,[select,list]);const scheme=getComputedStyle(select).colorScheme;call('dom.selectPopup',{id,x:rect.x,y:rect.y,width:rect.width,height:rect.height,selected,items,dark:scheme.includes('dark')&&(!scheme.includes('light')||matchMedia('(prefers-color-scheme: dark)').matches)});
   };
   // The menu takes the pointerup of the press that opened it.
@@ -5799,7 +5816,7 @@
     if (ended) { pointerCapture = null; settleCapture(data); }
     if (name === 'pointerup' && press?.button === button) {
       const down = path(press.target), common = path(target).find(node => node.nodeType === 1 && down.includes(node)), detail = press.detail;
-      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))); }
+      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else if (dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))) && button === 1) { const link = path(common).find(node => /^(a|area)$/.test(node.localName) && node.hasAttribute('href')); if (link) openWindow(link.href, '', '', 'background-tab'); } }
     }
     if (ended) { selectionDrag = null; press = null; }
     // The press changes its own state, so only later changes check the hover.

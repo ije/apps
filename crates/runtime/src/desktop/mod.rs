@@ -35,9 +35,13 @@ pub(crate) struct View {
   // The document revision that `title` was read at.
   titled: u64,
   preload: Option<Rc<JsContext>>,
+  // The bundled chunk of `webPreferences.preload`.
+  script: Option<String>,
   renderer: Option<Rc<JsContext>>,
   fullscreen: HtmlFullscreen,
   focused: bool,
+  // A message to the page was dropped and the developer was told.
+  dropped: bool,
 }
 
 // The fullscreen that the page asked for. `restore` leaves the window fullscreen mode on exit, and `seen` is set
@@ -331,10 +335,28 @@ impl Desktop {
       for message in messages {
         let (id, command) = match message {
           ToPage::Bridge(id, message) => {
-            if let Some(preload) = self.views.get(&id).and_then(|v| v.preload.clone())
-              && let Err(error) = scripted(cx.as_deref_mut(), || preload.deliver(message))
-            {
-              eprintln!("apps: {error:#}");
+            let Some(view) = self.views.get_mut(&id) else {
+              continue;
+            };
+            match view.preload.clone() {
+              Some(preload) => {
+                if let Err(error) = scripted(cx.as_deref_mut(), || {
+                  preload.deliver("__appsBridgeDeliver", message)
+                }) {
+                  eprintln!("apps: {error:#}");
+                }
+              }
+              None
+                if !view.dropped
+                  && message.value[1] == "event"
+                  && !self.host.borrow().app.packaged =>
+              {
+                view.dropped = true;
+                eprintln!(
+                  "apps: a message from main to window {id} does nothing: its page has no preload script"
+                );
+              }
+              None => {}
             }
             continue;
           }
@@ -507,6 +529,18 @@ impl Desktop {
                 Some(serde_json::json!({"request":request,"data":data})),
                 "apps:executed",
               );
+            }
+          }
+          "navigate" => self.link.main(ToMain::Navigate(
+            id,
+            serde_json::json!({"url":args[2],"allowed":args[3]}),
+          )),
+          "willNavigate" => {
+            let mut host = self.host.borrow_mut();
+            if args[2] == true {
+              host.navigating.insert(id);
+            } else {
+              host.navigating.remove(&id);
             }
           }
           "htmlFullscreen" => {
@@ -739,50 +773,7 @@ impl Desktop {
           }
         }
       }
-      for (&id, tools) in &app.devtools {
-        let Some(view) = app.views.get(&id) else {
-          continue;
-        };
-        let Some(engine) = view.renderer.as_deref() else {
-          continue;
-        };
-        let (commands, data) = (tools.commands(), view.data.upgrade());
-        let result = view::scripted(cx, None, || -> Result<()> {
-          for command in &commands {
-            tools.answer(command, engine, &app.host, data.as_deref())?;
-          }
-          delay = delay.min(tools.poll(engine)?);
-          Ok(())
-        });
-        if let Err(error) = result {
-          eprintln!("apps: developer tools: {error:#}");
-          tools.closed.set(true);
-        }
-        if tools.is_closed()
-          && let Err(error) = view::scripted(cx, None, || panel::release(engine))
-        {
-          eprintln!("apps: developer tools: {error:#}");
-        }
-        if let Some(handle) = view.handle.filter(|_| !commands.is_empty()) {
-          cx.refresh_window(handle);
-        }
-        if let Some(data) = data.filter(|_| tools.is_closed()) {
-          data.inspect.take();
-        }
-      }
-      app.devtools.retain(|_, tools| !tools.is_closed());
       let mcp = crate::native::devtools::enabled();
-      if !app.devtools.is_empty() || mcp {
-        let logs: Vec<_> = app.host.borrow_mut().logs.drain(..).collect();
-        let main_logs = std::mem::take(&mut app.main_logs);
-        for tools in app.devtools.values() {
-          if let Err(error) = tools.events(&logs).and_then(|()| tools.events(&main_logs)) {
-            eprintln!("apps: developer tools: {error:#}");
-            tools.closed.set(true);
-          }
-        }
-        crate::native::devtools::logs(&logs);
-      }
       // Page scripts that the tools run can force a layout, like other page tasks.
       let raw: *mut App = cx;
       // SAFETY: a forced layout uses `cx` only inside a script call, while `poll` waits for it.
@@ -851,6 +842,54 @@ impl Desktop {
             cx.refresh_window(handle);
           }
         }
+      }
+      // After the events above, so the panel and its logs see what their listeners changed.
+      for (&id, tools) in &app.devtools {
+        let Some(view) = app.views.get(&id) else {
+          continue;
+        };
+        let Some(engine) = view.renderer.as_deref() else {
+          continue;
+        };
+        let (commands, data) = (tools.commands(), view.data.upgrade());
+        let result = view::scripted(cx, None, || -> Result<()> {
+          for command in &commands {
+            tools.answer(command, engine, &app.host, data.as_deref())?;
+          }
+          let revision = data.as_deref().and_then(|data| {
+            let store = data.store.borrow();
+            store.pages.get(&id).map(|page| page.doc.nodes.latest())
+          });
+          tools.poll(engine, revision.unwrap_or(0))?;
+          Ok(())
+        });
+        if let Err(error) = result {
+          eprintln!("apps: developer tools: {error:#}");
+          tools.closed.set(true);
+        }
+        if tools.is_closed()
+          && let Err(error) = view::scripted(cx, None, || panel::release(engine))
+        {
+          eprintln!("apps: developer tools: {error:#}");
+        }
+        if let Some(handle) = view.handle.filter(|_| !commands.is_empty()) {
+          cx.refresh_window(handle);
+        }
+        if let Some(data) = data.filter(|_| tools.is_closed()) {
+          data.inspect.take();
+        }
+      }
+      app.devtools.retain(|_, tools| !tools.is_closed());
+      if !app.devtools.is_empty() || mcp {
+        let logs: Vec<_> = app.host.borrow_mut().logs.drain(..).collect();
+        let main_logs = std::mem::take(&mut app.main_logs);
+        for tools in app.devtools.values() {
+          if let Err(error) = tools.events(&logs).and_then(|()| tools.events(&main_logs)) {
+            eprintln!("apps: developer tools: {error:#}");
+            tools.closed.set(true);
+          }
+        }
+        crate::native::devtools::logs(&logs);
       }
       app.titles(Some(cx))?;
       let host = app.host.borrow();

@@ -561,13 +561,14 @@ impl JsContext {
 
   pub(crate) fn receive(&self, payload: payload::Payload) -> Result<payload::Payload> {
     let ctx = self.engine.ptr();
-    let receiver = self.binding.hook(ctx, "__appsBridgeReceiveBytes")?;
+    let receiver = self.binding.hook(ctx, "__appsBridgeReceive")?;
     payload::receive(self.engine.api(), ctx, receiver, payload)
   }
 
-  pub(crate) fn deliver(&self, payload: payload::Payload) -> Result<()> {
+  // Calls a function of the internal object with the items of a payload as its arguments.
+  pub(crate) fn deliver(&self, function: &'static str, payload: payload::Payload) -> Result<()> {
     let ctx = self.engine.ptr();
-    let receiver = self.binding.hook(ctx, "__appsBridgeDeliver")?;
+    let receiver = self.binding.hook(ctx, function)?;
     payload::bridge(self.engine.api(), ctx, receiver, payload).map(|_| ())
   }
 
@@ -584,6 +585,7 @@ impl JsContext {
       napi.sweep();
       napi.drain();
     }
+    self.engine.api().run_deferred();
     // `__appsTick` runs tasks for about 1 s at most and returns -2 when tasks are left.
     loop {
       let delay = self
@@ -662,7 +664,8 @@ impl Drop for JsContext {
       {
         host.bridge.remove(&id);
       }
-      let role = serde_json::to_string(&binding.role).unwrap();
+      // Bridge code names contexts by their text form, like `preload:1`.
+      let role = serde_json::to_string(&binding.role.to_string()).unwrap();
       for (ctx, peer) in jsc::contexts::<Binding>() {
         if Rc::ptr_eq(&binding.host, &peer.host) {
           let name = "__appsBridgeClosed";
@@ -1014,7 +1017,7 @@ mod tests {
     engine
       .eval("queueMicrotask(()=>{throw new Error('boom')})", "test")
       .unwrap();
-    assert!(engine.tick().unwrap_err().to_string().contains("boom"));
+    engine.tick().unwrap();
     engine
             .eval("process.on('uncaughtException',e=>globalThis.caught=e.message);queueMicrotask(()=>{throw new Error('again')})", "test")
             .unwrap();
@@ -1093,7 +1096,23 @@ mod tests {
   }
 
   #[test]
-  fn json_from_lone_surrogates_and_rooted_bytes() {
+  fn a_closed_preload_tells_its_page_its_name() {
+    let api = JavaScriptCore::load().unwrap();
+    let host = page_host(1, "<body></body>");
+    let preload = JsContext::new(api.clone(), host.clone(), Role::Preload(1)).unwrap();
+    let page = JsContext::new(api, host, Role::Renderer(1)).unwrap();
+    page
+      .eval_page(
+        "const hooks = this.__appsInternal, real = hooks.__appsBridgeClosed; hooks.__appsBridgeClosed = source => { globalThis.closed = typeof source + ' ' + source; return real(source); }",
+        "test",
+      )
+      .unwrap();
+    drop(preload);
+    assert_eq!(page.eval("closed", "test").unwrap(), "string preload:1");
+  }
+
+  #[test]
+  fn lone_surrogates_cross_the_bridge_and_bytes_stay_rooted() {
     let api = JavaScriptCore::load().unwrap();
     let host = page_host(1, "<body></body>");
     let preload = JsContext::new(api.clone(), host.clone(), Role::Preload(1)).unwrap();
@@ -1109,7 +1128,8 @@ mod tests {
       page
         .eval("JSON.stringify([api.text, api.echo('b')])", "test")
         .unwrap(),
-      "[\"a\u{fffd}\",\"b\u{fffd}\"]"
+      r#"["a\ud83d","b\udc00"]"#,
+      "Lone surrogates cross the bridge"
     );
     page.eval(
             "globalThis.items=[];Object.defineProperty(items,0,{get:()=>new Uint8Array(1<<16).fill(7)});Object.defineProperty(items,1,{get:()=>new Uint8Array(4)})",

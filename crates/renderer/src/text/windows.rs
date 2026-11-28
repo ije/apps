@@ -3,11 +3,12 @@ use crate::{Color, Font, FontId, Glyph, GlyphId, Line, Pixels, Rect, Size, point
 use anyhow::{Context as _, Result, bail, ensure};
 use rustc_hash::FxHashMap;
 use std::{cell::RefCell, ffi::c_void, mem::ManuallyDrop, ptr, slice};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, WAIT_OBJECT_0};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::System::SystemServices::LOCALE_NAME_MAX_LENGTH;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
   SPI_GETICONTITLELOGFONT, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
   SystemParametersInfoW,
@@ -281,10 +282,21 @@ impl Library {
       DWRITE_FONT_STYLE_OBLIQUE,
     ];
     let style = styles[font.style as usize];
-    // Added fonts come before installed ones. A missing family reads the installed fonts again once, in
-    // case it was installed since.
+    // Added fonts come before installed ones. A missing family reads the installed fonts again when they
+    // changed, in case it was installed since. Windows before 10 1809 can't tell, so it reads them each time.
     for fresh in [false, true] {
       if fresh {
+        // SAFETY: the event belongs to the collection, which lives until after the wait.
+        let changed = self
+          .system
+          .cast::<IDWriteFontCollection3>()
+          .map_or(true, |system| unsafe {
+            let event = system.GetExpirationEvent();
+            !event.is_invalid() && WaitForSingleObject(event, 0) == WAIT_OBJECT_0
+          });
+        if !changed {
+          break;
+        }
         let mut system = None;
         // SAFETY: a plain factory query into a local.
         unsafe {

@@ -234,7 +234,7 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
     toString() { return current.href; }
     valueOf() { return this.toString(); }
   }
-  for (const name of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(Location.prototype, name, { enumerable: true, get: () => name === 'origin' ? originOf(current) : current[name], ...(name === 'origin' ? {} : { set: value => { if (name === 'hash') { const href = new URL(current.href.split('#')[0] + '#' + String(value).replace(/^#/, '')).href; if (fragment(href) !== fragment(current.href)) navigate(href); return; } const url = new URL(current); url[name] = value; navigate(url); } }) });
+  for (const name of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(Location.prototype, name, { enumerable: true, get: () => name === 'origin' ? originOf(current) : current[name], ...(name === 'origin' ? {} : { set: value => { if (name === 'href') return navigate(value); if (name === 'hash') { const href = new URL(current.href.split('#')[0] + '#' + String(value).replace(/^#/, '')).href; if (fragment(href) !== fragment(current.href)) navigate(href); return; } const url = new URL(current); url[name] = value; navigate(url); } }) });
   class History {
     get length() { return entries.length; }
     get state() { return clone(entries[position].state); }

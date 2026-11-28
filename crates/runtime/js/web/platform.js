@@ -1,6 +1,5 @@
 'use strict';
 globalThis.__appsPlatform = (call, node, codec) => {
-  const internal = globalThis.__appsInternal;
   const codecBytes = globalThis.__appsBytes;
   globalThis.self = globalThis;
   const native = globalThis.__appsNow;
@@ -122,13 +121,13 @@ globalThis.__appsPlatform = (call, node, codec) => {
     if (/[^\x00-\xff]/.test(text)) throw new DOMException('Expected a binary string', 'InvalidCharacterError');
     return codec.encode(text, 1).toBase64();
   };
-  const codecs = typeof internal.__appsFinalizers === 'function' ? new internal.__appsFinalizers(id => call('web.platform.compression.close', id)) : null;
+  const codecs = new FinalizationRegistry(id => { try { call('web.platform.compression.close', id); } catch {} });
   const transform = (format, decompress) => {
     format = String(format);
     if (!['gzip', 'deflate', 'deflate-raw'].includes(format)) throw new TypeError('Invalid compression format');
     const state = { id: call('web.platform.compression.new', format, decompress) };
-    codecs?.register(state, state.id, state);
-    const close = () => { if (state.id !== null) { call('web.platform.compression.close', state.id); state.id = null; codecs?.unregister(state); } };
+    codecs.register(state, state.id, state);
+    const close = () => { if (state.id !== null) { call('web.platform.compression.close', state.id); state.id = null; codecs.unregister(state); } };
     const write = (data, controller, finish) => {
       // The first `.buffer` read of a new array makes JSC allocate an ArrayBuffer. Empty ones may be detached.
       const input = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? (data instanceof Uint8Array && data.length && Object.getPrototypeOf(data) === Uint8Array.prototype ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) : null;
@@ -172,24 +171,17 @@ globalThis.__appsPlatform = (call, node, codec) => {
       Object.defineProperties(this, { promise: { value: options.promise, enumerable: true }, reason: { value: options.reason, enumerable: true } });
     }
   }
-  const rejections = new WeakMap(), nativeThen = Promise.prototype.then;
-  let tracking = false;
-  globalThis.__appsRejection = (promise, reason) => {
-    // A custom `then` slows every promise in JSC, so it is installed only after the first rejection.
-    if (!tracking) {
-      tracking = true;
-      Object.defineProperty(Promise.prototype, 'then', { configurable: true, writable: true, value: function then(onFulfilled, onRejected) {
-        const record = rejections.get(this);
-        const result = Reflect.apply(nativeThen, this, [onFulfilled, onRejected]);
-        if (record && !record.handled) {
-          record.handled = true;
-          if (record.reported) setTimeout(() => dispatchEvent(new PromiseRejectionEvent('rejectionhandled', { promise: this, reason: record.reason })), 0);
-        }
-        return result;
-      } });
+  const rejections = new WeakMap();
+  // JSC calls this when a rejection has no handler after the microtasks, and with `handled` when a rejected promise gets its first handler.
+  globalThis.__appsRejection = (promise, reason, handled) => {
+    if (handled) {
+      const record = rejections.get(promise);
+      if (!record) return;
+      record.handled = true;
+      if (record.reported) setTimeout(() => dispatchEvent(new PromiseRejectionEvent('rejectionhandled', { promise, reason })), 0);
+      return;
     }
-    if (rejections.has(promise)) return;
-    const record = { reason, handled: false, reported: false }; rejections.set(promise, record);
+    const record = { handled: false, reported: false }; rejections.set(promise, record);
     setTimeout(() => {
       if (record.handled) return;
       record.reported = true;

@@ -721,3 +721,83 @@ fn page_style_pass() {
     rounds[4], rounds[0]
   );
 }
+
+#[test]
+#[ignore = "release performance measurement"]
+fn clone_round_trips() {
+  let api = JavaScriptCore::load().unwrap();
+  let host: std::rc::Rc<std::cell::RefCell<Host>> = Default::default();
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: Document::parse("<body></body>"),
+      dirty: false,
+      ..Default::default()
+    },
+  );
+  let main = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+  let preload = JsContext::new(api.clone(), host.clone(), Role::Preload(1)).unwrap();
+  let data = "globalThis.data=Array.from({length:14000},(_,i)=>({id:i,name:'item '+i,tags:['a','b'],value:i*1.5,on:i%2===0}));globalThis.small={a:1,b:'x'};";
+  main.eval(data, "bench").unwrap();
+  main.eval("__apps.ipcMain.handle('echo',(e,v)=>v);globalThis.echo=new __apps.worker_threads.Worker(`require('node:worker_threads').parentPort.on('message',m=>require('node:worker_threads').parentPort.postMessage(m))`,{eval:true});", "bench").unwrap();
+  preload.eval(data, "bench").unwrap();
+  preload
+    .eval(
+      "__apps.contextBridge.exposeInMainWorld('desktop',{echo:v=>v})",
+      "bench",
+    )
+    .unwrap();
+  let page = JsContext::new(api, host, Role::Renderer(1)).unwrap();
+  page.eval(data, "bench").unwrap();
+  println!(
+    "json_bytes={}",
+    main.eval("JSON.stringify(data).length", "bench").unwrap()
+  );
+  let wait = |round: &dyn Fn()| {
+    let mut rounds: Vec<f64> = (0..9)
+      .map(|_| {
+        let started = Instant::now();
+        round();
+        started.elapsed().as_secs_f64() * 1000.
+      })
+      .collect();
+    rounds.sort_by(f64::total_cmp);
+    rounds[4]
+  };
+  let invoke = |value: &str, count: usize| {
+    wait(&|| {
+      preload.eval(&format!("globalThis.left={count};for(let i=0;i<{count};i++)__apps.ipcRenderer.invoke('echo',{value}).then(()=>left--)"), "bench").unwrap();
+      while preload.eval("left", "bench").unwrap() != "0" {
+        main.tick().unwrap();
+        preload.tick().unwrap();
+      }
+    })
+  };
+  println!("ipc_invoke_1mb_ms={:.2}", invoke("data", 1));
+  println!("ipc_invoke_small_x1000_ms={:.2}", invoke("small", 1000));
+  println!(
+    "bridge_call_1mb_ms={:.2}",
+    median(&page, "desktop.echo(data)")
+  );
+  println!(
+    "bridge_call_small_x1000_ms={:.2}",
+    median(&page, "for(let i=0;i<1000;i++)desktop.echo(small)")
+  );
+  let worker = wait(&|| {
+    main
+      .eval(
+        "globalThis.back=false;echo.once('message',()=>back=true);echo.postMessage(data)",
+        "bench",
+      )
+      .unwrap();
+    while main.eval("back", "bench").unwrap() != "true" {
+      main.tick().unwrap();
+    }
+  });
+  println!("worker_round_trip_1mb_ms={worker:.2}");
+  println!(
+    "structured_clone_1mb_ms={:.2}",
+    median(&main, "structuredClone(data)")
+  );
+  main.eval("echo.terminate()", "bench").unwrap();
+}

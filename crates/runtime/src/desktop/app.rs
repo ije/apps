@@ -46,11 +46,11 @@ pub struct AppHandle(Link);
 
 impl AppHandle {
   pub fn send(&self, window: u64, channel: &str, value: Value) {
+    let args = json!({"p": [value]}).to_string();
     self.0.page(ToPage::Bridge(
-            window,
-            json!({"kind":"event","sender":"main","channel":channel,"args":{"type":"value","value":[value]}})
-                .into(),
-        ));
+      window,
+      json!(["main", "event", 0, channel, args]).into(),
+    ));
   }
 
   pub fn quit(&self) {
@@ -181,6 +181,7 @@ mod tests {
             ipcRenderer.invoke('missing').catch(e => globalThis.missing = e.message);
             ipcRenderer.invoke('fails').catch(e => globalThis.failed = e.message);
             ipcRenderer.on('progress', (_event, value) => globalThis.progress = value);
+            for (const name of ['send', 'sendSync']) try { ipcRenderer[name]('x'); } catch (error) { globalThis[name] = error.message; }
         </script><script type="module">
             double(21).then(n => document.querySelector('h1').textContent = String(n));
         </script>"#;
@@ -230,6 +231,10 @@ mod tests {
     assert!(preload.eval("missing", "test")?.contains("No Rust handler"));
     assert!(preload.eval("failed", "test")?.contains("It failed"));
     assert_eq!(preload.eval("progress.done", "test")?, "7");
+    assert_eq!(
+      preload.eval("send === sendSync && send", "test")?,
+      "A Rust main answers only ipcRenderer.invoke()"
+    );
     Ok(())
   }
 }

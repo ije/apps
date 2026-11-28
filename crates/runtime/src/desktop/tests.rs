@@ -95,6 +95,7 @@ fn navigation_trust_and_optional_preloads() {
     )
     .unwrap();
   desktop.pump(None, None).unwrap();
+  assert!(desktop.views[&1].dropped);
   step(&mut desktop, "", false, "0");
   let load = |path: &std::path::Path| format!("win.loadFile({})", serde_json::json!(path));
   step(&mut desktop, &load(&user.join("page.html")), false, "0");
@@ -256,7 +257,14 @@ fn page_navigation_stays_local_and_never_quits() {
     "apps:/../../x.html",
     "file://host/share/x.html",
   ] {
-    assert!(navigate(&desktop, url).is_err(), "{url}");
+    navigate(&desktop, url).unwrap();
+    desktop.pump(None, None).unwrap();
+    let renderer = desktop.views[&1].renderer.clone().unwrap();
+    assert_eq!(
+      renderer.eval("document.body.textContent", "test").unwrap(),
+      "first",
+      "{url}"
+    );
   }
   navigate(&desktop, "file:///missing/page.html").unwrap();
   desktop.pump(None, None).unwrap();
@@ -267,6 +275,70 @@ fn page_navigation_stays_local_and_never_quits() {
   let renderer = desktop.views[&1].renderer.clone().unwrap();
   assert_eq!(renderer.eval("globalThis.ran", "test").unwrap(), "1");
   assert!(desktop.views[&1].preload.is_none());
+}
+
+#[test]
+fn ignored_web_preferences_warn_once() {
+  let desktop = app(
+    "globalThis.warns=[];globalThis.console={...console,warn:text=>warns.push(text)};__apps.app.whenReady().then(()=>{new __apps.BrowserWindow({webPreferences:{nodeIntegration:undefined,sandbox:false,preload:null}});for(let i=0;i<2;i++)new __apps.BrowserWindow({webPreferences:{nodeIntegration:true,contextIsolation:false,sandbox:true,webviewTag:true,preload:'/tmp/preload.js'}});new __apps.BrowserWindow({webPreferences:{preload:'apps:///script-0.js'}})})",
+    &[],
+    std::path::PathBuf::new(),
+  );
+  let warns = desktop.js().eval("JSON.stringify(warns)", "test").unwrap();
+  let warns: Vec<String> = serde_json::from_str(&warns).unwrap();
+  assert_eq!(warns.len(), 3, "{warns:?}");
+  assert!(
+    warns[0].contains("nodeIntegration: true is ignored"),
+    "{warns:?}"
+  );
+  assert!(
+    warns[1].contains("contextIsolation: false is ignored"),
+    "{warns:?}"
+  );
+  assert!(
+    warns[2].contains("/tmp/preload.js does not run"),
+    "{warns:?}"
+  );
+  assert_eq!(desktop.views[&4].script.as_deref(), Some("script-0.js"));
+}
+
+#[test]
+fn pages_navigate_through_main_only_while_it_listens() {
+  let mut desktop = app(
+    "__apps.app.whenReady().then(()=>{globalThis.win=new __apps.BrowserWindow();win.load('<body>first</body>')})",
+    &[],
+    std::path::PathBuf::new(),
+  );
+  let mut step = |script: &str| {
+    desktop.js().eval(script, "test").unwrap();
+    desktop.pump(None, None).unwrap();
+    desktop
+      .host
+      .borrow_mut()
+      .call(
+        Role::Renderer(1),
+        "dom.navigate",
+        serde_json::json!(["apps:///x.html"]),
+      )
+      .unwrap();
+    let action = desktop
+      .commands()
+      .into_iter()
+      .find(|args| args[2] == "apps:///x.html")
+      .unwrap()[0]
+      .clone();
+    desktop.pump(None, None).unwrap();
+    action
+  };
+  assert_eq!(step("0"), "loadFile");
+  assert_eq!(
+    step("win.webContents.on('will-navigate',()=>{})"),
+    "navigate"
+  );
+  assert_eq!(
+    step("win.webContents.removeAllListeners('will-navigate')"),
+    "loadFile"
+  );
 }
 
 #[test]
@@ -493,8 +565,11 @@ fn window_state_events_and_close_follow_electron() {
     r#"[{"x":0,"y":72,"width":200,"height":100},{"x":0,"y":100,"width":200,"height":72}]"#
   );
   assert_eq!(
-    desktop.commands()[1],
-    serde_json::json!(["bounds", 1, 0, 72, 200, 100])
+    desktop.commands()[..2],
+    [
+      serde_json::json!(["bounds", 1, 0, 0, 200, 100, 1, false]),
+      serde_json::json!(["bounds", 1, 0, 72, 200, 100, 2, true])
+    ]
   );
   for script in [
     "win.setSize('x', 1)",
@@ -808,6 +883,26 @@ fn web_contents_zoom_css_and_edit_commands() {
 }
 
 #[test]
+fn window_open_children_of_page_files_get_no_preload() {
+  let dir = tempfile::tempdir().unwrap();
+  for name in ["index.html", "child.html"] {
+    std::fs::write(dir.path().join(name), "<body>page</body>").unwrap();
+  }
+  let code = "__apps.app.whenReady().then(()=>{const webPreferences={preload:'apps:///script-0.js'};globalThis.win=new __apps.BrowserWindow({webPreferences});win.webContents.setWindowOpenHandler(()=>({action:'allow',overrideBrowserWindowOptions:{webPreferences}}));win.loadFile('index.html')})";
+  let mut desktop = app(
+    code,
+    &[("script-0.js", "globalThis.ran=1")],
+    dir.path().to_path_buf(),
+  );
+  assert!(desktop.views[&1].preload.is_some());
+  let renderer = desktop.views[&1].renderer.clone().unwrap();
+  renderer.eval("open('child.html')", "test").unwrap();
+  desktop.pump(None, None).unwrap();
+  let child = &desktop.views[&2];
+  assert!(child.renderer.is_some() && child.script.is_some() && child.preload.is_none());
+}
+
+#[test]
 fn window_open_asks_the_open_handler() {
   let dir = tempfile::tempdir().unwrap();
   std::fs::write(dir.path().join("child.html"), "<title>child</title>").unwrap();
@@ -999,4 +1094,97 @@ fn web_contents_load_until_their_last_load_ends() {
     "win.load('<p>third</p>').catch(()=>{});win.destroy()",
   );
   assert_eq!(eval(&desktop, "win.webContents.isLoading()"), "false");
+}
+
+#[test]
+fn late_replies_never_reach_a_reloaded_preload() {
+  let page = "<script type='preload'>globalThis.ask=channel=>__apps.ipcRenderer.invoke(channel).then(value=>globalThis.answer=value)</script>";
+  let code = "globalThis.answers={};__apps.ipcMain.handle('slow',()=>new Promise(resolve=>answers.slow=resolve));__apps.ipcMain.handle('fast',()=>new Promise(resolve=>answers.fast=resolve));__apps.app.whenReady().then(()=>{globalThis.win=new __apps.BrowserWindow();win.loadFile('apps:///page.html')})";
+  let mut desktop = app(code, &[("page.html", page)], std::path::PathBuf::new());
+  let run = |desktop: &mut Desktop| {
+    for _ in 0..4 {
+      desktop.pump(None, None).unwrap();
+      desktop.js().tick().unwrap();
+      desktop.views[&1].preload.as_ref().unwrap().tick().unwrap();
+    }
+  };
+  desktop.views[&1]
+    .preload
+    .clone()
+    .unwrap()
+    .eval("ask('slow')", "test")
+    .unwrap();
+  run(&mut desktop);
+  desktop.js().eval("win.reload()", "test").unwrap();
+  run(&mut desktop);
+  let preload = desktop.views[&1].preload.clone().unwrap();
+  preload.eval("ask('fast')", "test").unwrap();
+  run(&mut desktop);
+  desktop.js().eval("answers.slow('old')", "test").unwrap();
+  run(&mut desktop);
+  assert_eq!(
+    preload.eval("String(globalThis.answer)", "test").unwrap(),
+    "undefined"
+  );
+  desktop.js().eval("answers.fast('new')", "test").unwrap();
+  run(&mut desktop);
+  assert_eq!(preload.eval("answer", "test").unwrap(), "new");
+}
+
+#[test]
+fn focus_ready_to_show_and_late_states_follow_electron() {
+  let code = r#"
+        const {app, BrowserWindow} = __apps;
+        globalThis.shown = 0;
+        app.whenReady().then(() => {
+            globalThis.a = new BrowserWindow({width: 400, height: 300});
+            globalThis.b = new BrowserWindow({width: 400, height: 300});
+            a.on('ready-to-show', () => shown++);
+            a.load('<p>a</p>');
+        });
+    "#;
+  let mut desktop = app(code, &[], std::path::PathBuf::new());
+  let eval = |desktop: &Desktop, script: &str| desktop.js().eval(script, "test").unwrap();
+  assert_eq!(
+    eval(
+      &desktop,
+      "a.focus(); b.focus(); [__apps.BrowserWindow.getFocusedWindow() === b, a.isFocused()].join()"
+    ),
+    "true,false"
+  );
+  eval(&desktop, "a.webContents.reload()");
+  desktop.pump(None, None).unwrap();
+  eval(&desktop, "a.load('<p>again</p>')");
+  desktop.pump(None, None).unwrap();
+  assert_eq!(eval(&desktop, "shown"), "1");
+  let state = |width: i32, sized: u64| {
+    format!(
+      "__appsEvent('state',1,{{frame:[0,0,{width},300],content:[0,28,{width},272],minimized:false,maximized:false,fullscreen:false,visible:true,focused:true,resizing:false,sized:{sized}}})"
+    )
+  };
+  eval(&desktop, &state(400, 0));
+  eval(&desktop, "a.setSize(500, 400)");
+  eval(&desktop, &state(400, 0));
+  assert_eq!(eval(&desktop, "a.getSize().join()"), "500,400");
+  let sized = desktop
+    .commands()
+    .into_iter()
+    .find(|command| command[0] == "bounds")
+    .unwrap()[6]
+    .as_u64()
+    .unwrap();
+  eval(&desktop, &state(500, sized));
+  assert_eq!(eval(&desktop, "a.getSize().join()"), "500,300");
+}
+
+#[test]
+fn uncaught_exceptions_of_main_log_and_go_on() {
+  let code = "setTimeout(()=>{throw Error('timer failure')});queueMicrotask(()=>{throw Error('task failure')});setImmediate(()=>{throw Error('immediate failure')});setTimeout(()=>globalThis.after=1,5)";
+  let desktop = app(code, &[], std::path::PathBuf::new());
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  while desktop.js().eval("typeof after", "test").unwrap() != "number" {
+    assert!(std::time::Instant::now() < deadline);
+    desktop.js().tick().unwrap();
+  }
+  assert!(!desktop.quit && desktop.link.exit_code() == 0);
 }

@@ -136,8 +136,8 @@ fn page_error_survives_and_native_window_runs_finalizers() {
     time::{Duration, Instant},
   };
   let output = tempfile::tempdir().unwrap();
-  let main = "__apps.app.whenReady().then(()=>{const w=new __apps.BrowserWindow();__apps.ipcMain.on('probe',(_,native,swept)=>{if(w.isDestroyed()||swept<1000)throw Error('GUI cleanup failed');console.log('GUI_PROBE',native,swept);__apps.app.quit()});w.loadFile('apps:///index.html');setTimeout(()=>__apps.app.quit(),5000)})";
-  let page = r#"<script type='preload'>__apps.contextBridge.exposeInMainWorld('probe',{done:(a,b)=>__apps.ipcRenderer.send('probe',a,b)})</script><script>throw Error('page failure')</script><script>let native=0,swept=0,turns=0;const registry=new FinalizationRegistry(()=>native++),fallback=new __appsFinalizers(()=>swept++);const timer=setInterval(()=>{for(let i=0;i<10000;i++){const object={data:'x'.repeat(100)};registry.register(object,i);fallback.register(object,i)}if(++turns===40){clearInterval(timer);setTimeout(()=>probe.done(native,swept),100)}},10)</script>"#;
+  let main = "__apps.app.whenReady().then(()=>{const w=new __apps.BrowserWindow();__apps.ipcMain.on('probe',(_,native)=>{if(w.isDestroyed()||native<1000)throw Error('GUI cleanup failed');console.log('GUI_PROBE',native);__apps.app.quit()});w.loadFile('apps:///index.html');setTimeout(()=>__apps.app.quit(),5000)})";
+  let page = r#"<script type='preload'>__apps.contextBridge.exposeInMainWorld('probe',{done:a=>__apps.ipcRenderer.send('probe',a)})</script><script>throw Error('page failure')</script><script>let native=0,turns=0;const registry=new FinalizationRegistry(()=>native++);const timer=setInterval(()=>{for(let i=0;i<10000;i++){const object={data:'x'.repeat(100)};registry.register(object,i)}if(++turns===40){clearInterval(timer);setTimeout(()=>probe.done(native),100)}},10)</script>"#;
   let files = bbtree::unsync::BBTreeMap::from_iter([
     (
       "app.js".to_owned(),
@@ -151,7 +151,6 @@ fn page_error_survives_and_native_window_runs_finalizers() {
   apps_runtime::bundle::write(&output.path().join("app.bundle"), &files, &[]).unwrap();
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
     .arg(output.path())
-    .env("APPS_EXPOSE_HOOKS", "1")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()

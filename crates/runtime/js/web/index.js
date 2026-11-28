@@ -588,7 +588,8 @@ globalThis.__appsWeb = (call, codec) => {
     Object.defineProperty(WebSocket, name, { value }); Object.defineProperty(WebSocket.prototype, name, { value });
   }
   internal.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
-  const pending = new Map(), queued = [];
+  const pending = new Map(), queued = [], reads = new Map();
+  let localRead = 0;
   const waiting = () => { for (const state of pending.values()) if (state.waiting) return true; return false; };
   const cleanup = (id, state) => {
     call('web.fetch.cancel', id); state.signal.removeEventListener('abort', state.onAbort);
@@ -603,10 +604,16 @@ globalThis.__appsWeb = (call, codec) => {
       const href = request.url, protocol = href.slice(0, href.indexOf(':') + 1), hash = href.indexOf('#'), url = hash < 0 ? href : href.slice(0, hash);
       if (protocol === 'apps:') {
         if (!['GET', 'HEAD'].includes(request.method)) throw new TypeError('Bundled assets require GET');
-        const data = call('web.asset', url);
-        if (data === null) throw new TypeError('Failed to fetch');
         const type = { wasm: 'application/wasm', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', woff2: 'font/woff2', woff: 'font/woff', ttf: 'font/ttf', otf: 'font/otf', mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', glb: 'model/gltf-binary' }[url.split('.').pop()] ?? 'application/octet-stream';
-        resolve(new Response(request.method === 'HEAD' ? null : decodeBytes(data), { headers: { 'content-type': type } })); return;
+        const data = call('web.asset', url), finish = bytes => { if (!bytes) reject(new TypeError('Failed to fetch')); else resolve(new Response(request.method === 'HEAD' ? null : decodeBytes(bytes), { headers: { 'content-type': type } })); };
+        const pool = typeof data === 'number';
+        if (!pool && !reads.size) { finish(data); return; }
+        // Fetches of app files resolve in the order they started.
+        const signal = request.signal, read = { done: bytes => { signal.removeEventListener('abort', onAbort); finish(bytes); }, bytes: data, ready: !pool };
+        const onAbort = () => { read.done = null; if (pool) call('web.asset.cancel', data); reject(signal.reason); };
+        signal.addEventListener('abort', onAbort, { once: true });
+        reads.set(pool ? data : --localRead, read);
+        return;
       }
       if (protocol === 'data:') {
         if (request.method !== 'GET') throw new TypeError('Data URLs require GET');
@@ -686,6 +693,10 @@ globalThis.__appsWeb = (call, codec) => {
       }
     }
     for (const [id, state] of pending) if (state.controller && !state.controller.deref()) cleanup(id, state);
+    if (reads.size) {
+      for (const { id, bytes } of call('web.asset.poll')) { const read = reads.get(id); if (read) { read.bytes = bytes; read.ready = true; } }
+      for (const [id, read] of reads) { if (!read.ready) break; reads.delete(id); read.done?.(read.bytes); }
+    }
     if (waiting()) for (const event of call('web.fetch.poll')) {
       const state = pending.get(event.id); if (!state) continue;
       state.waiting = false;
@@ -723,7 +734,7 @@ globalThis.__appsWeb = (call, codec) => {
     }
     return poll.pending();
   };
-  poll.pending = () => sockets.size > 0 || retries.size > 0 || waiting();
+  poll.pending = () => sockets.size > 0 || retries.size > 0 || reads.size > 0 || waiting();
   poll.eventState = event => eventStates.get(event);
   poll.blob = blob => blobs.get(blob);
   poll.listeners = (target, type) => (eventTargets.get(target)?.get(String(type)) ?? []).map(item => item.callback);

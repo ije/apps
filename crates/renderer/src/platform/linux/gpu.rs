@@ -1220,4 +1220,15 @@ impl PageStore for Pages {
       self.generation += 1;
     }
   }
+
+  fn trim(&mut self) {
+    if self
+      .pages
+      .iter_mut()
+      .map(PageList::trim)
+      .fold(false, |a, b| a | b)
+    {
+      self.generation += 1;
+    }
+  }
 }
