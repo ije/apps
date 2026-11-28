@@ -9,7 +9,10 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   const shared = value => globalThis.SharedArrayBuffer !== undefined && value instanceof SharedArrayBuffer;
   // A compiled module and a shared memory are the same object in every thread that gets them.
   const wasm = value => globalThis.WebAssembly !== undefined && (value instanceof WebAssembly.Memory || value instanceof WebAssembly.Module);
-  const uncloneable = () => { throw new DOMException('Value cannot be cloned', 'DataCloneError'); };
+  const uncloneable = () => { throw new DOMException('An object could not be cloned.', 'DataCloneError'); };
+  // Dropped files keep their index on the way to the preload script, for `webUtils.getPathForFile()`.
+  const files = new WeakMap(), errors = /^(Eval|Range|Reference|Syntax|Type|URI)Error$/, boxes = [Number, String, Boolean, BigInt];
+  const TypedArray = Object.getPrototypeOf(Uint8Array), typedName = Object.getOwnPropertyDescriptor(TypedArray.prototype, Symbol.toStringTag).get;
   // True when a JSON round trip gives the same value as a structured clone: no shared objects and no types
   // that JSON changes.
   const plain = value => {
@@ -31,21 +34,25 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     };
     return walk(value);
   };
-  const graph = (value, buffers, transfer) => {
+  // `extend` gives the node of a value that only the context bridge can send, like a function, or undefined.
+  const graph = (value, buffers, transfer, extend) => {
     const seen = new Map(), nodes = [];
     const visit = value => {
-      if (value === undefined) return { u: true };
-      if (typeof value === 'bigint') return { b: String(value) };
-      if (typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0))) return { n: Object.is(value, -0) ? '-0' : String(value) };
-      if (typeof value === 'function' || typeof value === 'symbol') throw new DOMException('Value cannot be cloned', 'DataCloneError');
-      if (value === null || typeof value !== 'object') return value;
+      const type = typeof value;
+      if (type === 'number') return Number.isFinite(value) && !Object.is(value, -0) ? value : { n: Object.is(value, -0) ? '-0' : String(value) };
+      if (type === 'string' || type === 'boolean' || value === null) return value;
+      if (type === 'undefined') return { u: true };
+      if (type === 'bigint') return { b: String(value) };
+      if (type === 'symbol' || type === 'function' && !extend) uncloneable();
       if (seen.has(value)) return { r: seen.get(value) };
       const id = nodes.length; seen.set(value, id); nodes.push(null);
-      let node;
+      let node, box;
       const proto = Object.getPrototypeOf(value);
       // Most values are plain objects and arrays, so they skip the type checks.
       if (proto === Object.prototype || proto === null) node = ['object', Object.keys(value).map(k => [k, visit(value[k])])];
-      else if (Array.isArray(value)) node = ['array', value.map(visit)];
+      else if (Array.isArray(value)) { const items = []; for (let i = 0; i < value.length; i++) items.push(i in value ? visit(value[i]) : { h: true }); node = ['array', items]; }
+      else if (extend && (node = extend(value)) !== undefined);
+      else if (type === 'function') uncloneable();
       else if (globalThis.CryptoKey && value instanceof CryptoKey) node = ['crypto', cryptoCodec.encode(value)];
       else if (globalThis.ImageBitmap && value instanceof ImageBitmap) { const [width, height, bytes] = value._wire(); fresh.add(bytes.buffer); node = ['bitmap', width, height, visit(bytes.buffer)]; }
       else if (globalThis.ElementImage && value instanceof ElementImage) { const [size, bytes] = value._wire(); fresh.add(bytes.buffer); node = ['element', size, visit(bytes.buffer)]; }
@@ -53,24 +60,29 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
       else if (value instanceof ArrayBuffer) node = ['buffer', buffers ? buffers.push(value) - 1 : new Uint8Array(value).toBase64()];
       else if (shared(value)) node = ['buffer', buffers ? buffers.push(value) - 1 : uncloneable()];
       else if (wasm(value)) node = ['wasm', buffers ? buffers.push(value) - 1 : uncloneable()];
-      else if (ArrayBuffer.isView(value)) node = ['view', value.constructor.name, visit(value.buffer), value.byteOffset, value.byteLength];
-      else if (value instanceof Date) node = ['date', value.getTime()];
+      else if (ArrayBuffer.isView(value)) node = ['view', typedName.call(value) ?? 'DataView', visit(value.buffer), value.byteOffset, value.byteLength];
+      else if (value instanceof Date) node = ['date', visit(value.getTime())];
       else if (value instanceof RegExp) node = ['regexp', value.source, value.flags];
       else if (value instanceof Map) node = ['map', [...value].map(([k, v]) => [visit(k), visit(v)])];
       else if (value instanceof Set) node = ['set', [...value].map(visit)];
-      else if (value instanceof Error) node = ['error', value.name, value.message, value.stack, visit(value.cause)];
-      else if (value instanceof Blob) node = ['blob', value.type, visit(blobBytes(value)), value.name ?? null, value.lastModified ?? null];
+      else if (value instanceof DOMException) node = ['dom', value.name, value.message];
+      // As in Chrome, a clone keeps the own message and cause, and its prototype only for the standard names.
+      else if (value instanceof Error) { const message = Object.getOwnPropertyDescriptor(value, 'message'), cause = Object.getOwnPropertyDescriptor(value, 'cause'), { name, stack } = value; node = ['error', errors.test(name) ? name : 'Error', message && 'value' in message ? String(message.value) : null, typeof stack === 'string' ? stack : null, ...cause && 'value' in cause ? [visit(cause.value)] : []]; }
+      else if ((box = boxes.find(Type => value instanceof Type))) node = ['boxed', visit(box.prototype.valueOf.call(value))];
+      else if (value instanceof Blob) node = ['blob', value.type, visit(blobBytes(value)), value.name ?? null, value.lastModified ?? null, files.get(value) ?? null];
       else if (globalThis.ImageData && value instanceof ImageData) node = ['pixels', visit(value.data), value.width, value.height];
+      else if (globalThis.FileList && value instanceof FileList) node = ['array', Array.from(value, visit)];
       else if (Object.prototype.toString.call(value) === '[object Object]') node = ['object', Object.keys(value).map(k => [k, visit(value[k])])];
-      else throw new DOMException('Value cannot be cloned', 'DataCloneError');
+      else uncloneable();
       nodes[id] = node; return { r: id };
     };
     return { value: visit(value), nodes };
   };
   // the plain form holds the value itself, not a copy, so serialize the result at once.
-  const encode = (value, buffers, transfer) => plain(value) ? { p: value } : graph(value, buffers, transfer);
-  const failure = (name, message) => Object.assign(new (/^(Eval|Range|Reference|Syntax|Type|URI)Error$/.test(name) ? globalThis[name] : Error)(message), { name });
-  const decode = (wire, buffers) => {
+  const encode = (value, buffers, transfer, extend) => plain(value) ? { p: value } : graph(value, buffers, transfer, extend);
+  const failure = (name, message) => Object.assign(new (errors.test(name) ? globalThis[name] : Error)(message), { name });
+  // `revive` makes the value of a node that `extend` gave.
+  const decode = (wire, buffers, revive) => {
     if (!wire) return undefined;
     if (!wire.nodes) return wire.p;
     const created = new Map();
@@ -89,25 +101,33 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
         case 'offscreen': result = OffscreenCanvas._revive(node[1], node[2], node[3]); break;
         case 'element': result = ElementImage._revive(node[1], new Uint8Array(visit(node[2]))); break;
         case 'buffer': result = typeof node[1] === 'number' ? (received ??= buffers())[node[1]].buffer : (typeof node[1] === 'string' ? decodeBytes(node[1]) : new Uint8Array(node[1])).buffer; break;
-        case 'view': { const buffer = visit(node[2]), Type = globalThis[node[1]]; result = node[1] === 'DataView' ? new DataView(buffer, node[3], node[4]) : new Type(buffer, node[3], node[4] / Type.BYTES_PER_ELEMENT); break; }
-        case 'date': result = new Date(node[1]); break;
+        case 'view': {
+          const buffer = visit(node[2]), Type = globalThis[node[1]];
+          if (node[1] === 'DataView') result = new DataView(buffer, node[3], node[4]);
+          else if (Object.getPrototypeOf(Type ?? 0) === TypedArray) result = new Type(buffer, node[3], node[4] / Type.BYTES_PER_ELEMENT);
+          else throw new DOMException('Invalid clone data', 'DataCloneError');
+          break;
+        }
+        case 'date': result = new Date(visit(node[1])); break;
         case 'regexp': result = new RegExp(node[1], node[2]); break;
         case 'map': result = new Map(); break;
         case 'set': result = new Set(); break;
         case 'array': result = []; break;
         case 'object': result = {}; break;
-        case 'error': result = failure(node[1], node[2]); result.stack = node[3]; break;
+        case 'dom': result = new DOMException(node[2], node[1]); break;
+        case 'error': result = new (errors.test(node[1]) ? globalThis[node[1]] : Error)(node[2] ?? undefined); if (node[3] !== null) result.stack = node[3]; break;
+        case 'boxed': result = Object(visit(node[1])); break;
         case 'wasm': result = (received ??= buffers())[node[1]]; break;
-        case 'blob': result = node[3] === null ? new Blob([visit(node[2])], { type: node[1] }) : new File([visit(node[2])], node[3], { type: node[1], lastModified: node[4] }); break;
+        case 'blob': result = node[3] === null ? new Blob([visit(node[2])], { type: node[1] }) : new File([visit(node[2])], node[3], { type: node[1], lastModified: node[4] }); if (node[5] != null) files.set(result, node[5]); break;
         case 'pixels': result = new ImageData(visit(node[1]), node[2], node[3]); break;
-        default: throw new DOMException('Invalid clone data', 'DataCloneError');
+        default: if (!revive) throw new DOMException('Invalid clone data', 'DataCloneError'); result = revive(node);
       }
       created.set(id, result);
       if (node[0] === 'map') for (const [k, v] of node[1]) result.set(visit(k), visit(v));
       if (node[0] === 'set') for (const v of node[1]) result.add(visit(v));
-      if (node[0] === 'array') for (const v of node[1]) result.push(visit(v));
+      if (node[0] === 'array') for (const v of node[1]) if (v !== null && typeof v === 'object' && v.h) result.length++; else result.push(visit(v));
       if (node[0] === 'object') for (const [k, v] of node[1]) Object.defineProperty(result, k, { value: visit(v), enumerable: true, writable: true, configurable: true });
-      if (node[0] === 'error') result.cause = visit(node[4]);
+      if (node[0] === 'error' && node.length > 4) Object.defineProperty(result, 'cause', { value: visit(node[4]), writable: true, configurable: true });
       return result;
     };
     return visit(wire.value);
@@ -174,7 +194,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     parentPort.close = () => call('web.worker.close');
     globalThis.postMessage = parentPort.postMessage;
     globalThis.close = parentPort.close;
-    globalThis.__appsWorkerReceive = wire => { const data = decode(wire, () => call('web.worker.buffers')); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
+    globalThis.__appsWorkerReceive = (text, _, ...buffers) => { const data = decode(parse(text), () => buffers); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
   }
   // As in browsers, a page worker stays alive after an error that it does not handle, and its `Worker` gets it.
   const report = parentPort && !nativeAccess ? event => call('web.worker.error', String(event.message), String(event.filename ?? ''), event.lineno >>> 0, event.colno >>> 0) : undefined;
@@ -265,7 +285,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
       try { onconnect?.call(globalThis, event); } catch (error) { fail(error); }
     };
     globalThis.__appsWorkerDisconnect = id => { ports.get(id)?.close(); ports.delete(id); };
-    globalThis.__appsWorkerReceive = (wire, id) => { const data = decode(wire, () => call('web.worker.buffers')); ports.get(id)?._receive(data); };
+    globalThis.__appsWorkerReceive = (text, id, ...buffers) => { const data = decode(parse(text), () => buffers); ports.get(id)?._receive(data); };
   }
   // As in browsers, all pages of the app that make a SharedWorker with the same URL and name connect to one worker.
   class SharedWorker extends EventTarget {
@@ -344,6 +364,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
       }
     },
     report,
+    codec: { encode, decode, files },
     pending: () => {
       if (parentPort?._referenced && ((parentPort._listeners.get('message')?.length ?? 0) > 0 || parentPort._messageListeners.size > 0 || typeof parentPort.onmessage === 'function')) return true;
       for (const worker of workers.values()) if (worker._referenced) return true;

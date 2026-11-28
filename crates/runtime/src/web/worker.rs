@@ -197,15 +197,6 @@ impl Job {
   pub(crate) fn online(&self) {
     notify(None, Event::Online);
   }
-
-  // The buffers of the message that the worker receives now.
-  pub(crate) fn receive(&self, buffers: Vec<bytes::Bytes>) {
-    PARENT.with(|parent| {
-      if let Some(parent) = parent.borrow_mut().as_mut() {
-        parent.received = buffers;
-      }
-    });
-  }
 }
 
 pub(crate) type Run = fn(Job) -> Result<()>;

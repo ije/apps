@@ -221,7 +221,10 @@ impl Main {
     for message in messages {
       let sender = match &message {
         ToMain::Bridge(message) | ToMain::Sync(message, _) => {
-          message.value["sender"]["preload"].as_u64()
+          match message.value[0].as_str().map(str::parse) {
+            Some(Ok(crate::jsc::Role::Preload(id))) => Some(id),
+            _ => None,
+          }
         }
         ToMain::Open(id, ..) => Some(*id),
         _ => None,
@@ -247,7 +250,7 @@ impl Main {
           }
         }
         (ToMain::Bridge(message), Some(engine)) => {
-          if let Err(error) = engine.deliver(message) {
+          if let Err(error) = engine.deliver("__appsBridgeDeliver", message) {
             eprintln!("apps: {error:#}");
           }
         }
@@ -630,31 +633,35 @@ impl Main {
     window.change(change);
   }
 
-  fn invoke(&self, mut message: Value) {
-    let Some(window) = message["sender"]["preload"].as_u64() else {
+  // A message from a preload script to a Rust handler: sender, kind, call ID, channel and the JSON of its arguments.
+  fn invoke(&self, message: Value) {
+    let Ok(crate::jsc::Role::Preload(window)) = message[0].as_str().unwrap_or_default().parse()
+    else {
       return;
     };
-    let id = message["id"].take();
-    let channel = message["channel"].as_str().unwrap_or_default();
+    let id = message[2].clone();
+    let channel = message[3].as_str().unwrap_or_default();
     let handler = self
       .handlers
       .borrow()
       .get(channel)
       .cloned()
       .with_context(|| format!("No Rust handler registered for {channel:?}"));
-    let args = serde_json::from_str(message["args"].as_str().unwrap_or_default())
-      .map_err(anyhow::Error::from);
+    let mut args = message[4].as_str().unwrap_or_default().to_owned();
+    crate::jsc::well_formed(&mut args);
+    let args = serde_json::from_str(&args).map_err(anyhow::Error::from);
     let link = self.link.clone();
     self.spawn(Box::new(move || {
       let result = handler.and_then(|handler| handler(window, args?));
-      let mut reply = json!({"kind":"reply","sender":"main","id":id});
-      match result {
-        Ok(value) => reply["value"] = json!({"type":"value","value":value}),
-        Err(error) => {
-          reply["error"] =
-            json!({"type":"error","id":0,"name":"Error","value":format!("{error:#}"),"stack":""})
-        }
-      }
+      // The reply holds a clone in the form of `structuredClone`: a plain value, or the graph of an error.
+      let (error, text) = match result {
+        Ok(value) => (Value::Null, json!({"p": value})),
+        Err(error) => (
+          json!("error"),
+          json!({"value":{"r":0},"nodes":[["error","Error",format!("{error:#}"),null]]}),
+        ),
+      };
+      let reply = json!(["main", "reply", id, error, text.to_string()]);
       link.page(ToPage::Bridge(window, reply.into()));
     }));
   }

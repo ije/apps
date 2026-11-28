@@ -7,6 +7,19 @@ use std::{
   time::{Duration, Instant},
 };
 
+// Values whose structured clone Chrome keeps, and a check of the clone.
+const CLONE_CASES: &str = r"
+  class MyError extends Error{constructor(){super('mine');this.name='MyError';}}
+  const cloneCases=()=>{const shared={s:1},cycle={},buffer=new ArrayBuffer(8);cycle.self=cycle;return[[,1],new Number(-0),new String('s'),new Boolean(false),Object(10n),/a/gi,new Error('m',{cause:{x:1}}),new Error('n'),new MyError(),new TypeError('t'),new Date(NaN),new Date(5),new Map([[shared,new Set([shared])]]),10n,-0,NaN,-Infinity,new Uint16Array(buffer,2,2),new DataView(buffer,1,3),{a:shared,b:shared},cycle,'\ud800x',[undefined,null],new DOMException('d','AbortError')];};
+  const cloneCheck=v=>[v[0].length,0 in v[0],v[0][1],typeof v[1],Object.is(v[1].valueOf(),-0),v[2] instanceof String&&v[2].valueOf(),v[3] instanceof Boolean&&v[3].valueOf(),typeof v[4]==='object'&&v[4].valueOf()===10n,
+    v[5] instanceof RegExp&&v[5].source+v[5].flags,v[6].message,v[6].cause.x,Object.getOwnPropertyDescriptor(v[6],'cause').enumerable,Object.hasOwn(v[7],'cause'),
+    v[8] instanceof MyError,v[8] instanceof Error,v[8].name,v[8].message,Object.hasOwn(v[8],'name'),v[9] instanceof TypeError,Number.isNaN(v[10].getTime()),v[11].getTime(),
+    [...v[12].keys()][0]===[...v[12].values()][0].values().next().value,typeof v[13],Object.is(v[14],-0),Number.isNaN(v[15]),v[16],
+    v[17] instanceof Uint16Array&&[v[17].byteOffset,v[17].length,v[17].buffer.byteLength].join('/'),v[18] instanceof DataView&&[v[18].byteOffset,v[18].byteLength].join('/'),v[17].buffer===v[18].buffer,
+    v[19].a===v[19].b,v[20].self===v[20],v[21]==='\ud800x',v[22].length,0 in v[22]&&v[22][1]===null,v[23] instanceof DOMException&&v[23].name+':'+v[23].message].join();
+  const cloneExpected='2,false,1,object,true,s,false,true,agi,m,1,false,false,false,true,Error,mine,false,true,true,5,true,bigint,true,true,-Infinity,2/2/8,1/3,true,true,true,true,2,true,AbortError:d';
+";
+
 fn run(source: &str) {
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
   engine.eval(&format!("globalThis.result='pending';(async()=>{{{source}}})().then(()=>result='ok',e=>result=String(e)+'\\n'+e.stack);"),"compatibility").unwrap();
@@ -432,6 +445,12 @@ fn bridge_clones_files_and_preload_reads_dropped_paths() {
   );
   assert_eq!(
     page
+      .eval("[document.body,new Event('x')].map(v=>{try{structuredClone(v)}catch(e){return e.name}}).join()", "test")
+      .unwrap(),
+    "DataCloneError,DataCloneError"
+  );
+  assert_eq!(
+    page
       .eval("desktop.path(new File(['x'],'x.txt'))", "test")
       .unwrap(),
     ""
@@ -488,9 +507,20 @@ fn bridge_capabilities_failures_and_closed_contexts() {
   );
   let main = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
   let preload = JsContext::new(api.clone(), host.clone(), Role::Preload(1)).unwrap();
-  main.eval("__apps.ipcMain.handle('wait',()=>new Promise(()=>{}));const receive=__appsBridgeReceive;__appsBridgeReceive=message=>{globalThis.lastMessage=message;return receive(message)};", "test").unwrap();
+  main.eval("__apps.ipcMain.handle('wait',()=>new Promise(()=>{}));const receive=__appsBridgeReceive;__appsBridgeReceive=(...message)=>{globalThis.lastMessage=message;return receive(...message)};", "test").unwrap();
   preload.eval("__apps.contextBridge.exposeInMainWorld('desktop',{value:()=>7,callback:fn=>fn(),fail:()=>Promise.reject(0),wait:()=>__apps.ipcRenderer.invoke('wait')});", "test").unwrap();
-  let token = host.borrow().bridge[&1]["desktop"].value["items"]["value"]["id"]
+  let exposed: serde_json::Value = serde_json::from_str(
+    host.borrow().bridge[&1]["desktop"].value[0]
+      .as_str()
+      .unwrap(),
+  )
+  .unwrap();
+  let token = exposed["nodes"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|node| node[0] == "function")
+    .unwrap()[1]
     .as_str()
     .unwrap()
     .to_owned();
@@ -498,7 +528,15 @@ fn bridge_capabilities_failures_and_closed_contexts() {
     token.len() > 30,
     "Callback capabilities must not use guessable counters"
   );
-  let denied=preload.eval(&format!("__appsBridgeReceive({{kind:'call',function:{},sender:{{renderer:2}},args:{{type:'array',id:0,items:[]}}}})",serde_json::to_string(&token).unwrap()),"test").unwrap_err();
+  let denied = preload
+    .eval(
+      &format!(
+        "__appsBridgeReceive('renderer:2','call',0,{},'{{\"p\":[]}}')",
+        serde_json::to_string(&token).unwrap()
+      ),
+      "test",
+    )
+    .unwrap_err();
   assert!(denied.to_string().contains("unavailable to this context"));
   let page = JsContext::new(api.clone(), host.clone(), Role::Renderer(1)).unwrap();
   assert_eq!(page.eval("desktop.value()", "test").unwrap(), "7");
@@ -520,8 +558,13 @@ fn bridge_capabilities_failures_and_closed_contexts() {
       "test",
     )
     .unwrap();
-  let request = main.eval("lastMessage.id", "test").unwrap();
-  preload.eval(&format!("__appsBridgeReceive({{kind:'reply',id:{},sender:{{renderer:1}},value:{{type:'value',value:'forged'}}}})",serde_json::to_string(&request).unwrap()),"test").unwrap();
+  let request = main.eval("lastMessage[2]", "test").unwrap();
+  preload
+    .eval(
+      &format!("__appsBridgeReceive('renderer:1','reply',{request},null,'{{\"p\":\"forged\"}}')"),
+      "test",
+    )
+    .unwrap();
   preload.tick().unwrap();
   page.tick().unwrap();
   assert_eq!(
@@ -657,6 +700,12 @@ fn ipc_values_follow_structured_clone() {
     preload.eval("out", "test").unwrap(),
     "3,false,2,false,true,TypeError,t,true,true,5,2,true,2,true,bigint,true,2"
   );
+  preload.eval(&format!("{CLONE_CASES}globalThis.full='pending';__apps.ipcRenderer.invoke('echo',cloneCases()).then(v=>{{full=cloneCheck(v)===cloneExpected||cloneCheck(v);}},e=>{{full=e.message;}});"), "test").unwrap();
+  for _ in 0..3 {
+    main.tick().unwrap();
+    preload.tick().unwrap();
+  }
+  assert_eq!(preload.eval("full", "test").unwrap(), "true");
 }
 
 #[test]
@@ -863,12 +912,12 @@ fn context_bridge_releases_collected_functions_and_rejects_taken_names() {
   let (host, _main, preload) = contexts();
   preload.eval("globalThis.errors=[];__apps.contextBridge.exposeInMainWorld('early',1);try{__apps.contextBridge.exposeInMainWorld('early',2)}catch(e){errors.push(e.message)}", "test").unwrap();
   let page = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
-  page.eval("globalThis.released=[];const receive=__appsBridgeReceive;__appsBridgeReceive=message=>{if(message.kind==='release')released.push(...message.ids);return receive(message)};", "test").unwrap();
+  page.eval("globalThis.released=[];const receive=__appsBridgeReceive;__appsBridgeReceive=(...message)=>{if(message[1]==='release')released.push(...JSON.parse(message[4]).p);return receive(...message)};", "test").unwrap();
   preload.eval(r#"
         const {contextBridge} = __apps;
         globalThis.ids = [];
         const receive = __appsBridgeReceive;
-        __appsBridgeReceive = message => { if (message.kind === 'call') ids.push(...message.args.items.filter(item => item?.type === 'function').map(item => item.id)); return receive(message); };
+        __appsBridgeReceive = (...message) => { if (message[1] === 'call') ids.push(...(JSON.parse(message[4]).nodes ?? []).filter(node => node[0] === 'function').map(node => node[1])); return receive(...message); };
         contextBridge.exposeInMainWorld('api', { call: fn => fn(), keep: fn => { globalThis.kept = fn; } });
         for (const name of ['api', 'fetch', 'document']) try { contextBridge.exposeInMainWorld(name, 1); } catch (error) { errors.push(error.message); }
     "#, "test").unwrap();
@@ -900,7 +949,7 @@ fn context_bridge_releases_collected_functions_and_rejects_taken_names() {
   assert!(released > 100, "{released}");
   let kept = serde_json::to_string(&preload.eval("ids[0]", "test").unwrap()).unwrap();
   let call = |id: &str| {
-    page.eval(&format!("(()=>{{try{{__appsBridgeReceive({{kind:'call',function:{id},sender:{{preload:1}},args:{{type:'array',id:0,items:[]}}}});return 'live'}}catch(e){{return e.message}}}})()"), "test").unwrap()
+    page.eval(&format!("(()=>{{try{{__appsBridgeReceive('preload:1','call',0,{id},'{{\"p\":[]}}');return 'live'}}catch(e){{return e.message}}}})()"), "test").unwrap()
   };
   assert_eq!(call(&kept), "live", "A function with a live proxy stays");
   assert!(call(&format!("released.find(id=>id!=={kept})")).contains("unavailable"));
@@ -1880,6 +1929,20 @@ fn node_perf_hooks_and_worker_thread_helpers() {
         assert.strictEqual(typeof worker_threads.SHARE_ENV,'symbol');
     "#,
   );
+}
+
+#[test]
+fn structured_clone_follows_chrome() {
+  run(&format!(
+    r#"{CLONE_CASES}
+        const {{assert,worker_threads:{{Worker}}}}=__apps;
+        assert.strictEqual(cloneCheck(structuredClone(cloneCases())),cloneExpected);
+        const echo=new Worker(`require('node:worker_threads').parentPort.on('message',m=>require('node:worker_threads').parentPort.postMessage(m));`,{{eval:true}});
+        const back=await new Promise(resolve=>{{echo.once('message',resolve);echo.postMessage(cloneCases());}});
+        assert.strictEqual(cloneCheck(back),cloneExpected);await echo.terminate();
+        for(const value of [()=>1,Symbol('s'),{{f(){{}}}},new WeakMap(),Promise.resolve()])assert.throws(()=>structuredClone(value),{{name:'DataCloneError',message:'An object could not be cloned.'}});
+    "#
+  ));
 }
 
 #[test]

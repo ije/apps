@@ -354,12 +354,17 @@ pub(super) fn dispatch(
     let Role::Preload(id) = role else {
       bail!("Only preload can expose APIs")
     };
+    // The value is its text and its buffers.
+    let items = values.as_array().map(Vec::as_slice).unwrap_or_default();
     let (name, value) = if op == "bridge.preload" {
-      ("__appsPreload", &values[0])
+      ("__appsPreload", items)
     } else {
       (
-        values[0].as_str().context("Expected exposed name")?,
-        &values[1],
+        items
+          .first()
+          .and_then(serde_json::Value::as_str)
+          .context("Expected exposed name")?,
+        items.get(1..).unwrap_or_default(),
       )
     };
     anyhow::ensure!(
@@ -373,7 +378,10 @@ pub(super) fn dispatch(
       op == "bridge.preload" || !exposed.contains_key(name),
       "Cannot bind an API on top of an existing property on the window object"
     );
-    exposed.insert(name.to_owned(), payload::Payload::snapshot(value.clone()));
+    exposed.insert(
+      name.to_owned(),
+      payload::Payload::snapshot(serde_json::Value::Array(value.to_vec())),
+    );
     return Ok(serde_json::Value::Null);
   }
   if op == "bridge.file" {
@@ -402,37 +410,34 @@ pub(super) fn dispatch(
         .collect(),
     ));
   }
+  // A message is its target, kind, call ID, extra word (channel, function or name), text and buffers. Its
+  // receiver gets the sender in place of the target.
   if op == "bridge.dispatch" {
-    let target = &values[0];
+    let target = values[0]
+      .as_str()
+      .and_then(|target| target.parse::<Role>().ok());
+    let kind = values[1].as_str().unwrap_or_default().to_owned();
     if let Role::Renderer(id) = role {
       anyhow::ensure!(
-        target["preload"] == id
-          && matches!(
-            values[1]["kind"].as_str(),
-            Some("call" | "reply" | "release")
-          ),
+        target == Some(Role::Preload(id)) && matches!(kind.as_str(), "call" | "reply" | "release"),
         "Page bridge calls must target their preload"
       );
     }
-    let target = serde_json::from_value::<Role>(target.clone()).ok();
     let (link, rust) = {
       let host = host.try_borrow().context("Host is busy")?;
       (host.link.clone(), host.app.rust_main)
     };
+    let mut message = args.take();
+    message[0] = role.to_string().into();
     if let Some(link) = link {
       use crate::host::link::{ToMain, ToPage};
       use payload::Payload;
       match (role, target) {
         (Role::Main, Some(Role::Preload(id))) => {
-          let mut message = args[1].take();
-          message["sender"] = serde_json::to_value(role)?;
           link.page(ToPage::Bridge(id, Payload::snapshot(message)));
           return Ok(serde_json::Value::Null);
         }
         (Role::Preload(_), Some(Role::Main)) => {
-          let mut message = args[1].take();
-          message["sender"] = serde_json::to_value(role)?;
-          let kind = message["kind"].as_str().unwrap_or_default().to_owned();
           anyhow::ensure!(rust == (kind == "rust"), "Bridge target is unavailable");
           let message = Payload::snapshot(message);
           return Ok(match kind.as_str() {
@@ -445,7 +450,7 @@ pub(super) fn dispatch(
             }
             _ => {
               link.main(ToMain::Bridge(message));
-              serde_json::json!({"pending":true})
+              serde_json::json!(["pending"])
             }
           });
         }
@@ -455,12 +460,10 @@ pub(super) fn dispatch(
     let destination = jsc::find::<Binding>(|binding| {
       Rc::ptr_eq(host, &binding.host) && target == Some(binding.role)
     });
-    if destination.is_none() && matches!(role, Role::Main) && values[1]["kind"] == "event" {
+    if destination.is_none() && matches!(role, Role::Main) && kind == "event" {
       return Ok(serde_json::Value::Null);
     }
     let (destination, target) = destination.context("Bridge target is unavailable")?;
-    let mut message = args[1].take();
-    message["sender"] = serde_json::to_value(role)?;
     return Ok(
       payload::receive(
         &target.api,

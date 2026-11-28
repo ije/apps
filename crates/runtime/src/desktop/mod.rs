@@ -332,7 +332,9 @@ impl Desktop {
         let (id, command) = match message {
           ToPage::Bridge(id, message) => {
             if let Some(preload) = self.views.get(&id).and_then(|v| v.preload.clone())
-              && let Err(error) = scripted(cx.as_deref_mut(), || preload.deliver(message))
+              && let Err(error) = scripted(cx.as_deref_mut(), || {
+                preload.deliver("__appsBridgeDeliver", message)
+              })
             {
               eprintln!("apps: {error:#}");
             }
