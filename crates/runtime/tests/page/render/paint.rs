@@ -245,6 +245,34 @@ fn scrolled_copies_follow_offsets_outlines_and_moving_interest_areas() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn shifted_boxes_keep_the_viewports_of_the_scrolls_in_them() {
+  // Each second step paints #b again while the box around the scroll in it shifts. In the next step #b
+  // shifts, and the regions of the rows must keep the viewport of the scroll. Debug builds check each shifted
+  // prepaint against a fresh one.
+  let rows = "<div class=i></div>".repeat(12);
+  run_hidden(
+    r#"
+        await load('rows.html');
+        for (let step = 0; step < 30; step++) {
+            await run('step()');
+            await win.webContents.capturePage();
+        }
+        "#,
+    &[(
+      "rows.html",
+      &format!(
+        "<body style='margin:0;height:3000px'><style>#b{{padding:100px 8px;background:#eef}}\
+         .s{{width:150px;height:100px;overflow:auto;background:#fff}}.i{{height:24px;cursor:pointer;border-bottom:1px solid}}\
+         </style><div id=b><div><div class=s>{rows}</div></div></div><script>let n = 0;\
+         globalThis.step = () => {{ scrollBy(0, 5); if (n++ % 2 === 0) b.style.background = n % 4 === 1 ? '#efe' : '#eef'; }};\
+         const b = document.getElementById('b');</script></body>"
+      ),
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn gradients_that_scroll_into_view_draw_while_the_rest_copies() {
   // Each box rasters its gradient in its first paint, while the boxes above copy their last paint. Debug builds
   // check each copied paint against a fresh one.
