@@ -397,10 +397,7 @@ impl Shared {
       if let Some(features) = package.get("features") {
         metadata["features"] = features.clone();
       }
-      if sources
-        .iter()
-        .any(|path| embeds_web_view(path, self.cache.as_deref()))
-      {
+      if sources.iter().any(|path| embeds_web_view(path)) {
         metadata["webview"] = true.into();
       }
       files.insert("package.json".into(), metadata.to_string());
@@ -477,11 +474,9 @@ pub struct Cache {
   pub resolutions: RefCell<HashMap<ResolutionKey, Resolved>>,
   // Cached resolutions skip the tsconfig lookup, so each build watches the configs found before.
   tsconfigs: RefCell<BTreeSet<PathBuf>>,
-  marks: RefCell<HashMap<PathBuf, (Stamp, bool)>>,
 }
 
 type Resolved = (PathBuf, Option<PathBuf>, Option<PathBuf>);
-type Stamp = (std::time::SystemTime, u64);
 type ResolutionKey = (Realm, PathBuf, String, bool);
 type Entry = (PathBuf, Option<String>);
 
@@ -492,7 +487,7 @@ struct Graph {
 }
 
 struct Cached {
-  stamp: Stamp,
+  stamp: (std::time::SystemTime, u64),
   line: Rc<str>,
   requests: Vec<(PathBuf, String, bool, usize)>,
 }
@@ -599,7 +594,7 @@ impl Builder {
 }
 
 // Packages are left out, because React DOM and others name all HTML tags.
-fn embeds_web_view(path: &Path, cache: Option<&Cache>) -> bool {
+fn embeds_web_view(path: &Path) -> bool {
   const MARKS: [&str; 9] = [
     "WebContentsView",
     "<iframe",
@@ -631,28 +626,7 @@ fn embeds_web_view(path: &Path, cache: Option<&Cache>) -> bool {
         )
       )
     })
-    && {
-      // Watch builds read a file again only when it changed.
-      let stamp = cache.and_then(|_| {
-        let metadata = fs::metadata(path).ok()?;
-        Some((metadata.modified().ok()?, metadata.len()))
-      });
-      let cached = cache.and_then(|cache| {
-        let marks = cache.marks.borrow();
-        let (seen, found) = marks.get(path)?;
-        (Some(*seen) == stamp).then_some(*found)
-      });
-      let found = cached.unwrap_or_else(|| {
-        fs::read_to_string(path).is_ok_and(|source| MARKS.iter().any(|mark| source.contains(mark)))
-      });
-      if let (Some(cache), Some(stamp)) = (cache, stamp) {
-        cache
-          .marks
-          .borrow_mut()
-          .insert(path.to_owned(), (stamp, found));
-      }
-      found
-    }
+    && fs::read_to_string(path).is_ok_and(|source| MARKS.iter().any(|mark| source.contains(mark)))
 }
 
 fn app_relative(root: &Path, path: &Path) -> PathBuf {
