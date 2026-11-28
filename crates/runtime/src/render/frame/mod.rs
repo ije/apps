@@ -171,6 +171,28 @@ impl ViewState {
     {
       styles = dom.restyle(&mut doc, [width, height]);
     }
+    if !dom.fonts.families.is_empty() {
+      // Text keeps the fonts that it resolved, so boxes that name a new family change like new boxes.
+      let families = std::mem::take(&mut dom.fonts.families);
+      let named = |style: &Style| {
+        style.get(Prop::FONT_FAMILY).is_some_and(|value| {
+          value.split(',').any(|name| {
+            let name = name.trim().trim_matches(['"', '\'']);
+            families
+              .iter()
+              .any(|family| family.eq_ignore_ascii_case(name))
+          })
+        })
+      };
+      let nodes = &mut dom.layout.layout_nodes;
+      for id in 0..nodes.len().min(styles.values.len()) {
+        if styles.every(id).any(named) {
+          nodes[id] = None;
+        }
+      }
+      self.plans.borrow_mut().clear();
+      self.shared.borrow_mut().clear();
+    }
     visibility::wake(self, &doc, dom, &styles);
     let mut children: Vec<_> = styles
       .children
@@ -449,7 +471,7 @@ impl ViewState {
       }
       dom.layout.cull.resized = dom.layout.cull.frame[..2] != frame[..2];
       dom.layout.cull.enabled =
-        !std::mem::take(&mut dom.layout.cull.off) && dom.layout.cull.frame[2..] == frame[2..];
+        !std::mem::take(&mut dom.layout.cull.off) && dom.layout.cull.frame[2] == frame[2];
       if moved >= height / 2. {
         self.kept.borrow_mut().retain(|_, kept| !kept.culled);
       }
@@ -482,6 +504,27 @@ impl ViewState {
           && doc.nodes[id].tag != "html"
       })
       .collect();
+    // A node that joins or leaves the top layer moves its boxes, so its subtree and the boxes around it build again.
+    let mut relayered = Vec::new();
+    {
+      let last = &self.kept_frame.borrow().1;
+      let left = last
+        .iter()
+        .filter(|&&id| id < doc.nodes.len() && !top_layer.contains(&id));
+      for &id in left.chain(top_layer.iter().filter(|id| !last.contains(id))) {
+        let mut node = dom.tree.flat_parent(&doc, &styles.children, id);
+        while let Some(at) = node {
+          relayered.push(at);
+          node = dom.tree.flat_parent(&doc, &styles.children, at);
+        }
+        let mut pending = vec![id];
+        while let Some(at) = pending.pop() {
+          relayered.push(at);
+          pending.extend(&doc.nodes[at].children);
+          pending.extend(dom.tree.shadows.get(&at));
+        }
+      }
+    }
     dom.layout.measurements.pixel_ratio = window.scale_factor();
     let measured = &dom.layout.measurements;
     for (&id, &shown) in &measured.shown {
@@ -522,7 +565,7 @@ impl ViewState {
       text: &text_system,
       pixel_ratio: window.scale_factor(),
       view: self,
-      ancestors: Rc::default(),
+      ancestors: Default::default(),
       flex_parent: false,
       measured: &measured,
       perspective: None,
@@ -557,11 +600,18 @@ impl ViewState {
       let frame = [build.port[0], build.port[1], frame[2], frame[3]];
       let mut kept = self.kept_frame.borrow_mut();
       let turned = self.rtl.replace(viewport.rtl) != viewport.rtl;
-      if kept.0[2..] != frame[2..] || kept.1 != top_layer || turned {
-        kept.1 = top_layer.clone();
+      if kept.0[2] != frame[2] || turned {
         self.kept.borrow_mut().clear();
         self.plans.borrow_mut().clear();
         self.shared.borrow_mut().clear();
+      } else {
+        let mut records = self.kept.borrow_mut();
+        for id in &relayered {
+          records.remove(id);
+        }
+      }
+      if kept.1 != top_layer {
+        kept.1 = top_layer.clone();
       }
       {
         let mut records = self.kept.borrow_mut();

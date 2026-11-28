@@ -29,6 +29,8 @@ pub struct Host {
   pub window_changes: Vec<u64>,
   pub theme: u32,
   pub theme_changed: bool,
+  // The windows whose `webContents` has a `will-navigate` listener.
+  pub navigating: std::collections::HashSet<u64>,
 }
 
 impl Host {

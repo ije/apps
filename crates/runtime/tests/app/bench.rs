@@ -81,6 +81,10 @@ fn descendant_selector() {
 }
 
 fn page(html: &str, script: &str) -> String {
+  engine(html).eval(script, "bench").unwrap()
+}
+
+fn engine(html: &str) -> JsContext {
   let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,
@@ -90,8 +94,7 @@ fn page(html: &str, script: &str) -> String {
       ..Default::default()
     },
   );
-  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
-  engine.eval(script, "bench").unwrap()
+  JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap()
 }
 
 #[test]
@@ -178,21 +181,20 @@ fn release_sweep() {
     },
   );
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
-  engine.eval("for (const h of document.querySelectorAll('x-h')) h.attachShadow({mode:'open'}).innerHTML = '<b>y</b>'; globalThis.kept = Array.from({length: 2000}, () => document.createElement('i')); __appsDomSweep(true);", "bench").unwrap();
+  engine.eval("for (const h of document.querySelectorAll('x-h')) h.attachShadow({mode:'open'}).innerHTML = '<b>y</b>'; globalThis.kept = Array.from({length: 2000}, () => document.createElement('i'));", "bench").unwrap();
+  let sweep = || engine.call("__appsDomSweep", &["true"]).unwrap();
+  sweep();
   let started = Instant::now();
-  engine
-    .eval(
-      "for (let i = 0; i < 100; i++) __appsDomSweep(true)",
-      "bench",
-    )
-    .unwrap();
+  for _ in 0..100 {
+    sweep();
+  }
   let idle = started.elapsed().as_secs_f64() * 10.;
   engine
     .eval("document.getElementById('list').textContent = ''", "bench")
     .unwrap();
   engine.collect_garbage();
   let started = Instant::now();
-  engine.eval("__appsDomSweep(true)", "bench").unwrap();
+  sweep();
   println!(
     "release_idle_sweep_ms={idle:.3} release_free_40k_ms={:.3}",
     started.elapsed().as_secs_f64() * 1000.
@@ -207,22 +209,35 @@ fn shadow_restyle_and_hover() {
     "<div class='row'><span>x</span></div>".repeat(2000),
     "<x-card>light</x-card>".repeat(300)
   );
-  println!(
-    "shadow_300_hosts_restyle_hover_ms={}",
-    page(
-      &html,
+  let engine = engine(&html);
+  let times = engine
+    .eval(
       r#"
         for (const card of document.querySelectorAll('x-card')) card.attachShadow({mode:'open'}).innerHTML = '<style>.title{color:red}</style><div class="title"><slot></slot></div>';
-        const card = document.querySelector('x-card'), row = document.querySelector('.row span');
+        globalThis.card = document.querySelector('x-card'); globalThis.row = document.querySelector('.row span');
         let t = performance.now(); getComputedStyle(card).color; const first = performance.now() - t;
         t = performance.now();
         for (let i = 0; i < 20; i++) { card.classList.toggle('on'); getComputedStyle(card).color; }
-        const restyle = (performance.now() - t) / 20;
-        t = performance.now();
-        for (let i = 0; i < 20; i++) { __appsDispatch('pointermove', [i % 2 ? row._id : card._id], {pointerId: 1, pointerType: 'mouse', clientX: 0, clientY: 0}); getComputedStyle(row).color; }
-        [first.toFixed(1), restyle.toFixed(1), ((performance.now() - t) / 20).toFixed(1)].join()
-    "#
+        [first.toFixed(1), ((performance.now() - t) / 20).toFixed(1), row._id, card._id].join()
+    "#,
+      "bench",
     )
+    .unwrap();
+  let times: Vec<&str> = times.split(',').collect();
+  let data = r#"{"pointerId":1,"pointerType":"mouse","clientX":0,"clientY":0}"#;
+  let started = Instant::now();
+  for i in 0..20 {
+    let ids = format!("[{}]", times[if i % 2 == 1 { 2 } else { 3 }]);
+    engine
+      .call("__appsDispatch", &["\"pointermove\"", &ids, data])
+      .unwrap();
+    engine.eval("getComputedStyle(row).color", "bench").unwrap();
+  }
+  println!(
+    "shadow_300_hosts_restyle_hover_ms={},{},{:.1}",
+    times[0],
+    times[1],
+    started.elapsed().as_secs_f64() * 1000. / 20.
   );
 }
 
@@ -571,10 +586,23 @@ fn layout_reads() {
     &engine,
     "let s = 0; for (let i = 0; i < 10000; i++) s += p.offsetTop",
   );
-  engine.eval("globalThis.seen = 0; globalThis.io = new IntersectionObserver(entries => seen += entries.length, { threshold: [0, 0.5, 1] }); for (const t of targets) io.observe(t); __appsLayout();", "bench").unwrap();
-  let intersection = median(&engine, "for (let i = 0; i < 10; i++) __appsLayout()") / 10.;
-  engine.eval("io.disconnect(); globalThis.ro = new ResizeObserver(() => {}); for (const t of targets) ro.observe(t); __appsLayout();", "bench").unwrap();
-  let resize = median(&engine, "for (let i = 0; i < 10; i++) __appsLayout()") / 10.;
+  engine.eval("globalThis.seen = 0; globalThis.io = new IntersectionObserver(entries => seen += entries.length, { threshold: [0, 0.5, 1] }); for (const t of targets) io.observe(t);", "bench").unwrap();
+  let layouts = || {
+    let mut rounds: Vec<f64> = (0..8)
+      .map(|_| {
+        let started = Instant::now();
+        for _ in 0..10 {
+          engine.call("__appsLayout", &[]).unwrap();
+        }
+        started.elapsed().as_secs_f64() * 100.
+      })
+      .collect();
+    rounds.sort_by(f64::total_cmp);
+    rounds[4]
+  };
+  let intersection = layouts();
+  engine.eval("io.disconnect(); globalThis.ro = new ResizeObserver(() => {}); for (const t of targets) ro.observe(t);", "bench").unwrap();
+  let resize = layouts();
   println!(
     "rect_100k_ms={rect:.1} scroll_client_100k_ms={scroll:.1} offset_top_10k_ms={offset:.1} intersection_2000_layout_ms={intersection:.2} resize_2000_layout_ms={resize:.2}"
   );
@@ -692,4 +720,84 @@ fn page_style_pass() {
     "page_style_pass_ms median={:.2} min={:.2}",
     rounds[4], rounds[0]
   );
+}
+
+#[test]
+#[ignore = "release performance measurement"]
+fn clone_round_trips() {
+  let api = JavaScriptCore::load().unwrap();
+  let host: std::rc::Rc<std::cell::RefCell<Host>> = Default::default();
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: Document::parse("<body></body>"),
+      dirty: false,
+      ..Default::default()
+    },
+  );
+  let main = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+  let preload = JsContext::new(api.clone(), host.clone(), Role::Preload(1)).unwrap();
+  let data = "globalThis.data=Array.from({length:14000},(_,i)=>({id:i,name:'item '+i,tags:['a','b'],value:i*1.5,on:i%2===0}));globalThis.small={a:1,b:'x'};";
+  main.eval(data, "bench").unwrap();
+  main.eval("__apps.ipcMain.handle('echo',(e,v)=>v);globalThis.echo=new __apps.worker_threads.Worker(`require('node:worker_threads').parentPort.on('message',m=>require('node:worker_threads').parentPort.postMessage(m))`,{eval:true});", "bench").unwrap();
+  preload.eval(data, "bench").unwrap();
+  preload
+    .eval(
+      "__apps.contextBridge.exposeInMainWorld('desktop',{echo:v=>v})",
+      "bench",
+    )
+    .unwrap();
+  let page = JsContext::new(api, host, Role::Renderer(1)).unwrap();
+  page.eval(data, "bench").unwrap();
+  println!(
+    "json_bytes={}",
+    main.eval("JSON.stringify(data).length", "bench").unwrap()
+  );
+  let wait = |round: &dyn Fn()| {
+    let mut rounds: Vec<f64> = (0..9)
+      .map(|_| {
+        let started = Instant::now();
+        round();
+        started.elapsed().as_secs_f64() * 1000.
+      })
+      .collect();
+    rounds.sort_by(f64::total_cmp);
+    rounds[4]
+  };
+  let invoke = |value: &str, count: usize| {
+    wait(&|| {
+      preload.eval(&format!("globalThis.left={count};for(let i=0;i<{count};i++)__apps.ipcRenderer.invoke('echo',{value}).then(()=>left--)"), "bench").unwrap();
+      while preload.eval("left", "bench").unwrap() != "0" {
+        main.tick().unwrap();
+        preload.tick().unwrap();
+      }
+    })
+  };
+  println!("ipc_invoke_1mb_ms={:.2}", invoke("data", 1));
+  println!("ipc_invoke_small_x1000_ms={:.2}", invoke("small", 1000));
+  println!(
+    "bridge_call_1mb_ms={:.2}",
+    median(&page, "desktop.echo(data)")
+  );
+  println!(
+    "bridge_call_small_x1000_ms={:.2}",
+    median(&page, "for(let i=0;i<1000;i++)desktop.echo(small)")
+  );
+  let worker = wait(&|| {
+    main
+      .eval(
+        "globalThis.back=false;echo.once('message',()=>back=true);echo.postMessage(data)",
+        "bench",
+      )
+      .unwrap();
+    while main.eval("back", "bench").unwrap() != "true" {
+      main.tick().unwrap();
+    }
+  });
+  println!("worker_round_trip_1mb_ms={worker:.2}");
+  println!(
+    "structured_clone_1mb_ms={:.2}",
+    median(&main, "structuredClone(data)")
+  );
+  main.eval("echo.terminate()", "bench").unwrap();
 }

@@ -281,12 +281,56 @@ struct Pool {
   jobs: std::collections::VecDeque<Job>,
   idle: usize,
   threads: usize,
+  // 0 until the first job reads `UV_THREADPOOL_SIZE`.
+  size: usize,
 }
 static POOL: Mutex<Pool> = Mutex::new(Pool {
   jobs: std::collections::VecDeque::new(),
   idle: 0,
   threads: 0,
+  size: 0,
 });
+
+// The part of `path` under `base`, empty for `base` itself. Bytes, because `Path` methods inline much code.
+fn under<'a>(path: &'a Path, base: &Path) -> Option<&'a [u8]> {
+  let (base, separator) = (
+    base.as_os_str().as_encoded_bytes(),
+    std::path::MAIN_SEPARATOR as u8,
+  );
+  match path.as_os_str().as_encoded_bytes().strip_prefix(base)? {
+    // A root like `/` or `C:\` ends with the separator.
+    rest if rest.is_empty() || base.ends_with(&[separator]) => Some(rest),
+    [first, rest @ ..] if *first == separator => Some(rest),
+    _ => None,
+  }
+}
+
+// The pool size for a `UV_THREADPOOL_SIZE` value, read like libuv: `atoi`, then 1 to 1024.
+fn pool_size(text: Option<&str>) -> usize {
+  let Some(text) = text.map(str::trim_start) else {
+    return 4;
+  };
+  let (negative, digits) = match text.as_bytes().first() {
+    Some(b'-') => (true, &text[1..]),
+    Some(b'+') => (false, &text[1..]),
+    _ => (false, text),
+  };
+  let value = digits
+    .bytes()
+    .take_while(u8::is_ascii_digit)
+    .fold(0i32, |value, digit| {
+      value.wrapping_mul(10).wrapping_add(i32::from(digit - b'0'))
+    });
+  match (if negative {
+    value.wrapping_neg()
+  } else {
+    value
+  }) as u32
+  {
+    0 => 1,
+    size => size.min(1024) as usize,
+  }
+}
 static READY: std::sync::Condvar = std::sync::Condvar::new();
 
 pub(crate) fn blocking(job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
@@ -294,7 +338,10 @@ pub(crate) fn blocking(job: impl FnOnce() + Send + 'static) -> std::io::Result<(
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
   pool.jobs.push_back(Box::new(job));
-  if pool.idle < pool.jobs.len() && pool.threads < 4 {
+  if pool.size == 0 {
+    pool.size = pool_size(std::env::var("UV_THREADPOOL_SIZE").ok().as_deref());
+  }
+  if pool.idle < pool.jobs.len() && pool.threads < pool.size {
     let spawned = std::thread::Builder::new()
       .name("apps-pool".into())
       .spawn(|| {
@@ -355,7 +402,11 @@ pub(crate) struct State {
   next: u64,
   sender: mpsc::Sender<crate::jsc::payload::Payload>,
   receiver: mpsc::Receiver<crate::jsc::payload::Payload>,
-  watchers: HashMap<u64, notify::RecommendedWatcher>,
+  watcher: Option<notify::RecommendedWatcher>,
+  // The ID, canonical path and recursive flag of each `fs.watch()`, which the watcher thread reads.
+  watches: Arc<Mutex<Vec<(u64, std::path::PathBuf, bool)>>>,
+  // The paths that the OS watches, and whether recursively, sorted by their bytes.
+  applied: Vec<(std::path::PathBuf, bool)>,
   hashers: HashMap<u64, Hasher>,
   codecs: HashMap<u64, (Codec, bool)>,
   pub(crate) children: child_process::State,
@@ -372,7 +423,9 @@ impl Default for State {
       next: 0,
       sender,
       receiver,
-      watchers: HashMap::new(),
+      watcher: None,
+      watches: Arc::default(),
+      applied: Vec::new(),
       hashers: HashMap::new(),
       codecs: HashMap::new(),
       children: child_process::State::default(),
@@ -424,41 +477,189 @@ impl State {
       "watch" => {
         self.next += 1;
         let id = self.next;
-        let (sender, wake) = (self.sender.clone(), crate::jsc::Waker::current());
-        let root = Path::new(args[0].as_str().context("Expected watch path")?);
-        let base = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-        let mut watcher = notify::recommended_watcher(
-          move |event: notify::Result<notify::Event>| {
-            let value = match event {
-              Ok(event) => {
-                json!({"id":id,"watch":true,"event":if event.kind.is_modify(){"change"}else{"rename"},"paths":event.paths.iter().map(|path| path.strip_prefix(&base).ok().filter(|name| !name.as_os_str().is_empty()).or_else(|| path.file_name().map(Path::new)).unwrap_or(path).to_string_lossy().into_owned()).collect::<Vec<_>>()})
-              }
-              Err(e) => json!({"id":id,"watch":true,"error":e.to_string()}),
-            };
-            if sender.send(value.into()).is_ok() {
-              wake.wake();
-            }
-          },
-        )?;
-        // Errors reach JavaScript with a code only as I/O errors.
-        watcher
-          .watch(
-            root,
-            if args[1]["recursive"] == true {
-              RecursiveMode::Recursive
-            } else {
-              RecursiveMode::NonRecursive
-            },
-          )
-          .map_err(|error| match error.kind {
-            notify::ErrorKind::PathNotFound => {
-              std::io::Error::from(std::io::ErrorKind::NotFound).into()
-            }
-            notify::ErrorKind::Io(error) => anyhow::Error::from(error),
-            kind => notify::Error::new(kind).into(),
-          })?;
-        self.watchers.insert(id, watcher);
+        // The path is checked here, so a missing path throws in `fs.watch()`. The OS watches change in "watch.commit".
+        let base = std::fs::canonicalize(args[0].as_str().context("Expected watch path")?)?;
+        // The list stays sorted by the bytes of the paths, so "watch.commit" needs no sort.
+        let mut watches = self
+          .watches
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = watches.partition_point(|watch| {
+          watch.1.as_os_str().as_encoded_bytes() <= base.as_os_str().as_encoded_bytes()
+        });
+        watches.insert(at, (id, base, args[1]["recursive"] == true));
         Ok(json!(id))
+      }
+      "watch.commit" => {
+        // The OS gets one watch per path, recursive when one watch of the path is, and none under a recursive watch.
+        // The lists are sorted by the bytes of their paths, as the list of watches is.
+        let order = |a: &std::path::PathBuf, b: &std::path::PathBuf| {
+          a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+        };
+        let mut wanted: Vec<(std::path::PathBuf, bool)> = self
+          .watches
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .iter()
+          .map(|(_, base, recursive)| (base.clone(), *recursive))
+          .collect();
+        wanted.dedup_by(|next, kept| {
+          next.0.as_os_str() == kept.0.as_os_str() && {
+            kept.1 |= next.1;
+            true
+          }
+        });
+        let deep: Vec<_> = wanted
+          .iter()
+          .filter(|watch| watch.1)
+          .map(|watch| watch.0.clone())
+          .collect();
+        wanted.retain(|(path, _)| {
+          !deep
+            .iter()
+            .any(|root| under(path, root).is_some_and(|rest| !rest.is_empty()))
+        });
+        if wanted.is_empty() {
+          // The watcher thread takes the list lock, and dropping the watcher waits for that thread.
+          (self.watcher, self.applied) = (None, Vec::new());
+          return Ok(Value::Null);
+        }
+        let find = |list: &[(std::path::PathBuf, bool)], path: &std::path::PathBuf| {
+          list
+            .binary_search_by(|entry| order(&entry.0, path))
+            .ok()
+            .map(|index| list[index].1)
+        };
+        if self.watcher.is_some() && self.applied == wanted {
+          return Ok(Value::Null);
+        }
+        let previous = std::mem::take(&mut self.applied);
+        if self.watcher.is_none() {
+          let (watches, sender, wake) = (
+            self.watches.clone(),
+            self.sender.clone(),
+            crate::jsc::Waker::current(),
+          );
+          #[cfg(target_os = "macos")]
+          let mut last: Option<(std::path::PathBuf, std::time::Instant)> = None;
+          self.watcher = Some(notify::recommended_watcher(
+            move |event: notify::Result<notify::Event>| {
+              let (paths, error) = match &event {
+                Ok(event) => (&event.paths, None),
+                Err(error) => (&error.paths, Some(error.to_string())),
+              };
+              // FSEvents gives one change as several events in a row, and once for each root that holds it.
+              #[cfg(target_os = "macos")]
+              if let Some(path) = paths.first().filter(|_| error.is_none()) {
+                let now = std::time::Instant::now();
+                if last.as_ref().is_some_and(|(seen, at)| {
+                  seen.as_os_str() == path.as_os_str()
+                    && now - *at < std::time::Duration::from_millis(1)
+                }) {
+                  return;
+                }
+                last = Some((path.clone(), now));
+              }
+              let watches = watches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+              let mut sent = false;
+              for (id, base, recursive) in watches.iter() {
+                let names: Vec<_> = paths
+                  .iter()
+                  .filter_map(|path| {
+                    let rest = under(path, base)?;
+                    let separator = std::path::MAIN_SEPARATOR as u8;
+                    if !*recursive && rest.contains(&separator) {
+                      return None;
+                    }
+                    // A watch of a file names the file.
+                    let name = match rest {
+                      [] => path
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .rsplit(|byte| *byte == separator)
+                        .next()?,
+                      rest => rest,
+                    };
+                    Some(String::from_utf8_lossy(name).into_owned())
+                  })
+                  .collect();
+                if names.is_empty() && !(error.is_some() && paths.is_empty()) {
+                  continue;
+                }
+                let value = match (&event, &error) {
+                  (Ok(event), _) => {
+                    json!({"id":id,"watch":true,"event":if event.kind.is_modify(){"change"}else{"rename"},"paths":names})
+                  }
+                  (_, error) => json!({"id":id,"watch":true,"error":error}),
+                };
+                sent |= sender.send(value.into()).is_ok();
+              }
+              if sent {
+                wake.wake();
+              }
+            },
+          )?);
+        }
+        let Some(watcher) = &mut self.watcher else {
+          return Ok(Value::Null);
+        };
+        let mut failed = Vec::new();
+        let mut applied = Vec::with_capacity(wanted.len());
+        let mut paths = watcher.paths_mut();
+        for (path, recursive) in &previous {
+          if find(&wanted, path) != Some(*recursive) {
+            let _ = paths.remove(path);
+          }
+        }
+        let mode = |recursive| {
+          if recursive {
+            RecursiveMode::Recursive
+          } else {
+            RecursiveMode::NonRecursive
+          }
+        };
+        for (path, recursive) in wanted {
+          if find(&previous, &path) == Some(recursive) {
+            applied.push((path, recursive));
+            continue;
+          }
+          match paths.add(&path, mode(recursive)) {
+            Ok(()) => applied.push((path, recursive)),
+            Err(error) => {
+              // A failed change of mode keeps the old watch of the path.
+              if let Some(old) = find(&previous, &path).filter(|old| *old != recursive)
+                && paths.add(&path, mode(old)).is_ok()
+              {
+                applied.push((path.clone(), old));
+              }
+              failed.push((path, error.to_string()));
+            }
+          }
+        }
+        self.applied = applied;
+        if let Err(error) = paths.commit() {
+          self.applied.clear();
+          failed.push((std::path::PathBuf::new(), error.to_string()));
+        }
+        for (path, error) in failed {
+          for (id, ..) in self
+            .watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|watch| path.as_os_str().is_empty() || under(&watch.1, &path).is_some())
+          {
+            let _ = self
+              .sender
+              .send(json!({"id":id,"watch":true,"error":error}).into());
+          }
+          crate::jsc::Waker::current().wake();
+        }
+        Ok(Value::Null)
       }
       "hash.new" | "hash.copy" => {
         let hasher = if op == "hash.new" {
@@ -514,13 +715,13 @@ impl State {
           .codecs
           .get_mut(&args[0].as_u64().context("Expected zlib ID")?)
           .context("Zlib stream is closed")?;
-        let output = codec.write(
+        let (output, read) = codec.write(
           bytes(&args[1])?,
           args[2].as_u64().unwrap_or(0),
           ended,
-          u64::MAX,
+          args[3].as_u64().unwrap_or(16384) as usize,
         )?;
-        Ok(json!({"bytes":crate::jsc::payload::write(output),"ended":*ended}))
+        Ok(json!({"bytes":crate::jsc::payload::write(output),"ended":*ended,"read":read}))
       }
       "zlib.params" => {
         if let Some((Codec::Encode(encoder), _)) = self
@@ -543,6 +744,16 @@ impl State {
         self
           .codecs
           .remove(&args[0].as_u64().context("Expected zlib ID")?);
+        Ok(Value::Null)
+      }
+      // `process.env.UV_THREADPOOL_SIZE` sets the size until the pool starts, as in Node.
+      "pool" => {
+        let mut pool = POOL
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.threads == 0 {
+          pool.size = pool_size(args[0].as_str());
+        }
         Ok(Value::Null)
       }
       "loop" => {
@@ -650,9 +861,12 @@ impl State {
         Ok(Value::Null)
       }
       "unwatch" => {
+        let id = args[0].as_u64().context("Expected watch ID")?;
         self
-          .watchers
-          .remove(&args[0].as_u64().context("Expected watch ID")?);
+          .watches
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .retain(|watch| watch.0 != id);
         Ok(Value::Null)
       }
       _ => self.files.call(op, args),

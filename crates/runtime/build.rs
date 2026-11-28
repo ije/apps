@@ -16,7 +16,12 @@ fn main() {
   // Debug layout uses about 500 KB of stack per DOM level. The default 8 MB main stack is too small.
   match (target.as_str(), env::var("CARGO_CFG_TARGET_ENV").as_deref()) {
     ("macos", _) => {
-      println!("cargo:rustc-link-arg-bin=apps-runtime=-Wl,-stack_size,0x4000000")
+      println!("cargo:rustc-link-arg-bin=apps-runtime=-Wl,-stack_size,0x4000000");
+      // The code of libffi and its trampoline page are 16 KB aligned. First in the section, they need no padding.
+      println!(
+        "cargo:rustc-link-arg-bin=apps-runtime=-Wl,-order_file,{}",
+        root.join("ffi.order").display()
+      );
     }
     ("windows", Ok("msvc")) => {
       println!("cargo:rustc-link-arg-bin=apps-runtime=/STACK:67108864")

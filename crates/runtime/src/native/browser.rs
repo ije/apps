@@ -34,7 +34,7 @@ impl State {
           .as_object()
           .cloned()
           .context("Expected browser options")?;
-        for name in ["inspectable", "javascript", "show", "navigation"] {
+        for name in ["inspectable", "javascript", "show", "navigation", "store"] {
           ensure!(
             options.get(name).is_none_or(Value::is_boolean),
             "Expected boolean browser option: {name}"

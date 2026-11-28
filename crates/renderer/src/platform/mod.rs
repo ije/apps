@@ -195,6 +195,11 @@ pub fn post_main(f: Box<dyn FnOnce() + Send>) {
   native_post(f);
 }
 
+/// Whether a frame, input or other work waits for this thread. Only macOS render threads know it.
+pub fn work_waiting() -> bool {
+  waiting()
+}
+
 pub fn post_main_after(delay: Duration, f: impl FnOnce() + 'static) {
   native_after(delay, f);
 }
@@ -370,6 +375,10 @@ mod single {
   }
 
   pub(crate) fn end_thread() {}
+
+  pub(crate) fn waiting() -> bool {
+    false
+  }
 
   pub(crate) fn park_render() {}
 

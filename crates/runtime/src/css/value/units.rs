@@ -478,3 +478,18 @@ impl Math<'_> {
     value.is_finite().then_some((value, kind))
   }
 }
+
+// The value has a viewport unit, in any case.
+pub(crate) fn reads_viewport(value: &str) -> bool {
+  let bytes = value.as_bytes();
+  bytes.iter().enumerate().any(|(index, &byte)| {
+    byte.eq_ignore_ascii_case(&b'v')
+      && (bytes.get(index + 1))
+        .is_some_and(|next| matches!(next.to_ascii_lowercase(), b'w' | b'h' | b'i' | b'b' | b'm'))
+      && bytes[..index]
+        .iter()
+        .rev()
+        .find(|byte| !matches!(byte.to_ascii_lowercase(), b's' | b'l' | b'd'))
+        .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+  })
+}

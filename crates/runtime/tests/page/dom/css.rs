@@ -136,7 +136,7 @@ fn custom_elements_shadow_styles_and_lifecycle() {
 #[test]
 fn computed_styles_follow_random_tree_changes() {
   let (_, engine) = css_page(
-    "<html><head><style>body{color:rgb(1, 1, 1)} p + p{color:rgb(6, 6, 6)} .a{color:rgb(2, 2, 2)} li:first-child{color:rgb(4, 4, 4)} li:nth-child(3n){color:rgb(5, 5, 5)} div:empty{color:rgb(7, 7, 7)} [inert] span{color:rgb(8, 8, 8)} td:last-child{color:rgb(9, 9, 9)} .a > .b{color:rgb(3, 3, 3)} .flat{display:contents} span ~ p{background-color:rgb(1, 0, 0)} div:has(+ div){background-color:rgb(2, 0, 0)} li:last-child{background-color:rgb(3, 0, 0)} li:only-child{background-color:rgb(4, 0, 0)} li:nth-last-child(2){background-color:rgb(5, 0, 0)} li:has(> .a){background-color:rgb(6, 0, 0)} td:has(~ .a){background-color:rgb(7, 0, 0)} ul:has(.b) p{background-color:rgb(8, 0, 0)} body:has(.flat) td{background-color:rgb(9, 0, 0)} body [style] p{background-color:rgb(10, 0, 0)}</style></head><body><ul id='list'></ul><table><tbody id='rows'></tbody></table><div id='box' class='a'></div></body></html>",
+    "<html><head><style>body{color:rgb(1, 1, 1)} p + p{color:rgb(6, 6, 6)} .a{color:rgb(2, 2, 2)} li:first-child{color:rgb(4, 4, 4)} li:nth-child(3n){color:rgb(5, 5, 5)} div:empty{color:rgb(7, 7, 7)} [inert] span{color:rgb(8, 8, 8)} td:last-child{color:rgb(9, 9, 9)} .a > .b{color:rgb(3, 3, 3)} .flat{display:contents} span ~ p{background-color:rgb(1, 0, 0)} div:has(+ div){background-color:rgb(2, 0, 0)} li:last-child{background-color:rgb(3, 0, 0)} li:only-child{background-color:rgb(4, 0, 0)} li:nth-last-child(2){background-color:rgb(5, 0, 0)} li:has(> .a){background-color:rgb(6, 0, 0)} td:has(~ .a){background-color:rgb(7, 0, 0)} ul:has(.b) p{background-color:rgb(8, 0, 0)} body:has(.flat) td{background-color:rgb(9, 0, 0)} body [style] p{background-color:rgb(10, 0, 0)} p{counter-increment:c} p::before{content:counter(c) counters(list-item, '.')} .b{counter-reset:c 5 list-item} .a{counter-set:c 2} span::after{content:counter(c)}</style></head><body><ul id='list'></ul><table><tbody id='rows'></tbody></table><div id='box' class='a'></div></body></html>",
   );
   engine.eval(r#"
         const rules = [['body', 'rgb(1, 1, 1)'], ['p + p', 'rgb(6, 6, 6)'], ['.a', 'rgb(2, 2, 2)'], ['li:first-child', 'rgb(4, 4, 4)'], ['li:nth-child(3n)', 'rgb(5, 5, 5)'], ['div:empty', 'rgb(7, 7, 7)'], ['[inert] span', 'rgb(8, 8, 8)'], ['td:last-child', 'rgb(9, 9, 9)'], ['.a > .b', 'rgb(3, 3, 3)']];
@@ -1248,4 +1248,132 @@ fn keyframes_append_rule_only_appends() {
       "test",
     )
     .unwrap();
+}
+
+#[test]
+fn script_links_load_bundled_sheets_and_drop_them_when_removed() {
+  let host = Rc::new(RefCell::new(Host::default()));
+  let app = apps_runtime::bundle::AppInfo {
+    scripts: std::sync::Arc::new(std::collections::HashMap::from([(
+      "sheet-themes/dark.css".into(),
+      bytes::Bytes::from_static(b".x { width: 10px }"),
+    )])),
+    ..Default::default()
+  };
+  host.borrow_mut().app = Rc::new(app);
+  // As the build gives it: the HTML link has its sheet in the page, and only the sheet that a script names has a file.
+  let mut page = Page {
+    doc: apps_runtime::bundle::page(
+      "<html><head><link id=theme rel=stylesheet href=themes/light.css apps-sheet='.x { width: 20px }'></head><body><div id=a class=x></div></body></html>",
+    ),
+    ..Default::default()
+  };
+  page.state.base = Some(url::Url::parse("apps:///index.html").unwrap());
+  host.borrow().store.borrow_mut().pages.insert(1, page);
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!("apps:///index.html").to_string()],
+    )
+    .unwrap();
+  // As a window does when it loads the page, before its scripts run.
+  engine.call("__appsImages", &[]).unwrap();
+  engine
+    .eval(
+      r#"globalThis.testResult = 'pending';
+      const width = () => getComputedStyle(document.getElementById('a')).width;
+      const loaded = link => new Promise(resolve => { link.onload = () => resolve('load'); link.onerror = () => resolve('error'); });
+      (async () => {
+        const steps = [width()], theme = document.getElementById('theme'), original = theme.getAttribute('href');
+        let done = loaded(theme); theme.href = '/themes/dark.css'; steps.push(await done, width());
+        done = loaded(theme); theme.setAttribute('href', original); steps.push(await done, width());
+        const link = document.createElement('link');
+        link.rel = 'stylesheet'; link.href = '/themes/dark.css'; done = loaded(link); document.head.append(link);
+        steps.push(await done, width(), link.sheet.cssRules[0].cssText);
+        done = loaded(link); link.href = 'themes/light.css'; steps.push(await done, width());
+        done = loaded(link); link.href = 'missing.css'; steps.push(await done, width(), link.sheet);
+        done = loaded(link); link.setAttribute('href', '/themes/dark.css'); steps.push(await done, width());
+        link.remove(); steps.push(width());
+        done = loaded(link); document.head.append(link); steps.push(await done, width());
+        done = loaded(theme); theme.href = '/themes/dark.css'; await done;
+        link.remove(); link.href = '/themes/light.css'; done = loaded(link); document.head.append(link); steps.push(await done, width());
+        link.removeAttribute('href'); steps.push(width());
+        const remote = document.createElement('link'); remote.rel = 'stylesheet'; remote.href = 'https://example.com/a.css'; done = loaded(remote); document.head.append(remote); steps.push(await done);
+        const gone = document.createElement('link'); gone.rel = 'stylesheet'; gone.href = '/themes/light.css'; let fired = false; gone.onload = gone.onerror = () => fired = true;
+        document.head.append(gone); gone.remove(); await new Promise(resolve => setTimeout(resolve, 20)); steps.push(fired, width());
+        const icon = document.createElement('link'); icon.rel = 'icon'; icon.href = '/themes/light.css'; document.head.append(icon); steps.push(width());
+        return steps.join();
+      })().then(value => testResult = value, error => testResult = String(error));"#,
+      "test",
+    )
+    .unwrap();
+  let started = std::time::Instant::now();
+  while engine.eval("testResult", "test").unwrap() == "pending" {
+    engine.tick().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+  }
+  assert_eq!(
+    engine.eval("testResult", "test").unwrap(),
+    "20px,load,10px,load,20px,load,10px,.x { width: 10px; },load,20px,error,20px,,load,10px,20px,load,10px,load,20px,10px,error,false,10px,10px"
+  );
+}
+
+#[test]
+fn local_pages_link_only_regular_files_in_their_folder() {
+  let directory = tempfile::tempdir().unwrap();
+  let folder = directory.path().join("page");
+  std::fs::create_dir(&folder).unwrap();
+  std::fs::write(folder.join("near.css"), ".x { width: 10px }").unwrap();
+  std::fs::write(directory.path().join("far.css"), ".x { width: 20px }").unwrap();
+  std::os::unix::fs::symlink(directory.path().join("far.css"), folder.join("link.css")).unwrap();
+  assert!(
+    std::process::Command::new("mkfifo")
+      .arg(folder.join("pipe.css"))
+      .status()
+      .unwrap()
+      .success()
+  );
+  let base = url::Url::from_file_path(folder.join("index.html")).unwrap();
+  let host = Rc::new(RefCell::new(Host::default()));
+  let mut page = Page {
+    doc: Document::parse("<html><head></head><body><div id=a class=x></div></body></html>"),
+    ..Default::default()
+  };
+  page.state.base = Some(base.clone());
+  host.borrow().store.borrow_mut().pages.insert(1, page);
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!(base.as_str()).to_string()],
+    )
+    .unwrap();
+  engine
+    .eval(
+      r#"globalThis.testResult = 'pending';
+      const width = () => getComputedStyle(document.getElementById('a')).width;
+      (async () => {
+        const steps = [];
+        for (const href of ['near.css', '../far.css', 'link.css', 'pipe.css', 'file:///dev/zero', 'missing.css']) {
+          const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = href;
+          const done = new Promise(resolve => { link.onload = () => resolve('load'); link.onerror = () => resolve('error'); });
+          document.head.append(link); steps.push(href + ':' + await done + ':' + width()); link.remove();
+        }
+        return steps.join();
+      })().then(value => testResult = value, error => testResult = String(error));"#,
+      "test",
+    )
+    .unwrap();
+  let started = std::time::Instant::now();
+  while engine.eval("testResult", "test").unwrap() == "pending" {
+    engine.tick().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+  }
+  assert_eq!(
+    engine.eval("testResult", "test").unwrap(),
+    "near.css:load:10px,../far.css:error:auto,link.css:error:auto,pipe.css:error:auto,file:///dev/zero:error:auto,missing.css:error:auto"
+  );
 }

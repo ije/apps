@@ -1385,7 +1385,7 @@ impl Window {
     mut render: impl FnMut(&Tree, &mut Self, &mut App) -> Child,
   ) -> Option<taffy::NodeId> {
     loop {
-      tree.begin(self.scale_factor, self.text_system.generation());
+      tree.begin(self.scale_factor, self.text_system.cleared());
       let child = render(tree, self, app);
       let root = tree.commit_root(child, self.viewport_size, self.scale_factor);
       for node in mem::take(&mut self.patches) {

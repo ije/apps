@@ -123,6 +123,15 @@ setTimeout(async () => {
     try {
         const asset = new WebAssembly.Instance(new WebAssembly.Module(await (await fetch(wasmURL)).arrayBuffer()));
         assert.equal(asset.exports.run(10000), 50005000);
+        assert.equal((await WebAssembly.instantiate(await (await fetch(wasmURL)).arrayBuffer())).instance.exports.run(100), 5050);
+        assert.equal((await WebAssembly.instantiate(bytes)).instance.exports.sum(100), 5050);
+        let released = 0;
+        const registry = new FinalizationRegistry(() => released++);
+        for (let round = 0; released < 1000 && round < 500; round++) {
+            for (let i = 0; i < 20000; i++) registry.register({data: new Array(16)}, i);
+            await new Promise(resolve => setTimeout(resolve, 1));
+        }
+        assert.ok(released >= 1000, `${released} FinalizationRegistry callbacks ran`);
         const {answer} = await import('./lazy.js');
         assert.equal(answer(), 42);
         globalThis.aotValue = 41;
@@ -297,7 +306,10 @@ setTimeout(async () => {
   for name in ["app.js", &worker, &web, &page] {
     assert!(scripts[name].as_u64().unwrap() > 0, "{name} must compile");
   }
-  for name in scripts.keys().filter(|name| !name.starts_with("apps:")) {
+  for name in scripts
+    .keys()
+    .filter(|name| apps_runtime::jsc::runtime_scripts().all(|script| script.0 != *name))
+  {
     let expected = apps_runtime::jsc::aot::source(id, name);
     if let Some(source) = bundle.files.get(name) {
       assert_eq!(source, &expected);

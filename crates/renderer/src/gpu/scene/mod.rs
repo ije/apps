@@ -668,7 +668,6 @@ impl Scene {
     &mut self.layers[index]
   }
 
-  #[cfg(target_os = "macos")]
   pub(crate) fn at_root(&self) -> bool {
     self.active.is_empty()
   }

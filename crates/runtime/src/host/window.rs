@@ -34,6 +34,9 @@ fn validate(args: &Value) -> Result<()> {
           | "closable" | "alwaysOnTop" | "fullscreen" | "show" | "frame" | "transparent"
           | "hasShadow" | "focusable" | "modal" | "skipTaskbar" => value.is_boolean(),
           "title" | "icon" => value.is_string(),
+          "preload" => value
+            .as_str()
+            .is_some_and(|name| name.starts_with("script-")),
           "opacity" => number(value, 0., 1.),
           "parent" => value.is_u64(),
           "vibrancy" => number(value, 0., 22.),
@@ -94,7 +97,7 @@ fn validate(args: &Value) -> Result<()> {
       "Invalid background color"
     ),
     "load" | "loadFile" => ensure!(
-      args[2].is_string() && (args[3].is_null() || args[3].is_u64()),
+      args[2].is_string() && (args[3].is_null() || args[3].is_u64() || args[3] == "page"),
       "Invalid page load"
     ),
     "execute" => ensure!(
@@ -130,7 +133,7 @@ fn validate(args: &Value) -> Result<()> {
       ) && (args[3].is_null() || args[3].is_string()),
       "Invalid edit command"
     ),
-    "input" | "willChange" => ensure!(args[2].is_boolean(), "Expected a boolean"),
+    "input" | "willChange" | "willNavigate" => ensure!(args[2].is_boolean(), "Expected a boolean"),
     "deliver" => ensure!(
       matches!(
         args[2].as_str(),
@@ -138,7 +141,7 @@ fn validate(args: &Value) -> Result<()> {
       ) && args[3].is_array(),
       "Invalid page delivery"
     ),
-    "executed" => bail!("Unsupported window action: executed"),
+    action @ ("executed" | "navigate") => bail!("Unsupported window action: {action}"),
     _ => {}
   }
   Ok(())

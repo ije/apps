@@ -1,6 +1,6 @@
 use crate::{bundle::Bundle, host::Host, host::context::JsContext, jsc::JavaScriptCore, jsc::Role};
 use anyhow::{Context, Result};
-use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
 pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
   let script = argv
@@ -35,26 +35,28 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
   engine.eval_page(std::str::from_utf8(&source)?, "apps:node")?;
   while engine.eval_page(crate::host::context::NEXT, "apps:node")? == "true" {}
   let code = loop {
-    let delay = engine.tick()?;
-    if delay != 0 && !engine.addons_pending() && engine.call("__appsAlive", &[])? != "true" {
-      let code = engine.call("__appsFinish", &[])?;
-      if code != "-1" {
-        break code.parse().unwrap_or(0);
+    let mut delay = engine.tick()?;
+    if delay != 0 && !engine.addons_pending() {
+      if !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
+        let code = engine.call("__appsFinish", &[])?;
+        if code != "-1" {
+          break code.parse().unwrap_or(0);
+        }
+        continue;
       }
-      continue;
+      // The deferred work above can queue timers.
+      delay = engine
+        .call("__appsDelay", &[])?
+        .parse::<f64>()
+        .map_or(-1, |next| next.ceil() as i64);
     }
     crate::jsc::idle(true);
-    let wait = if api.shrink_pending() && !(0..1000).contains(&delay) {
-      1000
-    } else {
-      delay
-    };
-    let _ = if wait < 0 {
-      wakes
+    let wait = api.wait(delay);
+    let _ = match wait {
+      Some(wait) => wakes.recv_timeout(wait),
+      None => wakes
         .recv()
-        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-    } else {
-      wakes.recv_timeout(Duration::from_millis(wait as u64))
+        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     };
     if api.shrink_due() {
       api.shrink();

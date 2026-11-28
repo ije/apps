@@ -108,7 +108,10 @@ impl Shelf {
         _ => None,
       });
       if let Some(value) = value {
-        axes.push((tag, value.clamp(axis.min_value(), axis.max_value())));
+        axes.push((
+          tag,
+          super::axis_value(tag, value, axis.min_value(), axis.max_value()),
+        ));
       }
     }
     let bits = axes.iter().map(|&(tag, value)| (tag, value.to_bits()));
@@ -163,7 +166,7 @@ impl Shelf {
   }
 
   fn render(&mut self, glyph: &GlyphRaster) -> Option<swash::scale::image::Image> {
-    let face = &self.faces[glyph.font as usize];
+    let face = self.faces.get(glyph.font as usize)?;
     let swash = face.font.as_swash();
     let mut builder = self
       .scaler
@@ -211,7 +214,10 @@ impl Shelf {
       if from >= to {
         continue;
       }
-      let face = &self.faces[span.font as usize];
+      // Without installed fonts, the stand-in font of `Fonts` has no face.
+      let Some(face) = self.faces.get(span.font as usize) else {
+        continue;
+      };
       let size = span.size.0;
       attrs.add_span(
         from - start..to - start,
@@ -267,6 +273,32 @@ impl Shelf {
         }) else {
           continue;
         };
+        // A face with color glyphs can also have plain ones, which take the color of the text. These are
+        // the glyphs that swash draws in color: COLR version 0 layers and color bitmaps.
+        let face = &self.faces[font as usize];
+        let id = glyph.glyph_id;
+        let swash = face.font.as_swash();
+        let layers = || {
+          let Some(colr) = swash.table(tag_from_bytes(b"COLR")) else {
+            return false;
+          };
+          let read = |at: usize| Some(u16::from_be_bytes(colr.get(at..at + 2)?.try_into().ok()?));
+          let base = colr
+            .get(4..8)
+            .map_or(0, |at| u32::from_be_bytes(at.try_into().unwrap()));
+          let (mut low, mut high) = (0, read(2).unwrap_or(0) as usize);
+          while low < high {
+            let middle = (low + high) / 2;
+            match read(base as usize + middle * 6) {
+              Some(found) if found < id => low = middle + 1,
+              Some(found) if found > id => high = middle,
+              found => return found.is_some(),
+            }
+          }
+          false
+        };
+        let emoji =
+          face.color && (layers() || swash.color_strikes().any(|strike| strike.contains(id)));
         places.push(glyph.x);
         line.glyphs.push(Glyph {
           x: pen + px(glyph.x + glyph.font_size * glyph.x_offset),
@@ -275,7 +307,7 @@ impl Shelf {
           font,
           index: (glyph.start + start) as u32,
           id: glyph.glyph_id,
-          emoji: self.faces[font as usize].color,
+          emoji,
         });
       }
       // cosmic-text gives right-to-left runs in text order. Lines keep glyphs in visual order, as CoreText
@@ -378,7 +410,18 @@ impl TextSystem {
 
   pub fn metrics(&self, font: FontId) -> FaceMetrics {
     let shelf = &mut *self.0.borrow_mut();
-    let face = &shelf.faces[font as usize];
+    let Some(face) = shelf.faces.get(font as usize) else {
+      return FaceMetrics {
+        ascent: 0.8,
+        descent: -0.2,
+        line_gap: 0.,
+        cap_height: 0.7,
+        x_height: 0.5,
+        bounds: Rect::new(point(0., -0.2), size(1., 1.)),
+        em_ascent: 0.8,
+        tall: false,
+      };
+    };
     let swash = face.font.as_swash();
     let metrics = swash.metrics(&face.coords);
     let em = f32::from(metrics.units_per_em.max(1));
@@ -428,20 +471,31 @@ impl TextSystem {
 
   pub fn substitutions(&self, font: FontId) -> (Vec<u8>, Vec<[u8; 4]>) {
     let shelf = self.0.borrow();
-    let swash = shelf.faces[font as usize].font.as_swash();
-    let table = swash.table(tag_from_bytes(b"GSUB"));
+    let swash = shelf
+      .faces
+      .get(font as usize)
+      .map(|face| face.font.as_swash());
+    let table = swash.and_then(|swash| swash.table(tag_from_bytes(b"GSUB")));
     (table.map_or_else(Vec::new, <[u8]>::to_vec), Vec::new())
   }
 
   pub fn glyph(&self, font: FontId, ch: char) -> Option<GlyphId> {
     let shelf = self.0.borrow();
-    let glyph = shelf.faces[font as usize].font.as_swash().charmap().map(ch);
+    let glyph = shelf
+      .faces
+      .get(font as usize)?
+      .font
+      .as_swash()
+      .charmap()
+      .map(ch);
     (glyph != 0).then_some(glyph)
   }
 
   pub fn advance(&self, font: FontId, glyph: GlyphId) -> f32 {
     let shelf = self.0.borrow();
-    let face = &shelf.faces[font as usize];
+    let Some(face) = shelf.faces.get(font as usize) else {
+      return 0.;
+    };
     let swash = face.font.as_swash();
     let em = f32::from(swash.metrics(&face.coords).units_per_em.max(1));
     swash.glyph_metrics(&face.coords).advance_width(glyph) / em
@@ -449,7 +503,7 @@ impl TextSystem {
 
   pub fn ink(&self, font: FontId, glyph: GlyphId, size: f32) -> Option<[f32; 4]> {
     let shelf = &mut *self.0.borrow_mut();
-    let face = &shelf.faces[font as usize];
+    let face = shelf.faces.get(font as usize)?;
     let mut builder = shelf.scaler.builder(face.font.as_swash()).size(size);
     builder = builder.variations(
       face
@@ -472,7 +526,7 @@ impl TextSystem {
   ) -> Option<[f32; 2]> {
     use swash::zeno::{Command, PathData};
     let shelf = &mut *self.0.borrow_mut();
-    let face = &shelf.faces[font as usize];
+    let face = shelf.faces.get(font as usize)?;
     let outline = (shelf.scaler.builder(face.font.as_swash()).size(size))
       .variations((face.axes.iter()).map(|(tag, value)| (tag_from_bytes(tag), *value)))
       .build()

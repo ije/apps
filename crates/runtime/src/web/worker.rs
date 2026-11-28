@@ -112,6 +112,9 @@ fn buffers(items: Option<&[Value]>) -> Result<Vec<bytes::Bytes>> {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Subscriber {
+  // Pages and their workers reach only each other, and native contexts only each other.
+  page: bool,
+  events: Arc<AtomicBool>,
   names: Vec<String>,
   queue: Vec<(String, Payload)>,
   wake: crate::jsc::Waker,
@@ -183,6 +186,8 @@ impl Drop for Worker {
 pub(crate) struct Job {
   pub(crate) app: crate::bundle::AppInfo,
   pub(crate) source: bytes::Bytes,
+  // The name of the script in stacks: its bundled file, so a build's source map of that name applies.
+  pub(crate) url: String,
   // Main process and preload workers get the Node.js APIs.
   pub(crate) native: bool,
   // Ends when it has no work left, like a worker of `node:worker_threads`.
@@ -197,15 +202,6 @@ impl Job {
   pub(crate) fn online(&self) {
     notify(None, Event::Online);
   }
-
-  // The buffers of the message that the worker receives now.
-  pub(crate) fn receive(&self, buffers: Vec<bytes::Bytes>) {
-    PARENT.with(|parent| {
-      if let Some(parent) = parent.borrow_mut().as_mut() {
-        parent.received = buffers;
-      }
-    });
-  }
 }
 
 pub(crate) type Run = fn(Job) -> Result<()>;
@@ -214,6 +210,8 @@ pub(crate) struct State {
   workers: HashMap<u64, Link>,
   app: crate::bundle::AppInfo,
   channels: Vec<u64>,
+  page: bool,
+  events: Arc<AtomicBool>,
   run: Run,
 }
 
@@ -230,11 +228,13 @@ impl Drop for State {
 }
 
 impl State {
-  pub(crate) fn new(run: Run) -> Self {
+  pub(crate) fn new(run: Run, page: bool, events: Arc<AtomicBool>) -> Self {
     Self {
       workers: HashMap::new(),
       app: crate::bundle::AppInfo::default(),
       channels: Vec::new(),
+      page,
+      events,
       run,
     }
   }
@@ -244,14 +244,14 @@ impl State {
   }
 
   // The script of a new worker: a bundled script for its URL, or the text of a data: or blob: URL.
-  fn source(&self, source: &Value, bundled: bool, native: bool) -> Result<bytes::Bytes> {
+  fn source(&self, source: &Value, bundled: bool, native: bool) -> Result<(bytes::Bytes, String)> {
     let source = source.as_str().context("Expected worker source")?;
     ensure!(
       native || bundled || self.app.features.has(crate::bundle::Feature::JsExecute),
       "Page workers from data: and blob: URLs need the jsExecute feature"
     );
     if !bundled {
-      return Ok(source.to_owned().into());
+      return Ok((source.to_owned().into(), "apps:worker".into()));
     }
     let name = source
       .strip_prefix("apps:///")
@@ -260,13 +260,13 @@ impl State {
       .app
       .scripts
       .get(name)
-      .cloned()
+      .map(|script| (script.clone(), name.to_owned()))
       .with_context(|| format!("Missing bundled worker: {name}"))
   }
 
   fn spawn(
     &self,
-    source: bytes::Bytes,
+    (source, url): (bytes::Bytes, String),
     native: bool,
     ends: bool,
     data: Payload,
@@ -292,6 +292,7 @@ impl State {
     let job = Job {
       app,
       source,
+      url,
       native,
       ends,
       stop: cancelled.clone(),
@@ -316,7 +317,9 @@ impl State {
             code: None,
           })
         });
-        let result = run(job);
+        // A panic must still end the worker with its error and exit events, so that `terminate()` resolves.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
+          .unwrap_or_else(|_| Err(anyhow::anyhow!("Worker thread panicked")));
         if let Some(key) = key {
           let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
           if shared.get(&key).is_some_and(|entry| entry.id == id) {
@@ -402,6 +405,8 @@ impl State {
           .insert(
             id,
             Subscriber {
+              page: self.page,
+              events: self.events.clone(),
               names: Vec::new(),
               queue: Vec::new(),
               wake: crate::jsc::Waker::current(),
@@ -447,7 +452,7 @@ impl State {
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .iter_mut()
         {
-          if *other == id || !subscriber.names.contains(&name) {
+          if *other == id || subscriber.page != self.page || !subscriber.names.contains(&name) {
             continue;
           }
           // A reader that fell this far behind misses new messages until it reads. It stays
@@ -455,6 +460,7 @@ impl State {
           if subscriber.queue.len() < 4096 {
             subscriber.queue.push((name.clone(), message.clone()));
           }
+          subscriber.events.store(true, Ordering::Release);
           subscriber.wake.wake();
         }
         Ok(Value::Null)
@@ -648,7 +654,7 @@ impl State {
 mod tests {
   #[test]
   fn dropped_contexts_remove_their_channel_subscribers() {
-    let mut state = super::State::new(|_| Ok(()));
+    let mut state = super::State::new(|_| Ok(()), false, Default::default());
     let id = state
       .call("channel.open", &mut serde_json::Value::Null)
       .unwrap()
@@ -657,5 +663,23 @@ mod tests {
     assert!(super::CHANNELS.lock().unwrap().contains_key(&id));
     drop(state);
     assert!(!super::CHANNELS.lock().unwrap().contains_key(&id));
+  }
+
+  #[test]
+  fn a_worker_thread_that_panics_reports_an_error_and_its_exit() {
+    let mut state = super::State::new(|_| panic!("test panic"), false, Default::default());
+    let mut start = serde_json::json!(["", true, false, false, null]);
+    state.call("start", &mut start).unwrap();
+    let mut events = String::new();
+    for _ in 0..500 {
+      let poll = state.call("poll", &mut serde_json::Value::Null).unwrap();
+      events += poll["$appsRaw"].as_str().unwrap();
+      if events.contains(r#""kind":"exit""#) {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(events.contains("Worker thread panicked"), "{events}");
+    assert!(events.contains(r#""code":1"#), "{events}");
   }
 }

@@ -1,6 +1,15 @@
 #![cfg(target_os = "macos")]
 
 fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
+  run_app(main, pages, false)
+}
+
+// For tests whose page code calls the native hooks, like `__appsDispatch`.
+fn run_hidden_with_hooks(main: &str, pages: &[(&str, &str)]) -> String {
+  run_app(main, pages, true)
+}
+
+fn run_app(main: &str, pages: &[(&str, &str)], hooks: bool) -> String {
   use std::{
     io::Write,
     process::{Command, Stdio},
@@ -15,7 +24,7 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
   });
   let main = format!(
         "const {{ app, BrowserWindow }} = __apps; app.setActivationPolicy('prohibited');
-        const MCP = 'http://127.0.0.1:{}';
+        const MCP = 'http://127.0.0.1:{}/test-token', BARE = MCP.replace('/test-token', '');
         const fail = what => {{ console.error('RENDER_FAIL ' + what); process.exit(2); }};
         app.whenReady().then(async () => {{
             setTimeout(() => fail('timeout'), 10000);
@@ -40,14 +49,22 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
     files.push(serde_json::json!([name, html]));
   }
   let mut command = Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
+  let token_file = std::env::temp_dir().join(format!("apps-render-mcp-{}", port.unwrap_or(0)));
+  if let Some(port) = port {
+    std::fs::write(&token_file, format!("{port} test-token 0")).unwrap();
+    command.env("APPS_DEVTOOLS_MCP_FILE", &token_file);
+  }
   if main.contains("BUILT") {
     command.env("APPS_TRACE_BUILDS", "1");
   }
   if main.contains("FORCE_P3") {
     command.env("APPS_FORCE_COLOR_PROFILE", "display-p3");
   }
+  if hooks {
+    command.env("APPS_EXPOSE_HOOKS", "1");
+  }
   let mut child = command
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .args(port.map(|port| format!("--devtools-mcp={port}")))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -73,6 +90,7 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
     std::thread::sleep(Duration::from_millis(50));
   }
   let output = child.wait_with_output().unwrap();
+  let _ = std::fs::remove_file(&token_file);
   let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
   assert!(
     output.status.success() && text.contains("RENDER_OK"),

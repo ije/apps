@@ -33,6 +33,7 @@ pub(super) fn detect(
   if let Some((latest, focus, computed)) = cx.last.filter(|(.., computed)| {
     (!rewalked || touched.is_some() || styles.children.is_empty() && computed.children.is_empty())
       && dom.layout.cull.frame == cx.frame
+      && styles.numbered.0 <= computed.pass
       && info.len() <= cx.doc.nodes.len()
       && dom.layout.cull.parents.len() == cx.doc.nodes.len()
   }) {
@@ -83,6 +84,15 @@ pub(super) fn detect(
       .filter(|&&id| walk.contains(id))
     {
       mark(id);
+    }
+    // A new counter text changes no style value.
+    if !Rc::ptr_eq(&styles.numbered, &computed.numbered) {
+      for &id in &styles.numbered.1 {
+        if walk.contains(id) {
+          mark(id);
+          newer.push(id);
+        }
+      }
     }
     for id in styles.values.differing(&computed.values).flatten() {
       if id < cx.doc.nodes.len()
@@ -570,13 +580,27 @@ pub(super) fn remeasure(
 ) {
   dom.layout.measurements.noted.clear();
   dom.layout.measurements.lines.clear();
-  if dom.layout.cull.frame != cx.frame {
+  dom.layout.measurements.evict();
+  let last = dom.layout.cull.frame;
+  if last[2] != cx.frame[2] {
     dom.layout.measurements.boxes.clear();
-    // Text keeps the fonts that it resolved, so a font load must build it again.
     dom.layout.measurements.texts.clear();
     dom.layout.grids.clear();
     cx.view.walked.borrow_mut().clear();
     cx.view.adjoined.borrow_mut().clear();
+  } else if last[..2] != cx.frame[..2] {
+    // Measures hold the sizes that they were made for, so only boxes that read the viewport measure again.
+    let measured = &mut dom.layout.measurements;
+    let (mut walked, mut adjoined) = (cx.view.walked.borrow_mut(), cx.view.adjoined.borrow_mut());
+    for (id, _) in
+      (info.iter().enumerate()).filter(|(_, info)| info.flags & cull::READS_VIEWPORT != 0)
+    {
+      measured.boxes.remove(&id);
+      measured.texts.remove(&id);
+      dom.layout.grids.remove(&id);
+      walked.remove(&id);
+      adjoined.remove(&id);
+    }
   } else if dom.layout.container_pass && !dom.styles.cache.units.is_empty() {
     // Container units change the boxes in the resized containers, and the sizes of the boxes around them.
     let mut nodes = rustc_hash::FxHashSet::default();

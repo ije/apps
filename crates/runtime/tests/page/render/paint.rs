@@ -91,7 +91,7 @@ fn inline_boxes_draw_their_outlines_on_each_row() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn window_focus_and_blur_reach_the_page_like_chrome() {
-  run_hidden(
+  run_hidden_with_hooks(
     r#"
         const expect = async (step, code, value) => { const got = await run(code); if (got !== value) fail(step + ': ' + got + ' instead of ' + value); };
         await load('focus.html');
@@ -239,6 +239,89 @@ fn scrolled_copies_follow_offsets_outlines_and_moving_interest_areas() {
              <div class=b style='position:relative;z-index:2'></div></div>\
              <div style='height:900px'></div><input style='width:180px;height:30px;border:2px solid #333'>\
              <div style='filter:opacity(.9)'><div class=b style='outline:2px solid #333'></div></div></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn shifted_boxes_keep_the_viewports_of_the_scrolls_in_them() {
+  // Each second step paints #b again while the box around the scroll in it shifts. In the next step #b
+  // shifts, and the regions of the rows must keep the viewport of the scroll. Debug builds check each shifted
+  // prepaint against a fresh one.
+  let rows = "<div class=i></div>".repeat(12);
+  run_hidden(
+    r#"
+        await load('rows.html');
+        for (let step = 0; step < 30; step++) {
+            await run('step()');
+            await win.webContents.capturePage();
+        }
+        "#,
+    &[(
+      "rows.html",
+      &format!(
+        "<body style='margin:0;height:3000px'><style>#b{{padding:100px 8px;background:#eef}}\
+         .s{{width:150px;height:100px;overflow:auto;background:#fff}}.i{{height:24px;cursor:pointer;border-bottom:1px solid}}\
+         </style><div id=b><div><div class=s>{rows}</div></div></div><script>let n = 0;\
+         globalThis.step = () => {{ scrollBy(0, 5); if (n++ % 2 === 0) b.style.background = n % 4 === 1 ? '#efe' : '#eef'; }};\
+         const b = document.getElementById('b');</script></body>"
+      ),
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn listed_boxes_in_layers_keep_copies_of_their_paint_in_place() {
+  // A z-indexed row in an opacity layer takes its mask from prepaint, which holds the interest area of the page
+  // scroll outside the layer. Debug builds check each copied paint against a fresh one.
+  let rows = (0..60)
+    .map(|i| format!("<div style='opacity:.9'><div class=y>row {i}</div></div>"))
+    .collect::<String>();
+  run_hidden(
+    r#"
+        await load('rows.html');
+        for (let step = 0; step < 20; step++) {
+            await run('scrollBy(0, 53)');
+            await win.webContents.capturePage();
+        }
+        "#,
+    &[(
+      "rows.html",
+      &format!(
+        "<body style='margin:0;height:6000px'><style>.y{{height:90px;margin-bottom:20px;background:#08f;\
+         position:relative;z-index:1}}</style><div style='position:absolute;top:0;width:300px'>{rows}</div></body>"
+      ),
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn svgs_far_outside_the_window_draw_as_copies_of_their_paint() {
+  // The icon at the top of a tall row goes far outside the window while the row still shows. Debug builds check
+  // each copied paint against a fresh one.
+  let rows = (0..40)
+    .map(|i| {
+      format!(
+        "<div class=r><svg width=14 height=14><circle cx=7 cy=7 r=6 fill=#36c /></svg>{i}</div>"
+      )
+    })
+    .collect::<String>();
+  run_hidden(
+    r#"
+        await load('rows.html');
+        for (let step = 0; step < 60; step++) {
+            await run('scrollBy(0, 53)');
+            await win.webContents.capturePage();
+        }
+        "#,
+    &[(
+      "rows.html",
+      &format!(
+        "<body style='margin:0'><style>.r{{height:400px;border-top:1px solid}}</style>{rows}</body>"
+      ),
     )],
   );
 }

@@ -699,12 +699,6 @@ pub(crate) fn expand(key: &str, value: &str, out: &mut Vec<(String, String)>) ->
           color = part.into();
         }
       }
-      width = match width.as_str() {
-        "thin" => "1px".into(),
-        "medium" => "3px".into(),
-        "thick" => "5px".into(),
-        _ => width,
-      };
       names
         .chunks(3)
         .flat_map(|_| [width.clone(), style.clone(), color.clone()])

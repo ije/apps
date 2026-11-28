@@ -22,6 +22,29 @@ pub enum Role {
   Renderer(u64),
 }
 
+// Bridge messages name a context as `main`, `preload:<window>` or `renderer:<window>`.
+impl std::fmt::Display for Role {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    match self {
+      Role::Main => f.write_str("main"),
+      Role::Preload(id) => write!(f, "preload:{id}"),
+      Role::Renderer(id) => write!(f, "renderer:{id}"),
+    }
+  }
+}
+
+impl std::str::FromStr for Role {
+  type Err = ();
+  fn from_str(text: &str) -> Result<Self, ()> {
+    match text.split_once(':') {
+      None if text == "main" => Ok(Role::Main),
+      Some(("preload", id)) => id.parse().map(Role::Preload).map_err(drop),
+      Some(("renderer", id)) => id.parse().map(Role::Renderer).map_err(drop),
+      _ => Err(()),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub struct Waker(Option<std::sync::Arc<dyn Fn() + Send + Sync>>);
 
@@ -73,7 +96,7 @@ impl Drop for WakeOnDrop {
 
 pub(crate) type Source = (&'static str, fn() -> &'static str);
 
-const NODE_SCRIPTS: [Source; 14] = [
+const NODE_SCRIPTS: [Source; 15] = [
   ("apps:ffi", || js!("node/ffi.js")),
   ("apps:sqlite", || js!("node/sqlite.js")),
   ("apps:events", || js!("events.js")),
@@ -83,6 +106,7 @@ const NODE_SCRIPTS: [Source; 14] = [
   ("apps:node-streams", || js!("node/stream.js")),
   ("apps:node-io", || js!("node/io.js")),
   ("apps:node-http", || js!("node/http.js")),
+  ("node:https", || js!("node/https.js")),
   ("apps:net", || js!("node/net.js")),
   ("apps:pty", || js!("node/pty.js")),
   ("apps:node-compat", || js!("node/compat.js")),
@@ -148,7 +172,7 @@ pub struct JavaScriptCore {
   busy: std::cell::Cell<std::time::Duration>,
   busy_mark: std::cell::Cell<(std::time::Instant, std::time::Duration)>,
   burst: std::cell::Cell<bool>,
-  quiet: std::cell::Cell<u32>,
+  quiet: std::cell::Cell<std::time::Instant>,
   shrunk: std::cell::Cell<std::time::Instant>,
   ticks: std::cell::Cell<(std::time::Duration, u32)>,
   inspectable: unsafe extern "C" fn(Ptr, bool),
@@ -156,6 +180,9 @@ pub struct JavaScriptCore {
   // An older library has no such functions. Buffers are then copied, and shared buffers can't be sent.
   contents: payload::Contents,
   terminate: unsafe extern "C" fn(Ptr),
+  set_deferred: unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
+  run_deferred: unsafe extern "C" fn(Ptr) -> bool,
+  deferred_waker: std::cell::OnceCell<Box<Waker>>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
   create: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
@@ -182,6 +209,7 @@ pub struct JavaScriptCore {
   pub(crate) protect: unsafe extern "C" fn(Ptr, Ptr),
   pub(crate) unprotect: unsafe extern "C" fn(Ptr, Ptr),
   object_make: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr,
+  set_prototype: unsafe extern "C" fn(Ptr, Ptr, Ptr),
   pub(crate) global: unsafe extern "C" fn(Ptr) -> Ptr,
   pub(crate) function: unsafe extern "C" fn(Ptr, Ptr, Callback) -> Ptr,
   pub(crate) get: unsafe extern "C" fn(Ptr, Ptr, Ptr, *mut Ptr) -> Ptr,
@@ -209,7 +237,7 @@ pub struct JavaScriptCore {
   typed_from_buffer: unsafe extern "C" fn(Ptr, u32, Ptr, *mut Ptr) -> Ptr,
   memory: unsafe extern "C" fn(Ptr) -> Ptr,
   proxy_target: unsafe extern "C" fn(Ptr) -> Ptr,
-  json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
+  pub(crate) json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
   get_chars: unsafe extern "C" fn(Ptr, Ptr, *mut usize, *mut bool) -> *const c_void,
   get_bytes: unsafe extern "C" fn(Ptr, Ptr, *mut Ptr, *mut usize) -> bool,
   eval_enabled: unsafe extern "C" fn(Ptr, bool, Ptr),
@@ -368,6 +396,12 @@ impl JavaScriptCore {
         let path = library_path(&std::env::current_exe()?, std::env::consts::OS)?;
         let library = unsafe { open_library(&path) }
           .with_context(|| format!("Cannot load Bun JavaScriptCore from {}", path.display()))?;
+        // The newest function of jsc.patch.
+        ensure!(
+          unsafe { library.get::<Ptr>(b"JSContextGroupRunDeferredWork\0") }.is_ok(),
+          "{} is older than this runtime. Run bash scripts/build-jsc.sh",
+          path.display()
+        );
         let _ = LIBRARY.set((library, path));
         LIBRARY.get().unwrap()
       }
@@ -440,6 +474,9 @@ impl JavaScriptCore {
         inspectable: *library.get(b"JSGlobalContextSetInspectable\0")?,
         extra_memory: *library.get(b"JSReportExtraMemoryCost\0")?,
         terminate: *library.get(b"JSContextGroupTerminate\0")?,
+        set_deferred: *library.get(b"JSContextGroupSetDeferredWorkCallback\0")?,
+        run_deferred: *library.get(b"JSContextGroupRunDeferredWork\0")?,
+        deferred_waker: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
           bytes: *library.get(b"JSContentsGetBytes\0")?,
@@ -457,7 +494,7 @@ impl JavaScriptCore {
         busy: Default::default(),
         busy_mark: std::cell::Cell::new((std::time::Instant::now(), Default::default())),
         burst: Default::default(),
-        quiet: Default::default(),
+        quiet: std::cell::Cell::new(std::time::Instant::now()),
         shrunk: std::cell::Cell::new(std::time::Instant::now()),
         ticks: Default::default(),
         create: *library.get(b"JSGlobalContextCreateInGroup\0")?,
@@ -477,6 +514,7 @@ impl JavaScriptCore {
         protect: *library.get(b"JSValueProtect\0")?,
         unprotect: *library.get(b"JSValueUnprotect\0")?,
         object_make: *library.get(b"JSObjectMake\0")?,
+        set_prototype: *library.get(b"JSObjectSetPrototype\0")?,
         global: *library.get(b"JSContextGetGlobalObject\0")?,
         function: *library.get(b"JSObjectMakeFunctionWithCallback\0")?,
         get: *library.get(b"JSObjectGetProperty\0")?,
@@ -635,50 +673,111 @@ impl JavaScriptCore {
     over
   }
 
+  // Runs FinalizationRegistry callbacks and async Wasm results that are due. JSC wakes the thread when they are.
+  // Returns true while work is still to come, like an async Wasm compile, which keeps a script or worker alive.
+  pub(crate) fn run_deferred(&self) -> bool {
+    self.deferred_waker.get_or_init(|| {
+      extern "C" fn wake(waker: Ptr) {
+        unsafe { &*waker.cast::<Waker>() }.wake();
+      }
+      let waker = Box::new(Waker::current());
+      unsafe {
+        (self.set_deferred)(
+          self.group,
+          Some(wake),
+          ptr::from_ref(&*waker).cast_mut().cast(),
+        )
+      };
+      waker
+    });
+    self.timed(|| unsafe { (self.run_deferred)(self.group) })
+  }
+
   pub(crate) fn terminator(&self) -> Terminator {
     Terminator(self.group as usize, self.terminate)
+  }
+
+  fn quiet_deadline(&self) -> std::time::Instant {
+    self.quiet.get() + std::time::Duration::from_secs(if self.burst.get() { 5 } else { 30 })
   }
 
   pub(crate) fn shrink_pending(&self) -> bool {
     self.busy.get() >= std::time::Duration::from_millis(20)
   }
 
+  // The run time since the last sample, per second of the time since it, and at least over 1 s. 20 ms per
+  // second is busy, 100 ms per second a burst.
+  fn busy_rate(&self, now: std::time::Instant) -> std::time::Duration {
+    let (at, before) = self.busy_mark.get();
+    let ran = self.busy.get().saturating_sub(before);
+    ran.div_f64(now.duration_since(at).as_secs_f64().max(1.))
+  }
+
+  // When `shrink_due` can be true next, if no script runs before. A busy rate first needs a sample 1 s after the
+  // last, and a lower rate can't change what the sample decides.
+  pub(crate) fn shrink_at(&self) -> Option<std::time::Instant> {
+    use std::time::{Duration, Instant};
+    if !self.shrink_pending() {
+      return None;
+    }
+    let next = self.busy_mark.get().0 + Duration::from_secs(1);
+    if self.busy_rate(Instant::now()) >= Duration::from_millis(20) {
+      return Some(next);
+    }
+    let late = self.shrunk.get() + Duration::from_secs(300);
+    Some(next.max(late.min(self.quiet_deadline())))
+  }
+
+  // How long a loop without frames waits for its next timer, `delay` ms away or -1, and for a shrink sample.
+  pub(crate) fn wait(&self, delay: i64) -> Option<std::time::Duration> {
+    let shrink = self
+      .shrink_at()
+      .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+    (delay >= 0)
+      .then(|| std::time::Duration::from_millis(delay as u64))
+      .into_iter()
+      .chain(shrink)
+      .min()
+  }
+
   // JSC's GC timers never fire here. Ignore idle polls and timers when scheduling costly collections that
   // discard compiled code.
   pub(crate) fn shrink_due(&self) -> bool {
     use std::time::Duration;
-    let (now, busy) = (std::time::Instant::now(), self.busy.get());
-    let (at, before) = self.busy_mark.get();
-    if !self.shrink_pending() || now.duration_since(at) < Duration::from_millis(900) {
+    let now = std::time::Instant::now();
+    if !self.shrink_pending()
+      || now.duration_since(self.busy_mark.get().0) < Duration::from_millis(900)
+    {
       return false;
     }
-    self.busy_mark.set((now, busy));
-    let ran = busy.saturating_sub(before);
+    let rate = self.busy_rate(now);
+    self.busy_mark.set((now, self.busy.get()));
     self
       .burst
-      .set(self.burst.get() || ran >= Duration::from_millis(100));
-    if ran >= Duration::from_millis(20) {
-      self.quiet.set(0);
-      return ran < Duration::from_millis(100)
-        && now.duration_since(self.shrunk.get()) >= Duration::from_secs(300);
+      .set(self.burst.get() || rate >= Duration::from_millis(100));
+    let late = now.duration_since(self.shrunk.get()) >= Duration::from_secs(300);
+    if rate >= Duration::from_millis(20) {
+      self.quiet.set(now);
+      return rate < Duration::from_millis(100) && late;
     }
-    // Short runs like clicks recompile code and leave garbage. Without a burst, shrink after 30 s of quiet.
-    self.quiet.set(self.quiet.get() + 1);
-    self.quiet.get() >= if self.burst.get() { 5 } else { 30 }
-      || now.duration_since(self.shrunk.get()) >= Duration::from_secs(300)
+    now >= self.quiet_deadline() || late
   }
 
   pub(crate) fn shrink(&self) {
+    let now = std::time::Instant::now();
     self.busy.set(Default::default());
+    self.busy_mark.set((now, Default::default()));
     self.burst.set(false);
-    self.quiet.set(0);
-    self.shrunk.set(std::time::Instant::now());
+    self.shrunk.set(now);
     unsafe { (self.shrink)(self.group) };
   }
 }
 
 impl Drop for JavaScriptCore {
   fn drop(&mut self) {
+    if self.deferred_waker.get().is_some() {
+      unsafe { (self.set_deferred)(self.group, None, ptr::null_mut()) };
+    }
     unsafe { (self.group_release)(self.group) };
   }
 }
@@ -809,6 +908,137 @@ pub fn bytecode<'a>(
   Ok(bytecode)
 }
 
+// `apps run` keeps the bytecode of the runtime scripts in a file: a magic, the hash of these scripts, the build ID
+// of the JSC library, a CRC of the rest, then for each script in list order its size as 8 bytes and its bytecode,
+// padded to 8 bytes. JSC doesn't check bytecode, so a bad file would crash.
+const CACHE_MAGIC: &[u8; 8] = b"APPSBC2\0";
+
+fn script_urls() -> impl Iterator<Item = &'static str> {
+  NODE_SCRIPTS
+    .iter()
+    .chain(&WEB_SCRIPTS)
+    .chain(&PAGE_SCRIPTS)
+    .map(|(url, _)| *url)
+}
+
+// The build ID of a library, from the start of its file: LC_UUID on macOS and the GNU build ID on Linux.
+pub fn library_identity(path: &Path) -> Option<[u8; 16]> {
+  use std::io::Read;
+  let mut head = Vec::new();
+  std::fs::File::open(path)
+    .ok()?
+    .take(1 << 16)
+    .read_to_end(&mut head)
+    .ok()?;
+  let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
+  let id = |at: usize| head.get(at..at + 16)?.try_into().ok();
+  #[cfg(target_os = "macos")]
+  if word(0)? == 0xfeed_facf {
+    let mut at = 32;
+    for _ in 0..word(16)? {
+      if word(at)? == 0x1b {
+        return id(at + 8);
+      }
+      at += word(at + 4)? as usize;
+    }
+  }
+  #[cfg(target_os = "linux")]
+  if word(0)? == 0x464c_457f {
+    let long =
+      |at: usize| Some(u64::from_le_bytes(head.get(at..at + 8)?.try_into().ok()?) as usize);
+    let (table, shape) = (long(32)?, word(54)?);
+    for index in 0..(shape >> 16) as usize {
+      let entry = table + index * (shape & 0xffff) as usize;
+      // A PT_NOTE segment holds notes, and the GNU note of type 3 is the build ID.
+      if word(entry)? != 4 {
+        continue;
+      }
+      let (mut at, end) = (long(entry + 8)?, long(entry + 8)? + long(entry + 32)?);
+      while at + 12 <= end {
+        let (name, data) = (word(at)? as usize, word(at + 4)? as usize);
+        let start = at + 12 + name.next_multiple_of(4);
+        if word(at + 8)? == 3 && head.get(at + 12..at + 16)? == b"GNU\0" {
+          return id(start);
+        }
+        at = start + data.next_multiple_of(4);
+      }
+    }
+  }
+  None
+}
+
+pub fn bytecode_cache_file(identity: &[u8; 16]) -> Result<Vec<u8>> {
+  let bytecode = bytecode(true, &[])?;
+  let mut body = Vec::new();
+  for url in script_urls() {
+    let data = bytecode
+      .iter()
+      .find(|(name, _)| *name == url)
+      .map_or(&[][..], |(_, data)| *data);
+    body.extend((data.len() as u64).to_le_bytes());
+    body.extend(data);
+    body.resize(body.len().next_multiple_of(8), 0);
+  }
+  let mut file = [CACHE_MAGIC, RUNTIME_SCRIPTS.as_bytes(), identity].concat();
+  file.extend(crc32fast::hash(&body).to_le_bytes());
+  file.extend([0; 4]);
+  file.extend(body);
+  Ok(file)
+}
+
+pub fn cached_bytecode<'a>(
+  file: &'a [u8],
+  identity: &[u8; 16],
+) -> Option<Vec<(&'static str, &'a [u8])>> {
+  let (header, body) = file.split_at_checked(48)?;
+  if header[..8] != *CACHE_MAGIC
+    || header[8..24] != *RUNTIME_SCRIPTS.as_bytes()
+    || header[24..40] != *identity
+    || header[40..44] != crc32fast::hash(body).to_le_bytes()
+  {
+    return None;
+  }
+  let mut at = 0;
+  let mut bytecode = Vec::new();
+  for url in script_urls() {
+    // The CRC holds, so the sizes are the ones that `bytecode_cache_file` wrote.
+    let size = u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?) as usize;
+    bytecode.push((url, body.get(at + 8..at + 8 + size)?));
+    at = (at + 8 + size).next_multiple_of(8);
+  }
+  (at == body.len()).then_some(bytecode)
+}
+
+// Takes the bytecode of a cache file for the JSC library that this runtime loads.
+pub fn load_cached_bytecode(path: &Path) {
+  let identity = std::env::current_exe()
+    .ok()
+    .and_then(|exe| library_path(&exe, std::env::consts::OS).ok())
+    .and_then(|library| library_identity(&library));
+  let Some((identity, map)) = identity.zip(
+    std::fs::File::open(path)
+      .ok()
+      .and_then(|file| unsafe { memmap2::Mmap::map(&file) }.ok()),
+  ) else {
+    return;
+  };
+  // JSC reads the bytecode in place, so the mapping stays for the rest of the process.
+  let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+  let bytecode = cached_bytecode(map, &identity)
+    .unwrap_or_default()
+    .into_iter();
+  let bytecode = bytecode.filter(|(_, data)| !data.is_empty());
+  SCRIPTS
+    .lock()
+    .unwrap()
+    .list
+    .extend(bytecode.map(|(url, data)| Script {
+      url,
+      source: "",
+      bytecode: Some(data),
+    }));
+}
+
 pub(crate) fn add_bytecode(url: &'static str, source: &'static str, bytecode: &'static [u8]) {
   SCRIPTS.lock().unwrap().list.push(Script {
     url,
@@ -935,7 +1165,7 @@ unsafe extern "C" fn inspector_pause(ctx: Ptr, done: *mut bool) {
 }
 
 // Replace lone-surrogate escapes with \ufffd: serde_json rejects them.
-fn well_formed(json: &mut str) {
+pub(crate) fn well_formed(json: &mut str) {
   let mut from = 0;
   while let Some(at) = json.get(from..).and_then(|rest| rest.find('\\')) {
     let at = from + at;
@@ -964,23 +1194,16 @@ impl JavaScriptCore {
     }
   }
 
+  // Calls `function` with JSON arguments. `name` is for errors.
   pub(crate) fn call_json<T>(
     &self,
     ctx: Ptr,
+    function: Ptr,
     name: &str,
     arguments: &[&str],
     read: impl FnOnce(Ptr) -> T,
   ) -> Result<T> {
-    let key = self.string(name);
     let mut exception = ptr::null_mut();
-    let function = unsafe { (self.get)(ctx, (self.global)(ctx), key, &mut exception) };
-    unsafe { (self.string_release)(key) };
-    ensure!(
-      exception.is_null()
-        && unsafe { (self.value_type)(ctx, function) } == 5
-        && unsafe { (self.is_function)(ctx, function) },
-      "Missing JavaScript function: {name}"
-    );
     let values: Vec<Ptr> = arguments
       .iter()
       .map(|argument| {
@@ -1024,6 +1247,12 @@ impl JavaScriptCore {
 mod tests {
   use super::*;
 
+  // Runs for `ms` of CPU time, like a script. A sleep can last much longer under load.
+  fn run(api: &JavaScriptCore, ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    api.timed(|| while std::time::Instant::now() < end {});
+  }
+
   #[test]
   fn lone_surrogates_become_replacements_and_heap_text_is_not_in_place() {
     let mut json = r#"["a\ud83d","\\ud83d","\n\udfff","\u001f"]"#.to_owned();
@@ -1034,5 +1263,98 @@ mod tests {
       ["a\u{fffd}", "\\ud83d", "\n\u{fffd}", "\u{1f}"]
     );
     assert!(!in_place(b"heap"));
+  }
+
+  #[test]
+  fn cached_bytecode_with_a_changed_byte_or_other_scripts_is_rejected() {
+    let identity = [7; 16];
+    let file = bytecode_cache_file(&identity).unwrap();
+    let bytecode = cached_bytecode(&file, &identity).unwrap();
+    assert!(cached_bytecode(&file, &[8; 16]).is_none());
+    assert!(
+      bytecode
+        .iter()
+        .any(|(name, data)| *name == "apps:web" && !data.is_empty())
+    );
+    assert!(
+      bytecode
+        .iter()
+        .all(|(_, data)| data.as_ptr() as usize % 8 == file.as_ptr() as usize % 8)
+    );
+    for at in [0, 9, 26, file.len() / 2, file.len() - 1] {
+      let mut changed = file.clone();
+      changed[at] ^= 1;
+      assert!(cached_bytecode(&changed, &identity).is_none(), "byte {at}");
+    }
+    assert!(cached_bytecode(&file[..file.len() - 1], &identity).is_none());
+    assert!(cached_bytecode(&[], &identity).is_none());
+  }
+
+  #[test]
+  fn a_small_periodic_task_after_a_burst_lets_the_engine_shrink() {
+    use std::time::{Duration, Instant};
+    let api = JavaScriptCore::load().unwrap();
+    let start = Instant::now();
+    run(&api, 150);
+    // Like the main thread: the task wakes it each second, and only the shrink timer samples.
+    let mut task = start + Duration::from_secs(1);
+    let mut armed = api.shrink_at().unwrap();
+    while start.elapsed() < Duration::from_secs(9) {
+      std::thread::sleep(armed.min(task).saturating_duration_since(Instant::now()));
+      if Instant::now() >= task {
+        run(&api, 15);
+        task += Duration::from_secs(1);
+      }
+      if Instant::now() >= armed {
+        if api.shrink_due() {
+          return;
+        }
+        armed = api.shrink_at().unwrap();
+      }
+      armed = armed.min(api.shrink_at().unwrap());
+    }
+    panic!("No shrink in 9 s");
+  }
+
+  #[test]
+  fn small_runs_of_an_idle_loop_do_not_wake_it_each_second() {
+    use std::time::{Duration, Instant};
+    let api = JavaScriptCore::load().unwrap();
+    run(&api, 30);
+    let (end, mut wakes) = (Instant::now() + Duration::from_millis(3500), 0);
+    loop {
+      api.timed(|| ());
+      let at = api.shrink_at().unwrap();
+      if at >= end {
+        break;
+      }
+      std::thread::sleep(at.saturating_duration_since(Instant::now()));
+      wakes += 1;
+      assert!(!api.shrink_due());
+    }
+    assert_eq!(wakes, 1);
+  }
+
+  #[test]
+  fn an_idle_engine_sleeps_until_its_shrink_can_be_due() {
+    use std::time::{Duration, Instant};
+    let api = JavaScriptCore::load().unwrap();
+    let sleep = |at: Instant| std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    assert_eq!(api.shrink_at(), None);
+    run(&api, 30);
+    sleep(api.shrink_at().unwrap());
+    assert!(!api.shrink_due());
+    assert_eq!(
+      api.shrink_at().unwrap(),
+      api.quiet.get() + Duration::from_secs(30)
+    );
+    run(&api, 120);
+    sleep(api.shrink_at().unwrap());
+    assert!(!api.shrink_due());
+    let at = api.shrink_at().unwrap().duration_since(Instant::now());
+    assert!(
+      at > Duration::from_millis(4800) && at <= Duration::from_secs(5),
+      "{at:?}"
+    );
   }
 }
