@@ -8,7 +8,10 @@ use rustls::{
 use serde_json::{Value, json};
 use std::{
   collections::HashMap,
-  sync::{Arc, Mutex},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  },
   task::Poll,
   time::Duration,
 };
@@ -30,11 +33,11 @@ enum Command {
 struct Checked {
   verifier: Arc<dyn ServerCertVerifier>,
   native: bool,
+  // A custom checkServerIdentity replaces the host name check, as in Node.js.
+  hostname: bool,
   reject: bool,
   // The Node.js code and message of the last failed check.
   failure: Mutex<Option<(&'static str, String)>>,
-  // A custom checkServerIdentity replaces the host name check, as in Node.js.
-  hostname: bool,
 }
 impl ServerCertVerifier for Checked {
   fn verify_server_cert(
@@ -52,12 +55,12 @@ impl ServerCertVerifier for Checked {
       ocsp_response,
       now,
     ) {
-      Err(rustls::Error::InvalidCertificate(error)) => error,
-      result => return result,
-    };
       Err(rustls::Error::InvalidCertificate(
         CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
       )) if !self.hostname => return Ok(ServerCertVerified::assertion()),
+      Err(rustls::Error::InvalidCertificate(error)) => error,
+      result => return result,
+    };
     let own = |cert| {
       webpki::EndEntityCert::try_from(cert).is_ok_and(|cert| cert.issuer() == cert.subject())
     };
@@ -248,6 +251,7 @@ async fn run(
   mut stream: Accepted,
   mut commands: mpsc::UnboundedReceiver<Command>,
   mut paused: watch::Receiver<bool>,
+  unread: &Unread,
   output: mpsc::Sender<Payload>,
   wake: &crate::jsc::Waker,
 ) -> Result<(), Failure> {
@@ -275,6 +279,9 @@ async fn run(
       let reading = async {
         loop {
           let _ = paused.wait_for(|paused| !paused).await;
+          while unread.0.load(Ordering::Relaxed) >= READ_AHEAD {
+            unread.1.notified().await;
+          }
           let Ok(permit) = output.reserve().await else {
             return Ok(());
           };
@@ -284,7 +291,7 @@ async fn run(
           };
           let (mut data, mut last) = (bytes[..size].to_vec(), None);
           // After a full read, take what already waits in the socket into the same event.
-          while size == bytes.len() && data.len() < 256 << 10 {
+          while size == bytes.len() && data.len() + unread.0.load(Ordering::Relaxed) < READ_AHEAD {
             match futures_util::FutureExt::now_or_never(reader.read(&mut bytes)) {
               Some(Ok(more @ 1..)) => {
                 data.extend_from_slice(&bytes[..more]);
@@ -301,7 +308,8 @@ async fn run(
           permit.send(if ended {
             json!({"kind":"end"}).into()
           } else {
-            Payload::with_bytes(json!({"kind":"data"}), "bytes", data)
+            unread.0.fetch_add(data.len(), Ordering::Relaxed);
+            Payload::with_bytes(json!({"kind":"data","size":data.len()}), "bytes", data)
           });
           wake.wake();
           if ended {
@@ -437,7 +445,11 @@ async fn run(
 }
 
 type Accepted = Box<dyn Transport>;
+// Bytes read but not yet taken by the reader in JavaScript. Reads stop at READ_AHEAD, so a paused socket stops reading.
+type Unread = (AtomicUsize, tokio::sync::Notify);
+const READ_AHEAD: usize = 256 << 10;
 struct Connection {
+  unread: Arc<Unread>,
   commands: mpsc::UnboundedSender<Command>,
   paused: watch::Sender<bool>,
   events: mpsc::Receiver<Payload>,
@@ -494,11 +506,23 @@ impl State {
   ) -> Result<u64> {
     let (commands, incoming) = mpsc::unbounded_channel();
     let (paused, pausing) = watch::channel(false);
+    let unread = Arc::new(Unread::default());
+    let reading = unread.clone();
     let (output, events) = mpsc::channel(64);
     let wake = crate::jsc::Waker::current();
     let task = crate::web::network()?.spawn(crate::web::boxed(async move {
-      let result =
-        async { run(future.await?, incoming, pausing, output.clone(), &wake).await }.await;
+      let result = async {
+        run(
+          future.await?,
+          incoming,
+          pausing,
+          &reading,
+          output.clone(),
+          &wake,
+        )
+        .await
+      }
+      .await;
       let failed = result.is_err();
       if let Err(error) = result {
         let _ = output.send(failure(error).into()).await;
@@ -513,6 +537,7 @@ impl State {
       self.next_id,
       Connection {
         commands,
+        unread,
         paused,
         events,
         task,
@@ -704,6 +729,23 @@ impl State {
         );
         Ok(json!({"id":self.next_id,"address":address}))
       }
+      "taken" => {
+        // A closed socket has no reader left to wait for.
+        if let Some(socket) = self
+          .connections
+          .get(&args[0].as_u64().context("Expected socket ID")?)
+        {
+          let size = args[1].as_u64().unwrap_or(0) as usize;
+          let _ = socket
+            .unread
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+              Some(value.saturating_sub(size))
+            });
+          socket.unread.1.notify_one();
+        }
+        Ok(Value::Null)
+      }
       "write" | "end" | "pause" | "noDelay" | "keepAlive" | "tls" => {
         let socket = self
           .connections
@@ -714,6 +756,11 @@ impl State {
           "end" => Command::End,
           "pause" => {
             socket.paused.send_replace(args[1] == true);
+            if args[1] != true {
+              // The reader drained the buffer, so the bytes before the pause count as taken.
+              socket.unread.0.store(0, Ordering::Relaxed);
+              socket.unread.1.notify_one();
+            }
             return Ok(Value::Null);
           }
           "noDelay" => Command::NoDelay(args[1] == true),
@@ -732,6 +779,7 @@ impl State {
             let checked = Arc::new(Checked {
               verifier,
               native: options["ca"].is_null(),
+              hostname: options["check"] != true,
               reject: options["reject"] != false,
               failure: Mutex::default(),
             });
@@ -779,7 +827,6 @@ impl State {
         let mut events = Vec::new();
         let mut accepted = Vec::new();
         for (&id, server) in &mut self.servers {
-              hostname: options["check"] != true,
           for _ in 0..64 {
             let Ok(stream) = server.events.try_recv() else {
               break;

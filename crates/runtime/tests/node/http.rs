@@ -498,3 +498,18 @@ fn synchronous_lookup_errors_reach_the_request() {
     "#,
   );
 }
+
+#[test]
+fn paused_responses_stop_reading() {
+  run(
+    r#"
+        const {assert,http}=__apps,net=__apps.module.createRequire()('net'),chunk=Buffer.alloc(1<<20,1);
+        const server=net.createServer(socket=>socket.once('data',()=>{socket.write('HTTP/1.1 200 OK\r\nContent-Length: '+(64<<20)+'\r\n\r\n');let n=0;const write=()=>{while(n++<64)if(!socket.write(chunk))return socket.once('drain',write);};write();socket.on('error',()=>{});}));
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const res=await new Promise(resolve=>http.get({host:'127.0.0.1',port:server.address().port,agent:false},res=>{res.pause();resolve(res);}));
+        await new Promise(resolve=>setTimeout(resolve,500));
+        assert.ok(res.socket.bytesRead<1<<20,`read ${res.socket.bytesRead} bytes ahead`);
+        res.destroy();server.close();
+    "#,
+  );
+}
