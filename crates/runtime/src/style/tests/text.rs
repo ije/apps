@@ -1033,3 +1033,29 @@ fn list_numbers_count_again_only_around_changes() {
     Some("\"2\"")
   );
 }
+
+#[test]
+fn a_counter_set_in_a_pseudo_element_counts_after_a_class_change() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}.pb::before{{content:'*';counter-set:s 50}}</style><div class=c><p>a</p><span id=x>x</span><p id=b>b</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let (x, b) = (element(&doc, "#x"), element(&doc, "#b"));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  for (class, number) in [("", "2"), ("pb", "51"), ("", "2")] {
+    doc
+      .nodes
+      .edit(x)
+      .unwrap()
+      .attrs
+      .insert("class".into(), class.into());
+    let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    let text = format!("\"{number}\"");
+    assert_eq!(
+      out.generated(b).unwrap()[0].get(Prop::CONTENT),
+      Some(text.as_str()),
+      "{class}"
+    );
+  }
+}

@@ -4,8 +4,8 @@ use crate::css::value::units::{FontUnits, Lengths};
 use crate::css::value::{anchor, color::color};
 use crate::dom::Document;
 use crate::style::cascade::computed::{
-  AGENT_DISPLAY, CAPTION, CELL, COUNTED, ComputedStyles, DISPLAY_CONTENTS, DISPLAY_NONE, Extras,
-  INVISIBLE, NO_EXTRAS, SELECT_ALL, SELECT_NONE, SELECT_TEXT, TABLE_DISPLAYS, empty, rare,
+  AGENT_DISPLAY, CAPTION, CELL, COUNTED, COUNTERS, ComputedStyles, DISPLAY_CONTENTS, DISPLAY_NONE,
+  Extras, INVISIBLE, NO_EXTRAS, SELECT_ALL, SELECT_NONE, SELECT_TEXT, TABLE_DISPLAYS, empty, rare,
   table_box,
 };
 use crate::style::cascade::container::{ContainerQuery, query_containers};
@@ -215,7 +215,7 @@ impl NodePass<'_> {
                     if (old ^ style_flags[id]) & (COUNTED | DISPLAY_NONE) != 0
                         || style_flags[id] & COUNTED != 0
                             && (pseudos || before.is_none_or(|before| {
-                                [Prop::COUNTER_RESET, Prop::COUNTER_INCREMENT, Prop::COUNTER_SET]
+                                COUNTERS
                                     .into_iter()
                                     .any(|prop| before.get(prop) != styles[id].get(prop))
                             }))
@@ -1618,20 +1618,13 @@ impl NodePass<'_> {
       style.set_vars(if keep { vars.clone() } else { empty.clone() });
       let get = |prop| style.get(prop).unwrap_or("");
       let flag = |set, value| if set { value } else { 0 };
-      let counted = [
-        Prop::COUNTER_RESET,
-        Prop::COUNTER_INCREMENT,
-        Prop::COUNTER_SET,
-      ]
-      .into_iter()
-      .any(|prop| style.contains(prop))
+      let counted = COUNTERS.into_iter().any(|prop| style.contains(prop))
         || extra.generated.as_ref().is_some_and(|pseudos| {
           pseudos.iter().any(|pseudo| {
             pseudo
               .get(Prop::CONTENT)
               .is_some_and(|content| content.contains("counter"))
-              || pseudo.contains(Prop::COUNTER_INCREMENT)
-              || pseudo.contains(Prop::COUNTER_RESET)
+              || COUNTERS.into_iter().any(|prop| pseudo.contains(prop))
           })
         });
       let bits = flag(get(Prop::DISPLAY) == "none", DISPLAY_NONE)
