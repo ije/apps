@@ -508,7 +508,7 @@ fn players_live_with_their_nodes_not_their_wrappers() {
     for _ in 0..4 {
       engine.collect_garbage();
       engine.tick().unwrap();
-      engine.eval("__appsDomSweep(true)", "media-test").unwrap();
+      engine.call("__appsDomSweep", &["true"]).unwrap();
     }
   };
   engine

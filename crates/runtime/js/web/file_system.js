@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   const handles = new WeakMap(), accesses = new WeakMap(), writers = new WeakMap();
   const locks = new FinalizationRegistry(state => state.node.locks.delete(state));

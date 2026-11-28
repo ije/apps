@@ -1,6 +1,15 @@
 #![cfg(target_os = "macos")]
 
 fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
+  run_app(main, pages, false)
+}
+
+// For tests whose page code calls the native hooks, like `__appsDispatch`.
+fn run_hidden_with_hooks(main: &str, pages: &[(&str, &str)]) -> String {
+  run_app(main, pages, true)
+}
+
+fn run_app(main: &str, pages: &[(&str, &str)], hooks: bool) -> String {
   use std::{
     io::Write,
     process::{Command, Stdio},
@@ -50,6 +59,9 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
   }
   if main.contains("FORCE_P3") {
     command.env("APPS_FORCE_COLOR_PROFILE", "display-p3");
+  }
+  if hooks {
+    command.env("APPS_EXPOSE_HOOKS", "1");
   }
   let mut child = command
     .arg("--bundle-stdin")

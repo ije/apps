@@ -1378,3 +1378,31 @@ fn an_xhr_aborted_mid_body_has_no_response_text() {
   );
   assert_eq!(result, "ok");
 }
+
+#[test]
+fn native_input_reaches_pages_with_hidden_hooks() {
+  let (_host, page) = hidden_page("<body><button id=b>go</button><input id=i></body>");
+  page
+    .eval("globalThis.b = document.getElementById('b'); globalThis.i = document.getElementById('i'); globalThis.log = []; for (const type of ['pointerdown', 'mousedown', 'focus', 'pointerup', 'mouseup', 'click']) b.addEventListener(type, event => log.push(type + ':' + event.isTrusted)); i.addEventListener('input', event => log.push('input:' + event.isTrusted + ':' + i.value));", "test")
+    .unwrap();
+  let ids = page
+    .eval(
+      "JSON.stringify([b._id, document.body._id, document.documentElement._id, document._id])",
+      "test",
+    )
+    .unwrap();
+  for (name, buttons) in [("\"pointerdown\"", 1), ("\"pointerup\"", 0)] {
+    let data = format!(
+      r#"{{"pointerId":1,"pointerType":"mouse","clientX":0,"clientY":0,"buttons":{buttons}}}"#
+    );
+    page.call("__appsDispatch", &[name, &ids, &data]).unwrap();
+  }
+  page.eval("i.focus()", "test").unwrap();
+  page.call("__appsInput", &["\"ab\""]).unwrap();
+  assert_eq!(
+    page
+      .eval("[Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')).length, ...log].join()", "test")
+      .unwrap(),
+    "0,pointerdown:true,mousedown:true,focus:true,pointerup:true,mouseup:true,click:true,input:true:ab"
+  );
+}

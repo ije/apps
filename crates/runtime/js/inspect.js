@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsInspect = (() => {
   const custom = Symbol.for('nodejs.util.inspect.custom');
   const tag = value => Object.prototype.toString.call(value).slice(8, -1);

@@ -1,4 +1,6 @@
+'use strict';
 globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsExecute) => {
+  const internal = globalThis.__appsInternal;
   const cryptoCodec = globalThis.__appsCryptoCodec, { decode: decodeBytes } = globalThis.__appsBytes;
   const stringify = JSON.stringify.bind(JSON), parse = JSON.parse.bind(JSON);
   delete globalThis.__appsCryptoCodec;
@@ -200,7 +202,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     parentPort.close = () => call('web.worker.close');
     globalThis.postMessage = parentPort.postMessage;
     globalThis.close = parentPort.close;
-    globalThis.__appsWorkerReceive = (text, _, buffers) => { const data = decode(parse(text), () => buffers); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
+    internal.__appsWorkerReceive = (text, _, buffers) => { const data = decode(parse(text), () => buffers); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
   }
   // As in browsers, a page worker stays alive after an error that it does not handle, and its `Worker` gets it.
   const report = parentPort && !nativeAccess ? event => call('web.worker.error', String(event.message), String(event.filename ?? ''), event.lineno >>> 0, event.colno >>> 0) : undefined;
@@ -285,13 +287,13 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     let onconnect = null;
     Object.assign(globalThis, { name: info.name, close: () => call('web.worker.close') });
     Object.defineProperty(globalThis, 'onconnect', { configurable: true, enumerable: true, get: () => onconnect, set: value => { onconnect = typeof value === 'function' ? value : null; } });
-    globalThis.__appsWorkerConnect = id => {
+    internal.__appsWorkerConnect = id => {
       const port = new RemotePort('web.worker.post', id), event = new MessageEvent('connect', { data: '', ports: [port], source: port });
       ports.set(id, port); dispatchEvent(event);
       try { onconnect?.call(globalThis, event); } catch (error) { fail(error); }
     };
-    globalThis.__appsWorkerDisconnect = id => { ports.get(id)?.close(); ports.delete(id); };
-    globalThis.__appsWorkerReceive = (text, id, buffers) => { const data = decode(parse(text), () => buffers); ports.get(id)?._receive(data); };
+    internal.__appsWorkerDisconnect = id => { ports.get(id)?.close(); ports.delete(id); };
+    internal.__appsWorkerReceive = (text, id, buffers) => { const data = decode(parse(text), () => buffers); ports.get(id)?._receive(data); };
   }
   // As in browsers, all pages of the app that make a SharedWorker with the same URL and name connect to one worker.
   class SharedWorker extends EventTarget {

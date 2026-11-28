@@ -1,4 +1,6 @@
+'use strict';
 (() => {
+  const internal = globalThis.__appsInternal;
   const host = globalThis.__appsDOM, eventState = globalThis.__appsEventState, droppedFiles = globalThis.__appsFiles, drainMicrotasks = globalThis.__appsDrain, microtask = queueMicrotask, json = JSON.parse;
   delete globalThis.__appsDOM; delete globalThis.__appsEventState; delete globalThis.__appsFiles; delete globalThis.__appsDrain;
   // Flush dom.batch before any other host call that reads or changes the page. Replace shared noAttrs and noKids.
@@ -653,14 +655,14 @@
   const parseFragment = scoped((source, context) => {
     const fragment = document.createDocumentFragment(), tag = contextTag(context);
     if (tag === 'svg') fragment._svg = true;
-    if (load(json(call('dom.html', fragment._id, String(source), tag)))) __appsImages(fragment);
+    if (load(json(call('dom.html', fragment._id, String(source), tag)))) internal.__appsImages(fragment);
     if (definitions.size) reactions(fragment._m);
     return fragment;
   });
   const setHTML = (node, value, inert = false) => replaceAll(node, removed => {
     const list = json(node.nodeType === 1 ? call('dom.html', node._id, String(value), contextTag(node)) : call('dom.html', node._id, String(value)));
     release(node); detach(node._m); const media = load(list); relist(node._m); if (shadows) dropSlots(node._m); removed();
-    if (!inert) { if (media) __appsImages(node); if (node._select && !node._network) node._select(); if (definitions.size) for (const kid of node._m.kids) reactions(kid); }
+    if (!inert) { if (media) internal.__appsImages(node); if (node._select && !node._network) node._select(); if (definitions.size) for (const kid of node._m.kids) reactions(kid); }
   });
   class List extends Array { static get [Symbol.species]() { return Array; } item(index) { return this[index] ?? null; } toString() { return Object.prototype.toString.call(this); } }
   class NodeList extends List {}
@@ -1991,11 +1993,11 @@
   };
   const decode = (node, data) => new Promise(resolve => decodes.set(call(typeof data === 'string' ? 'dom.imageURL' : 'dom.image', node._id, data), resolve));
   const decodes = new Map();
-  globalThis.__appsDecoded = () => {
+  internal.__appsDecoded = () => {
     if (decodes.size) for (const [request, result] of host('dom.decoded')) { decodes.get(request)?.(result); decodes.delete(request); }
     if (placeholders) for (const [node, width, height] of call('dom.frames')) { const canvas = wrap(node); if (canvas.width !== width) canvas.setAttribute('width', width); if (canvas.height !== height) canvas.setAttribute('height', height); }
   };
-  globalThis.__appsImages = root => { find(root._m, rec => { if (rec.tag === 'img' && rec.attrs.has('src')) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
+  internal.__appsImages = (root = document) => { find(root._m, rec => { if (rec.tag === 'img' && rec.attrs.has('src')) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
   // Retain playing media after page code drops it, as browsers do.
   const players = new Map(), playing = new Set(), mediaFeature = globalThis.__appsMedia;
   // Node ids can come back, so a collected element closes its player only when no live element has the id.
@@ -2005,7 +2007,7 @@
   const control = (el, op, value = 0) => { if (el._open) call('media.control', el._id, op, +value); };
   // Without the media feature, the built-in player plays only PCM WAV in <audio>.
   const mediaTypes = mediaFeature ? /^(video|audio)\/(mp4|webm|ogg|quicktime|x-matroska|mpeg|mp3|x-m4a|aac|flac|x-flac|wav|wave|x-wav)$/ : /^audio\/(wav|wave|x-wav)$/, mediaCodecs = mediaFeature ? /^(avc[13]|hvc1|hev1|vp8|vp9|vp09|av01|mp4a|mp3|opus|vorbis|flac|alac|1)(\.|$)/ : /^1$/;
-  globalThis.__appsMediaPoll = () => {
+  internal.__appsMediaPoll = () => {
     if (!players.size) return;
     for (const el of playing) if (el._connected && !el.isConnected) el.pause();
     for (const [id, kind, ...values] of call('media.poll')) { const el = players.get(id)?.deref(); if (el?._open) el._event(kind, values); else players.delete(id); }
@@ -3086,7 +3088,7 @@
     return node;
   };
   let sweepAt = 0, cursor = 0, canary = new WeakRef({});
-  globalThis.__appsDomSweep = (force = false) => {
+  internal.__appsDomSweep = (force = false) => {
     scheduled = false; flush();
     if (force && !size && codes.length > 1024) codes = new Int32Array(1024);
     // Release removed, unwrapped trees next turn so row churn cannot fill the arena between sweeps.
@@ -3705,7 +3707,7 @@
   class CanvasPaintEvent extends Event { constructor(type, options = {}) { super(type, options); this.changedElements = Object.freeze([...options.changedElements ?? []]); } }
   class ElementGeometryUpdateEvent extends Event { constructor(type, options = {}) { super(type, options); this.elements = Object.freeze([...options.elements ?? []]); } }
   // Runs after a frame with the drawable elements that draw otherwise than before. Canvases inside others paint first.
-  globalThis.__appsPaint = ids => {
+  internal.__appsPaint = ids => {
     if (transition?._phase === 'captured') runUpdate(transition);
     const changed = new Map();
     for (const canvas of paintRequests) changed.set(canvas, []);
@@ -3713,7 +3715,7 @@
     for (const id of ids) { const element = wrap(id), canvas = element?.isConnected ? canvasOf(element) : null; if (canvas) (changed.get(canvas) ?? changed.set(canvas, []).get(canvas)).push(element); }
     for (const [canvas, changedElements] of [...changed].sort(([a], [b]) => a.compareDocumentPosition(b) & 4 ? 1 : -1)) canvas.dispatchEvent(new CanvasPaintEvent('paint', { changedElements }));
   };
-  globalThis.__appsElementImage = source => {
+  internal.__appsElementImage = source => {
     if (source instanceof ElementImage) return source;
     const canvas = source instanceof Element ? canvasOf(source) : null;
     if (!canvas) throw new DOMException('The source is not a drawable element of a canvas', 'InvalidStateError');
@@ -3928,20 +3930,22 @@
   globalThis.Option = function Option(text = '', value, defaultSelected = false, selected = false) { const option = document.createElement('option'); if (text !== '') option.text = text; if (value !== undefined) option.value = value; option.defaultSelected = defaultSelected; option.selected = selected; return option; };
   const handlers = new WeakMap();
   const handler = (target, name) => Object.defineProperty(target, 'on' + name, { configurable: true, enumerable: true,
-    get() { return handlers.get(this)?.[name]?.value ?? null; },
+    // Like Chrome, a bare `onerror` in a script reads the handler of the window.
+    get() { return handlers.get(this ?? globalThis)?.[name]?.value ?? null; },
     set(value) {
-      let own = handlers.get(this); if (!own) handlers.set(this, own = { __proto__: null });
+      const target = this ?? globalThis;
+      let own = handlers.get(target); if (!own) handlers.set(target, own = { __proto__: null });
       value = typeof value === 'function' || value !== null && typeof value === 'object' ? value : null;
       const entry = own[name];
       if (entry && value) { entry.value = value; return; }
-      if (entry) { this.removeEventListener(name, entry.listener); delete own[name]; }
+      if (entry) { target.removeEventListener(name, entry.listener); delete own[name]; }
       if (!value) return;
       const created = own[name] = { value, listener(event) {
         const fn = created.value; if (typeof fn !== 'function') return;
         if (name === 'error' && this === globalThis && event instanceof ErrorEvent) { if (fn.call(this, event.message, event.filename, event.lineno, event.colno, event.error) === true) event.preventDefault(); }
         else if (fn.call(this, event) === false) event.preventDefault();
       } };
-      this.addEventListener(name, created.listener);
+      target.addEventListener(name, created.listener);
     } });
   const globalHandlers = 'abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contentvisibilityautostatechange contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend scrollsnapchange scrollsnapchanging securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel animationstart animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel gotpointercapture lostpointercapture pointerdown pointermove pointerrawupdate pointerup pointercancel pointerover pointerout pointerenter pointerleave'.split(' ');
   for (const name of globalHandlers) for (const target of [HTMLElement.prototype, SVGElement.prototype, Document.prototype]) handler(target, name);
@@ -3952,8 +3956,8 @@
   for (const name of [...globalHandlers, ...'afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload'.split(' ')]) if (!Object.hasOwn(globalThis, 'on' + name)) handler(globalThis, name);
   for (const [name, Type] of Object.entries(globalThis)) if (typeof Type === 'function' && Type.prototype && (Type.prototype instanceof Node || Type === Event || Type.prototype instanceof Event || /^(HTML|SVG|DOM|Node|Text|Comment|Attr|Range|Selection|Tree|Mutation|Resize|Intersection|Validity|Static|XML|CSS|ShadowRoot|Custom|Image|Canvas|Font|Media|Data|Clipboard|Drag|Composition|Input|Focus|Keyboard|Mouse|Pointer|Wheel|UI|Toggle|Command|Submit|Offscreen|Screen|ElementImage|FileList|Highlight)/.test(name)) && !Object.hasOwn(Type.prototype, Symbol.toStringTag)) Object.defineProperty(Type.prototype, Symbol.toStringTag, { configurable: true, value: name === 'HTMLDocument' ? 'Document' : name });
   Object.defineProperty(globalThis, Symbol.toStringTag, { configurable: true, value: 'Window' });
-  globalThis.__appsScript = node => { currentScript = node ?? null; };
-  globalThis.__appsLoaded = () => {
+  internal.__appsScript = node => { currentScript = node ?? null; };
+  internal.__appsLoaded = () => {
     readyState = 'interactive'; dispatch(document, trusted(new Event('readystatechange')));
     dispatch(document, trusted(new Event('DOMContentLoaded', { bubbles: true })));
     // Like Chrome, the first focusable `autofocus` element takes focus after the parse, unless a script moved the focus.
@@ -4028,7 +4032,7 @@
   Object.defineProperty(CSSStyleRule.prototype, 'styleMap', { get() { return cached(styleMaps, this, () => typed().map(this)); }, enumerable: true, configurable: true });
   Element.prototype.computedStyleMap = function computedStyleMap() { return cached(computedMaps, this, () => typed().computed(this)); };
   const animationFrames = new Map(); let animationFrameId = 0, animationTimer, frameRequested = false, framed = false;
-  globalThis.__appsAnimationFrame = () => {
+  internal.__appsAnimationFrame = () => {
     animationTimer = undefined; frameRequested = false;
     const now = performance.now(), callbacks = [...animationFrames];
     if (!framed) { framed = true; if (callbacks.length) host('dom.beforeFrame'); }
@@ -4044,7 +4048,7 @@
     microtask(() => { timelineTime = null; });
   };
   // One request covers every callback until the next frame runs.
-  const requestFrame = () => { if (!frameRequested) { frameRequested = true; if (!host('dom.requestFrame') && animationTimer === undefined) animationTimer = setTimeout(__appsAnimationFrame, 16); } };
+  const requestFrame = () => { if (!frameRequested) { frameRequested = true; if (!host('dom.requestFrame') && animationTimer === undefined) animationTimer = setTimeout(internal.__appsAnimationFrame, 16); } };
   globalThis.requestAnimationFrame = fn => {
     if (typeof fn !== 'function') throw new TypeError('Expected an animation callback');
     const id = ++animationFrameId; animationFrames.set(id, fn);
@@ -4814,9 +4818,9 @@
   }
   globalThis.HTMLTerminalElement = HTMLTerminalElement;
   htmlTypes.set('terminal', HTMLTerminalElement);
-  globalThis.__appsWebviewEvent = (id, name, detail) => attachedWebviews.get(id)?.dispatchEvent(Object.assign(new Event(name), detail));
-  globalThis.__appsWebviewReply = (id, value, error) => { const reply = webviewReplies.get(id); webviewReplies.delete(id); if (error === null) reply?.[0](value); else reply?.[1](new Error(error)); };
-  globalThis.__appsMediaChanged=()=>{
+  internal.__appsWebviewEvent = (id, name, detail) => attachedWebviews.get(id)?.dispatchEvent(Object.assign(new Event(name), detail));
+  internal.__appsWebviewReply = (id, value, error) => { const reply = webviewReplies.get(id); webviewReplies.delete(id); if (error === null) reply?.[0](value); else reply?.[1](new Error(error)); };
+  internal.__appsMediaChanged=()=>{
     if (!mediaQueries.size) return;
     const viewport = host('dom.viewport').slice(0, 4).join(':');
     if (viewport === mediaViewport) return;
@@ -4837,7 +4841,7 @@
     if (i >= limit || marks[id] & 128) return 'l' + geometry[2];
     return moves[1] + ':' + (j < limit ? geometry[j + 2] : '') + (marks[id] & 2 ? ':' + geometry[i + 6] + ':' + geometry[i + 7] : '');
   };
-  globalThis.__appsLayout = () => {
+  internal.__appsLayout = () => {
     if (active) { observing = true; const lost = !focusable(active); observing = false; if (lost) active.blur(); }
     if (parsedWebviews) { for (const rec of parsedWebviews) if (!rec.ref && records[rec.id] === rec) of(rec); parsedWebviews = null; }
     for (const ref of webviewRefs) {
@@ -4870,7 +4874,7 @@
       if (kind === 4) { node.dispatchEvent(new Event('scrollend', { bubbles: !id })); continue; }
       hoverVersion = -1; node.dispatchEvent(new Event('scroll', { bubbles: !id }));
     }
-    __appsMediaChanged();
+    internal.__appsMediaChanged();
     if (!(hoverCheck || !last || !hovered || hoverVersion === version && (press || hoverLayout === moves[0] && !geometry[0]) || press && !pointerCapture)) hoverCheck = setTimeout(checkHover, 100);
   };
   // As in the HTML rendering steps, resize observers run after the layout of a frame and before its paint. A callback
@@ -4878,7 +4882,7 @@
   // theirs in this frame. Intersection observers then take the last layout, and their callbacks run in a task.
   let observedDepth = 0, intersectionTask = false;
   const depthOf = node => { let depth = 0; for (let rec = node._m.up; rec; rec = rec.up) depth++; return depth; };
-  globalThis.__appsObserve = first => {
+  internal.__appsObserve = first => {
     if (!resizeObservers.size && !intersectionObservers.size) { host('dom.observe', false); return false; }
     if (first) observedDepth = 0;
     layout();
@@ -4956,7 +4960,7 @@
 
   // An input method composes `text` over `start..end`. It began at `at`, where it replaced `removed`.
   const marked = () => composition && [composition.start, composition.end];
-  globalThis.__appsEditing = () => terminalOf(active) ? { id: active._id, text: active._preedit, start: active._preedit.length, end: active._preedit.length, marked: marked() } : editable(active) ? { id: active._id, text: active.value, start: active._direction === 'backward' ? active._end ?? 0 : active._start ?? 0, end: active._direction === 'backward' ? active._start ?? 0 : active._end ?? 0, marked: marked() } : active?.isContentEditable ? { id: active._id, text: active.textContent, start: textOffset(active,selection.anchorNode,selection.anchorOffset), end: textOffset(active,selection.focusNode,selection.focusOffset), node: selection.focusNode?._id, offset: selection.focusOffset, marked: marked() } : null;
+  internal.__appsEditing = () => terminalOf(active) ? { id: active._id, text: active._preedit, start: active._preedit.length, end: active._preedit.length, marked: marked() } : editable(active) ? { id: active._id, text: active.value, start: active._direction === 'backward' ? active._end ?? 0 : active._start ?? 0, end: active._direction === 'backward' ? active._start ?? 0 : active._end ?? 0, marked: marked() } : active?.isContentEditable ? { id: active._id, text: active.textContent, start: textOffset(active,selection.anchorNode,selection.anchorOffset), end: textOffset(active,selection.focusNode,selection.focusOffset), node: selection.focusNode?._id, offset: selection.focusOffset, marked: marked() } : null;
   // The formatting that the next typed text gets, like Chrome's typing style: the inline elements around the
   // last deleted text, which typing copies. A selection change clears it.
   let typing = [];
@@ -5141,13 +5145,13 @@
     if (editable(target)) remember(target, at, removed, text, !removed);
     dispatch(target, trusted(new CompositionEvent('compositionend', { bubbles: true, composed: true, data: text })));
   };
-  globalThis.__appsFinishComposition = finishComposition;
-  globalThis.__appsInput = (text, start, end, mark = false, selected = null, inputType, dataTransfer = null, explicit = null) => {
+  internal.__appsFinishComposition = finishComposition;
+  internal.__appsInput = (text, start, end, mark = false, selected = null, inputType, dataTransfer = null, explicit = null) => {
     const target = active;
     if (!target || disabled(target) || target.readOnly) return finishComposition();
     // Plain edits of editable content take the selection, since the text of the host walks all of it.
     const lazy = start == null && end == null && composition === null && !mark && target.isContentEditable && !editable(target) && !terminalOf(target) && selection.rangeCount > 0;
-    const state = lazy ? { text: '', start: 0, end: 0 } : __appsEditing(); if (!state) return finishComposition();
+    const state = lazy ? { text: '', start: 0, end: 0 } : internal.__appsEditing(); if (!state) return finishComposition();
     text = String(text);
     // A terminal shows the text that an input method composes at its cursor, and sends the result to its program.
     const session = terminalOf(target);
@@ -5301,17 +5305,17 @@
       dispatch(host, trusted(new InputEvent('input', { bubbles: true, composed: true, inputType, data: null })));
       return true;
     }
-    const state = __appsEditing();
+    const state = internal.__appsEditing();
     if (!entry || !state) return false;
     const [from, to] = redo ? [entry.removed, entry.inserted] : [entry.inserted, entry.removed];
     if (state.text.slice(entry.at, entry.at + from.length) !== from) { history.undo.length = history.redo.length = 0; return false; }
-    const done = !!__appsInput(to, entry.at, entry.at + from.length, false, null, redo ? 'historyRedo' : 'historyUndo');
+    const done = !!internal.__appsInput(to, entry.at, entry.at + from.length, false, null, redo ? 'historyRedo' : 'historyUndo');
     entry.typed = false;
     history[done !== redo ? 'redo' : 'undo'].push(entry);
     return done;
   };
   // The editing state without the text of editable content, which costs a walk of the whole host.
-  const editingState = () => active?.isContentEditable && !editable(active) && !terminalOf(active) ? { text: '', start: 0, end: selection.rangeCount && !selection.isCollapsed ? 1 : 0, rich: true } : __appsEditing();
+  const editingState = () => active?.isContentEditable && !editable(active) && !terminalOf(active) ? { text: '', start: 0, end: selection.rangeCount && !selection.isCollapsed ? 1 : 0, rich: true } : internal.__appsEditing();
   const edit = (command, text = '') => {
     const target = active, state = editingState();
     if (command === 'undo' || command === 'redo') return undo(command === 'redo');
@@ -5325,8 +5329,8 @@
     if (command === 'unselect') { if (editable(target)) target.setSelectionRange(target._end ?? 0, target._end ?? 0, 'none', true); else selection.removeAllRanges(); return true; }
     if (!state) return false;
     const forward = command === 'forwardDelete', [start, end] = state.rich ? [] : [Math.min(state.start,state.end), Math.max(state.start,state.end)];
-    if (command === 'insertText' || command === 'replace') return !!__appsInput(text, start, end, false, null, command === 'replace' ? 'insertReplacementText' : 'insertText');
-    if (command === 'insertParagraph' || command === 'insertLineBreak') return active.localName !== 'input' && !!__appsInput('\n', start, end, false, null, command);
+    if (command === 'insertText' || command === 'replace') return !!internal.__appsInput(text, start, end, false, null, command === 'replace' ? 'insertReplacementText' : 'insertText');
+    if (command === 'insertParagraph' || command === 'insertLineBreak') return active.localName !== 'input' && !!internal.__appsInput('\n', start, end, false, null, command);
     return remove(state, forward, 'character');
   };
   // Deletes the selection, or else what the same move with Shift would select. In editable content that is a
@@ -5339,15 +5343,15 @@
       let range = selection.getRangeAt(0).cloneRange();
       const point = range.collapsed && selection._point('extend', forward ? 'forward' : 'backward', unit), caret = [selection.focusNode, selection.focusOffset];
       if (point) { range = document.createRange(); range.setStart(...forward ? caret : point.slice(0, 2)); range.setEnd(...forward ? point.slice(0, 2) : caret); }
-      return !!__appsInput('', null, null, false, null, type, null, range);
+      return !!internal.__appsInput('', null, null, false, null, type, null, range);
     }
     let from = start, to = end;
     if (start === end && forward) to = line ? (text.indexOf('\n', end) + 1 || text.length + 1) - 1 : textBoundary(text, end, true, unit === 'word');
     else if (start === end) from = line ? text.lastIndexOf('\n', start - 1) + 1 : textBoundary(text, start, false, unit === 'word');
-    return !!__appsInput('', from, to, false, null, type);
+    return !!internal.__appsInput('', from, to, false, null, type);
   };
 
-  globalThis.__appsEdit = (command, text = '') => command === 'copy' || command === 'cut' ? __appsClipboard(command) : void (command === 'paste' || command === 'pasteAndMatchStyle' ? __appsClipboard('paste', text) : edit(command, text));
+  internal.__appsEdit = (command, text = '') => command === 'copy' || command === 'cut' ? internal.__appsClipboard(command) : void (command === 'paste' || command === 'pasteAndMatchStyle' ? internal.__appsClipboard('paste', text) : edit(command, text));
   const editCommands = new Map(['copy', 'cut', 'paste', 'selectAll', 'insertText', 'insertParagraph', 'insertLineBreak', 'delete', 'forwardDelete', 'undo', 'redo'].map(name => [name.toLowerCase(), name]));
   // Like browsers, page scripts reach the clipboard only while they handle user input.
   const enabled = command => {
@@ -5365,15 +5369,15 @@
     execCommand(name, _ui, value) {
       const command = editCommands.get(String(name).toLowerCase());
       if (!command || !enabled(command)) return false;
-      if (command === 'paste') __appsClipboard('paste', call('dom.clipboard') ?? '');
-      else if (command === 'copy' || command === 'cut') { const text = __appsClipboard(command); if (text) call('dom.clipboard', text); }
+      if (command === 'paste') internal.__appsClipboard('paste', call('dom.clipboard') ?? '');
+      else if (command === 'copy' || command === 'cut') { const text = internal.__appsClipboard(command); if (text) call('dom.clipboard', text); }
       else edit(command, value === undefined ? '' : String(value));
       return true;
     },
     queryCommandSupported: name => editCommands.has(String(name).toLowerCase()),
     queryCommandEnabled(name) { const command = editCommands.get(String(name).toLowerCase()); return !!command && enabled(command); },
   });
-  globalThis.__appsNativeControl = (id, value, done) => {
+  internal.__appsNativeControl = (id, value, done) => {
     const target = wrap(id);
     if (!target || disabled(target)) return;
     if (value === null) return void fireClick(target, { detail: 1 }, true);
@@ -5381,18 +5385,18 @@
     if (value !== target.value) { edited(target); setValue(target, value); dispatch(target, trusted(new Event('input', { bubbles: true, composed: true }))); }
     if (done) commit(target);
   };
-  globalThis.__appsFrameEvent=(id,event)=>{const target=wrap(id);if(event.type==='did-finish-load')dispatch(target,new Event('load'));else if(event.type==='did-fail-load')dispatch(target,new Event('error'));else if(event.type==='message')dispatch(target,new MessageEvent('message',{data:event.data,origin:'null'}));};
-  globalThis.__appsClipboard = (type, text = '') => {
+  internal.__appsFrameEvent=(id,event)=>{const target=wrap(id);if(event.type==='did-finish-load')dispatch(target,new Event('load'));else if(event.type==='did-fail-load')dispatch(target,new Event('error'));else if(event.type==='message')dispatch(target,new MessageEvent('message',{data:event.data,origin:'null'}));};
+  internal.__appsClipboard = (type, text = '') => {
     const target = active ?? document.body, data = new DataTransfer();
     if (type !== 'paste' && target.localName === 'input' && target.type === 'password') return '';
     if (type === 'paste') data.setData('text/plain', text);
     if (dispatch(target, trusted(new ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true, clipboardData: data })))) {
-      const state = __appsEditing();
+      const state = internal.__appsEditing();
       if (terminalOf(target)) { if (type === 'paste') call('terminal.write', terminalOf(target), 1, text); else data.setData('text/plain', call('terminal.text', terminalOf(target), true) ?? ''); }
-      else if (type === 'paste') { if (state) __appsInput(text, undefined, undefined, false, null, 'insertFromPaste', data); }
+      else if (type === 'paste') { if (state) internal.__appsInput(text, undefined, undefined, false, null, 'insertFromPaste', data); }
       else {
         data.setData('text/plain', state ? state.text.slice(Math.min(state.start,state.end), Math.max(state.start,state.end)) : selection.toString());
-        if (type === 'cut' && state && state.start !== state.end) __appsInput('', undefined, undefined, false, null, 'deleteByCut');
+        if (type === 'cut' && state && state.start !== state.end) internal.__appsInput('', undefined, undefined, false, null, 'deleteByCut');
       }
     }
     return data.getData('text/plain');
@@ -5400,7 +5404,7 @@
   const fileType=name=>({'png':'image/png','jpg':'image/jpeg','jpeg':'image/jpeg','webp':'image/webp','gif':'image/gif','svg':'image/svg+xml','txt':'text/plain','md':'text/markdown','json':'application/json','pdf':'application/pdf','html':'text/html','htm':'text/html','css':'text/css','js':'text/javascript','csv':'text/csv','xml':'text/xml','zip':'application/zip','mp3':'audio/mpeg','wav':'audio/wav','mp4':'video/mp4','webm':'video/webm'})[name.split('.').at(-1).toLowerCase()]??'application/octet-stream';
   const picks=new Map();let nextPick=0;
   pickFiles=input=>{if(!native)return;const id=++nextPick;picks.set(id,input);call('dom.filePicker',{id,multiple:input.multiple,directory:input.hasAttribute('webkitdirectory'),accept:input.getAttribute('accept')??''});};
-  globalThis.__appsFilesPicked=(id,files)=>{const input=picks.get(id);picks.delete(id);if(!input)return;if(!files){dispatch(input,new Event('cancel',{bubbles:true}));return;}input._files=fileList(files.map(({name,lastModified,data})=>new File([Uint8Array.fromBase64(data)],name,{lastModified,type:fileType(name)})));showFiles(input);dispatch(input,new Event('input',{bubbles:true,composed:true}));dispatch(input,new Event('change',{bubbles:true}));};
+  internal.__appsFilesPicked=(id,files)=>{const input=picks.get(id);picks.delete(id);if(!input)return;if(!files){dispatch(input,new Event('cancel',{bubbles:true}));return;}input._files=fileList(files.map(({name,lastModified,data})=>new File([Uint8Array.fromBase64(data)],name,{lastModified,type:fileType(name)})));showFiles(input);dispatch(input,new Event('input',{bubbles:true,composed:true}));dispatch(input,new Event('change',{bubbles:true}));};
   const pickOption=(select,option)=>{if(option._current)return;for(const other of options(select))other._selected=other===option;select._none=null;selectedness(select);revalidate(select);dispatch(select,trusted(new Event('input',{bubbles:true,composed:true})));interacted(select);dispatch(select,trusted(new Event('change',{bubbles:true})));};
   openSelect=select=>{
     if(!native||select.multiple||select.size>1||disabled(select))return;
@@ -5411,7 +5415,7 @@
     picks.set(id,[select,list]);const scheme=getComputedStyle(select).colorScheme;call('dom.selectPopup',{id,x:rect.x,y:rect.y,width:rect.width,height:rect.height,selected,items,dark:scheme.includes('dark')&&(!scheme.includes('light')||matchMedia('(prefers-color-scheme: dark)').matches)});
   };
   // The menu takes the pointerup of the press that opened it.
-  globalThis.__appsSelectPicked=(id,index)=>{const [select,list]=picks.get(id)??[];picks.delete(id);if(press&&select?.contains(press.target)){press=null;call('dom.active',[]);}if(list?.[index]&&select.isConnected)pickOption(select,list[index]);};
+  internal.__appsSelectPicked=(id,index)=>{const [select,list]=picks.get(id)??[];picks.delete(id);if(press&&select?.contains(press.target)){press=null;call('dom.active',[]);}if(list?.[index]&&select.isConnected)pickOption(select,list[index]);};
   class ClipboardItem {
     constructor(items) { this._items = { ...items }; this.types = Object.keys(this._items); this.presentationStyle = 'unspecified'; }
     async getType(type) { if (!(type in this._items)) throw new DOMException('The type was not found', 'NotFoundError'); const value = await this._items[type]; return value instanceof Blob ? value : new Blob([value], { type }); }
@@ -5428,7 +5432,7 @@
   globalThis.ClipboardItem = ClipboardItem; globalThis.Clipboard = Clipboard;
   let dragTarget = null, dragData = null, dragAccepted = false;
   const dragEvent = (type, target, x, y, relatedTarget = null, dataTransfer = dragData) => { const event = trusted(new DragEvent(type, { bubbles: true, cancelable: type !== 'dragleave', composed: true, clientX: x, clientY: y, relatedTarget, dataTransfer })); dispatch(target, event); return event; };
-  globalThis.__appsDrag = (kind, x, y, names) => {
+  internal.__appsDrag = (kind, x, y, names) => {
     if (kind === 'leave') { if (dragTarget) dragEvent('dragleave', dragTarget, x, y); dragTarget = dragData = null; return; }
     if (kind === 'enter') { dragData = new DataTransfer(); for (const name of names) dragData.items.push({ kind: 'file', type: fileType(name), getAsFile: () => null, getAsString: () => {}, webkitGetAsEntry: () => null }); dragTarget = null; }
     if (!dragData) return;
@@ -5436,7 +5440,7 @@
     if (target !== dragTarget) { const previous = dragTarget; dragEvent('dragenter', target, x, y, previous); if (previous) dragEvent('dragleave', previous, x, y, target); dragTarget = target; }
     dragAccepted = dragEvent('dragover', dragTarget, x, y).defaultPrevented;
   };
-  globalThis.__appsDrop = (files, x, y) => {
+  internal.__appsDrop = (files, x, y) => {
     const target = hitAt(x, y) ?? document.body, previous = dragTarget, accepted = dragAccepted;
     dragTarget = dragData = null; dragAccepted = false;
     if (!accepted) { if (previous) dragEvent('dragleave', previous, x, y, null, new DataTransfer()); return; }
@@ -5520,7 +5524,7 @@
   const slide = (node, x) => { const rect = node.getBoundingClientRect(), thumb = Math.min(rect.height, 16), [min, max] = rangeBounds(node); setRange(node, min + Math.min(1, Math.max(0, (x - rect.left - thumb / 2) / (rect.width - thumb || 1))) * (max - min)); };
   const mouseInit = (data, extra) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: data.clientX, clientY: data.clientY, screenX: data.screenX ?? data.clientX, screenY: data.screenY ?? data.clientY, ctrlKey: !!data.ctrlKey, metaKey: !!data.metaKey, altKey: !!data.altKey, shiftKey: !!data.shiftKey, button: data.button ?? 0, buttons: data.buttons ?? 0, detail: data.detail ?? 0, movementX: last ? data.clientX - last[0] : 0, movementY: last ? data.clientY - last[1] : 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra });
   // Queue the end event after finished-promise reactions, as browsers do.
-  globalThis.__appsDispatch = (name, ids, data = {}) => { if (transition?._phase === 'animate' && /^(pointer|mouse|click|dblclick|auxclick|contextmenu|wheel|drag|drop)/.test(name)) ids = ids?.map(() => document.documentElement._id); else if (transitionNodes.size && ids?.some(id => transitionNodes.has(id))) { if (transitionNodes.has(ids[0]) && /^(animation|transition)/.test(name)) data = { ...data, pseudoElement: transitionNodes.get(ids[0]) }; ids = ids.map(id => transitionNodes.has(id) ? document.documentElement._id : id); } const run = () => { native++; try { return nativeEvent(name, ids, data); } finally { native--; } }; if (/^(animation|transition)(end|cancel)$/.test(name) && cssEvent(name, ids[0], data)) { microtask(run); return true; } return run(); };
+  internal.__appsDispatch = (name, ids, data = {}) => { if (transition?._phase === 'animate' && /^(pointer|mouse|click|dblclick|auxclick|contextmenu|wheel|drag|drop)/.test(name)) ids = ids?.map(() => document.documentElement._id); else if (transitionNodes.size && ids?.some(id => transitionNodes.has(id))) { if (transitionNodes.has(ids[0]) && /^(animation|transition)/.test(name)) data = { ...data, pseudoElement: transitionNodes.get(ids[0]) }; ids = ids.map(id => transitionNodes.has(id) ? document.documentElement._id : id); } const run = () => { native++; try { return nativeEvent(name, ids, data); } finally { native--; } }; if (/^(animation|transition)(end|cancel)$/.test(name) && cssEvent(name, ids[0], data)) { microtask(run); return true; } return run(); };
   const nativeEvent = (name, ids, data) => {
     if (name === 'pointerexit') { hover(null, data); last = null; return true; }
     if (name === 'fullscreen:exit') { if (fullscreens.length) exitFullscreen(true, true); return true; }
@@ -5569,7 +5573,7 @@
       if (session) {
         const mac = navigator.platform.includes('Mac'), lower = event.key.toLowerCase(), down = name === 'keydown';
         // Copy and paste are Cmd+C and Cmd+V on macOS, and Ctrl+Shift+C and Ctrl+Shift+V elsewhere, because Ctrl+C is for the program.
-        if (!mac && down && event.ctrlKey && event.shiftKey && (lower === 'c' || lower === 'v')) { if (lower === 'v') __appsClipboard('paste', call('dom.clipboard') ?? ''); else { const text = __appsClipboard('copy'); if (text) call('dom.clipboard', text); } return false; }
+        if (!mac && down && event.ctrlKey && event.shiftKey && (lower === 'c' || lower === 'v')) { if (lower === 'v') internal.__appsClipboard('paste', call('dom.clipboard') ?? ''); else { const text = internal.__appsClipboard('copy'); if (text) call('dom.clipboard', text); } return false; }
         if (mac && down && event.metaKey && !event.ctrlKey && !event.altKey && lower === 'a') { call('terminal.control', session, 4, 0); return false; }
         if (!(mac && event.metaKey) && call('terminal.key', session, down ? event.repeat ? 2 : 1 : 0, data.nativeKey, data.keyChar ?? '', terminalMods(event) | (target.hasAttribute('option-as-alt') ? 16 : 0))) return false;
         if (!down) return true;
@@ -5594,7 +5598,7 @@
           }
         }
         if (event.key === 'Enter' && plain && (tag === 'textarea' || target.isContentEditable)) {
-          __appsInput('\n', state.rich ? null : start, state.rich ? null : end, false, null, tag === 'textarea' || event.shiftKey ? 'insertLineBreak' : 'insertParagraph');
+          internal.__appsInput('\n', state.rich ? null : start, state.rich ? null : end, false, null, tag === 'textarea' || event.shiftKey ? 'insertLineBreak' : 'insertParagraph');
           return false;
         }
         if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)) {
@@ -5762,7 +5766,7 @@
       if (terminalOf(focus)) { terminalDrag = focus; terminalMouse(terminalOf(focus), 0, [1, 3, 2][button] ?? 0, data); }
       else if (button === 0 && focus?.localName === 'input' && focus.type === 'range') { sliding = [focus, focus.value]; slide(focus, data.clientX); }
       else if (button === 0 && editable(focus)) {
-        const anchor = data.shiftKey ? (__appsEditing()?.start ?? offset) : offset;
+        const anchor = data.shiftKey ? (internal.__appsEditing()?.start ?? offset) : offset;
         const granularity = data.shiftKey ? 1 : Math.min(3,data.detail ?? 1);
         const [start,end] = granularity > 1 ? selectionExtent(focus.value,offset,granularity) : [anchor,offset];
         focus.setSelectionRange(Math.min(start,end),Math.max(start,end),end < start ? 'backward' : navigator.platform.includes('Mac') ? 'none' : 'forward',true);

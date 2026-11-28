@@ -481,6 +481,7 @@ pub(super) fn dispatch(
       payload::receive(
         &target.api,
         destination,
+        target.hook(destination, "__appsBridgeReceive")?,
         payload::Payload::snapshot(message),
       )?
       .into_value(),

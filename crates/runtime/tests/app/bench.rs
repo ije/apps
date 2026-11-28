@@ -81,6 +81,10 @@ fn descendant_selector() {
 }
 
 fn page(html: &str, script: &str) -> String {
+  engine(html).eval(script, "bench").unwrap()
+}
+
+fn engine(html: &str) -> JsContext {
   let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,
@@ -90,8 +94,7 @@ fn page(html: &str, script: &str) -> String {
       ..Default::default()
     },
   );
-  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
-  engine.eval(script, "bench").unwrap()
+  JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap()
 }
 
 #[test]
@@ -178,21 +181,20 @@ fn release_sweep() {
     },
   );
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
-  engine.eval("for (const h of document.querySelectorAll('x-h')) h.attachShadow({mode:'open'}).innerHTML = '<b>y</b>'; globalThis.kept = Array.from({length: 2000}, () => document.createElement('i')); __appsDomSweep(true);", "bench").unwrap();
+  engine.eval("for (const h of document.querySelectorAll('x-h')) h.attachShadow({mode:'open'}).innerHTML = '<b>y</b>'; globalThis.kept = Array.from({length: 2000}, () => document.createElement('i'));", "bench").unwrap();
+  let sweep = || engine.call("__appsDomSweep", &["true"]).unwrap();
+  sweep();
   let started = Instant::now();
-  engine
-    .eval(
-      "for (let i = 0; i < 100; i++) __appsDomSweep(true)",
-      "bench",
-    )
-    .unwrap();
+  for _ in 0..100 {
+    sweep();
+  }
   let idle = started.elapsed().as_secs_f64() * 10.;
   engine
     .eval("document.getElementById('list').textContent = ''", "bench")
     .unwrap();
   engine.collect_garbage();
   let started = Instant::now();
-  engine.eval("__appsDomSweep(true)", "bench").unwrap();
+  sweep();
   println!(
     "release_idle_sweep_ms={idle:.3} release_free_40k_ms={:.3}",
     started.elapsed().as_secs_f64() * 1000.
@@ -207,22 +209,35 @@ fn shadow_restyle_and_hover() {
     "<div class='row'><span>x</span></div>".repeat(2000),
     "<x-card>light</x-card>".repeat(300)
   );
-  println!(
-    "shadow_300_hosts_restyle_hover_ms={}",
-    page(
-      &html,
+  let engine = engine(&html);
+  let times = engine
+    .eval(
       r#"
         for (const card of document.querySelectorAll('x-card')) card.attachShadow({mode:'open'}).innerHTML = '<style>.title{color:red}</style><div class="title"><slot></slot></div>';
-        const card = document.querySelector('x-card'), row = document.querySelector('.row span');
+        globalThis.card = document.querySelector('x-card'); globalThis.row = document.querySelector('.row span');
         let t = performance.now(); getComputedStyle(card).color; const first = performance.now() - t;
         t = performance.now();
         for (let i = 0; i < 20; i++) { card.classList.toggle('on'); getComputedStyle(card).color; }
-        const restyle = (performance.now() - t) / 20;
-        t = performance.now();
-        for (let i = 0; i < 20; i++) { __appsDispatch('pointermove', [i % 2 ? row._id : card._id], {pointerId: 1, pointerType: 'mouse', clientX: 0, clientY: 0}); getComputedStyle(row).color; }
-        [first.toFixed(1), restyle.toFixed(1), ((performance.now() - t) / 20).toFixed(1)].join()
-    "#
+        [first.toFixed(1), ((performance.now() - t) / 20).toFixed(1), row._id, card._id].join()
+    "#,
+      "bench",
     )
+    .unwrap();
+  let times: Vec<&str> = times.split(',').collect();
+  let data = r#"{"pointerId":1,"pointerType":"mouse","clientX":0,"clientY":0}"#;
+  let started = Instant::now();
+  for i in 0..20 {
+    let ids = format!("[{}]", times[if i % 2 == 1 { 2 } else { 3 }]);
+    engine
+      .call("__appsDispatch", &["\"pointermove\"", &ids, data])
+      .unwrap();
+    engine.eval("getComputedStyle(row).color", "bench").unwrap();
+  }
+  println!(
+    "shadow_300_hosts_restyle_hover_ms={},{},{:.1}",
+    times[0],
+    times[1],
+    started.elapsed().as_secs_f64() * 1000. / 20.
   );
 }
 
@@ -571,10 +586,23 @@ fn layout_reads() {
     &engine,
     "let s = 0; for (let i = 0; i < 10000; i++) s += p.offsetTop",
   );
-  engine.eval("globalThis.seen = 0; globalThis.io = new IntersectionObserver(entries => seen += entries.length, { threshold: [0, 0.5, 1] }); for (const t of targets) io.observe(t); __appsLayout();", "bench").unwrap();
-  let intersection = median(&engine, "for (let i = 0; i < 10; i++) __appsLayout()") / 10.;
-  engine.eval("io.disconnect(); globalThis.ro = new ResizeObserver(() => {}); for (const t of targets) ro.observe(t); __appsLayout();", "bench").unwrap();
-  let resize = median(&engine, "for (let i = 0; i < 10; i++) __appsLayout()") / 10.;
+  engine.eval("globalThis.seen = 0; globalThis.io = new IntersectionObserver(entries => seen += entries.length, { threshold: [0, 0.5, 1] }); for (const t of targets) io.observe(t);", "bench").unwrap();
+  let layouts = || {
+    let mut rounds: Vec<f64> = (0..8)
+      .map(|_| {
+        let started = Instant::now();
+        for _ in 0..10 {
+          engine.call("__appsLayout", &[]).unwrap();
+        }
+        started.elapsed().as_secs_f64() * 100.
+      })
+      .collect();
+    rounds.sort_by(f64::total_cmp);
+    rounds[4]
+  };
+  let intersection = layouts();
+  engine.eval("io.disconnect(); globalThis.ro = new ResizeObserver(() => {}); for (const t of targets) ro.observe(t);", "bench").unwrap();
+  let resize = layouts();
   println!(
     "rect_100k_ms={rect:.1} scroll_client_100k_ms={scroll:.1} offset_top_10k_ms={offset:.1} intersection_2000_layout_ms={intersection:.2} resize_2000_layout_ms={resize:.2}"
   );

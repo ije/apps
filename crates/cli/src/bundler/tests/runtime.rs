@@ -504,6 +504,7 @@ fn missing_preloads_fail_only_app_windows() {
 
 #[test]
 fn window_open_and_modifier_clicks_ask_the_open_handler() {
+  apps_runtime::host::context::expose_hooks();
   let dir = tempfile::tempdir().unwrap();
   fs::write(
     dir.path().join("preload.ts"),
@@ -700,6 +701,7 @@ fn package_preload_dynamic_imports_follow_watch_changes() {
 #[test]
 #[ignore = "Run npm ci in examples/react first"]
 fn react_counter() {
+  apps_runtime::host::context::expose_hooks();
   for production in [false, true] {
     use apps_runtime::{
       host::{Host, context::JsContext},

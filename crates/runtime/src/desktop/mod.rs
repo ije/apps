@@ -514,7 +514,7 @@ impl Desktop {
                             ("executed", _) => Some(args[3].clone()),
                             (_, None) => Some(serde_json::json!({"error":"The window has no page"}).to_string().into()),
                             (_, Some(renderer)) => {
-                                let source = format!("(s=>{{try{{__appsExecuted({request},s.__appsCompile({},'apps:execute'),false)}}catch(e){{__appsExecuted({request},e,true)}}}})(this)", args[3]);
+                                let source = format!("(s=>{{const done=s.__appsInternal.__appsExecuted;try{{done({request},s.__appsCompile({},'apps:execute'),false)}}catch(e){{done({request},e,true)}}}})(this)", args[3]);
                                 scripted(cx.as_deref_mut(), || {
                                     renderer.eval_page(&source, "apps:execute")
                                 })
@@ -669,7 +669,11 @@ impl Desktop {
         app.link.event("resize", id, Some(size), "apps:resize");
         if let Some(renderer) = app.views.get(&id).and_then(|v| v.renderer.as_ref())
           && let Err(error) = view::scripted(cx, None, || {
-            renderer.eval("__appsDispatch('window:resize',[0])", "apps:resize")
+            renderer.call_logged(
+              "__appsDispatch",
+              &["\"window:resize\"", "[0]"],
+              "apps:resize",
+            )
           })
         {
           eprintln!("apps: {error}");
@@ -698,12 +702,14 @@ impl Desktop {
           && let Some(renderer) = &view.renderer
         {
           view.focused = focused;
-          let script = if focused {
-            "__appsDispatch('window:focus',[])"
+          let name = if focused {
+            "\"window:focus\""
           } else {
-            "__appsDispatch('window:blur',[])"
+            "\"window:blur\""
           };
-          if let Err(error) = view::scripted(cx, None, || renderer.eval(script, "apps:focus")) {
+          if let Err(error) = view::scripted(cx, None, || {
+            renderer.call_logged("__appsDispatch", &[name, "[]"], "apps:focus")
+          }) {
             eprintln!("apps: {error}");
           }
         }
@@ -713,7 +719,11 @@ impl Desktop {
             view.fullscreen = HtmlFullscreen::Off;
             if let Some(renderer) = &view.renderer
               && let Err(error) = view::scripted(cx, None, || {
-                renderer.eval("__appsDispatch('fullscreen:exit',[])", "apps:fullscreen")
+                renderer.call_logged(
+                  "__appsDispatch",
+                  &["\"fullscreen:exit\"", "[]"],
+                  "apps:fullscreen",
+                )
               })
             {
               eprintln!("apps: {error}");
@@ -756,7 +766,7 @@ impl Desktop {
         for view in app.views.values() {
           if let Some(renderer) = &view.renderer
             && let Err(error) = view::scripted(cx, None, || {
-              renderer.eval("__appsMediaChanged()", "apps:theme")
+              renderer.call_logged("__appsMediaChanged", &[], "apps:theme")
             })
           {
             eprintln!("apps: page script: {error:#}");
@@ -799,7 +809,11 @@ impl Desktop {
           for (node, event) in events {
             if let Some(renderer) = &view.renderer
               && let Err(error) = view::scripted(cx, None, || {
-                renderer.eval(&format!("__appsFrameEvent({node},{event})"), "apps:iframe")
+                renderer.call_logged(
+                  "__appsFrameEvent",
+                  &[&node.to_string(), &event.to_string()],
+                  "apps:iframe",
+                )
               })
             {
               eprintln!("apps: page script: {error:#}");
@@ -812,8 +826,9 @@ impl Desktop {
             let value = serde_json::to_string(&event.value).unwrap_or_default();
             if let Some(renderer) = &view.renderer
               && let Err(error) = view::scripted(cx, None, || {
-                renderer.eval(
-                  &format!("__appsNativeControl({node},{value},{})", event.done),
+                renderer.call_logged(
+                  "__appsNativeControl",
+                  &[&node.to_string(), &value, &event.done.to_string()],
                   "apps:control",
                 )
               })
@@ -984,7 +999,7 @@ impl Desktop {
       self.pump(None, None)?;
       let mut pending = main.pending()?;
       for engine in self.views.values().flat_map(View::engines) {
-        pending |= engine.eval("__appsPending()", "apps:startup")? == "true";
+        pending |= engine.call_logged("__appsPending", &[], "apps:startup")? == "true";
       }
       pending |= self.queue.pending() || self.link.main_pending();
       if !pending || self.quit {
@@ -1243,7 +1258,7 @@ fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App) {
     if let Ok(app) = runtime.try_borrow() {
       for view in app.views.values() {
         if let Some(page) = &view.renderer {
-          let _ = page.eval("__appsDomSweep?.(true)", "apps:trim");
+          let _ = page.call_logged("__appsDomSweep", &["true"], "apps:trim");
         }
       }
       let host = app.host.borrow();

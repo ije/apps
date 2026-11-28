@@ -672,3 +672,14 @@ fn images_decode_on_workers_and_load_after_a_wake() {
   assert_eq!(host.pages[&1].state.media.retired.len(), 1);
   assert!(host.pages[&1].state.media.images.contains_key(&id));
 }
+
+#[test]
+fn page_workers_have_no_native_hooks() {
+  let (.., result) = offscreen_page(
+    r#"
+        const inner = worker(`const seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); for (const name of ['__appsStart', '__appsGPUPoll', '__appsNext', '__appsDomSweep']) Object.defineProperty(Object.prototype, name, { configurable: true, get() { if (this !== globalThis) seen.push(name + ' getter'); } }); setTimeout(function probe() { if (probe.caller) seen.push('timer caller'); }); onmessage = function probe() { if (probe.caller) seen.push('message caller'); setTimeout(() => postMessage(seen.join())); };`);
+        same(await new Promise(resolve => { inner.onmessage = event => resolve(event.data); inner.postMessage(1); }), '', 'worker hooks');
+    "#,
+  );
+  assert_eq!(result, "ok");
+}

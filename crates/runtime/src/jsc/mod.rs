@@ -208,6 +208,7 @@ pub struct JavaScriptCore {
   pub(crate) protect: unsafe extern "C" fn(Ptr, Ptr),
   pub(crate) unprotect: unsafe extern "C" fn(Ptr, Ptr),
   object_make: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr,
+  set_prototype: unsafe extern "C" fn(Ptr, Ptr, Ptr),
   pub(crate) global: unsafe extern "C" fn(Ptr) -> Ptr,
   pub(crate) function: unsafe extern "C" fn(Ptr, Ptr, Callback) -> Ptr,
   pub(crate) get: unsafe extern "C" fn(Ptr, Ptr, Ptr, *mut Ptr) -> Ptr,
@@ -235,7 +236,7 @@ pub struct JavaScriptCore {
   typed_from_buffer: unsafe extern "C" fn(Ptr, u32, Ptr, *mut Ptr) -> Ptr,
   memory: unsafe extern "C" fn(Ptr) -> Ptr,
   proxy_target: unsafe extern "C" fn(Ptr) -> Ptr,
-  json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
+  pub(crate) json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
   get_chars: unsafe extern "C" fn(Ptr, Ptr, *mut usize, *mut bool) -> *const c_void,
   get_bytes: unsafe extern "C" fn(Ptr, Ptr, *mut Ptr, *mut usize) -> bool,
   eval_enabled: unsafe extern "C" fn(Ptr, bool, Ptr),
@@ -512,6 +513,7 @@ impl JavaScriptCore {
         protect: *library.get(b"JSValueProtect\0")?,
         unprotect: *library.get(b"JSValueUnprotect\0")?,
         object_make: *library.get(b"JSObjectMake\0")?,
+        set_prototype: *library.get(b"JSObjectSetPrototype\0")?,
         global: *library.get(b"JSContextGetGlobalObject\0")?,
         function: *library.get(b"JSObjectMakeFunctionWithCallback\0")?,
         get: *library.get(b"JSObjectGetProperty\0")?,
@@ -1022,23 +1024,16 @@ impl JavaScriptCore {
     }
   }
 
+  // Calls `function` with JSON arguments. `name` is for errors.
   pub(crate) fn call_json<T>(
     &self,
     ctx: Ptr,
+    function: Ptr,
     name: &str,
     arguments: &[&str],
     read: impl FnOnce(Ptr) -> T,
   ) -> Result<T> {
-    let key = self.string(name);
     let mut exception = ptr::null_mut();
-    let function = unsafe { (self.get)(ctx, (self.global)(ctx), key, &mut exception) };
-    unsafe { (self.string_release)(key) };
-    ensure!(
-      exception.is_null()
-        && unsafe { (self.value_type)(ctx, function) } == 5
-        && unsafe { (self.is_function)(ctx, function) },
-      "Missing JavaScript function: {name}"
-    );
     let values: Vec<Ptr> = arguments
       .iter()
       .map(|argument| {

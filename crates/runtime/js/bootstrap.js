@@ -1,5 +1,7 @@
+'use strict';
 (() => {
-  const native = globalThis.__appsNative, clock = globalThis.__appsNow, codec = globalThis.__appsEncoding;
+  const internal = globalThis.__appsInternal;
+  const native = globalThis.__appsNative, clock = globalThis.__appsNow, codec = globalThis.__appsEncoding, apply = Reflect.apply;
   const role = globalThis.__appsRole, disabled = new Set(globalThis.__appsDisabled);
   delete globalThis.__appsNative;
   delete globalThis.__appsEncoding;
@@ -43,7 +45,7 @@
     }
     return native(op, ...args);
   };
-  Object.defineProperty(globalThis, '__appsBridgeDeliver', { value: (...message) => { __appsBridgeReceive(...message); __appsBridgeDrain(); } });
+  Object.defineProperty(internal, '__appsBridgeDeliver', { value: (...message) => { internal.__appsBridgeReceive(...message); internal.__appsBridgeDrain(); } });
   const inspector = globalThis.__appsInspect, { inspect, formatWithOptions } = inspector;
   delete globalThis.__appsInspect;
   const nodeRole = !(typeof role === 'object' && 'renderer' in role);
@@ -171,7 +173,7 @@
   delete globalThis.__appsPlatform;
   let modulesPending = 0;
   const moduleErrors = [];
-  globalThis.__appsTrackModule = promise => {
+  internal.__appsTrackModule = promise => {
     modulesPending++;
     promise.then(() => { modulesPending--; }, error => { modulesPending--; moduleErrors.push(error); });
   };
@@ -231,10 +233,10 @@
       session.dispatchEvent(Object.assign(new Event(terminalEvents[kind] ?? kind), kind === 'exit' ? { exitCode: values[0], signal: values[1] } : kind === 'data' ? { data: values[0] } : null));
     }
   };
-  const hooks = { session: sessionId, adopt, codec: workers.codec, native }, bridge = globalThis.__appsBridge(call, role, globalThis.__appsEvents?.EventEmitter, hooks);
+  const hooks = { __proto__: null, session: sessionId, adopt, codec: workers.codec, native }, bridge = globalThis.__appsBridge(call, role, globalThis.__appsEvents?.EventEmitter, hooks);
   delete globalThis.__appsBridge;
-  __appsSyncBridge();
-  globalThis.__appsPending = () => modulesPending > 0 || moduleErrors.length > 0 || (children?.pending() ?? false) || (node?.poll.pending() ?? false) || (pty?.poll.pending() ?? false) || bridge.poll.pending() || workers.pending() || (net?.pending() ?? false);
+  internal.__appsSyncBridge();
+  internal.__appsPending = () => modulesPending > 0 || moduleErrors.length > 0 || (children?.pending() ?? false) || (node?.poll.pending() ?? false) || (pty?.poll.pending() ?? false) || bridge.poll.pending() || workers.pending() || (net?.pending() ?? false);
   const step = () => {
     if (moduleErrors.length) throw moduleErrors.shift();
     if (ticks.length) { runTicks(); return -2; }
@@ -247,17 +249,18 @@
       nesting = timer.level;
       if (timer.interval) { const interval = !nodeRole && timer.level > 5 && timer.interval < 4 ? 4 : timer.interval; schedule({ ...timer, interval, level: timer.level + 1, at: clock() + interval }); }
       else { remove(timer.id); if (timer.handle) spent.set(timer.handle, timer); }
-      try { timer.fn(...timer.args); } catch (error) { fail(error); } finally { nesting = 0; }
+      // Like Chrome, a page callback gets the window as `this`, and like Node, main gets the `Timeout`.
+      try { apply(timer.fn, timer.handle ?? globalThis, timer.args); } catch (error) { fail(error); } finally { nesting = 0; }
       runTicks();
       return -2;
     }
     if (phase === 1) {
       phase = 2;
       try {
-        globalThis.__appsDomSweep?.();
-        globalThis.__appsDecoded?.();
-        globalThis.__appsGPUPoll?.();
-        globalThis.__appsMediaPoll?.();
+        internal.__appsDomSweep?.();
+        internal.__appsDecoded?.();
+        internal.__appsGPUPoll?.();
+        internal.__appsMediaPoll?.();
         terminalPoll();
         bridge.poll();
         pollWeb();
@@ -284,17 +287,17 @@
       return -2;
     }
     phase = 0;
-    return __appsDelay();
+    return internal.__appsDelay();
   };
   // Yield -2 within about 1 s to avoid the page watchdog. Check time every 8 tasks to limit clock overhead.
-  globalThis.__appsTick = () => { const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1000)) return delay; codec.drain(); } };
-  globalThis.__appsDelay = () => {
+  internal.__appsTick = () => { const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1000)) return delay; codec.drain(); } };
+  internal.__appsDelay = () => {
     if (ticks.length || immediates.size || bridge.poll.queued()) return 0;
     const at = earliest(), delay = at === Infinity ? -1 : Math.max(0, at - clock());
     return moduleErrors.length ? (delay < 0 ? 4 : Math.min(4, delay)) : browsers?.pending() ? (delay < 0 ? 16 : Math.min(16, delay)) : delay;
   };
-  globalThis.__appsAlive = () => {
-    return refs > 0 || ticks.length > 0 || immediates.size > 0 || pollWeb.pending() || !!servers?.pending() || __appsPending();
+  internal.__appsAlive = () => {
+    return refs > 0 || ticks.length > 0 || immediates.size > 0 || pollWeb.pending() || !!servers?.pending() || internal.__appsPending();
   };
   // JavaScriptCore's own ShadowRealm needs a hook that its API globals lack, so a realm is a bare global of this VM.
   if (!disabled.has('jsExecute')) {
@@ -346,7 +349,7 @@
     globalThis.__appsDrain = codec.drain;
     globalThis.__appsReport = report => { uncaught = error => (report(error), true); return workers.report; };
     const executed = (id, data) => call('dom.executed', id, stringify(data));
-    Object.defineProperty(globalThis, '__appsExecuted', { value: (id, value, failed) => (failed ? Promise.reject(value) : Promise.resolve(value)).then(value => executed(id, { value })).catch(error => executed(id, { error: String(error?.message ?? error) })) });
+    Object.defineProperty(internal, '__appsExecuted', { value: (id, value, failed) => (failed ? Promise.reject(value) : Promise.resolve(value)).then(value => executed(id, { value })).catch(error => executed(id, { error: String(error?.message ?? error) })) });
     if (!disabled.has('webgpu')) globalThis.__appsGPU = [call, (op, json) => native(0, op, json)];
     else { globalThis.navigator.gpu = feature('webgpu'); globalThis.GPUCanvasContext = feature('webgpu'); }
     globalThis.__appsMedia = !disabled.has('media');
@@ -396,7 +399,7 @@
   const stream = once(() => installStreams(events.EventEmitter, node.Buffer, node.string_decoder.StringDecoder));
   const childProcess = once(() => children = installChildren(call, events.EventEmitter, stream(), fail, node.bytes));
   let ioMade;
-  const io = once(() => ioMade = installIO({ call, sync: node.sync, asyncCall: node.asyncCall, output: node.bytes, codes: node.codes, Buffer: node.Buffer, stream: stream(), EventEmitter: events.EventEmitter, StringDecoder: node.string_decoder.StringDecoder, webcrypto: globalThis.__appsNodeCrypto.webcrypto, inspect, codec }));
+  const io = once(() => ioMade = installIO({ call, sync: node.sync, asyncCall: node.asyncCall, output: node.bytes, codes: node.codes, Buffer: node.Buffer, stream: stream(), EventEmitter: events.EventEmitter, StringDecoder: node.string_decoder.StringDecoder, webcrypto: internal.__appsNodeCrypto.webcrypto, inspect, codec }));
   // Do not initialize crypto through io() just for this check. No KeyObject can exist before crypto loads.
   node.util.types.isKeyObject = value => ioMade !== undefined && value instanceof ioMade.crypto.KeyObject;
   node.util.types.isProxy = value => value !== globalThis && isProxy(value);
@@ -792,7 +795,7 @@
     return kind === 'alert' ? null : kind === 'confirm' ? result.response === 0 : result.response === 0 ? result.input : null;
   };
   if (!info.node) dialogs(role === 'main' ? modal : askMain);
-  globalThis.__appsWindowOpen = (id, args) => {
+  internal.__appsWindowOpen = (id, args) => {
     const opener = windows.get(id), [kind, url, frameName, features, disposition] = args;
     if (!opener) return 'null';
     if (kind === 'dialog') try { return JSON.stringify(modal(url, frameName, features)); } catch { return 'null'; }
@@ -1090,7 +1093,7 @@
   Object.defineProperty(app, 'name', { get: () => name, set: app.setName, enumerable: true });
   Object.defineProperty(app, 'hasWindows', { get: () => windows.size > 0, enumerable: true });
   nativeShell.bindApp?.(app, info.appName, () => BrowserWindow.getFocusedWindow());
-  if (role === 'main' && workers.api.isMainThread) globalThis.__appsStart = options => {
+  if (role === 'main' && workers.api.isMainThread) internal.__appsStart = options => {
     if (!options || typeof options !== 'object') return;
     const handlers = [['ready', 'ready'], ['activate', 'activate'], ['windowClose', 'window-close']];
     for (const name of [...handlers.map(([name]) => name), 'fetch']) {
@@ -1103,7 +1106,7 @@
       if (handler === undefined) continue;
       const listener = () => {
         const result = handler.call(options, app);
-        if (result && typeof result.then === 'function') __appsTrackModule(Promise.resolve(result));
+        if (result && typeof result.then === 'function') internal.__appsTrackModule(Promise.resolve(result));
       };
       if (name === 'ready') {
         if (ready) onReady = listener;
@@ -1112,17 +1115,17 @@
     }
     onReady?.();
   };
-  globalThis.__appsBeforeInput = (id, input) => {
+  internal.__appsBeforeInput = (id, input) => {
     const prevented = event();
     try { windows.get(id)?.webContents.emit('before-input-event', prevented, input); } catch (error) { hooks.report(error); }
     return prevented.defaultPrevented;
   };
-  globalThis.__appsWillChange = (id, [kind, x, y, width, height]) => {
+  internal.__appsWillChange = (id, [kind, x, y, width, height]) => {
     const prevented = event(), move = kind === 'move';
     try { windows.get(id)?.emit(move ? 'will-move' : 'will-resize', prevented, { x, y, width, height }, ...move ? [] : [{ edge: kind }]); } catch (error) { hooks.report(error); }
     return prevented.defaultPrevented;
   };
-  globalThis.__appsEvent = (name, id, data) => {
+  internal.__appsEvent = (name, id, data) => {
     const win = windows.get(id);
     if (name === 'ready') { app.emit('will-finish-launching'); ready = true; app.emit('ready', event(), {}); resolveReady(); }
     else if (name === 'closed') { if (win) closed(win); }
@@ -1271,7 +1274,7 @@
   };
   const perf_hooks = { performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceObserver, PerformanceObserverEntryList, createHistogram: () => new RecordableHistogram(), monitorEventLoopDelay };
   const compat = once(() => installCompat(events.EventEmitter, stream));
-  const crypto = once(() => ({ ...globalThis.__appsNodeCrypto, ...io().crypto }));
+  const crypto = once(() => ({ ...internal.__appsNodeCrypto, ...io().crypto }));
   const lazy = (target, key, get) => Object.defineProperty(target, key, { get, enumerable: true, configurable: true });
   // The keys keep their order, which `builtinModules` lists.
   const modules = {};
@@ -1304,7 +1307,7 @@
   }, { resolve: name => { if (isBuiltin(name) || /^(node-pty|ws|undici|electron)(\/|$)/.test(String(name))) return String(name); throw missingModule(name); } }) };
   const webFrame = Object.freeze({ getZoomFactor: () => 1, getZoomLevel: () => 0, setZoomFactor() {}, setZoomLevel() {}, setVisualZoomLevelLimits() {}, insertCSS: () => '', removeInsertedCSS() {} });
   process.getBuiltinModule = name => isBuiltin(name) ? builtins[String(name).replace(/^node:/, '')] : undefined;
-  if (info.node) globalThis.__appsFinish = () => { process.emit('beforeExit', Number(process.exitCode ?? 0) | 0); return __appsAlive() ? -1 : finish(); };
+  if (info.node) internal.__appsFinish = () => { process.emit('beforeExit', Number(process.exitCode ?? 0) | 0); return internal.__appsAlive() ? -1 : finish(); };
   const main = role === 'main' ? { app, BrowserWindow, View: browsers.View, WebContentsView: browsers.WebContentsView, session: browsers.session, webContents, protocol: electron.protocol, autoUpdater: electron.autoUpdater, desktopCapturer: electron.desktopCapturer } : {};
   const apps = Object.defineProperties({ ...main, nativeImage: electron.nativeImage, ClipboardItem: electron.ClipboardItem, webFrame, ...nativeShell, ...bridge, ipcMain: role === 'main' ? bridge.ipcMain : undefined, ipcRenderer: role === 'main' ? undefined : bridge.ipcRenderer, terminal: typeof role === 'object' && 'preload' in role ? Object.freeze({ Session }) : undefined, serve: servers.serve }, Object.getOwnPropertyDescriptors(modules));
   for (const name of ['bindApp', 'poll', 'rpc', 'send']) delete apps[name];

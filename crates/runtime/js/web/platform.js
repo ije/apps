@@ -1,3 +1,4 @@
+'use strict';
 globalThis.__appsPlatform = (call, node, codec) => {
   const codecBytes = globalThis.__appsBytes;
   globalThis.self = globalThis;

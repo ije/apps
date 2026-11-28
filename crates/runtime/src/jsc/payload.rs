@@ -553,26 +553,14 @@ pub(crate) fn result(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Ptr {
   }
 }
 
-// Calls the global function `function` of a context with the items of a payload as its arguments.
+// Calls `receiver`, a function of a context, with the items of a payload as its arguments.
 pub(crate) fn bridge(
   api: &JavaScriptCore,
   context: Ptr,
-  function: &str,
+  receiver: Ptr,
   payload: Payload,
 ) -> Result<Ptr> {
-  let name = api.string(function);
   let mut error = ptr::null_mut();
-  let receiver = unsafe { (api.get)(context, (api.global)(context), name, &mut error) };
-  unsafe {
-    (api.string_release)(name);
-  }
-  // JSC casts call targets to objects without checking, so a primitive would crash.
-  anyhow::ensure!(
-    error.is_null()
-      && unsafe { (api.value_type)(context, receiver) } == 5
-      && unsafe { (api.is_function)(context, receiver) },
-    "Bridge target is unavailable"
-  );
   let arguments = output(api, context, payload);
   let result = unsafe {
     (api.invoke)(
@@ -594,8 +582,13 @@ pub(crate) fn bridge(
 }
 
 // Delivers a bridge message and reads the answer: null, a boolean, or [mode, text, buffers].
-pub(crate) fn receive(api: &JavaScriptCore, context: Ptr, payload: Payload) -> Result<Payload> {
-  let result = bridge(api, context, "__appsBridgeReceive", payload)?;
+pub(crate) fn receive(
+  api: &JavaScriptCore,
+  context: Ptr,
+  receiver: Ptr,
+  payload: Payload,
+) -> Result<Payload> {
+  let result = bridge(api, context, receiver, payload)?;
   match api.kind(context, result) {
     2 => return Ok(Value::Bool(api.to_bool(context, result)).into()),
     5 => {}

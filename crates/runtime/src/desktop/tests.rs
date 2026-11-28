@@ -417,15 +417,15 @@ fn pages_cannot_settle_other_windows_and_closed_errors_never_quit() {
   );
   desktop.pump(None, None).unwrap();
   let page = |id: u64| desktop.views[&id].renderer.clone().unwrap();
-  page(2)
-    .eval("__appsExecuted(1, 'forged', false)", "test")
-    .unwrap();
-  page(1)
-    .eval("__appsExecuted(3, 'capture', false)", "test")
-    .unwrap();
-  page(1)
-    .eval("__appsExecuted(2, 'own', false)", "test")
-    .unwrap();
+  for (id, request, value) in [
+    (2, "1", "\"forged\""),
+    (1, "3", "\"capture\""),
+    (1, "2", "\"own\""),
+  ] {
+    page(id)
+      .call("__appsExecuted", &[request, value, "false"])
+      .unwrap();
+  }
   desktop.pump(None, None).unwrap();
   desktop.js().tick().unwrap();
   assert_eq!(eval(&desktop, "results.join()"), "own");
@@ -1057,8 +1057,8 @@ fn main_answers_pages_with_data_for_fixed_functions() {
   let mut desktop = app(code, &[], std::path::PathBuf::new());
   let renderer = desktop.views[&1].renderer.clone().unwrap();
   renderer
-    .eval(
-      "globalThis.__appsFilesPicked=(...args)=>{globalThis.picked=args}",
+    .eval_page(
+      "this.__appsInternal.__appsFilesPicked=(...args)=>{globalThis.picked=args}",
       "test",
     )
     .unwrap();

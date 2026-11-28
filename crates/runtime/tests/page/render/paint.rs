@@ -91,7 +91,7 @@ fn inline_boxes_draw_their_outlines_on_each_row() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn window_focus_and_blur_reach_the_page_like_chrome() {
-  run_hidden(
+  run_hidden_with_hooks(
     r#"
         const expect = async (step, code, value) => { const got = await run(code); if (got !== value) fail(step + ': ' + got + ' instead of ' + value); };
         await load('focus.html');

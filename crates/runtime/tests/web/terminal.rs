@@ -70,6 +70,7 @@ const SETUP: &str = "globalThis.el = document.getElementById('parsed'); globalTh
 
 #[test]
 fn pages_show_the_sessions_of_their_preload_script() {
+  apps_runtime::host::context::expose_hooks();
   let contexts = contexts(r#"["terminal"]"#);
   let value = |code: &str| contexts.page.eval(code, "terminal-test").unwrap();
   let preload = |code: &str| contexts.preload.eval(code, "terminal-test").unwrap();

@@ -1,4 +1,6 @@
+'use strict';
 globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
+  const internal = globalThis.__appsInternal;
   const pending=new Map(),functions=new Map(),functionIds=new WeakMap(),handlers=new Map(),queue=[],refs=new Map(),refIds=new WeakMap(),facades=new Map(),emitter=EventEmitter?new EventEmitter():null;
   const random=crypto.randomUUID.bind(crypto),{encode:wire,decode:unwire,files}=hooks.codec,stringify=JSON.stringify.bind(JSON),parse=JSON.parse.bind(JSON);
   // A target is 'main', 'preload:<window>' or 'renderer:<window>'.
@@ -75,12 +77,12 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     if(ref===undefined){ref=++lastRef;refs.set(ref,value);refIds.set(value,ref);}
     return{$ref:ref};
   };
-  globalThis.__appsBridgeReceive=(sender,kind,id,extra,text,buffers)=>{
+  internal.__appsBridgeReceive=(sender,kind,id,extra,text,buffers)=>{
     const value=()=>decode(text,buffers,sender);
     if(kind==='reply'){const done=()=>settle(sender,id,extra==='error',value);if(queue.length)enqueue(done);else done();return null;}
     if(kind==='event'){if(emitter)enqueue(()=>emit(extra,event(sender),...value()));return null;}
     if(kind==='sync'){drain();const eventObject=event(sender);try{emit(extra,eventObject,...value());}catch(error){report(error);}return['value',...encode(eventObject.returnValue,sender)];}
-    if(kind==='expose'){if(extra!=null)return extra in globalThis;__appsSyncBridge();return null;}
+    if(kind==='expose'){if(extra!=null)return extra in globalThis;internal.__appsSyncBridge();return null;}
     if(kind==='release'){for(const id of value()){const entry=functions.get(id);if(entry?.recipient===sender&&!entry.persistent&&--entry.count<=0)functions.delete(id);}return null;}
     if(kind==='dom'){
       if(typeof role!=='object'||!('renderer'in role)||sender!=='preload:'+role.renderer)throw new Error('DOM access is only available to the preload');
@@ -97,10 +99,10 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     enqueue(()=>{const result=invoke(sender,id,extra,value);if(result[0]!=='pending')reply(sender,id,result);});
     return['pending'];
   };
-  globalThis.__appsBridgeClosed=source=>{for(const[id,request]of pending)if(request.recipient===source){pending.delete(id);request.reject(new Error('Bridge target closed'));}for(const[id,capability]of functions)if(capability.recipient===source&&!capability.persistent)functions.delete(id);};
+  internal.__appsBridgeClosed=source=>{for(const[id,request]of pending)if(request.recipient===source){pending.delete(id);request.reject(new Error('Bridge target closed'));}for(const[id,capability]of functions)if(capability.recipient===source&&!capability.persistent)functions.delete(id);};
   let preloadExports,preloadReady;
-  globalThis.__appsImportPreload=()=>preloadExports??(preloadExports=new Promise(resolve=>{preloadReady=resolve;}));
-  globalThis.__appsSyncBridge=()=>{
+  internal.__appsImportPreload=()=>preloadExports??(preloadExports=new Promise(resolve=>{preloadReady=resolve;}));
+  internal.__appsSyncBridge=()=>{
     if(typeof role!=='object'||!('renderer'in role))return;
     const source='preload:'+role.renderer;
     for(const[name,[text,buffers]]of Object.entries(call('bridge.exposures'))){
@@ -133,6 +135,6 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     Object.defineProperty(globalThis,'document',{get:()=>facade(0),configurable:true});
   }
   const webUtils=Object.freeze({getPathForFile(file){if(!(file instanceof File))throw new TypeError('Expected a File');const index=files.get(file);return index===undefined?'':call('bridge.file',index);}});
-  const poll=globalThis.__appsBridgeDrain=()=>{if(queue.length)drain();};poll.pending=()=>pending.size>0||queue.length>0;poll.queued=()=>queue.length>0;
+  const poll=internal.__appsBridgeDrain=()=>{if(queue.length)drain();};poll.pending=()=>pending.size>0||queue.length>0;poll.queued=()=>queue.length>0;
   return{contextBridge,ipcMain,ipcRenderer,webUtils,rpc,send:(id,channel,...args)=>send('preload:'+id,'event',0,channel,encode(args,'preload:'+id)),poll};
 };
