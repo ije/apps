@@ -573,6 +573,28 @@ mod process {
   }
 
   #[test]
+  fn watch_does_not_restart_an_app_that_exits_with_75_by_itself() {
+    let mut app = App::new();
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexit 75\n",
+    )
+    .unwrap();
+    fs::write(app.root.join("index.js"), "console.log(1);").unwrap();
+    app.child = Some(
+      app
+        .command()
+        .arg("--watch")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(app.launches().lines().count(), 1);
+  }
+
+  #[test]
   fn dev_apps_read_the_terminal_on_stdin() {
     let app = App::new();
     fs::write(

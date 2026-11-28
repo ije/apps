@@ -96,6 +96,8 @@ pub fn run(
   let mut writer = None;
   let mut input: Option<PipeWriter> = None;
   let mut running: Option<BBTreeMap<String, String>> = None;
+  // Whether the running app got an update line.
+  let mut updated = false;
   // A private folder (0700), so no other user can read the bundle or plant a link. Drop removes it.
   let dev_folder = rust.is_none().then(tempfile::tempdir).transpose()?;
   let dev_bundle = dev_folder
@@ -210,6 +212,7 @@ pub fn run(
         drop(reader);
         let dev_bundle = dev_bundle.clone();
         running = watch.then(|| files.clone());
+        updated = false;
         writer = Some(
           std::thread::Builder::new()
             .name("apps-bundle".into())
@@ -259,7 +262,8 @@ pub fn run(
           return Ok(status.code().unwrap_or(1));
         }
         // The runtime stops with 75 when an update does not fit its files.
-        if status.code() == Some(75) && running.is_some() {
+        if updated && status.code() == Some(75) && running.is_some() {
+          println!("apps: the app could not apply an update; restarting it with the whole bundle");
           if let Some(writer) = writer.take() {
             let _ = writer.join();
           }
@@ -383,10 +387,11 @@ pub fn run(
               });
               if sent {
                 running = Some(next);
+                updated = true;
                 println!(
                   "apps: {} {} page(s) in {} ms",
                   if pages.values().all(serde_json::Value::is_array) {
-                    "swapped the styles of"
+                    "updated the styles of"
                   } else {
                     "updated"
                   },
