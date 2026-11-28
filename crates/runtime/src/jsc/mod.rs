@@ -826,6 +826,21 @@ pub fn bytecode<'a>(
   Ok(bytecode)
 }
 
+// `apps run` keeps the bytecode of the runtime scripts in this folder, for one set of scripts and one library.
+pub fn bytecode_cache(library: &Path) -> Option<PathBuf> {
+  let file = std::fs::metadata(library).ok()?;
+  let modified = file
+    .modified()
+    .ok()?
+    .duration_since(std::time::UNIX_EPOCH)
+    .ok()?;
+  Some(crate::bundle::cache_folder().join(format!(
+    "apps/bytecode-{RUNTIME_SCRIPTS}-{:x}-{:x}",
+    file.len(),
+    modified.as_nanos()
+  )))
+}
+
 pub(crate) fn add_bytecode(url: &'static str, source: &'static str, bytecode: &'static [u8]) {
   SCRIPTS.lock().unwrap().list.push(Script {
     url,

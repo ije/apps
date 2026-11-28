@@ -33,6 +33,19 @@ pub fn run(
     .canonicalize()
     .context("Cannot find the runtime. Build the workspace or set APPS_RUNTIME to an executable")?;
   let library = apps_runtime::jsc::library_path(&runtime, std::env::consts::OS)?;
+  // Bytecode comes from the JavaScriptCore of this process, so make it only when the runtime uses the same.
+  let mut bytecode = apps_runtime::jsc::bytecode_cache(&library).filter(|folder| {
+    rust.is_none()
+      && !folder.exists()
+      && std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .is_ok_and(|exe| {
+          apps_runtime::jsc::library_path(&exe, std::env::consts::OS)
+            .ok()
+            .as_ref()
+            == Some(&library)
+        })
+  });
   let mut files = Rc::new(RefCell::new(BTreeSet::new()));
   let cache = watch.then(Rc::<bundler::Cache>::default);
   let started = Instant::now();
@@ -220,6 +233,22 @@ pub fn run(
         );
         if watch {
           println!("apps: watching {} and its imports", entry.display());
+        }
+        // The first run compiles the runtime scripts itself, and the next runs read this cache.
+        if let Some(folder) = bytecode.take() {
+          let temporary = folder.with_extension(format!("{}.tmp", std::process::id()));
+          let made = apps_runtime::jsc::bytecode(true, &[]).and_then(|bytecode| {
+            std::fs::create_dir_all(&temporary)?;
+            let files = BBTreeMap::from([
+              ("app.js".into(), String::new()),
+              ("package.json".into(), "{}".into()),
+            ]);
+            apps_runtime::bundle::write(&temporary.join("app.bundle"), &files, &bytecode)?;
+            Ok(std::fs::rename(&temporary, &folder)?)
+          });
+          if made.is_err() {
+            let _ = std::fs::remove_dir_all(&temporary);
+          }
         }
       }
       if writer

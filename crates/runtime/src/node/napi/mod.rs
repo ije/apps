@@ -643,17 +643,7 @@ impl Root {
     // remain separate modules.
     let path = match packed {
       Some(bytes) => {
-        let home = std::path::PathBuf::from(
-          std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
-        );
-        let folder = if cfg!(target_os = "macos") {
-          home.join("Library/Caches")
-        } else if cfg!(windows) {
-          std::env::var_os("LOCALAPPDATA").map_or(home, Into::into)
-        } else {
-          std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), Into::into)
-        }
-        .join(app.name.as_deref().unwrap_or("apps"));
+        let folder = crate::bundle::cache_folder().join(app.name.as_deref().unwrap_or("apps"));
         let hash = name
           .bytes()
           .chain([0])

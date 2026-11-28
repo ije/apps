@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bbtree::unsync::BBTreeMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fs, path::Path, path::PathBuf};
 
 const HEADER: &[u8; 8] = b"APP\0\x04\0\0\0";
 
@@ -473,6 +473,19 @@ pub fn write(
 }
 
 // Replace stdin with /dev/null so child processes cannot read bundles or keep the bundle pipe open.
+pub fn cache_folder() -> PathBuf {
+  let home = PathBuf::from(
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
+  );
+  if cfg!(target_os = "macos") {
+    home.join("Library/Caches")
+  } else if cfg!(windows) {
+    std::env::var_os("LOCALAPPDATA").map_or(home, Into::into)
+  } else {
+    std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), Into::into)
+  }
+}
+
 pub fn from_stdin() -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
   #[cfg(unix)]
   let input = unsafe {
