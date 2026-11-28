@@ -108,7 +108,10 @@ impl Shelf {
         _ => None,
       });
       if let Some(value) = value {
-        axes.push((tag, value.clamp(axis.min_value(), axis.max_value())));
+        axes.push((
+          tag,
+          super::axis_value(tag, value, axis.min_value(), axis.max_value()),
+        ));
       }
     }
     let bits = axes.iter().map(|&(tag, value)| (tag, value.to_bits()));

@@ -307,7 +307,12 @@ impl Fonts {
       })
     })
     .unwrap_or(0);
-    self.resolved.borrow_mut().insert(font.clone(), Some(id));
+    let mut resolved = self.resolved.borrow_mut();
+    // An animation of a weight or an axis asks for a new font in each frame. The backend keeps its faces.
+    if resolved.len() >= 1024 {
+      resolved.clear();
+    }
+    resolved.insert(font.clone(), Some(id));
     id
   }
 
@@ -396,6 +401,17 @@ impl Fonts {
       .ink(font, glyph, size.0)
       .filter(|[left, right, top, bottom]| right > left && top > bottom)
   }
+}
+
+/// The value of a variation axis that makes a face. Each value makes a face, so values that look the same
+/// share one: whole numbers for `wght` and `wdth`, and 256 steps on other axes.
+pub(crate) fn axis_value(tag: [u8; 4], value: f32, min: f32, max: f32) -> f32 {
+  match &tag {
+    b"wght" | b"wdth" => value.round(),
+    _ if max > min => min + ((value - min) * 256. / (max - min)).round() * (max - min) / 256.,
+    _ => value,
+  }
+  .clamp(min, max)
 }
 
 fn nearest_value(
@@ -823,6 +839,33 @@ mod tests {
     // The baseline snaps to device pixels at the scale.
     let baseline = text.baseline(plain, px(16.), px(20.), 2.);
     assert!(baseline > px(10.) && baseline < px(20.) && (baseline.0 * 2.).fract() == 0.);
+  }
+
+  #[test]
+  fn weight_and_variation_animations_keep_a_bounded_count_of_fonts() {
+    let text = TextSystem::new();
+    let start = text.face(&Font::default());
+    let mut last = start;
+    // Three runs of 1,000 frames from 100 to 900, each at other times, and one of a variation axis.
+    for offset in [0., 0.13, 0.29] {
+      for frame in 0..1000 {
+        let weight = 100. + offset + frame as f32 * 0.8;
+        last = last.max(text.face(&Font {
+          weight,
+          ..Font::default()
+        }));
+        last = last.max(text.face(&Font {
+          variations: [(*b"wdth", 50. + offset + frame as f32 * 0.05)].into(),
+          ..Font::default()
+        }));
+      }
+    }
+    let resolved = text.resolved.borrow().len();
+    assert!(
+      resolved <= 1024 && last - start <= 1200,
+      "{resolved} {}",
+      last - start
+    );
   }
 
   #[test]
