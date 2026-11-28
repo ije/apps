@@ -161,7 +161,8 @@
     resolved.then(() => { try { fn(); } catch (error) { try { fail(error); } catch (error) { moduleErrors.push(error); } } });
   };
   const ticks = [], immediates = new Map();
-  let phase = 0, now = 0, checks = [], checked = 0;
+  // True after a wake that brought storage events or channel messages.
+  let phase = 0, now = 0, checks = [], checked = 0, woken = false;
   const fail = error => { if (!uncaught(error)) { if (role === 'main') throw error; console.error(error); } };
   const runTicks = () => {
     for (let i = 0; i < ticks.length; i++) { const [fn, args] = ticks[i]; try { fn(...args); } catch (error) { ticks.splice(0, i + 1); i = -1; fail(error); } }
@@ -277,8 +278,9 @@
         node?.poll();
         pty?.poll();
         browsers?.poll();
-        workers.poll();
-        storagePoll();
+        workers.poll(woken);
+        storagePoll(woken);
+        woken = false;
         net?.poll();
         nativeShell?.poll?.();
       } catch (error) { fail(error); }
@@ -299,7 +301,7 @@
     return __appsDelay();
   };
   // Yield -2 within about 1 s to avoid the page watchdog. Check time every 8 tasks to limit clock overhead.
-  globalThis.__appsTick = () => { const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1000)) return delay; codec.drain(); } };
+  globalThis.__appsTick = events => { if (events) woken = true; const start = clock(); for (let tasks = 1; ; tasks++) { const delay = step(); if (delay !== -2 || (tasks % 8 === 0 && clock() - start > 1000)) return delay; codec.drain(); } };
   globalThis.__appsDelay = () => {
     if (ticks.length || immediates.size || bridge.poll.queued()) return 0;
     const at = earliest(), delay = at === Infinity ? -1 : Math.max(0, at - clock());

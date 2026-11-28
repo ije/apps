@@ -272,10 +272,8 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
   function entryChanged() { navigation.dispatchEvent(new Event('currententrychange')); }
   Object.assign(globalThis, { Location, History, Navigation, NavigationHistoryEntry, location: new Location(), history: new History(), navigation });
   globalThis.__appsSetLocation = url => { current = new URL(String(url)); entries = [{ url: current.href, state: null }]; position = 0; };
-  // Only a context with a `storage` listener gets the changes of other windows, so the others never wake.
-  let listening = false;
-  globalThis.__appsStorageListen = () => { if (!listening) { listening = true; native('local.listen'); } };
-  return () => {
-    if (listening) for (const [key, oldValue, newValue, url] of native('local.events')) dispatchEvent(Object.assign(new (globalThis.StorageEvent ?? Event)('storage'), { key, oldValue, newValue, url, storageArea: localStorage }));
+  // A wake from a writer brings the events. A page registers when it has a `storage` listener on `window`.
+  return woken => {
+    if (woken) for (const [key, oldValue, newValue, url] of native('local.events')) dispatchEvent(Object.assign(new (globalThis.StorageEvent ?? Event)('storage'), { key, oldValue, newValue, url, storageArea: localStorage }));
   };
 };

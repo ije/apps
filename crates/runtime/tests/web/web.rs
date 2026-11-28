@@ -438,6 +438,40 @@ fn storage_events_and_broadcast_channels_reach_other_windows() {
   assert_eq!(second.eval("messages.join()", "messages").unwrap(), "1");
   assert_eq!(first.eval("own.join()", "own").unwrap(), "m");
   assert_eq!(quiet.eval("messages.length", "quiet").unwrap(), "0");
+  // A window that removed its last listener gets nothing, also when it listens again later.
+  second
+    .eval("onstorage = null; seen.length = 0; ''", "unlisten")
+    .unwrap();
+  first
+    .eval("localStorage.setItem('gone', '1'); ''", "write")
+    .unwrap();
+  second
+    .eval(
+      "addEventListener('storage', event => seen.push(event.key), { once: true }); ''",
+      "listen",
+    )
+    .unwrap();
+  first
+    .eval("localStorage.setItem('back', '1'); ''", "write")
+    .unwrap();
+  for _ in 0..5 {
+    second.tick().unwrap();
+  }
+  first
+    .eval("localStorage.setItem('after', '1'); ''", "write")
+    .unwrap();
+  for _ in 0..5 {
+    second.tick().unwrap();
+  }
+  assert_eq!(second.eval("seen.join()", "seen").unwrap(), "back");
+  for engine in [&main, &second] {
+    assert_eq!(
+      engine
+        .eval("Object.getOwnPropertyNames(globalThis).filter(name => /storage/i.test(name) && name.startsWith('__')).join()", "globals")
+        .unwrap(),
+      ""
+    );
+  }
 }
 
 #[test]

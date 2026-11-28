@@ -321,8 +321,8 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   }
   Object.assign(globalThis, { Worker, MessageChannel, MessagePort, BroadcastChannel });
   return {
-    poll() {
-      if (subscriber !== null && channels.size) for (const event of call('web.worker.channel.poll', subscriber)) { const [text, ...buffers] = event.data; for (const channel of channels.get(event.name) ?? []) channel.dispatchEvent(new MessageEvent('message', { data: decode(parse(text), () => buffers) })); }
+    poll(woken) {
+      if (woken && channels.size) for (const event of call('web.worker.channel.poll', subscriber)) { const [text, ...buffers] = event.data; for (const channel of channels.get(event.name) ?? []) channel.dispatchEvent(new MessageEvent('message', { data: decode(parse(text), () => buffers) })); }
       if (!workers.size && !links.size) return;
       for (const event of call('web.worker.poll')) {
         const link = links.get(event.id);

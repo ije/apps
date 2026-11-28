@@ -369,6 +369,8 @@ impl Drop for Fetch {
 
 pub struct State {
   renderer: bool,
+  // Set by other contexts when they queue a storage event or a channel message for this one.
+  pub(crate) events: Arc<std::sync::atomic::AtomicBool>,
   platform: crate::web::platform::State,
   servers: crate::web::serve::State,
   sockets: crate::web::websocket::State,
@@ -420,14 +422,16 @@ impl State {
     assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     run_worker: crate::web::worker::Run,
   ) -> Self {
+    let events = Arc::<std::sync::atomic::AtomicBool>::default();
     Self {
       renderer,
       platform: Default::default(),
       servers: Default::default(),
       sockets: Default::default(),
-      workers: crate::web::worker::State::new(run_worker, renderer),
+      workers: crate::web::worker::State::new(run_worker, renderer, events.clone()),
       tcp: Default::default(),
-      storage: Default::default(),
+      storage: crate::web::storage::State::new(events.clone()),
+      events,
       next_id: 0,
       fetches: HashMap::new(),
       agent: None,

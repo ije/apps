@@ -505,14 +505,25 @@ impl JsContext {
       napi.sweep();
       napi.drain();
     }
+    // Storage events and channel messages from other contexts are read only after a wake that brought some.
+    let events = binding(self.engine.ptr()).is_some_and(|binding| {
+      binding
+        .web
+        .try_borrow()
+        .is_ok_and(|web| web.events.swap(false, std::sync::atomic::Ordering::AcqRel))
+    });
+    let mut arguments: &[&str] = if events { &["true"] } else { &[] };
     // `__appsTick` runs tasks for about 1 s at most and returns -2 when tasks are left.
     loop {
       let delay = self
         .engine
         .api()
-        .call_json(self.engine.ptr(), "__appsTick", &[], |value| {
-          self.engine.api().to_f64(self.engine.ptr(), value)
-        })
+        .call_json(
+          self.engine.ptr(),
+          "__appsTick",
+          std::mem::take(&mut arguments),
+          |value| self.engine.api().to_f64(self.engine.ptr(), value),
+        )
         .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
       if delay != -2. {
         // Delays can be fractional, so round up or the loop wakes before the timer is due.
@@ -729,6 +740,39 @@ mod tests {
             const plain = document.createElement('input'); plain.type = 'checkbox'; \
             plain.dispatchEvent(new Event('click')); [box.checked, seen[0], plain.checked].join()";
     assert_eq!(page.eval(script, "test").unwrap(), "true,change,false");
+  }
+
+  #[test]
+  fn storage_listeners_and_channels_make_no_host_calls_in_idle_tasks() {
+    let api = JavaScriptCore::load().unwrap();
+    let calls = |setup: &str| {
+      let page = JsContext::new(
+        api.clone(),
+        page_host(1, "<body></body>"),
+        Role::Renderer(1),
+      )
+      .unwrap();
+      page.eval(setup, "setup").unwrap();
+      page.tick().unwrap();
+      let start = crate::host::ops::HOST_CALLS.with(std::cell::Cell::get);
+      page
+        .eval(
+          "globalThis.n = 0; const next = () => { if (++n < 20) setTimeout(next, 0); }; next(); ''",
+          "test",
+        )
+        .unwrap();
+      while page.eval("String(n)", "test").unwrap() != "20" {
+        page.tick().unwrap();
+      }
+      crate::host::ops::HOST_CALLS.with(std::cell::Cell::get) - start
+    };
+    let base = calls("''");
+    assert_eq!(
+      calls(
+        "addEventListener('storage', () => {}); onstorage = () => {}; new BroadcastChannel('idle'); ''"
+      ),
+      base
+    );
   }
 
   #[test]

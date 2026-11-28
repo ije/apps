@@ -277,6 +277,9 @@ pub(super) unsafe extern "C" fn call(
   api.make_undefined(ctx)
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static HOST_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
 pub(super) fn dispatch(
   binding: &Binding,
   ctx: Ptr,
@@ -292,6 +295,8 @@ pub(super) fn dispatch(
     ..
   } = binding;
   let role = *role;
+  #[cfg(test)]
+  HOST_CALLS.with(|calls| calls.set(calls.get() + 1));
   let values = &args;
   if let Some(op) = op.strip_prefix("browser.") {
     anyhow::ensure!(
