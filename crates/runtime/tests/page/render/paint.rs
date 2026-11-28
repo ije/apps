@@ -273,6 +273,35 @@ fn shifted_boxes_keep_the_viewports_of_the_scrolls_in_them() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn svgs_far_outside_the_window_draw_as_copies_of_their_paint() {
+  // The icon at the top of a tall row goes far outside the window while the row still shows. Debug builds check
+  // each copied paint against a fresh one.
+  let rows = (0..40)
+    .map(|i| {
+      format!(
+        "<div class=r><svg width=14 height=14><circle cx=7 cy=7 r=6 fill=#36c /></svg>{i}</div>"
+      )
+    })
+    .collect::<String>();
+  run_hidden(
+    r#"
+        await load('rows.html');
+        for (let step = 0; step < 60; step++) {
+            await run('scrollBy(0, 53)');
+            await win.webContents.capturePage();
+        }
+        "#,
+    &[(
+      "rows.html",
+      &format!(
+        "<body style='margin:0'><style>.r{{height:400px;border-top:1px solid}}</style>{rows}</body>"
+      ),
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn gradients_that_scroll_into_view_draw_while_the_rest_copies() {
   // Each box rasters its gradient in its first paint, while the boxes above copy their last paint. Debug builds
   // check each copied paint against a fresh one.
