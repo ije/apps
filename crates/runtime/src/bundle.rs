@@ -361,6 +361,12 @@ pub(crate) fn local_path(
   }
 }
 
+// True when `path` is in `folder` after links resolve.
+pub(crate) fn inside(path: &Path, folder: &Path) -> bool {
+  std::fs::canonicalize(path)
+    .is_ok_and(|path| std::fs::canonicalize(folder).is_ok_and(|folder| path.starts_with(folder)))
+}
+
 pub(crate) fn local_file(
   assets: &HashMap<String, std::path::PathBuf>,
   base: Option<&url::Url>,
@@ -439,7 +445,7 @@ pub fn write(
       ));
     } else {
       ensure!(
-        name.ends_with(".js") || name == "package.json",
+        name.ends_with(".js") || name.starts_with("sheet-") || name == "package.json",
         "Unsupported bundle file: {name}"
       );
       bundle.files.push((name.as_str(), source.as_bytes()));

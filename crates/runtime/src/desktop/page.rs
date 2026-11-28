@@ -258,10 +258,9 @@ impl Desktop {
     // strings.
     let trusted = location.starts_with("apps:///")
       || !page
-        && file.as_ref().is_some_and(|path| {
-          std::fs::canonicalize(path)
-            .is_ok_and(|path| std::fs::canonicalize(&root).is_ok_and(|root| path.starts_with(root)))
-        });
+        && file
+          .as_ref()
+          .is_some_and(|path| crate::bundle::inside(path, &root));
     let bundled = self.host.borrow().app.scripts.clone();
     let scripts = doc
       .nodes

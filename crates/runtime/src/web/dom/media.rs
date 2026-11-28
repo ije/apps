@@ -29,7 +29,7 @@ fn new_canvas(node: &Node) -> Result<crate::render::raster::canvas::Canvas> {
 // Added to the node of a drawable element, this draws its snapshot and not the image of the node.
 const SNAPSHOT: usize = 1 << 32;
 
-pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
+pub(super) fn decoded(doc: &mut Document, state: &mut PageState) -> Result<Value> {
   let decoded = std::mem::take(
     &mut *state
       .media
@@ -38,6 +38,26 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
       .unwrap_or_else(PoisonError::into_inner),
   );
   let mut results = Vec::with_capacity(decoded.len());
+  let sheets = std::mem::take(
+    &mut *state
+      .media
+      .sheets
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner),
+  );
+  for (id, request, text) in sheets {
+    let current = state.media.decoding.get(&id) == Some(&request) && id < doc.nodes.len();
+    if current {
+      state.media.decoding.remove(&id);
+      doc.nodes[id].stylesheet = text
+        .as_deref()
+        .map(|text| Rc::new(crate::css::sheet::Stylesheet::parse(text)));
+      state.styles.cache.cssom.remove(&id);
+      state.styles.invalidate();
+      state.dirty = true;
+    }
+    results.push(json!([request, current && text.is_some()]));
+  }
   for (id, request, result) in decoded {
     if state.media.decoding.get(&id) != Some(&request) {
       results.push(json!([request, null]));

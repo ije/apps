@@ -170,6 +170,48 @@ impl Shared {
     })
   }
 
+  // The path of a page or a style sheet in `apps:///` URLs: its app path, so that relative URLs and
+  // `location.pathname` work, or a made-up name when the app path can't be a URL path.
+  fn app_url(&self, path: &Path, fallback: &str, extension: &str) -> String {
+    path
+      .strip_prefix(&self.root)
+      .ok()
+      .and_then(|path| path.to_str())
+      .map(|path| path.replace('\\', "/"))
+      .filter(|path| {
+        path
+          .bytes()
+          .all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
+          && !path.split('/').any(|part| part.is_empty() || part == "..")
+      })
+      // `~` can't be in an app path above, so this name is unique.
+      .unwrap_or_else(|| format!("{fallback}{}.{extension}", self.pages.borrow().len()))
+  }
+
+  // The URL of a style sheet that a `<link>` can load at runtime. Its file in the bundle is `sheet-` and its
+  // URL path. A sheet that fails to compile stays out of the bundle, with a warning.
+  fn sheet(&self, path: &Path, text: Option<String>) -> Option<String> {
+    if let Some((name, _)) = self.pages.borrow().get(path) {
+      return Some(format!("apps:///{}", &name["sheet-".len()..]));
+    }
+    let text = match text.map_or_else(|| css::css(path, None, &mut Vec::new(), self), Ok) {
+      Ok(text) => text,
+      Err(error) => {
+        eprintln!(
+          "apps: warning: {} is not bundled as a style sheet: {error:#}",
+          path.display()
+        );
+        return None;
+      }
+    };
+    let url = self.app_url(path, "sheet~", "css");
+    self
+      .pages
+      .borrow_mut()
+      .insert(path.to_owned(), (format!("sheet-{url}"), text));
+    Some(format!("apps:///{url}"))
+  }
+
   // The name of a bundled page.
   fn page(self: &Rc<Self>, target: PathBuf) -> Result<String> {
     let known = self
@@ -183,19 +225,7 @@ impl Shared {
         self.files.borrow_mut().insert(target.clone());
         // Reserve the name first: the page's own workers can resolve the page again.
         // Keep the app path, so `location.pathname` is what routers expect.
-        let name = target
-          .strip_prefix(&self.root)
-          .ok()
-          .and_then(|path| path.to_str())
-          .map(|path| path.replace('\\', "/"))
-          .filter(|path| {
-            path
-              .bytes()
-              .all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
-              && !path.split('/').any(|part| part.is_empty() || part == "..")
-          })
-          // `~` can't be in an app path above, so this name is unique.
-          .unwrap_or_else(|| format!("page~{}.html", self.pages.borrow().len()));
+        let name = self.app_url(&target, "page~", "html");
         self
           .pages
           .borrow_mut()
@@ -545,23 +575,7 @@ impl Builder {
       return Ok(Some(format!("apps:///script-{index}.js")));
     }
     if path.extension().is_some_and(|extension| extension == "css") {
-      let known = self
-        .shared
-        .pages
-        .borrow()
-        .get(path)
-        .map(|(name, _)| name.clone());
-      let name = match known {
-        Some(name) => name,
-        None => {
-          let text = css::css(path, None, &mut Vec::new(), &self.shared)?;
-          let mut pages = self.shared.pages.borrow_mut();
-          let name = format!("sheet-{}.css", pages.len());
-          pages.insert(path.to_owned(), (name.clone(), text));
-          name
-        }
-      };
-      return Ok(Some(format!("apps:///{name}")));
+      return Ok(self.shared.sheet(path, None));
     }
     let Some(name) = self.shared.asset_name(path) else {
       return Ok(None);

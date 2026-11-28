@@ -3959,14 +3959,16 @@
   // A stylesheet link loads a sheet of the build, a local file, or a remote sheet with the httpImport feature. With
   // `keep`, a link that has a sheet keeps it.
   HTMLLinkElement.prototype._loadSheet = function (keep = false) {
-    if (!this.isConnected) return;
+    // A detached link loads nothing, but drops the sheet of its old `href`, so it loads the new one when it joins.
+    if (!this.isConnected) { if (!keep) call('dom.link', this._id, null); return; }
     const href = this.getAttribute('href'), rel = this.getAttribute('rel') ?? '';
     // As in Chrome, a link that stops being a stylesheet drops its sheet, but its load still fires its event.
     if (!href || !/(^|\s)stylesheet(\s|$)/i.test(rel) || /(^|\s)alternate(\s|$)/i.test(rel)) { call('dom.link', this._id, null); return; }
     const load = this._sheetLoad = {}, url = resolved(href), current = () => load === this._sheetLoad && this.isConnected;
     (async () => {
       let done = call('dom.link', this._id, url, null, keep);
-      if (done === 'remote') { const response = await fetch(url), text = response.ok && await response.text(); done = text !== false && current() && call('dom.link', this._id, url, text); }
+      if (done?.request !== undefined) done = await new Promise(resolve => decodes.set(done.request, resolve));
+      else if (done === 'remote') { const response = await fetch(url), text = response.ok && await response.text(); done = text !== false && current() && call('dom.link', this._id, url, text); }
       return done;
     })().catch(() => false).then(done => { this._linked = undefined; this._sheet = null; setTimeout(() => { if (current()) dispatch(this, new Event(done ? 'load' : 'error')); }); });
   };

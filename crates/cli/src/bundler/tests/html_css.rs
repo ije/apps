@@ -128,14 +128,16 @@ fn page_script_stylesheets_become_bundled_sheets() {
   )
   .unwrap();
   fs::write(app.join("themes/light.css"), "body { color: black }").unwrap();
+  fs::write(app.join("themes/blue.css"), "body { color: blue }").unwrap();
+  fs::write(app.join("themes/broken.css"), "@import './missing.css';").unwrap();
   fs::write(
     app.join("page.js"),
-    "import light from './themes/light.css?url'; document.querySelector('link').href = matchMedia('(prefers-color-scheme: dark)').matches ? '/themes/dark.css' : light; console.log('/themes/missing.css', `/themes/dark.css`);",
+    "import light from './themes/light.css?url'; document.querySelector('link').href = matchMedia('(prefers-color-scheme: dark)').matches ? '/themes/dark.css' : light; console.log('/themes/missing.css', `/themes/dark.css`, '/themes/broken.css');",
   )
   .unwrap();
   fs::write(
     app.join("index.html"),
-    "<link rel=stylesheet href=themes/light.css><script type='module' src='./page.js'></script>",
+    "<link rel=stylesheet href=themes/light.css><link rel='alternate stylesheet' href=themes/blue.css><script type='module' src='./page.js'></script>",
   )
   .unwrap();
   let entry = app.join("main.js");
@@ -147,25 +149,27 @@ fn page_script_stylesheets_become_bundled_sheets() {
     .keys()
     .filter(|name| name.starts_with("sheet-"))
     .collect();
+  // The sheet of an HTML link is there too, so a script can set the link back to it.
   assert_eq!(
     sheets,
-    ["sheet-1.css", "sheet-2.css"],
+    [
+      "sheet-themes/blue.css",
+      "sheet-themes/dark.css",
+      "sheet-themes/light.css"
+    ],
     "{:?}",
     files.keys().collect::<Vec<_>>()
   );
-  let dark = files
-    .values()
-    .find(|text| text.contains("background"))
-    .unwrap();
+  let dark = &files["sheet-themes/dark.css"];
   assert!(
     dark.contains(".base") && dark.contains(&format!("apps:///{cover}")),
     "{dark}"
   );
   let output = files.values().cloned().collect::<String>();
   assert!(
-    output.contains(r#"? \"apps:///sheet-1.css\" : "#)
-      && output.contains(r#"console.log(\"/themes/missing.css\", \"apps:///sheet-1.css\")"#)
-      && output.contains(r#"$appsDefault = \"apps:///sheet-2.css\""#),
+    output.contains(r#"? \"apps:///themes/dark.css\" : "#)
+      && output.contains(r#"console.log(\"/themes/missing.css\", \"apps:///themes/dark.css\", \"/themes/broken.css\")"#)
+      && output.contains(r#"$appsDefault = \"apps:///themes/light.css\""#),
     "{output}"
   );
 }

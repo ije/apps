@@ -87,11 +87,28 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
       let href = node.attrs.get("href").context("Stylesheet has no href")?;
       let text = match remote(parent, href, http)? {
         Some((path, text)) => css(&path, Some(text), &mut Vec::new(), shared)?,
-        None => css(&shared.local(parent, href)?, None, &mut Vec::new(), shared)?,
+        None => {
+          let path = shared.local(parent, href)?;
+          let text = css(&path, None, &mut Vec::new(), shared)?;
+          // A script can set the `href` of a link back to this file.
+          shared.sheet(&path, Some(text.clone()));
+          text
+        }
       };
       node
         .attrs
         .insert(apps_runtime::bundle::LINK_SHEET.into(), text);
+    } else if node.tag == "link"
+      && let Some(href) = node.attrs.get("href")
+      && node.attrs.get("rel").is_some_and(|rel| {
+        rel
+          .split_ascii_whitespace()
+          .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+      })
+      && let Ok(path) = shared.local(parent, href)
+    {
+      // An alternate sheet loads when a script makes it a stylesheet.
+      shared.sheet(&path, None);
     } else if node.tag == "script" {
       let (classic, preload) = match node
         .attrs

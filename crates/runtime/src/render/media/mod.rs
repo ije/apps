@@ -40,6 +40,12 @@ pub(crate) type CanvasSource = (
   Rc<tiny_skia::Pixmap>,
 );
 
+// A node, its request and the text of its sheet, or `None` when the file can't be read.
+pub(crate) type Sheet = (usize, u64, Option<String>);
+
+// Image and sheet loads share one count, because the page waits for both by request.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 pub struct Media {
   pub canvases: rustc_hash::FxHashMap<usize, crate::render::raster::canvas::Canvas>,
@@ -52,6 +58,8 @@ pub struct Media {
   pub(crate) recycled: Vec<(usize, Arc<renderer::RenderImage>)>,
   pub(crate) recycled_nodes: HashSet<usize>,
   pub(crate) decoded: Arc<Mutex<Vec<(usize, u64, Decoded)>>>,
+  // The text of local style sheets that `<link>` elements read on the image threads.
+  pub(crate) sheets: Arc<Mutex<Vec<Sheet>>>,
   pub(crate) frames: Frames,
   pub(crate) placeholders: rustc_hash::FxHashMap<usize, Placeholder>,
   pub(crate) decoding: rustc_hash::FxHashMap<usize, u64>,
@@ -154,13 +162,31 @@ impl Media {
     Some(Source::Shared(pixels))
   }
 
+  // Reads a local style sheet off this thread. Like images, only a regular file of at most 64 MB.
+  pub(crate) fn load_sheet(&mut self, id: usize, path: std::path::PathBuf) -> Value {
+    let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    self.decoding.insert(id, request);
+    let (sheets, wake) = (self.sheets.clone(), crate::jsc::Waker::current());
+    crate::render::raster::image::decode_later(Box::new(move || {
+      let text = std::fs::metadata(&path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 64 << 20)
+        .then(|| std::fs::read_to_string(&path).ok())
+        .flatten();
+      sheets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((id, request, text));
+      wake.wake();
+    }));
+    json!({ "request": request })
+  }
+
   pub(crate) fn load_image(
     &mut self,
     id: usize,
     read: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
   ) -> Value {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let request = NEXT.fetch_add(1, Ordering::Relaxed);
+    let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     self.decoding.insert(id, request);
     let (decoded, wake) = (self.decoded.clone(), crate::jsc::Waker::current());
     crate::render::raster::image::decode_later(Box::new(move || {

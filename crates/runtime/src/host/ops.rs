@@ -981,6 +981,7 @@ impl Host {
         if args[3] == true && page.doc.nodes[node].stylesheet.is_some() {
           return Ok(json!(true));
         }
+        state.media.decoding.remove(&node);
         let http = self.app.features.has(crate::bundle::Feature::HttpImport);
         let text = match (args[1].as_str(), args[2].as_str()) {
           (_, Some(text)) => http.then(|| text.to_owned()),
@@ -993,12 +994,19 @@ impl Host {
                 return Ok(json!("remote"));
               }
               None
-            } else if url.scheme() == "apps" && url.path().starts_with("/sheet-") {
-              let text = self.app.scripts.get(&url.path()[1..]);
+            } else if url.scheme() == "apps" {
+              let text = self.app.scripts.get(&format!("sheet-{}", &url.path()[1..]));
               text.map(|text| String::from_utf8_lossy(text).into_owned())
             } else {
-              crate::bundle::local_path(&self.app.assets, base, &url)
-                .and_then(|path| std::fs::read_to_string(path).ok())
+              // A local page links only the files in its own folder.
+              let folder = base.to_file_path().ok();
+              let folder = folder.as_deref().and_then(std::path::Path::parent);
+              match crate::bundle::local_path(&self.app.assets, base, &url) {
+                Some(path) if folder.is_some_and(|folder| crate::bundle::inside(&path, folder)) => {
+                  return Ok(state.media.load_sheet(node, path));
+                }
+                _ => None,
+              }
             }
           }
         };

@@ -110,7 +110,7 @@ pub fn call(
     "dom.client" => geometry::client(id()?, args, doc, state, viewport),
     "dom.overflow" => geometry::overflow(id()?, args, doc, state, viewport),
     "dom.skipped" => geometry::skipped(id()?, args, doc, state, viewport),
-    "dom.decoded" => media::decoded(state),
+    "dom.decoded" => media::decoded(doc, state),
     "dom.frames" => media::frames(state),
     "dom.canvas" => media::canvas(id()?, args, doc, state),
     "dom.canvasURL" => media::canvas_url(id()?, args, doc, state),
