@@ -1992,6 +1992,89 @@ fn structured_clone_follows_chrome() {
 }
 
 #[test]
+fn process_rejection_events_follow_late_await() {
+  run(
+    r#"
+        const {assert}=__apps,seen=[],wait=()=>new Promise(resolve=>setTimeout(resolve,10));
+        const onUnhandled=reason=>seen.push('unhandled:'+reason),onHandled=promise=>seen.push('handled:'+(promise===rejected));
+        process.on('unhandledRejection',onUnhandled);process.on('rejectionHandled',onHandled);
+        const rejected=Promise.reject('late');
+        (async()=>{try{await Promise.reject('now')}catch{}})();
+        await wait();
+        (async()=>{try{await rejected}catch{}})();
+        await wait();
+        process.off('unhandledRejection',onUnhandled);process.off('rejectionHandled',onHandled);
+        assert.deepStrictEqual(seen,['unhandled:late','handled:true']);
+    "#,
+  );
+}
+
+#[test]
+fn pending_async_wasm_keeps_scripts_and_workers_alive() {
+  // A 4 MB module of 20000 functions, so the compile ends after the script.
+  let module = "const leb=n=>{const o=[];do{let b=n&127;n>>>=7;if(n)b|=128;o.push(b)}while(n);return o};const N=20000,body=[0,...Array(200).fill(1),11],fn=[...leb(body.length),...body],code=[...leb(N)];for(let i=0;i<N;i++)code.push(...fn);const sec=(id,c)=>[id,...leb(c.length),...c];const bytes=new Uint8Array([0,97,115,109,1,0,0,0,...sec(1,[1,96,0,0]),...sec(3,[...leb(N),...Array(N).fill(0)]),...sec(10,code)]);";
+  // Compiles that start in top-level code, in a timer and in a worker's message handler.
+  let compile = "WebAssembly.compile(bytes).then(()=>done('compiled'))";
+  let worker = |start: String| {
+    format!(
+      "const w=new(require('node:worker_threads').Worker)(`const{{parentPort}}=require('node:worker_threads'),done=m=>parentPort.postMessage(m);{module}{start}`,{{eval:true}});w.on('message',console.log);w.postMessage(1);"
+    )
+  };
+  let mut files = vec![
+    ("package.json".to_owned(), "{}".to_owned()),
+    (
+      "main.js".to_owned(),
+      format!("const done=console.log;{module}{compile};"),
+    ),
+    (
+      "timer.js".to_owned(),
+      format!("const done=console.log;{module}setTimeout(()=>{compile},0);"),
+    ),
+    ("worker.js".to_owned(), worker(format!("{compile};"))),
+    (
+      "worker-timer.js".to_owned(),
+      worker(format!("setTimeout(()=>{compile},0);")),
+    ),
+    (
+      "worker-message.js".to_owned(),
+      worker(format!("parentPort.once('message',()=>{compile});")),
+    ),
+  ];
+  files.sort();
+  let dir = tempfile::tempdir().unwrap();
+  let bundle = dir.path().join("bundle.json");
+  std::fs::write(&bundle, serde_json::json!({ "files": files }).to_string()).unwrap();
+  let exited: Vec<_> = files
+    .iter()
+    .filter(|(name, _)| name.ends_with(".js"))
+    .filter(|(script, _)| {
+      let output = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+        .arg(script)
+        .env("ELECTRON_RUN_AS_NODE", "1")
+        .env("APPS_DEV_BUNDLE", &bundle)
+        .output()
+        .unwrap();
+      !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("compiled")
+    })
+    .map(|(script, _)| script.as_str())
+    .collect();
+  assert!(exited.is_empty(), "Exited before the compile: {exited:?}");
+}
+
+#[test]
+fn worker_finalization_registry_callbacks_run() {
+  run(
+    r#"
+        const {worker_threads:{Worker}}=__apps;
+        const worker=new Worker(`const{parentPort}=require('node:worker_threads');let released=0,rounds=0;const registry=new FinalizationRegistry(()=>released++);const step=()=>{for(let i=0;i<20000;i++)registry.register({data:new Array(16)},i);if(released>=1000||++rounds===500)parentPort.postMessage(released);else setTimeout(step,1)};step();`,{eval:true});
+        const released=await new Promise(resolve=>worker.once('message',resolve));
+        await worker.terminate();
+        if(released<1000)throw Error(`${released} callbacks ran`);
+    "#,
+  );
+}
+
+#[test]
 fn worker_messages_ports_and_listener_errors() {
   run(
     r#"

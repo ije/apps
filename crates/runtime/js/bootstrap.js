@@ -44,13 +44,6 @@
     return native(op, ...args);
   };
   Object.defineProperty(globalThis, '__appsBridgeDeliver', { value: (...message) => { __appsBridgeReceive(...message); __appsBridgeDrain(); } });
-  const finalizers = new Set();
-  let collected = new WeakRef({});
-  globalThis.__appsFinalizers = class {
-    constructor(release) { this.release = release; this.live = new Set(); this.tokens = new WeakMap(); finalizers.add(this); }
-    register(object, value, token) { const entry = { ref: new WeakRef(object), value }; this.live.add(entry); if (token) this.tokens.set(token, entry); }
-    unregister(token) { const entry = this.tokens.get(token); if (!entry) return false; this.live.delete(entry); this.tokens.delete(token); return true; }
-  };
   const inspector = globalThis.__appsInspect, { inspect, formatWithOptions } = inspector;
   delete globalThis.__appsInspect;
   const nodeRole = !(typeof role === 'object' && 'renderer' in role);
@@ -261,8 +254,6 @@
     if (phase === 1) {
       phase = 2;
       try {
-        // WeakRef targets only die in a GC, so sweep only after the canary is collected.
-        if (!collected.deref()) { collected = new WeakRef({}); for (const registry of finalizers) for (const entry of registry.live) if (!entry.ref.deref()) { registry.live.delete(entry); registry.release(entry.value); } }
         globalThis.__appsDomSweep?.();
         globalThis.__appsDecoded?.();
         globalThis.__appsGPUPoll?.();
@@ -526,6 +517,7 @@
     if (!event.defaultPrevented) hooks.report(error);
   };
   addEventListener('unhandledrejection', event => { if (!process.listenerCount('unhandledRejection')) return; event.preventDefault(); process.emit('unhandledRejection', event.reason, event.promise); });
+  addEventListener('rejectionhandled', event => process.emit('rejectionHandled', event.promise));
   const output = fd => {
     const tty = node.tty.isatty(fd), writable = new (stream().Writable)({ write(data, _encoding, done) { call('process.write', fd, data); done(); } });
     // Writes stay synchronous so they keep their order with console output.

@@ -179,6 +179,9 @@ pub struct JavaScriptCore {
   // An older library has no such functions. Buffers are then copied, and shared buffers can't be sent.
   contents: payload::Contents,
   terminate: unsafe extern "C" fn(Ptr),
+  set_deferred: unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
+  run_deferred: unsafe extern "C" fn(Ptr) -> bool,
+  deferred_waker: std::cell::OnceCell<Box<Waker>>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
   create: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
@@ -391,6 +394,12 @@ impl JavaScriptCore {
         let path = library_path(&std::env::current_exe()?, std::env::consts::OS)?;
         let library = unsafe { open_library(&path) }
           .with_context(|| format!("Cannot load Bun JavaScriptCore from {}", path.display()))?;
+        // The newest function of jsc.patch.
+        ensure!(
+          unsafe { library.get::<Ptr>(b"JSContextGroupRunDeferredWork\0") }.is_ok(),
+          "{} is older than this runtime. Run bash scripts/build-jsc.sh",
+          path.display()
+        );
         let _ = LIBRARY.set((library, path));
         LIBRARY.get().unwrap()
       }
@@ -463,6 +472,9 @@ impl JavaScriptCore {
         inspectable: *library.get(b"JSGlobalContextSetInspectable\0")?,
         extra_memory: *library.get(b"JSReportExtraMemoryCost\0")?,
         terminate: *library.get(b"JSContextGroupTerminate\0")?,
+        set_deferred: *library.get(b"JSContextGroupSetDeferredWorkCallback\0")?,
+        run_deferred: *library.get(b"JSContextGroupRunDeferredWork\0")?,
+        deferred_waker: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
           bytes: *library.get(b"JSContentsGetBytes\0")?,
@@ -658,6 +670,26 @@ impl JavaScriptCore {
     over
   }
 
+  // Runs FinalizationRegistry callbacks and async Wasm results that are due. JSC wakes the thread when they are.
+  // Returns true while work is still to come, like an async Wasm compile, which keeps a script or worker alive.
+  pub(crate) fn run_deferred(&self) -> bool {
+    self.deferred_waker.get_or_init(|| {
+      extern "C" fn wake(waker: Ptr) {
+        unsafe { &*waker.cast::<Waker>() }.wake();
+      }
+      let waker = Box::new(Waker::current());
+      unsafe {
+        (self.set_deferred)(
+          self.group,
+          Some(wake),
+          ptr::from_ref(&*waker).cast_mut().cast(),
+        )
+      };
+      waker
+    });
+    self.timed(|| unsafe { (self.run_deferred)(self.group) })
+  }
+
   pub(crate) fn terminator(&self) -> Terminator {
     Terminator(self.group as usize, self.terminate)
   }
@@ -702,6 +734,9 @@ impl JavaScriptCore {
 
 impl Drop for JavaScriptCore {
   fn drop(&mut self) {
+    if self.deferred_waker.get().is_some() {
+      unsafe { (self.set_deferred)(self.group, None, ptr::null_mut()) };
+    }
     unsafe { (self.group_release)(self.group) };
   }
 }

@@ -62,7 +62,7 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
   while engine.eval_page(NEXT, "apps:worker")? == "true" {}
   while !job.stop.load(Ordering::Acquire) {
     let delay = engine.tick()?;
-    if job.ends && delay != 0 && engine.call("__appsAlive", &[])? != "true" {
+    if job.ends && delay != 0 && !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
       break;
     }
     crate::jsc::idle(true);

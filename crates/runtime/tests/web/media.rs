@@ -499,3 +499,68 @@ fn sources_from_inner_html_start_the_load() {
     "true"
   );
 }
+
+#[test]
+fn players_live_with_their_nodes_not_their_wrappers() {
+  let (host, engine, base) = page(apps_runtime::bundle::Features::NONE);
+  let time = |id: u64| host.borrow().store.borrow().players[&1].time(id);
+  let collect = || {
+    for _ in 0..4 {
+      engine.collect_garbage();
+      engine.tick().unwrap();
+      engine.eval("__appsDomSweep(true)", "media-test").unwrap();
+    }
+  };
+  engine
+    .eval(
+      &format!("document.body.innerHTML = `<audio src='{base}tone.wav'></audio>`; document.querySelector('audio').play()"),
+      "media-test",
+    )
+    .unwrap();
+  let check = "(() => { const media = document.querySelector('audio'); return media.currentTime > 0.05 ? (media.pause(), globalThis.paused = media.currentTime, 'paused') : 'pending'; })()";
+  assert_eq!(wait(&engine, check), "paused");
+  let id: u64 = engine
+    .eval("document.querySelector('audio')._id", "media-test")
+    .unwrap()
+    .parse()
+    .unwrap();
+  engine
+    .eval(
+      "globalThis.weak = new WeakRef(document.querySelector('audio'))",
+      "media-test",
+    )
+    .unwrap();
+  collect();
+  // The parent holds the wrapper of an attached node, so the wrapper and its media state stay.
+  assert_eq!(
+    engine
+      .eval(
+        "weak.deref() === document.querySelector('audio')",
+        "media-test"
+      )
+      .unwrap(),
+    "true"
+  );
+  assert!(
+    time(id) > 0.,
+    "A GC closed the player of an element in the document"
+  );
+  engine
+    .eval("document.querySelector('audio').play()", "media-test")
+    .unwrap();
+  assert_eq!(
+    wait(
+      &engine,
+      "document.querySelector('audio').currentTime > paused + 0.05 ? 'played' : 'pending'"
+    ),
+    "played"
+  );
+  engine
+    .eval(
+      "(() => { const media = document.querySelector('audio'); media.pause(); media.remove(); })()",
+      "media-test",
+    )
+    .unwrap();
+  collect();
+  assert_eq!(time(id), 0., "A dropped element keeps its player");
+}

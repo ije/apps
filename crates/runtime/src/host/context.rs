@@ -500,6 +500,7 @@ impl JsContext {
       napi.sweep();
       napi.drain();
     }
+    self.engine.api().run_deferred();
     // `__appsTick` runs tasks for about 1 s at most and returns -2 when tasks are left.
     loop {
       let delay = self
