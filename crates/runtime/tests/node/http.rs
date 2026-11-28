@@ -246,3 +246,8 @@ fn gunzip_takes_a_numeric_flush_option() {
     "#,
   );
 }
+
+#[test]
+fn process_has_the_node_to_string_tag() {
+  run("__apps.assert.strictEqual(Object.prototype.toString.call(process),'[object process]');");
+}

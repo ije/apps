@@ -480,6 +480,7 @@
       queueMicrotask(() => { process.emit('warning', warning); if (!process.noProcessWarnings) console.error(`(node:${info.pid}) ${warning.code ? `[${warning.code}] ` : ''}${warning.name}: ${warning.message}`); });
     },
   });
+  Object.defineProperty(process, Symbol.toStringTag, { value: 'process', configurable: true });
   Object.assign(process, {
     resourceUsage: () => call('node.process.resourceUsage'),
     abort() { call('node.process.abort'); },
