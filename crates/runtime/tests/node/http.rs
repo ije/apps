@@ -586,3 +586,20 @@ fn ws_clients_send_their_headers() {
     "#,
   );
 }
+
+#[test]
+fn https_requests_run_in_node_https_frames() {
+  let plain = tls_server(CERT, KEY, None);
+  run(
+    &(format!("const plain={plain},ca=`{CERT}`;")
+      + r#"
+        const {assert,http,https}=__apps;
+        // agent-base reads its protocol from the stack, like this agent.
+        const secure=()=>new Error().stack.split('\n').some(line=>line.includes('node:https:'));
+        class Sniffing extends https.Agent{get protocol(){return secure()?'https:':'http:';}set protocol(_){} get defaultPort(){return secure()?443:80;}set defaultPort(_){}}
+        assert.strictEqual(await new Promise((resolve,reject)=>https.get({host:'127.0.0.1',port:plain,ca,agent:new Sniffing()},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));}).on('error',reject)),200);
+        let seen;class Probe extends http.Agent{addRequest(req){seen=secure();req.on('error',()=>{});req.destroy();}}
+        http.get({host:'127.0.0.1',port:plain,agent:new Probe()});assert.strictEqual(seen,false);
+    "#),
+  );
+}
