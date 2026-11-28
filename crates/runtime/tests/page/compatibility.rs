@@ -1437,6 +1437,31 @@ fn node_fs_watchers_share_one_thread_and_route_events() {
   assert_eq!(engine.eval("result", "test").unwrap(), "ok");
 }
 
+#[cfg(unix)]
+#[test]
+fn node_fs_watch_changes_apply_once_per_task_and_nested_watches_keep_working() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = serde_json::to_string(dir.path()).unwrap();
+  run(&format!(
+    r#"const {{fs,path,assert}}=__apps,root=fs.realpathSync({root}),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+        for(let i=0;i<2000;i++)fs.mkdirSync(path.join(root,'d'+i));
+        let start=Date.now();const many=[];for(let i=0;i<2000;i++)many.push(fs.watch(path.join(root,'d'+i)));const add=Date.now()-start;
+        await sleep(0);start=Date.now();for(const watcher of many)watcher.close();await sleep(0);const close=Date.now()-start;
+        assert.ok(add<1000&&close<1000,`2000 watches: add ${{add}} ms, close ${{close}} ms`);
+        const seen={{deep:[],child:[],plain:[]}},until=async test=>{{for(let i=0;i<300&&!test();i++)await sleep(10);assert.ok(test(),JSON.stringify(seen));}};
+        const x=path.join(root,'x'),y=path.join(x,'y');fs.mkdirSync(y,{{recursive:true}});
+        const deep=fs.watch(x,{{recursive:true}},(_,name)=>seen.deep.push(name)),child=fs.watch(y,(_,name)=>seen.child.push(name));await sleep(300);
+        fs.writeFileSync(path.join(y,'one.txt'),'1');await until(()=>seen.deep.includes(path.join('y','one.txt'))&&seen.child.includes('one.txt'));await sleep(300);
+        if(process.platform==='darwin')assert.deepStrictEqual([seen.deep.filter(name=>name===path.join('y','one.txt')).length,seen.child.filter(name=>name==='one.txt').length],[1,1]);
+        child.close();await sleep(300);seen.deep=[];fs.writeFileSync(path.join(y,'two.txt'),'1');await until(()=>seen.deep.includes(path.join('y','two.txt')));
+        deep.close();
+        const plain=fs.watch(x,(_,name)=>seen.plain.push(name)),upgrade=fs.watch(x,{{recursive:true}});await sleep(300);upgrade.close();await sleep(300);
+        fs.writeFileSync(path.join(x,'three.txt'),'1');await until(()=>seen.plain.includes('three.txt'));plain.close();
+        assert.throws(()=>fs.watch(path.join(root,'missing')),{{code:'ENOENT'}});
+    "#
+  ));
+}
+
 #[test]
 fn node_zlib_streams_crypto_digests_and_os_priority() {
   run(
