@@ -304,17 +304,17 @@ impl Desktop {
       })
       .collect::<Vec<_>>();
     // The window preload runs after the preload scripts of the page, as Electron runs it after the session preloads.
-    if let Some(name) = self
+    let window_script = self
       .views
       .get(&id)
-      .and_then(|view| view.script.as_ref())
-      .filter(|_| trusted)
-    {
+      .and_then(|view| view.script.clone())
+      .filter(|_| trusted);
+    if let Some(name) = &window_script {
       match bundled
         .get(name)
         .and_then(|source| std::str::from_utf8(source).ok())
       {
-        Some(source) => scripts.push(("preload", Cow::Borrowed(source))),
+        Some(source) => scripts.push(("preload", Cow::Borrowed(source), name)),
         None => eprintln!("apps: missing bundled script {name}"),
       }
     }
