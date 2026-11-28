@@ -4,7 +4,7 @@ Pages get the standard DOM API (nodes, elements, events, ranges, selection, obse
 
 | Feature | Support |
 |---|---|
-| `NodeList`, `HTMLCollection` | Live, as in browsers, but they are real arrays or proxies of arrays, so they also have array methods. The elements of `children` are not its properties by `id` and `name`: use `children.namedItem()`. `attributes` is a static list |
+| `NodeList`, `HTMLCollection` | Live, as in browsers, but they are real arrays or proxies of arrays, so they also have array methods. A page that changes the array of `childNodes` or `children` changes only that array, and the next change of the children that finds it changed makes it again. The elements of `children` are not its properties by `id` and `name`: use `children.namedItem()`. `attributes` is a static list |
 | XML documents | The elements of an XML document match CSS selectors without case and with their prefix. `innerHTML` of an XML element parses as HTML when it is set. A copy of a CDATA section is text, and a processing instruction inside a copied node is a comment. Entities of a DTD give text: their markup and the default attributes of a DTD are ignored, and external and XHTML entities are errors |
 | Named access | Elements are not globals by their `id`, so `window.foo` for `<div id="foo">` is `undefined`. Use `document.getElementById()`. Forms don't have their controls as properties, so `form.username` is `undefined`. Use `form.elements.username` |
 | `window` | `top`, `parent` and `frames` are the window itself. It has no `opener`, `name`, `closed`, `origin`, `isSecureContext`, `close()`, `focus()`, `blur()`, `print()`, `stop()`, `moveTo()` or `resizeTo()`. Use IPC to ask the main process to close, focus or move the window |

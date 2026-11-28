@@ -205,19 +205,21 @@
     (node._lists ??= [null, null])[i] = list[listRef] ??= new WeakRef(list);
     return list;
   };
+  // The page can write to these arrays. A list that is not as expected around the change is made again.
   const listInsert = (node, kid, at) => {
     const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1), kids = node._m.kids;
-    if (nodes) if (at === kids.length - 1) nodes.push(of(kid)); else nodes.splice(at, 0, of(kid));
-    if (elements) {
-      let next = at + 1;
-      while (next < kids.length && kids[next].tag[0] === '#') next++;
-      if (next === kids.length) elements.push(of(kid)); else elements.splice(elements.indexOf(of(kids[next])), 0, of(kid));
-    }
+    let next = at + 1;
+    if (elements) while (next < kids.length && kids[next].tag[0] === '#') next++;
+    const i = elements && next < kids.length ? elements.indexOf(of(kids[next])) : 0;
+    if (nodes && (nodes.length !== kids.length - 1 || at < nodes.length && nodes[at] !== of(kids[at + 1])) || i < 0) return relist(node._m);
+    if (nodes) if (at === nodes.length) nodes.push(of(kid)); else nodes.splice(at, 0, of(kid));
+    if (elements) if (next === kids.length) elements.push(of(kid)); else elements.splice(i, 0, of(kid));
   };
   const listRemove = (node, kid, at) => {
-    const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1);
+    const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1), i = elements ? elements.indexOf(of(kid)) : 0;
+    if (nodes && (nodes.length !== node._m.kids.length + 1 || nodes[at] !== of(kid)) || i < 0) return relist(node._m);
     if (nodes) nodes.splice(at, 1);
-    if (elements) elements.splice(elements.indexOf(of(kid)), 1);
+    if (elements) elements.splice(i, 1);
   };
   const relist = rec => {
     const node = rec.ref?.deref();
