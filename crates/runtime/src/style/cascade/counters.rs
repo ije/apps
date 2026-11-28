@@ -11,6 +11,15 @@ pub(crate) fn list_item(style: &Style) -> bool {
   style.get(Prop::DISPLAY) == Some("list-item")
 }
 
+fn container(tag: &str) -> bool {
+  matches!(tag, "ol" | "ul" | "menu" | "dir")
+}
+
+// Whether a node changes or reads a counter, so that the lists around it count again when it joins, leaves or moves.
+pub(crate) fn counts(node: &crate::dom::Node, style: &Style, flags: u16) -> bool {
+  flags & COUNTED != 0 || list_item(style) || container(&node.tag)
+}
+
 // A counter: its interned name, its value, the node whose end drops it, and the parent of the node that made it.
 type Counter = (u32, i64, usize, usize);
 type Names = Rc<FxHashMap<Box<str>, u32>>;
@@ -90,8 +99,7 @@ pub(crate) fn number_lists(
       if at == usize::MAX {
         left.push(id);
       }
-      at != usize::MAX
-        && (id == usize::MAX || list_item(&styles[id]) || style_flags[id] & COUNTED != 0)
+      at != usize::MAX && (id == usize::MAX || counts(&doc.nodes[id], &styles[id], style_flags[id]))
     })
     .map(|(_, at)| at)
     .collect();
@@ -377,7 +385,7 @@ pub(crate) fn number_lists(
         }
         let style = &styles[id];
         let ol = node.tag == "ol";
-        if ol || matches!(node.tag.as_str(), "ul" | "menu") || style.contains(Prop::COUNTER_RESET) {
+        if container(&node.tag) || style.contains(Prop::COUNTER_RESET) {
           // Like Chrome, only an `<ol>` takes `start` and `reversed`.
           let list = if ol {
             (
@@ -396,7 +404,7 @@ pub(crate) fn number_lists(
           if parent == stop {
             sibling = old;
           }
-          if matches!(node.tag.as_str(), "ol" | "ul" | "menu") {
+          if container(&node.tag) {
             let first = match list {
               (start, true) => start
                 .unwrap_or(

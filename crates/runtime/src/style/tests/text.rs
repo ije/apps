@@ -1199,3 +1199,106 @@ fn list_markers_count_like_chrome_beside_css_counters() {
     ["\"4\"", "\"1\"", "\"4\"", "\"5\"", "\"8\"", "\"9\""]
   );
 }
+
+#[test]
+fn an_empty_list_that_joins_or_leaves_resets_list_item_for_its_next_siblings() {
+  let mut doc = Document::parse(&format!(
+    "<style>.st::before{{content:counter(list-item)}}</style><div id=d><ol><li>a</li><li>b</li></ol><p class=st id=x>x</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let (d, x) = (element(&doc, "#d"), element(&doc, "#x"));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let text = |out: &ComputedStyles| {
+    out.generated(x).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+  };
+  assert_eq!(
+    text(&incremental(&doc, &mut cache, &mut last, [800., 600.])).as_deref(),
+    Some("\"2\"")
+  );
+  let added = doc.nodes.len();
+  let mut list = crate::dom::Node {
+    tag: "ol".into(),
+    parent: Some(d),
+    ..Default::default()
+  };
+  list.attrs.insert("start".into(), "10".into());
+  doc.nodes.push(list);
+  doc.nodes.get_mut(d).unwrap().children.insert(1, added);
+  assert_eq!(
+    text(&incremental(&doc, &mut cache, &mut last, [800., 600.])).as_deref(),
+    Some("\"9\"")
+  );
+  doc.nodes[added].parent = None;
+  doc.nodes[d].children.retain(|&child| child != added);
+  assert_eq!(
+    text(&incremental(&doc, &mut cache, &mut last, [800., 600.])).as_deref(),
+    Some("\"2\"")
+  );
+}
+
+#[test]
+fn moving_nodes_that_count_nothing_numbers_nothing() {
+  let filler = "<div><p>filler <b>x</b></p></div>".repeat(100);
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c><p>a</p></div><main id=m>{filler}</main>"
+  ));
+  let main = element(&doc, "#m");
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let moved = doc.nodes[main].children.remove(0);
+  doc.nodes[main].children.push(moved);
+  crate::style::cascade::moves::SCANNED.with(|scanned| scanned.set(0));
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    crate::style::cascade::moves::SCANNED.with(|scanned| scanned.get()),
+    0
+  );
+  let scopes = |out: &ComputedStyles| out.counting.as_ref().unwrap().scopes.clone();
+  assert!(Rc::ptr_eq(&scopes(&first), &scopes(&out)));
+}
+
+#[test]
+fn moving_a_plain_wrapper_of_counted_nodes_counts_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c id=c><p>a</p><div id=w><section><p id=b>b</p></section></div><p id=z>z</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let [c, w, b, z] = ["#c", "#w", "#b", "#z"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  doc.nodes[c].children.retain(|&child| child != w);
+  doc.nodes[c].children.push(w);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let text = |id| {
+    out.generated(id).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+  };
+  assert_eq!(
+    [text(z), text(b)],
+    [Some("\"2\"".into()), Some("\"3\"".into())]
+  );
+}
+
+#[test]
+fn dir_lists_reset_list_item_like_chrome() {
+  let doc = Document::parse(
+    "<style>li::before{content:counter(list-item)}</style><ol><li>o</li></ol><dir><li id=a>a</li><li id=b>b</li></dir><dir><li id=c>c</li></dir>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let item = |selector| computed.list_items.get(&element(&doc, selector)).copied();
+  assert_eq!(["#a", "#b", "#c"].map(item), [Some(1), Some(2), Some(1)]);
+}

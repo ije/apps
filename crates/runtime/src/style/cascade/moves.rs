@@ -2,8 +2,8 @@
 use crate::css::properties::{Style, Vars};
 use crate::dom::{Document, SelectorCache};
 use crate::style::Shadows;
-use crate::style::cascade::computed::{COUNTED, ComputedStyles};
-use crate::style::cascade::counters::list_item;
+use crate::style::cascade::computed::ComputedStyles;
+use crate::style::cascade::counters::counts;
 use crate::style::cascade::{Styled, TreeWalk};
 use rustc_hash::FxHashSet;
 use std::rc::Rc;
@@ -30,14 +30,15 @@ pub(crate) fn mark_moves(
     changed.resize(doc.nodes.len(), 0);
   }
   if let Some(old) = styled.filter(|old| !walk.walk.holds(&old.nodes)) {
-    // The new parent of an element that joined numbers again when the element counts, which the numbering checks
-    // after the cascade. An element that left goes with `usize::MAX`, so the numbering drops what it kept of it. The old parents of the elements that left and counted, or moved, number again too. Text and
-    // comments need no new count. Slots are parents only in the composed walk, so all trees count then.
+    // The lists around the elements that joined, left or moved count again when one of them counts. For a node that
+    // joined or did not count before, the numbering checks it after the cascade. An element that left goes with
+    // `usize::MAX`, so the numbering drops what it kept of it. Text and comments need no new count. Slots are parents
+    // only in the composed walk, so all trees count then.
     if let Some(recount) = recount {
       let trees = walk.trees.iter().map(|tree| (usize::MAX, tree.0));
       match walk.walk.moved_since(old.serial) {
         Some(moved) => {
-          let (mut placed, mut left, mut counted) = (FxHashSet::default(), Vec::new(), false);
+          let (mut shifted, mut left, mut counted) = (Vec::new(), Vec::new(), false);
           for &id in moved {
             let Some(node) = doc
               .nodes
@@ -46,21 +47,30 @@ pub(crate) fn mark_moves(
             else {
               continue;
             };
+            let old = (&out.values[id as usize], out.flags[id as usize]);
             if !walk.walk.contains(id as usize) {
-              counted |=
-                out.flags[id as usize] & COUNTED != 0 || list_item(&out.values[id as usize]);
+              counted |= counts(node, old.0, old.1);
               left.push(id);
               recount.push((id as usize, usize::MAX));
-            } else if Rc::ptr_eq(&out.values[id as usize], unstyled) {
+            } else if Rc::ptr_eq(old.0, unstyled) {
               recount.extend(node.parent.map(|parent| (id as usize, parent)));
             } else {
-              recount.extend(node.parent.map(|parent| (usize::MAX, parent)));
-              placed.insert(id);
+              counted |= counts(node, old.0, old.1);
+              shifted.push(id);
             }
           }
-          if counted {
-            placed.extend(left);
+          // A moved node can have moved with its parent, so all old parents count when one node counted.
+          for &id in &shifted {
+            let parent = doc.nodes[id as usize].parent;
+            recount.extend(
+              parent.map(|parent| (if counted { usize::MAX } else { id as usize }, parent)),
+            );
           }
+          let placed: FxHashSet<u32> = if counted {
+            shifted.into_iter().chain(left).collect()
+          } else {
+            FxHashSet::default()
+          };
           if placed.len() > 64 {
             recount.extend(trees);
           } else if !placed.is_empty() {
