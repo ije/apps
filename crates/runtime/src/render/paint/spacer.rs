@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc};
 
 pub(crate) fn spacer(
   run: Run,
-  path: Rc<[usize]>,
+  path: crate::render::element::Path,
   [left, width]: [f32; 2],
   zone: Rc<Zone>,
   view: Rc<super::super::ViewState>,
@@ -21,7 +21,7 @@ pub(crate) fn spacer(
     watch,
     clear,
   } = run;
-  let parent = path.last().copied().unwrap_or_default();
+  let parent = path.last().unwrap_or_default();
   let (first, last) = (Cell::new(None), Cell::new(([left, top], None::<[f32; 2]>)));
   // It wakes the blocks that it stands for, and moves their places, so each move prepares it again.
   let mut spacer = renderer::canvas_watching(
@@ -111,7 +111,7 @@ pub(crate) fn spacer(
 
 pub(crate) fn anchor(
   items: Vec<(usize, [f32; 4])>,
-  path: Rc<[usize]>,
+  path: crate::render::element::Path,
   zone: Rc<Zone>,
   view: Rc<super::super::ViewState>,
 ) -> Child {
@@ -276,9 +276,10 @@ pub(crate) fn autos(view: Rc<super::super::ViewState>) -> Child {
       for (_, id, near, path) in changes {
         let shown = &mut dom.layout.measurements.shown;
         // A box in a box that skips its contents now keeps its state.
-        if path[..path.len() - 1]
+        if path
+          .up()
           .iter()
-          .any(|ancestor| shown.get(ancestor) == Some(&false))
+          .any(|ancestor| shown.get(&ancestor) == Some(&false))
         {
           continue;
         }
@@ -339,13 +340,13 @@ pub(crate) fn reskip(
 
 fn wake(
   view: &super::super::ViewState,
-  path: &[usize],
+  path: &crate::render::element::Path,
   shown: bool,
   window: &mut renderer::Window,
 ) {
   let mut kept = view.kept.borrow_mut();
-  for id in path {
-    kept.remove(id);
+  for id in path.iter() {
+    kept.remove(&id);
   }
   if shown {
     window.redraw();

@@ -569,7 +569,7 @@ impl ViewState {
       text: &text_system,
       pixel_ratio: window.scale_factor(),
       view: self,
-      ancestors: Rc::default(),
+      ancestors: Default::default(),
       flex_parent: false,
       measured: &measured,
       perspective: None,

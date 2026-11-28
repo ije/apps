@@ -188,14 +188,11 @@ pub(super) fn finish(
     .then(|| {
       let store = view.store.borrow();
       let scrolls = &store.page_state(view.id)?.geometry.scroll;
-      let parent = scroller(doc, styles, ancestors.iter().rev().copied(), 0);
+      let parent = scroller(doc, styles, ancestors.iter(), 0);
       let border = insets(styles, parent, false, containing[0]);
       reader.log(
         Query::Scroller(0),
-        ancestors
-          .iter()
-          .rposition(|&ancestor| ancestor == parent)
-          .map_or(1, |index| index + 1),
+        ancestors.place(parent).map_or(1, |index| index + 1),
         hashed((
           parent,
           border.map(f32::to_bits),
@@ -204,7 +201,7 @@ pub(super) fn finish(
       );
       let block = ancestors
         .last()
-        .map(|&parent| (parent, insets(styles, parent, true, containing[0])));
+        .map(|parent| (parent, insets(styles, parent, true, containing[0])));
       reader.log(
         Query::StickyParent,
         depth,
