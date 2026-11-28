@@ -647,16 +647,23 @@ impl JavaScriptCore {
     self.busy.get() >= std::time::Duration::from_millis(20)
   }
 
-  // When `shrink_due` can be true next, if no script runs before. 20 ms of runs first need a sample 1 s after
-  // the last, and less can't change what the sample decides.
+  // The run time since the last sample, per second of the time since it, and at least over 1 s. 20 ms per
+  // second is busy, 100 ms per second a burst.
+  fn busy_rate(&self, now: std::time::Instant) -> std::time::Duration {
+    let (at, before) = self.busy_mark.get();
+    let ran = self.busy.get().saturating_sub(before);
+    ran.div_f64(now.duration_since(at).as_secs_f64().max(1.))
+  }
+
+  // When `shrink_due` can be true next, if no script runs before. A busy rate first needs a sample 1 s after the
+  // last, and a lower rate can't change what the sample decides.
   pub(crate) fn shrink_at(&self) -> Option<std::time::Instant> {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     if !self.shrink_pending() {
       return None;
     }
-    let (at, before) = self.busy_mark.get();
-    let next = at + Duration::from_secs(1);
-    if self.busy.get().saturating_sub(before) >= Duration::from_millis(20) {
+    let next = self.busy_mark.get().0 + Duration::from_secs(1);
+    if self.busy_rate(Instant::now()) >= Duration::from_millis(20) {
       return Some(next);
     }
     let late = self.shrunk.get() + Duration::from_secs(300);
@@ -679,20 +686,21 @@ impl JavaScriptCore {
   // discard compiled code.
   pub(crate) fn shrink_due(&self) -> bool {
     use std::time::Duration;
-    let (now, busy) = (std::time::Instant::now(), self.busy.get());
-    let (at, before) = self.busy_mark.get();
-    if !self.shrink_pending() || now.duration_since(at) < Duration::from_millis(900) {
+    let now = std::time::Instant::now();
+    if !self.shrink_pending()
+      || now.duration_since(self.busy_mark.get().0) < Duration::from_millis(900)
+    {
       return false;
     }
-    self.busy_mark.set((now, busy));
-    let ran = busy.saturating_sub(before);
+    let rate = self.busy_rate(now);
+    self.busy_mark.set((now, self.busy.get()));
     self
       .burst
-      .set(self.burst.get() || ran >= Duration::from_millis(100));
+      .set(self.burst.get() || rate >= Duration::from_millis(100));
     let late = now.duration_since(self.shrunk.get()) >= Duration::from_secs(300);
-    if ran >= Duration::from_millis(20) {
+    if rate >= Duration::from_millis(20) {
       self.quiet.set(now);
-      return ran < Duration::from_millis(100) && late;
+      return rate < Duration::from_millis(100) && late;
     }
     now >= self.quiet_deadline() || late
   }
@@ -1127,6 +1135,12 @@ impl JavaScriptCore {
 mod tests {
   use super::*;
 
+  // Runs for `ms` of CPU time, like a script. A sleep can last much longer under load.
+  fn run(api: &JavaScriptCore, ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    api.timed(|| while std::time::Instant::now() < end {});
+  }
+
   #[test]
   fn lone_surrogates_become_replacements_and_heap_text_is_not_in_place() {
     let mut json = r#"["a\ud83d","\\ud83d","\n\udfff","\u001f"]"#.to_owned();
@@ -1163,10 +1177,36 @@ mod tests {
   }
 
   #[test]
+  fn a_small_periodic_task_after_a_burst_lets_the_engine_shrink() {
+    use std::time::{Duration, Instant};
+    let api = JavaScriptCore::load().unwrap();
+    let start = Instant::now();
+    run(&api, 150);
+    // Like the main thread: the task wakes it each second, and only the shrink timer samples.
+    let mut task = start + Duration::from_secs(1);
+    let mut armed = api.shrink_at().unwrap();
+    while start.elapsed() < Duration::from_secs(9) {
+      std::thread::sleep(armed.min(task).saturating_duration_since(Instant::now()));
+      if Instant::now() >= task {
+        run(&api, 15);
+        task += Duration::from_secs(1);
+      }
+      if Instant::now() >= armed {
+        if api.shrink_due() {
+          return;
+        }
+        armed = api.shrink_at().unwrap();
+      }
+      armed = armed.min(api.shrink_at().unwrap());
+    }
+    panic!("No shrink in 9 s");
+  }
+
+  #[test]
   fn small_runs_of_an_idle_loop_do_not_wake_it_each_second() {
     use std::time::{Duration, Instant};
     let api = JavaScriptCore::load().unwrap();
-    api.timed(|| std::thread::sleep(Duration::from_millis(30)));
+    run(&api, 30);
     let (end, mut wakes) = (Instant::now() + Duration::from_millis(3500), 0);
     loop {
       api.timed(|| ());
@@ -1187,14 +1227,14 @@ mod tests {
     let api = JavaScriptCore::load().unwrap();
     let sleep = |at: Instant| std::thread::sleep(at.saturating_duration_since(Instant::now()));
     assert_eq!(api.shrink_at(), None);
-    api.timed(|| std::thread::sleep(Duration::from_millis(30)));
+    run(&api, 30);
     sleep(api.shrink_at().unwrap());
     assert!(!api.shrink_due());
     assert_eq!(
       api.shrink_at().unwrap(),
       api.quiet.get() + Duration::from_secs(30)
     );
-    api.timed(|| std::thread::sleep(Duration::from_millis(120)));
+    run(&api, 120);
     sleep(api.shrink_at().unwrap());
     assert!(!api.shrink_due());
     let at = api.shrink_at().unwrap().duration_since(Instant::now());
