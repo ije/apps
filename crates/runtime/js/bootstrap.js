@@ -861,9 +861,11 @@
       if (!ready) throw Error('Call app.whenReady() before creating a window');
       options = { ...options, title: String(options.title ?? name) };
       const { preload, ...preferences } = options.webPreferences ?? {};
-      if (!info.isPackaged) for (const key in preferences) if (key !== 'webviewTag' && Object.hasOwn(browsers.safe, key) && preferences[key] !== browsers.safe[key] && !warned.has(key)) { warned.add(key); console.warn(`apps: webPreferences.${key}: ${preferences[key]} is ignored. Pages always run with ${key}: ${browsers.safe[key]}`); }
+      // Preloads always have the Node.js APIs, so `sandbox: false` changes nothing.
+      const warn = (key, text) => { if (!info.isPackaged && !warned.has(key)) { warned.add(key); console.warn(text); } };
+      for (const key in preferences) if (key !== 'webviewTag' && key !== 'sandbox' && Object.hasOwn(browsers.safe, key) && preferences[key] !== undefined && preferences[key] !== browsers.safe[key]) warn(key, `apps: webPreferences.${key}: ${preferences[key]} is ignored. Pages always run with ${key}: ${browsers.safe[key]}`);
       if (/^apps:\/\/\/script-\d+\.js$/.test(preload)) options.preload = preload.slice(8);
-      else if (preload !== undefined) console.warn(`apps: webPreferences.preload ${preload} does not run, because the build can't read its path. Use a form like path.join(__dirname, 'preload.ts')`);
+      else if (preload != null) warn('preload', `apps: webPreferences.preload ${preload} does not run, because the build can't read its path. Use a form like path.join(__dirname, 'preload.ts')`);
       for (const key of ['webPreferences', 'autoHideMenuBar', 'disableAutoHideCursor', 'titleBarOverlay', 'enableLargerThanScreen', 'tabbingIdentifier', 'acceptFirstMouse', 'thickFrame', 'paintWhenInitiallyHidden', 'roundedCorners']) delete options[key];
       if (typeof options.backgroundColor === 'string') options.backgroundColor = argb(options.backgroundColor);
       if (options.parent != null && !(options.parent instanceof BrowserWindow)) throw new TypeError('Expected a BrowserWindow for parent');

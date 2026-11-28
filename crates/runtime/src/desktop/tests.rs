@@ -277,15 +277,15 @@ fn page_navigation_stays_local_and_never_quits() {
 }
 
 #[test]
-fn ignored_web_preferences_warn() {
+fn ignored_web_preferences_warn_once() {
   let desktop = app(
-    "globalThis.warns=[];globalThis.console={...console,warn:text=>warns.push(text)};__apps.app.whenReady().then(()=>{for(let i=0;i<2;i++)new __apps.BrowserWindow({webPreferences:{nodeIntegration:true,contextIsolation:false,sandbox:true,webviewTag:true,preload:'/tmp/preload.js'}});new __apps.BrowserWindow({webPreferences:{preload:'apps:///script-0.js'}})})",
+    "globalThis.warns=[];globalThis.console={...console,warn:text=>warns.push(text)};__apps.app.whenReady().then(()=>{new __apps.BrowserWindow({webPreferences:{nodeIntegration:undefined,sandbox:false,preload:null}});for(let i=0;i<2;i++)new __apps.BrowserWindow({webPreferences:{nodeIntegration:true,contextIsolation:false,sandbox:true,webviewTag:true,preload:'/tmp/preload.js'}});new __apps.BrowserWindow({webPreferences:{preload:'apps:///script-0.js'}})})",
     &[],
     std::path::PathBuf::new(),
   );
   let warns = desktop.js().eval("JSON.stringify(warns)", "test").unwrap();
   let warns: Vec<String> = serde_json::from_str(&warns).unwrap();
-  assert_eq!(warns.len(), 4, "{warns:?}");
+  assert_eq!(warns.len(), 3, "{warns:?}");
   assert!(
     warns[0].contains("nodeIntegration: true is ignored"),
     "{warns:?}"
@@ -295,10 +295,10 @@ fn ignored_web_preferences_warn() {
     "{warns:?}"
   );
   assert!(
-    warns[2].contains("/tmp/preload.js does not run") && warns[2] == warns[3],
+    warns[2].contains("/tmp/preload.js does not run"),
     "{warns:?}"
   );
-  assert_eq!(desktop.views[&3].script.as_deref(), Some("script-0.js"));
+  assert_eq!(desktop.views[&4].script.as_deref(), Some("script-0.js"));
 }
 
 #[test]
