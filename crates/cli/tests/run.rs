@@ -194,6 +194,37 @@ mod process {
   }
 
   #[test]
+  fn devtools_server_keeps_its_port_file_across_restarts() {
+    let mut app = App::new();
+    // Like the devtools library: reuse the saved port and token, or save new ones.
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nhead -n 1 > /dev/null\nprintf '%s %s\\n' \"$*\" \"$(cat \"$APPS_DEVTOOLS_MCP_FILE\" 2>/dev/null)\" >> \"$APPS_RUN_LOG\"\nprintf '4242 token' > \"$APPS_DEVTOOLS_MCP_FILE\"\n",
+    )
+    .unwrap();
+    let entry = app.root.join("index.js");
+    fs::write(&entry, "console.log(1);").unwrap();
+    app.child = Some(
+      app
+        .command()
+        .args(["-W", "--enable-devtools-mcp", "--devtools-mcp-port", "0"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    fs::write(&entry, "console.log(2);").unwrap();
+    app.wait(2);
+    let entry = entry.display();
+    assert_eq!(
+      app.launches(),
+      format!(
+        "--bundle-stdin --devtools-mcp=0 -- {entry} \n--bundle-stdin --devtools-mcp=0 -- {entry} 4242 token\n"
+      )
+    );
+  }
+
+  #[test]
   fn streams_large_bundles_from_read_only_projects() {
     let app = App::new();
     let value = "large bundle 🫖".repeat(16384);

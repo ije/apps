@@ -11,12 +11,13 @@ use std::{
   cell::{OnceCell, RefCell},
   collections::{BTreeMap, HashMap, VecDeque},
   ffi::{CString, c_char, c_void},
+  hash::BuildHasher,
   io::{BufRead, BufReader, IoSlice, Read, Write},
   net::{TcpListener, TcpStream},
   rc::Rc,
   sync::{
     Mutex, MutexGuard, OnceLock, PoisonError,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
   },
   time::{Duration, Instant},
@@ -135,25 +136,71 @@ const PAUSED: &str = "The app is paused in the debugger. Resume it with the debu
 // Pages can redefine globals, so this formatter uses only syntax and builtins it checks itself.
 const SHOW: &str = r#"function(){const seen=new WeakSet(),plain=(v,d)=>{if(typeof v==='bigint')return v+'n';if(typeof v==='symbol'||v===undefined)return String(v);if(typeof v==='function')return`[Function ${v.name||'(anonymous)'}]`;if(v===null||typeof v!=='object')return v;if(typeof Node==='function'&&v instanceof Node)return String(v.outerHTML??v.textContent??'').slice(0,4000);if(v instanceof Error)return`${v.name}: ${v.message}`+(v.stack?'\n'+v.stack:'');if(v instanceof Date)return v.toISOString();if(seen.has(v))return'[Circular]';if(d>4)return Array.isArray(v)?`[Array(${v.length})]`:`[${v.constructor?.name??'Object'}]`;seen.add(v);if(v instanceof Map||v instanceof Set||Array.isArray(v)||ArrayBuffer.isView(v))return Array.from(v).slice(0,100).map(e=>plain(e,d+1));const o={};for(const k of Object.keys(v).slice(0,100)){try{o[k]=plain(v[k],d+1)}catch{o[k]='[Thrown]'}}return o},show=v=>{const p=plain(v,0),s=typeof p==='string'?p:JSON.stringify(p)??String(p);return s.length>120&&typeof p==='object'?JSON.stringify(p,null,1):s};return this instanceof Promise?this.then(show,e=>{throw show(e)}):show(this)}"#;
 
+// A client must name this token as the first part of each path. `apps run` keeps the port and the token in the
+// file of APPS_DEVTOOLS_MCP_FILE, so they stay the same when the app starts again.
+static TOKEN: OnceLock<String> = OnceLock::new();
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn apps_devtools_mcp_start(port: u16, host: &'static Host) -> *mut c_char {
   let _ = HOST.set(host);
   let start = || -> Result<()> {
+    let file = std::env::var_os("APPS_DEVTOOLS_MCP_FILE");
+    let saved = file
+      .as_ref()
+      .and_then(|file| std::fs::read_to_string(file).ok())
+      .and_then(|text| {
+        let (port, token) = text.trim().split_once(' ')?;
+        Some((port.parse().ok()?, token.to_owned()))
+      });
+    let (port, token) = saved.unwrap_or_else(|| {
+      let random = std::collections::hash_map::RandomState::new();
+      (
+        port,
+        format!("{:016x}{:016x}", random.hash_one(1), random.hash_one(2)),
+      )
+    });
     let listener = TcpListener::bind(("127.0.0.1", port))
       .with_context(|| format!("Cannot start the devtools MCP server on port {port}"))?;
+    let port = listener.local_addr()?.port();
+    if let Some(file) = file {
+      std::fs::write(file, format!("{port} {token}"))?;
+    }
+    let url = format!("http://127.0.0.1:{port}/{token}");
+    let _ = TOKEN.set(token);
     let (main, calls) = mpsc::channel();
     MAIN_CHANNEL.with(|channel| channel.set(calls)).ok();
     let _ = MAIN.set(main);
     std::thread::Builder::new()
       .name("apps-mcp".into())
       .spawn(move || {
-        for stream in listener.incoming().flatten() {
-          let _ = std::thread::Builder::new()
+        for mut stream in listener.incoming().flatten() {
+          if CLIENTS.fetch_add(1, Ordering::AcqRel) >= 16 {
+            CLIENTS.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let text = b"Too many connections";
+            let _ = respond(
+              &mut stream,
+              "503 Service Unavailable",
+              "text/plain",
+              text,
+              true,
+              false,
+            );
+            continue;
+          }
+          let spawned = std::thread::Builder::new()
             .name("apps-mcp-client".into())
-            .spawn(move || serve(stream));
+            .spawn(move || {
+              let _ = serve(stream);
+              CLIENTS.fetch_sub(1, Ordering::AcqRel);
+            });
+          if spawned.is_err() {
+            CLIENTS.fetch_sub(1, Ordering::AcqRel);
+          }
         }
       })?;
-    println!("apps: devtools MCP server at http://127.0.0.1:{port}/mcp");
+    println!("apps: devtools MCP server at {url}");
     Ok(())
   };
   match start() {
@@ -213,6 +260,8 @@ fn respond(
 fn serve(mut stream: TcpStream) -> Result<()> {
   const LIMIT: usize = 64 << 20;
   stream.set_nodelay(true)?;
+  stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+  let token = TOKEN.get().map_or("", String::as_str);
   let mut reader = BufReader::new(stream.try_clone()?);
   let local = |host: &str| {
     let host = host
@@ -327,6 +376,17 @@ fn serve(mut stream: TcpStream) -> Result<()> {
       );
     }
     let path = path.split('?').next().unwrap_or("");
+    let path = match path
+      .strip_prefix('/')
+      .and_then(|path| path.strip_prefix(token))
+    {
+      Some("") => "/",
+      Some(path) if path.starts_with('/') => path,
+      _ => {
+        allowed = false;
+        path
+      }
+    };
     let tool = path.strip_prefix('/').filter(|tool| {
       tools()
         .as_array()
@@ -341,7 +401,7 @@ fn serve(mut stream: TcpStream) -> Result<()> {
       (false, ..) => (
         "403 Forbidden",
         "text/plain",
-        b"Only local clients may connect".to_vec(),
+        b"Only local clients with the URL that the app printed may connect".to_vec(),
       ),
       (_, "GET", "/", _) => ("200 OK", "text/plain; charset=utf-8", help().into_bytes()),
       (_, "POST", "/mcp", _) => match serde_json::from_slice::<Value>(&body) {
@@ -384,7 +444,7 @@ fn serve(mut stream: TcpStream) -> Result<()> {
       (_, "GET" | "POST", ..) => (
         "404 Not Found",
         "text/plain",
-        b"Not found. GET / lists the tools".to_vec(),
+        b"Not found. GET <URL>/ lists the tools".to_vec(),
       ),
       _ => ("405 Method Not Allowed", "text/plain", Vec::new()),
     };
@@ -650,7 +710,7 @@ fn tools() -> &'static Value {
 
 fn help() -> String {
   let mut text = String::from(
-    "apps devtools. POST /<tool> with JSON arguments; the answer is text, JSON or PNG.\nMCP clients use POST /mcp.\n",
+    "apps devtools. POST <URL>/<tool> with JSON arguments, where <URL> is the one that the app printed. The answer is text, JSON or PNG.\nMCP clients use POST <URL>/mcp.\n",
   );
   for tool in tools().as_array().unwrap() {
     text += &format!(

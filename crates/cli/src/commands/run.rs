@@ -112,9 +112,12 @@ pub fn run(
   let mut input: Option<ChildStdin> = None;
   let mut running: Option<BBTreeMap<String, String>> = None;
   // A private folder (0700), so no other user can read the bundle or plant a link. Drop removes it.
-  let dev_folder = rust.is_none().then(tempfile::tempdir).transpose()?;
+  let dev_folder = (rust.is_none() || mcp.is_some())
+    .then(tempfile::tempdir)
+    .transpose()?;
   let dev_bundle = dev_folder
     .as_ref()
+    .filter(|_| rust.is_none())
     .map(|folder| folder.path().join("bundle.json"));
   let result = (|| -> Result<i32> {
     let mut fresh = true;
@@ -181,6 +184,10 @@ pub fn run(
             .args(mcp.map(|port| format!("--devtools-mcp={port}")))
             .arg("--")
             .arg(entry);
+        }
+        // The runtime keeps the port and the token of the devtools server here, for the next start.
+        if let Some(folder) = dev_folder.as_ref().filter(|_| mcp.is_some()) {
+          cmd.env("APPS_DEVTOOLS_MCP_FILE", folder.path().join("devtools"));
         }
         // Set MallocSpaceEfficient before launch to avoid the runtime's 10 ms restart.
         #[cfg(target_os = "macos")]

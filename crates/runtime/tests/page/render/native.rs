@@ -28,9 +28,10 @@ fn pages_reach_no_local_files_through_webviews_and_no_devtools() {
         })`));
         if (later !== 'refused') fail('loadURL with a local file: ' + later);
         // A page in a browser always names its origin when it posts. Tool clients don't.
-        const post = headers => fetch(MCP + '/input', { method: 'POST', headers, body: JSON.stringify({ window: win.id, action: 'move', x: 1, y: 1 }) }).then(response => response.status);
-        const statuses = [await post({}), await post({ Origin: 'http://localhost:3000' }), await post({ Origin: 'null' })].join();
-        if (statuses !== '200,403,403') fail('devtools answered ' + statuses);
+        // A page can post without an origin too, but it doesn't know the token.
+        const post = (headers, url = MCP) => fetch(url + '/input', { method: 'POST', headers, body: JSON.stringify({ window: win.id, action: 'move', x: 1, y: 1 }) }).then(response => response.status);
+        const statuses = [await post({}), await post({ Origin: 'http://localhost:3000' }), await post({ Origin: 'null' }), await post({}, BARE), await post({}, BARE + '/wrong-token'), await post({}, MCP + 'x')].join();
+        if (statuses !== '200,403,403,403,403,403') fail('devtools answered ' + statuses);
         "#,
     &[(
       "page.html",
