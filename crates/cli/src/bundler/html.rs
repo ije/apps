@@ -1,6 +1,7 @@
 use super::{
   Entry, Realm, Shared,
   css::{css, urls},
+  report,
   resolve::remote,
 };
 use anyhow::{Context, Result};
@@ -126,15 +127,21 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
         scripts[usize::from(preload)].push((index, entry));
         continue;
       }
-      let source = match entry {
-        (_, Some(source)) => source,
+      let (file, source) = match entry {
+        (file, Some(source)) => (file, source),
         (file, None) => {
           let source =
             fs::read_to_string(&file).with_context(|| format!("Cannot read {}", file.display()))?;
-          shared.files.borrow_mut().insert(file);
-          source
+          shared.files.borrow_mut().insert(file.clone());
+          (file, source)
         }
       };
+      let allocator = oxc_allocator::Allocator::default();
+      let parsed =
+        oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script()).parse();
+      if !parsed.diagnostics.is_empty() {
+        return Err(report(parsed.diagnostics, &file, &source));
+      }
       let chunk = shared.script(source);
       let entry = (PathBuf::from(format!("apps:///script-{chunk}.js")), None);
       if deferred {

@@ -30,25 +30,6 @@ pub fn run(
         .context("Native addon does not match the build target")?;
     }
   }
-  let app = rust.is_none().then(|| {
-    (
-      "app.js".to_owned(),
-      apps_runtime::jsc::script_source(&files, false),
-    )
-  });
-  for (name, source) in files
-    .iter()
-    .filter(|(name, _)| name.starts_with("script-"))
-    .chain(app.as_ref().map(|(name, source)| (name, source)))
-  {
-    let allocator = oxc_allocator::Allocator::default();
-    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::cjs()).parse();
-    ensure!(
-      parsed.diagnostics.is_empty(),
-      "Invalid app bundle {name}: {:?}",
-      parsed.diagnostics
-    );
-  }
   let root = rust
     .or_else(|| entry.parent())
     .context("Missing project directory")?;
