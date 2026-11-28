@@ -380,12 +380,9 @@ impl JavaScriptCore {
   }
 
   pub(crate) fn make_text(&self, ctx: Ptr, text: &str) -> Ptr {
-    let string = self.string(text);
-    unsafe {
-      let value = (self.make_string)(ctx, string);
-      (self.string_release)(string);
-      value
-    }
+    self
+      .utf8(ctx, text.as_bytes())
+      .unwrap_or_else(|_| self.make_null(ctx))
   }
 
   // An `ArrayBuffer` over memory that `release` frees with `owner`.

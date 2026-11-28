@@ -4,11 +4,11 @@ use super::{
 };
 use crate::{
   dom::Document,
-  jsc::{JavaScriptCore, Role},
+  jsc::{JavaScriptCore, Role, payload::Payload},
   web::worker::Job,
 };
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
   cell::RefCell,
   rc::Rc,
@@ -89,17 +89,26 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
       Ok(message) => {
         for message in std::iter::once(message).chain(job.inbox.try_iter().take(63)) {
           // A message has its text and, from a shared worker connection, its port. A port alone connects.
-          let port = message.value[1].as_u64().unwrap_or(0).to_string();
+          let port = message.value[1].as_u64().unwrap_or(0);
           match &message.value[0] {
-            Value::String(text) => {
-              job.receive(message.buffers);
-              engine.call("__appsWorkerReceive", &[text, &port])?;
+            // The text goes to JavaScript as a string with one copy, and the buffers as an array after it.
+            Value::String(_) => {
+              let Payload { mut value, buffers } = message;
+              if let Some(items) = value.as_array_mut() {
+                items.resize(2, Value::Null);
+                items.push(
+                  (0..buffers.len())
+                    .map(|index| json!({"$appsBytes": index}))
+                    .collect(),
+                );
+              }
+              engine.deliver("__appsWorkerReceive", Payload { value, buffers })?;
             }
             Value::Number(port) => {
               engine.call("__appsWorkerConnect", &[&port.to_string()])?;
             }
             Value::Null if message.value[1].is_u64() => {
-              engine.call("__appsWorkerDisconnect", &[&port])?;
+              engine.call("__appsWorkerDisconnect", &[&port.to_string()])?;
             }
             _ => {}
           }

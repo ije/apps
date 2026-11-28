@@ -24,7 +24,6 @@
     });
     return { json, buffers };
   };
-  const unpack = result => typeof result === 'string' ? parse(result) : parse(result.json, (_, value) => value && typeof value === 'object' && Object.hasOwn(value, '$appsBytes') ? new Uint8Array(result[value.$appsBytes]) : value);
   const nested = (value, depth) => {
     if (value === null || typeof value !== 'object') return false;
     if (depth > 32 || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
@@ -44,8 +43,7 @@
     }
     return native(op, ...args);
   };
-  Object.defineProperty(globalThis, '__appsBridgeReceiveBytes', { value: value => pack(__appsBridgeReceive(unpack(value))) });
-  Object.defineProperty(globalThis, '__appsBridgeDeliver', { value: value => { __appsBridgeReceive(unpack(value)); __appsBridgeDrain(); } });
+  Object.defineProperty(globalThis, '__appsBridgeDeliver', { value: (...message) => { __appsBridgeReceive(...message); __appsBridgeDrain(); } });
   const finalizers = new Set();
   let collected = new WeakRef({});
   globalThis.__appsFinalizers = class {
@@ -240,7 +238,7 @@
       session.dispatchEvent(Object.assign(new Event(terminalEvents[kind] ?? kind), kind === 'exit' ? { exitCode: values[0], signal: values[1] } : kind === 'data' ? { data: values[0] } : null));
     }
   };
-  const hooks = { blob: pollWeb.blob, session: sessionId, adopt }, bridge = globalThis.__appsBridge(call, role, globalThis.__appsEvents?.EventEmitter, hooks);
+  const hooks = { session: sessionId, adopt, codec: workers.codec, native }, bridge = globalThis.__appsBridge(call, role, globalThis.__appsEvents?.EventEmitter, hooks);
   delete globalThis.__appsBridge;
   __appsSyncBridge();
   globalThis.__appsPending = () => modulesPending > 0 || moduleErrors.length > 0 || (children?.pending() ?? false) || (node?.poll.pending() ?? false) || (pty?.poll.pending() ?? false) || bridge.poll.pending() || workers.pending() || (net?.pending() ?? false);
@@ -353,7 +351,7 @@
     dialogs(askMain);
     globalThis.__appsDOM = call;
     globalThis.__appsEventState = pollWeb.eventState;
-    globalThis.__appsFiles = hooks.files;
+    globalThis.__appsFiles = workers.codec.files;
     globalThis.__appsDrain = codec.drain;
     globalThis.__appsReport = report => { uncaught = error => (report(error), true); return workers.report; };
     const executed = (id, data) => call('dom.executed', id, stringify(data));
@@ -366,7 +364,7 @@
   }
   const info = call('info');
   if (info.rustMain && typeof role === 'object' && 'preload' in role) {
-    bridge.ipcRenderer.invoke = (channel, ...args) => new Promise(resolve => resolve(bridge.rpc('main', { kind: 'rust', channel, args: stringify(args) })));
+    bridge.ipcRenderer.invoke = (channel, ...args) => new Promise(resolve => resolve(bridge.rpc('main', 'rust', channel, [stringify(args)])));
     bridge.ipcRenderer.send = bridge.ipcRenderer.sendSync = () => { throw new Error('A Rust main answers only ipcRenderer.invoke()'); };
   }
   globalThis.global = globalThis;

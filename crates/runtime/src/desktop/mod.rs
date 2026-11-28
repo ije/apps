@@ -338,13 +338,15 @@ impl Desktop {
             };
             match view.preload.clone() {
               Some(preload) => {
-                if let Err(error) = scripted(cx.as_deref_mut(), || preload.deliver(message)) {
+                if let Err(error) = scripted(cx.as_deref_mut(), || {
+                  preload.deliver("__appsBridgeDeliver", message)
+                }) {
                   eprintln!("apps: {error:#}");
                 }
               }
               None
                 if !view.dropped
-                  && message.value["kind"] == "event"
+                  && message.value[1] == "event"
                   && !self.host.borrow().app.packaged =>
               {
                 view.dropped = true;

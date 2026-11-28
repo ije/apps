@@ -482,14 +482,9 @@ impl JsContext {
     payload::receive(self.engine.api(), self.engine.ptr(), payload)
   }
 
-  pub(crate) fn deliver(&self, payload: payload::Payload) -> Result<()> {
-    payload::bridge(
-      self.engine.api(),
-      self.engine.ptr(),
-      "__appsBridgeDeliver",
-      payload,
-    )
-    .map(|_| ())
+  // Calls a global function with the items of a payload as its arguments.
+  pub(crate) fn deliver(&self, function: &str, payload: payload::Payload) -> Result<()> {
+    payload::bridge(self.engine.api(), self.engine.ptr(), function, payload).map(|_| ())
   }
 
   pub(crate) fn heap(&self) -> Result<serde_json::Value> {
@@ -582,10 +577,7 @@ impl Drop for JsContext {
       {
         host.bridge.remove(&id);
       }
-      let closed = format!(
-        "globalThis.__appsBridgeClosed?.({})",
-        serde_json::to_string(&binding.role).unwrap()
-      );
+      let closed = format!("globalThis.__appsBridgeClosed?.('{}')", binding.role);
       for (ctx, peer) in jsc::contexts::<Binding>() {
         if Rc::ptr_eq(&binding.host, &peer.host) {
           peer.api.evaluate_quietly(ctx, &closed);
@@ -964,7 +956,7 @@ mod tests {
   }
 
   #[test]
-  fn json_from_lone_surrogates_and_rooted_bytes() {
+  fn lone_surrogates_cross_the_bridge_and_bytes_stay_rooted() {
     let api = JavaScriptCore::load().unwrap();
     let host = page_host(1, "<body></body>");
     let preload = JsContext::new(api.clone(), host.clone(), Role::Preload(1)).unwrap();
@@ -980,7 +972,8 @@ mod tests {
       page
         .eval("JSON.stringify([api.text, api.echo('b')])", "test")
         .unwrap(),
-      "[\"a\u{fffd}\",\"b\u{fffd}\"]"
+      r#"["a\ud83d","b\udc00"]"#,
+      "Lone surrogates cross the bridge"
     );
     page.eval(
             "globalThis.items=[];Object.defineProperty(items,0,{get:()=>new Uint8Array(1<<16).fill(7)});Object.defineProperty(items,1,{get:()=>new Uint8Array(4)})",

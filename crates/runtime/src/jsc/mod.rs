@@ -22,6 +22,29 @@ pub enum Role {
   Renderer(u64),
 }
 
+// Bridge messages name a context as `main`, `preload:<window>` or `renderer:<window>`.
+impl std::fmt::Display for Role {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    match self {
+      Role::Main => f.write_str("main"),
+      Role::Preload(id) => write!(f, "preload:{id}"),
+      Role::Renderer(id) => write!(f, "renderer:{id}"),
+    }
+  }
+}
+
+impl std::str::FromStr for Role {
+  type Err = ();
+  fn from_str(text: &str) -> Result<Self, ()> {
+    match text.split_once(':') {
+      None if text == "main" => Ok(Role::Main),
+      Some(("preload", id)) => id.parse().map(Role::Preload).map_err(drop),
+      Some(("renderer", id)) => id.parse().map(Role::Renderer).map_err(drop),
+      _ => Err(()),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub struct Waker(Option<std::sync::Arc<dyn Fn() + Send + Sync>>);
 
@@ -935,7 +958,7 @@ unsafe extern "C" fn inspector_pause(ctx: Ptr, done: *mut bool) {
 }
 
 // Replace lone-surrogate escapes with \ufffd: serde_json rejects them.
-fn well_formed(json: &mut str) {
+pub(crate) fn well_formed(json: &mut str) {
   let mut from = 0;
   while let Some(at) = json.get(from..).and_then(|rest| rest.find('\\')) {
     let at = from + at;

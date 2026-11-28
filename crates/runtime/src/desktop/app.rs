@@ -46,11 +46,11 @@ pub struct AppHandle(Link);
 
 impl AppHandle {
   pub fn send(&self, window: u64, channel: &str, value: Value) {
+    let args = json!({"p": [value]}).to_string();
     self.0.page(ToPage::Bridge(
-            window,
-            json!({"kind":"event","sender":"main","channel":channel,"args":{"type":"value","value":[value]}})
-                .into(),
-        ));
+      window,
+      json!(["main", "event", 0, channel, args]).into(),
+    ));
   }
 
   pub fn quit(&self) {
