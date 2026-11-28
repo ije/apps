@@ -52,10 +52,12 @@ fn fetch_reads_app_files_off_the_page_thread() {
   std::fs::create_dir_all(&folder).unwrap();
   std::fs::write(folder.join("data.wasm"), b"\0asm").unwrap();
   std::fs::write(folder.join("empty.txt"), b"").unwrap();
+  std::fs::write(folder.join("big.bin"), vec![7; 1 << 20]).unwrap();
   let assets = [
     ("data.wasm", "data.wasm"),
     ("empty.txt", "empty.txt"),
     ("gone.png", "gone.png"),
+    ("big.bin", "big.bin"),
   ]
   .map(|(name, file)| (name.to_owned(), folder.join(file)));
   let host = Rc::new(RefCell::new(Host::default()));
@@ -80,8 +82,17 @@ fn fetch_reads_app_files_off_the_page_thread() {
         if (await (await fetch('apps:///empty.txt')).text() !== '') throw Error('empty file');
         if ((await fetch('apps:///data.wasm', { method: 'HEAD' })).body !== null) throw Error('HEAD');
         for (const url of ['apps:///gone.png', 'apps:///unknown.js']) if (!await fetch(url).then(() => false, error => error instanceof TypeError)) throw Error(url);
-        const controller = new AbortController(), aborted = fetch('apps:///data.wasm', { signal: controller.signal }); controller.abort();
+        let later = false; setTimeout(() => { later = true; });
+        await fetch('apps:///data.wasm');
+        if (later) throw Error('a small file resolves in its task');
+        const big = await (await fetch('apps:///big.bin')).arrayBuffer();
+        if (big.byteLength !== 1 << 20 || new Uint8Array(big)[12345] !== 7) throw Error('a big file');
+        const order = [];
+        await Promise.all(['big.bin', 'data.wasm', 'big.bin', 'empty.txt'].map((name, at) => fetch('apps:///' + name).then(() => order.push(at))));
+        if (order.join() !== '0,1,2,3') throw Error('order ' + order);
+        const controller = new AbortController(), aborted = fetch('apps:///big.bin', { signal: controller.signal }); controller.abort();
         if (!await aborted.then(() => false, error => error.name === 'AbortError')) throw Error('abort');
+        if (await (await fetch('apps:///empty.txt')).text() !== '') throw Error('a read after an abort');
       })().then(() => { testResult = 'ok'; }, error => { testResult = String(error); });"#,
       "test",
     )

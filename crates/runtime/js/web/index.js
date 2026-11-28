@@ -587,6 +587,7 @@ globalThis.__appsWeb = (call, codec) => {
   }
   globalThis.__appsAcceptSocket = id => new WebSocket(acceptSocket, id);
   const pending = new Map(), queued = [], reads = new Map();
+  let localRead = 0;
   const waiting = () => { for (const state of pending.values()) if (state.waiting) return true; return false; };
   const cleanup = (id, state) => {
     call('web.fetch.cancel', id); state.signal.removeEventListener('abort', state.onAbort);
@@ -602,9 +603,14 @@ globalThis.__appsWeb = (call, codec) => {
       if (protocol === 'apps:') {
         if (!['GET', 'HEAD'].includes(request.method)) throw new TypeError('Bundled assets require GET');
         const type = { wasm: 'application/wasm', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', woff2: 'font/woff2', woff: 'font/woff', ttf: 'font/ttf', otf: 'font/otf', mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', glb: 'model/gltf-binary' }[url.split('.').pop()] ?? 'application/octet-stream';
-        const signal = request.signal, id = call('web.asset', url), onAbort = () => { reads.delete(id); reject(signal.reason); };
+        const data = call('web.asset', url), finish = bytes => { if (!bytes) reject(new TypeError('Failed to fetch')); else resolve(new Response(request.method === 'HEAD' ? null : decodeBytes(bytes), { headers: { 'content-type': type } })); };
+        const pool = typeof data === 'number';
+        if (!pool && !reads.size) { finish(data); return; }
+        // Fetches of app files resolve in the order they started.
+        const signal = request.signal, read = { done: bytes => { signal.removeEventListener('abort', onAbort); finish(bytes); }, bytes: data, ready: !pool };
+        const onAbort = () => { read.done = null; if (pool) call('web.asset.cancel', data); reject(signal.reason); };
         signal.addEventListener('abort', onAbort, { once: true });
-        reads.set(id, bytes => { signal.removeEventListener('abort', onAbort); if (!bytes) reject(new TypeError('Failed to fetch')); else resolve(new Response(request.method === 'HEAD' ? null : decodeBytes(bytes), { headers: { 'content-type': type } })); });
+        reads.set(pool ? data : --localRead, read);
         return;
       }
       if (protocol === 'data:') {
@@ -685,7 +691,10 @@ globalThis.__appsWeb = (call, codec) => {
       }
     }
     for (const [id, state] of pending) if (state.controller && !state.controller.deref()) cleanup(id, state);
-    if (reads.size) for (const { id, bytes } of call('web.asset.poll')) { const done = reads.get(id); reads.delete(id); done?.(bytes); }
+    if (reads.size) {
+      for (const { id, bytes } of call('web.asset.poll')) { const read = reads.get(id); if (read) { read.bytes = bytes; read.ready = true; } }
+      for (const [id, read] of reads) { if (!read.ready) break; reads.delete(id); read.done?.(read.bytes); }
+    }
     if (waiting()) for (const event of call('web.fetch.poll')) {
       const state = pending.get(event.id); if (!state) continue;
       state.waiting = false;
