@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   const internal = globalThis.__appsInternal;
-  const native = globalThis.__appsNative, clock = globalThis.__appsNow, codec = globalThis.__appsEncoding;
+  const native = globalThis.__appsNative, clock = globalThis.__appsNow, codec = globalThis.__appsEncoding, apply = Reflect.apply;
   const role = globalThis.__appsRole, disabled = new Set(globalThis.__appsDisabled);
   delete globalThis.__appsNative;
   delete globalThis.__appsEncoding;
@@ -258,7 +258,8 @@
       nesting = timer.level;
       if (timer.interval) { const interval = !nodeRole && timer.level > 5 && timer.interval < 4 ? 4 : timer.interval; schedule({ ...timer, interval, level: timer.level + 1, at: clock() + interval }); }
       else { remove(timer.id); if (timer.handle) spent.set(timer.handle, timer); }
-      try { timer.fn(...timer.args); } catch (error) { fail(error); } finally { nesting = 0; }
+      // Like Chrome, a page callback gets the window as `this`, and like Node, main gets the `Timeout`.
+      try { apply(timer.fn, timer.handle ?? globalThis, timer.args); } catch (error) { fail(error); } finally { nesting = 0; }
       runTicks();
       return -2;
     }

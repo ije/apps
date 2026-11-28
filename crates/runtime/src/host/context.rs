@@ -1067,6 +1067,32 @@ mod tests {
   }
 
   #[test]
+  fn timer_callbacks_get_the_window_in_pages_and_the_timeout_in_main() {
+    let api = JavaScriptCore::load().unwrap();
+    let page = JsContext::new(
+      api.clone(),
+      page_host(1, "<body></body>"),
+      Role::Renderer(1),
+    )
+    .unwrap();
+    let main = JsContext::new(api, Rc::default(), Role::Main).unwrap();
+    for engine in [&page, &main] {
+      engine
+        .eval_page("setTimeout(function () { globalThis.seen = this === globalThis ? 'window' : this?.constructor?.name; }, 0)", "test")
+        .unwrap();
+      for _ in 0..20 {
+        let delay = engine.tick().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(delay.clamp(0, 5) as u64));
+      }
+    }
+    assert_eq!(page.eval("seen", "test").unwrap(), "window");
+    assert_eq!(
+      main.eval("String(globalThis.seen)", "test").unwrap(),
+      "Timeout"
+    );
+  }
+
+  #[test]
   fn json_from_lone_surrogates_and_rooted_bytes() {
     let api = JavaScriptCore::load().unwrap();
     let host = page_host(1, "<body></body>");
