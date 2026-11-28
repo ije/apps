@@ -1359,3 +1359,33 @@ fn counter_contents_without_spaces_between_parts_number() {
     Some("\" [\" \"1\" \"]\"")
   );
 }
+
+#[test]
+fn a_change_under_a_reversed_list_counts_its_items_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>li::before{{content:counter(list-item)}}</style><ol reversed id=o><li id=a>a</li><section style='counter-reset:list-item 3' id=s><li>b</li><li id=c>c</li></section><li id=d>d</li></ol>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let [s, a, c, d] = ["#s", "#a", "#c", "#d"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!([out.list_items[&a], out.list_items[&d]], [4, 1]);
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "li".into(),
+    parent: Some(s),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(s).unwrap().children.push(added);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!([out.list_items[&a], out.list_items[&d]], [5, 1]);
+  doc
+    .nodes
+    .edit(c)
+    .unwrap()
+    .attrs
+    .insert("style".into(), "display:none".into());
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!([out.list_items[&a], out.list_items[&d]], [4, 1]);
+}

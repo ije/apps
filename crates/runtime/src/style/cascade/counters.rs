@@ -154,14 +154,18 @@ pub(crate) fn number_lists(
   let mut roots: Vec<usize> = dirty
     .into_iter()
     .filter_map(|id| {
-      let (mut at, mut root) = (id, None);
+      // A reversed list without `start` counts its items, so a change of its own items numbers from it.
+      let (mut at, mut root, mut own) = (id, None, true);
       loop {
         if style_flags[at] & DISPLAY_NONE != 0 {
           return None;
         }
-        if root.is_none() && state.scopes.contains_key(&at) {
+        if let Some(scope) = state.scopes.get(&at)
+          && (root.is_none() || own && scope.list == (None, true))
+        {
           root = Some(at);
         }
+        own &= at == id || !container(&doc.nodes[at].tag);
         match doc.nodes[at].parent {
           Some(parent) => at = parent,
           None => return trees.contains(&at).then_some(root.unwrap_or(at)),
