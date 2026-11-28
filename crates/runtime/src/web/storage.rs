@@ -7,7 +7,7 @@ use std::{
   ffi::{CStr, CString},
   path::PathBuf,
   ptr,
-  sync::{Mutex, OnceLock},
+  sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
 
 struct Database(
@@ -359,6 +359,18 @@ type SessionKey = (String, u64);
 type Session = (usize, BTreeMap<String, String>);
 static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, Session>>> = OnceLock::new();
 static WAITING: Mutex<Vec<crate::jsc::Waker>> = Mutex::new(Vec::new());
+// The contexts with a `storage` listener: an ID, the app namespace, the window, the events not yet read and the
+// flag that tells the context to read them.
+type Listener = (
+  u64,
+  String,
+  u64,
+  crate::jsc::Waker,
+  Vec<Value>,
+  Arc<AtomicBool>,
+);
+static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
+static NEXT_LISTENER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 // Serialize journal-mode changes: SQLite ignores the busy timeout for them, and windows open databases on
 // separate threads.
 static SETUP: Mutex<()> = Mutex::new(());
@@ -378,6 +390,25 @@ pub(crate) struct State {
   next_id: u64,
   idle: Option<Database>,
   keys: Option<(Option<String>, Vec<String>)>,
+  listener: Listening,
+  events: Arc<AtomicBool>,
+}
+
+// The ID of the `storage` listener of a context, or 0. The context stops listening when its state drops.
+#[derive(Default)]
+struct Listening(u64);
+impl Drop for Listening {
+  fn drop(&mut self) {
+    if self.0 != 0 {
+      listeners().retain(|listener| listener.0 != self.0);
+    }
+  }
+}
+
+fn listeners() -> std::sync::MutexGuard<'static, Vec<Listener>> {
+  LISTENERS
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) fn forget(window: u64) {
@@ -388,6 +419,13 @@ pub(crate) fn forget(window: u64) {
   }
 }
 impl State {
+  pub(crate) fn new(events: Arc<AtomicBool>) -> Self {
+    Self {
+      events,
+      ..Default::default()
+    }
+  }
+
   pub(crate) fn configure(&mut self, namespace: &str, window: Option<u64>) {
     self.namespace = ring::digest::digest(&ring::digest::SHA256, namespace.as_bytes())
       .as_ref()
@@ -490,6 +528,38 @@ impl State {
       Ok(database)
     };
     if let Some(op) = op.strip_prefix("local.") {
+      if matches!(op, "listen" | "events") {
+        let mut listeners = listeners();
+        let own = listeners
+          .iter()
+          .position(|listener| listener.0 == self.listener.0);
+        if op == "events" {
+          return Ok(json!(
+            own
+              .map(|own| std::mem::take(&mut listeners[own].4))
+              .unwrap_or_default()
+          ));
+        }
+        match (args[0] == true, own) {
+          (true, None) => {
+            self.listener.0 = NEXT_LISTENER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            listeners.push((
+              self.listener.0,
+              self.namespace.clone(),
+              self.window,
+              crate::jsc::Waker::current(),
+              Vec::new(),
+              self.events.clone(),
+            ));
+          }
+          (false, Some(own)) => {
+            listeners.swap_remove(own);
+            self.listener.0 = 0;
+          }
+          _ => {}
+        }
+        return Ok(Value::Null);
+      }
       if self.local_database.is_none() {
         self.local_database = Some(open("local.sqlite", c"PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;\
                     CREATE TABLE IF NOT EXISTS local (key TEXT PRIMARY KEY, value TEXT NOT NULL);\
@@ -531,27 +601,52 @@ impl State {
       if matches!(op, "set" | "remove" | "clear") {
         self.keys = None;
       }
-      return match op {
-        "get" => Ok(json!(
-          db.query("SELECT value FROM local WHERE key=?", &[key])?
-            .first()
-            .and_then(|r| r[0].as_ref())
-        )),
+      // Other windows of the app get a `storage` event for a change, so read the old value only for them.
+      let watched = op != "get"
+        && listeners()
+          .iter()
+          .any(|listener| listener.1 == self.namespace && listener.2 != self.window);
+      let old = if watched && op != "clear" {
+        db.query("SELECT value FROM local WHERE key=?", &[key])?
+          .pop()
+          .and_then(|mut row| row.pop().flatten())
+      } else {
+        None
+      };
+      let event = match op {
+        "get" => {
+          return Ok(json!(
+            db.query("SELECT value FROM local WHERE key=?", &[key])?
+              .first()
+              .and_then(|r| r[0].as_ref())
+          ));
+        }
         "set" => {
           let value = args[1].as_str().context("Expected storage value")?;
           db.query("INSERT INTO local(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",&[key,value])?;
-          Ok(Value::Null)
+          (old.as_deref() != Some(value)).then(|| json!([key, old, value, args[2]]))
         }
         "remove" => {
           db.query("DELETE FROM local WHERE key=?", &[key])?;
-          Ok(Value::Null)
+          old.map(|old| json!([key, old, null, args[1]]))
         }
         "clear" => {
+          let full = watched && !db.query("SELECT 1 FROM local LIMIT 1", &[])?.is_empty();
           db.query("DELETE FROM local", &[])?;
-          Ok(Value::Null)
+          full.then(|| json!([null, null, null, args[0]]))
         }
         _ => bail!("Unknown local storage operation"),
       };
+      if let Some(event) = event.filter(|_| watched) {
+        for listener in listeners().iter_mut() {
+          if listener.1 == self.namespace && listener.2 != self.window && listener.4.len() < 4096 {
+            listener.4.push(event.clone());
+            listener.5.store(true, std::sync::atomic::Ordering::Release);
+            listener.3.wake();
+          }
+        }
+      }
+      return Ok(Value::Null);
     }
     if self.database.is_none() {
       self.database = Some(open("browser.sqlite", c"PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;\

@@ -27,7 +27,7 @@ mod declared;
 mod highlight;
 mod hints;
 mod memo;
-mod moves;
+pub(super) mod moves;
 mod node;
 pub(super) mod rank;
 pub(super) mod scope;
@@ -831,6 +831,10 @@ fn check_incremental(
       full_extras.important == extras.important,
       full_extras.starting == extras.starting,
       full.containers[id] == out.containers[id],
+      full
+        .list_items
+        .get(&id)
+        .is_none_or(|item| out.list_items.get(&id) == Some(item)),
     ];
     assert!(
       same.iter().all(|same| *same),

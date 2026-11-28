@@ -35,13 +35,20 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
   engine.eval_page(std::str::from_utf8(&source)?, "apps:node")?;
   while engine.eval_page(crate::host::context::NEXT, "apps:node")? == "true" {}
   let code = loop {
-    let delay = engine.tick()?;
-    if delay != 0 && !engine.addons_pending() && engine.call("__appsAlive", &[])? != "true" {
-      let code = engine.call("__appsFinish", &[])?;
-      if code != "-1" {
-        break code.parse().unwrap_or(0);
+    let mut delay = engine.tick()?;
+    if delay != 0 && !engine.addons_pending() {
+      if !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
+        let code = engine.call("__appsFinish", &[])?;
+        if code != "-1" {
+          break code.parse().unwrap_or(0);
+        }
+        continue;
       }
-      continue;
+      // The deferred work above can queue timers.
+      delay = engine
+        .call("__appsDelay", &[])?
+        .parse::<f64>()
+        .map_or(-1, |next| next.ceil() as i64);
     }
     crate::jsc::idle(true);
     let wait = api.wait(delay);

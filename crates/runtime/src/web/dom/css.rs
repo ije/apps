@@ -166,6 +166,53 @@ pub(super) fn media_matches(
   Ok(sheet.matches_media(viewport[0], viewport[1], theme).into())
 }
 
+// The width that `sizes` gives an image: the length of the first entry whose media condition matches, or 100vw.
+pub(super) fn sizes(args: &Value, state: &mut PageState, viewport: [f32; 2]) -> Result<Value> {
+  let text = args[0].as_str().unwrap_or_default();
+  let lengths = css::value::units::Lengths::new(16., viewport[0], viewport[1]);
+  let (mut depth, mut start) = (0, 0);
+  for (at, byte) in text.bytes().chain(*b",").enumerate() {
+    match byte {
+      b'(' => depth += 1,
+      b')' => depth -= 1,
+      b',' if depth == 0 => {
+        let entry = text[start..at.min(text.len())].trim();
+        start = at + 1;
+        // The size is the last component value: a function like `calc()`, or the last word.
+        let size = if entry.ends_with(')') {
+          let mut depth = 0;
+          let open = entry
+            .bytes()
+            .enumerate()
+            .rev()
+            .find(|&(_, byte)| {
+              depth += i32::from(byte == b')') - i32::from(byte == b'(');
+              depth == 0
+            })
+            .map_or(0, |(open, _)| open);
+          entry[..open]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '-')
+            .len()
+        } else {
+          entry
+            .rfind(char::is_whitespace)
+            .map_or(0, |space| space + 1)
+        };
+        let condition = entry[..size].trim();
+        if let Some(width) = lengths
+          .resolve(&entry[size..], 0.)
+          .filter(|width| *width >= 0.)
+          && (condition.is_empty() || media_matches(&json!([condition]), state, viewport)? == true)
+        {
+          return Ok(json!(width));
+        }
+      }
+      _ => {}
+    }
+  }
+  Ok(json!(viewport[0]))
+}
+
 pub(super) fn properties() -> Result<Value> {
   let mut names = css::properties::Prop::names().to_vec();
   names.retain(|name| !name.starts_with("-internal-"));
@@ -1101,6 +1148,10 @@ pub(super) fn sheet(
       .edit_sheet(doc, id, &mut state.styles.sheets, top, |sheet, disabled| {
         if kind == "disabled" {
           *disabled = args[2].as_bool().unwrap_or(false);
+          return Ok(Value::Null);
+        }
+        if kind == "text" {
+          *sheet = css::sheet::Stylesheet::parse(text);
           return Ok(Value::Null);
         }
         sheet.edit(&path, edit(kind, text))

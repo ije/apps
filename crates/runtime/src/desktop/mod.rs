@@ -35,9 +35,13 @@ pub(crate) struct View {
   // The document revision that `title` was read at.
   titled: u64,
   preload: Option<Rc<JsContext>>,
+  // The bundled chunk of `webPreferences.preload`.
+  script: Option<String>,
   renderer: Option<Rc<JsContext>>,
   fullscreen: HtmlFullscreen,
   focused: bool,
+  // A message to the page was dropped and the developer was told.
+  dropped: bool,
 }
 
 // The fullscreen that the page asked for. `restore` leaves the window fullscreen mode on exit, and `seen` is set
@@ -114,8 +118,11 @@ impl Desktop {
     Self::create(bundle, false)
   }
 
+  // Each line from `apps run` holds the changed files, as `[kept start, kept end, new middle, old length]` or
+  // `null` for a removed file, and what each changed page does: `"reload"`, or a list of sheets to swap.
   pub fn reload_from(&self, mut input: impl std::io::BufRead + Send + 'static) {
     let link = self.link.clone();
+    let (mut pages, mut scripts) = (self.files.clone(), self.template.app.scripts.clone());
     let _ = std::thread::Builder::new()
       .name("apps-reload".into())
       .spawn(move || {
@@ -124,22 +131,68 @@ impl Desktop {
           .read_until(b'\n', &mut line)
           .is_ok_and(|read| read > 0)
         {
-          match serde_json::from_slice::<crate::bundle::Bundle>(&line) {
-            Ok(bundle) => {
-              let mut pages = HashMap::new();
-              let mut scripts = HashMap::new();
-              for (name, source) in bundle.files.iter() {
-                if name.ends_with(".html") {
-                  pages.insert(name.clone(), source.clone());
-                } else if name.starts_with("script-") {
-                  scripts.insert(name.clone(), source.clone().into());
-                }
-              }
+          let (mut next_pages, mut next_scripts) = ((*pages).clone(), (*scripts).clone());
+          let update = serde_json::from_slice::<serde_json::Value>(&line)
+            .ok()
+            .filter(|update| {
+              update["files"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .all(|(name, patch)| {
+                  let old = next_pages
+                    .get(name)
+                    .map(String::as_bytes)
+                    .or_else(|| next_scripts.get(name).map(|bytes| &bytes[..]))
+                    .unwrap_or_default();
+                  let new = match patch.as_array().map(Vec::as_slice) {
+                    Some([start, end, middle, length]) => {
+                      let [start, end, length] = [start, end, length]
+                        .map(|value| value.as_u64().unwrap_or(u64::MAX) as usize);
+                      if length != old.len() || start.saturating_add(end) > old.len() {
+                        return false;
+                      }
+                      Some(
+                        [
+                          &old[..start],
+                          middle.as_str().unwrap_or_default().as_bytes(),
+                          &old[old.len() - end..],
+                        ]
+                        .concat(),
+                      )
+                    }
+                    Some(_) => return false,
+                    None => None,
+                  };
+                  if name.ends_with(".html") {
+                    match new.map(String::from_utf8) {
+                      Some(Ok(new)) => next_pages.insert(name.clone(), new),
+                      Some(Err(_)) => return false,
+                      None => next_pages.remove(name),
+                    };
+                  } else if name.starts_with("script-") || name.starts_with("sheet-") {
+                    match new {
+                      Some(new) => next_scripts.insert(name.clone(), new.into()),
+                      None => next_scripts.remove(name),
+                    };
+                  }
+                  true
+                })
+            });
+          match update {
+            Some(update) => {
+              (pages, scripts) = (Arc::new(next_pages), Arc::new(next_scripts));
               *RELOADED.lock().unwrap_or_else(|error| error.into_inner()) =
-                Some((Arc::new(pages), Arc::new(scripts)));
-              link.page(ToPage::All(serde_json::json!({"op":"reload"})));
+                Some((pages.clone(), scripts.clone()));
+              link.page(ToPage::All(
+                serde_json::json!({"op":"reload","pages":update["pages"]}),
+              ));
             }
-            Err(error) => eprintln!("apps: cannot read the new bundle: {error}"),
+            // `apps run` starts the app again with the whole bundle.
+            None => {
+              eprintln!("apps: the bundle update does not fit the app; restarting");
+              std::process::exit(75);
+            }
           }
           line.clear();
         }
@@ -331,10 +384,28 @@ impl Desktop {
       for message in messages {
         let (id, command) = match message {
           ToPage::Bridge(id, message) => {
-            if let Some(preload) = self.views.get(&id).and_then(|v| v.preload.clone())
-              && let Err(error) = scripted(cx.as_deref_mut(), || preload.deliver(message))
-            {
-              eprintln!("apps: {error:#}");
+            let Some(view) = self.views.get_mut(&id) else {
+              continue;
+            };
+            match view.preload.clone() {
+              Some(preload) => {
+                if let Err(error) = scripted(cx.as_deref_mut(), || {
+                  preload.deliver("__appsBridgeDeliver", message)
+                }) {
+                  eprintln!("apps: {error:#}");
+                }
+              }
+              None
+                if !view.dropped
+                  && message.value[1] == "event"
+                  && !self.host.borrow().app.packaged =>
+              {
+                view.dropped = true;
+                eprintln!(
+                  "apps: a message from main to window {id} does nothing: its page has no preload script"
+                );
+              }
+              None => {}
             }
             continue;
           }
@@ -348,14 +419,22 @@ impl Desktop {
             } else if command["op"] == "reload" {
               let host = self.host.borrow();
               for &id in self.views.keys() {
-                if let Some(url) = host.page_url(id)
-                  && url.as_str().starts_with("apps:///")
-                {
-                  self.link.page(ToPage::Window(
-                    id,
-                    serde_json::json!({"op":"window","args":["loadFile",id,url.as_str(),"page"]}),
-                  ));
-                }
+                let Some(url) = host.page_url(id) else {
+                  continue;
+                };
+                let name = url.path().trim_start_matches('/');
+                let args = match &command["pages"][name] {
+                  _ if url.scheme() != "apps" => continue,
+                  serde_json::Value::Null => continue,
+                  serde_json::Value::Array(sheets) => {
+                    serde_json::json!(["sheets", id, url.as_str(), sheets])
+                  }
+                  _ => serde_json::json!(["loadFile", id, url.as_str(), "page"]),
+                };
+                self.link.page(ToPage::Window(
+                  id,
+                  serde_json::json!({"op":"window","args":args}),
+                ));
               }
             }
             continue;
@@ -396,6 +475,22 @@ impl Desktop {
               if let Err(error) = scripted(cx.as_deref_mut(), || renderer.call(name, &values)) {
                 eprintln!("apps: page script: {error:#}");
               }
+            }
+          }
+          "sheets" => {
+            let renderer = self.views[&id].renderer.clone();
+            let sheets = args[3].to_string();
+            let swapped = renderer.is_some_and(|renderer| {
+              scripted(cx.as_deref_mut(), || {
+                renderer.call("__appsSheets", &[&sheets])
+              })
+              .is_ok_and(|swapped| swapped == "true")
+            });
+            if !swapped {
+              self.link.page(ToPage::Window(
+                id,
+                serde_json::json!({"op":"window","args":["loadFile", id, args[2], "page"]}),
+              ));
             }
           }
           "edit" => {
@@ -492,7 +587,7 @@ impl Desktop {
                             ("executed", _) => Some(args[3].clone()),
                             (_, None) => Some(serde_json::json!({"error":"The window has no page"}).to_string().into()),
                             (_, Some(renderer)) => {
-                                let source = format!("(s=>{{try{{__appsExecuted({request},s.__appsCompile({},'apps:execute'),false)}}catch(e){{__appsExecuted({request},e,true)}}}})(this)", args[3]);
+                                let source = format!("(s=>{{const done=s.__appsInternal.__appsExecuted;try{{done({request},s.__appsCompile({},'apps:execute'),false)}}catch(e){{done({request},e,true)}}}})(this)", args[3]);
                                 scripted(cx.as_deref_mut(), || {
                                     renderer.eval_page(&source, "apps:execute")
                                 })
@@ -507,6 +602,18 @@ impl Desktop {
                 Some(serde_json::json!({"request":request,"data":data})),
                 "apps:executed",
               );
+            }
+          }
+          "navigate" => self.link.main(ToMain::Navigate(
+            id,
+            serde_json::json!({"url":args[2],"allowed":args[3]}),
+          )),
+          "willNavigate" => {
+            let mut host = self.host.borrow_mut();
+            if args[2] == true {
+              host.navigating.insert(id);
+            } else {
+              host.navigating.remove(&id);
             }
           }
           "htmlFullscreen" => {
@@ -635,7 +742,11 @@ impl Desktop {
         app.link.event("resize", id, Some(size), "apps:resize");
         if let Some(renderer) = app.views.get(&id).and_then(|v| v.renderer.as_ref())
           && let Err(error) = view::scripted(cx, None, || {
-            renderer.eval("__appsDispatch('window:resize',[0])", "apps:resize")
+            renderer.call_logged(
+              "__appsDispatch",
+              &["\"window:resize\"", "[0]"],
+              "apps:resize",
+            )
           })
         {
           eprintln!("apps: {error}");
@@ -664,12 +775,14 @@ impl Desktop {
           && let Some(renderer) = &view.renderer
         {
           view.focused = focused;
-          let script = if focused {
-            "__appsDispatch('window:focus',[])"
+          let name = if focused {
+            "\"window:focus\""
           } else {
-            "__appsDispatch('window:blur',[])"
+            "\"window:blur\""
           };
-          if let Err(error) = view::scripted(cx, None, || renderer.eval(script, "apps:focus")) {
+          if let Err(error) = view::scripted(cx, None, || {
+            renderer.call_logged("__appsDispatch", &[name, "[]"], "apps:focus")
+          }) {
             eprintln!("apps: {error}");
           }
         }
@@ -679,7 +792,11 @@ impl Desktop {
             view.fullscreen = HtmlFullscreen::Off;
             if let Some(renderer) = &view.renderer
               && let Err(error) = view::scripted(cx, None, || {
-                renderer.eval("__appsDispatch('fullscreen:exit',[])", "apps:fullscreen")
+                renderer.call_logged(
+                  "__appsDispatch",
+                  &["\"fullscreen:exit\"", "[]"],
+                  "apps:fullscreen",
+                )
               })
             {
               eprintln!("apps: {error}");
@@ -722,57 +839,14 @@ impl Desktop {
         for view in app.views.values() {
           if let Some(renderer) = &view.renderer
             && let Err(error) = view::scripted(cx, None, || {
-              renderer.eval("__appsMediaChanged()", "apps:theme")
+              renderer.call_logged("__appsMediaChanged", &[], "apps:theme")
             })
           {
             eprintln!("apps: page script: {error:#}");
           }
         }
       }
-      for (&id, tools) in &app.devtools {
-        let Some(view) = app.views.get(&id) else {
-          continue;
-        };
-        let Some(engine) = view.renderer.as_deref() else {
-          continue;
-        };
-        let (commands, data) = (tools.commands(), view.data.upgrade());
-        let result = view::scripted(cx, None, || -> Result<()> {
-          for command in &commands {
-            tools.answer(command, engine, &app.host, data.as_deref())?;
-          }
-          delay = delay.min(tools.poll(engine)?);
-          Ok(())
-        });
-        if let Err(error) = result {
-          eprintln!("apps: developer tools: {error:#}");
-          tools.closed.set(true);
-        }
-        if tools.is_closed()
-          && let Err(error) = view::scripted(cx, None, || panel::release(engine))
-        {
-          eprintln!("apps: developer tools: {error:#}");
-        }
-        if let Some(handle) = view.handle.filter(|_| !commands.is_empty()) {
-          cx.refresh_window(handle);
-        }
-        if let Some(data) = data.filter(|_| tools.is_closed()) {
-          data.inspect.take();
-        }
-      }
-      app.devtools.retain(|_, tools| !tools.is_closed());
       let mcp = crate::native::devtools::enabled();
-      if !app.devtools.is_empty() || mcp {
-        let logs: Vec<_> = app.host.borrow_mut().logs.drain(..).collect();
-        let main_logs = std::mem::take(&mut app.main_logs);
-        for tools in app.devtools.values() {
-          if let Err(error) = tools.events(&logs).and_then(|()| tools.events(&main_logs)) {
-            eprintln!("apps: developer tools: {error:#}");
-            tools.closed.set(true);
-          }
-        }
-        crate::native::devtools::logs(&logs);
-      }
       // Page scripts that the tools run can force a layout, like other page tasks.
       let raw: *mut App = cx;
       // SAFETY: a forced layout uses `cx` only inside a script call, while `poll` waits for it.
@@ -808,7 +882,11 @@ impl Desktop {
           for (node, event) in events {
             if let Some(renderer) = &view.renderer
               && let Err(error) = view::scripted(cx, None, || {
-                renderer.eval(&format!("__appsFrameEvent({node},{event})"), "apps:iframe")
+                renderer.call_logged(
+                  "__appsFrameEvent",
+                  &[&node.to_string(), &event.to_string()],
+                  "apps:iframe",
+                )
               })
             {
               eprintln!("apps: page script: {error:#}");
@@ -821,8 +899,9 @@ impl Desktop {
             let value = serde_json::to_string(&event.value).unwrap_or_default();
             if let Some(renderer) = &view.renderer
               && let Err(error) = view::scripted(cx, None, || {
-                renderer.eval(
-                  &format!("__appsNativeControl({node},{value},{})", event.done),
+                renderer.call_logged(
+                  "__appsNativeControl",
+                  &[&node.to_string(), &value, &event.done.to_string()],
                   "apps:control",
                 )
               })
@@ -836,6 +915,54 @@ impl Desktop {
             cx.refresh_window(handle);
           }
         }
+      }
+      // After the events above, so the panel and its logs see what their listeners changed.
+      for (&id, tools) in &app.devtools {
+        let Some(view) = app.views.get(&id) else {
+          continue;
+        };
+        let Some(engine) = view.renderer.as_deref() else {
+          continue;
+        };
+        let (commands, data) = (tools.commands(), view.data.upgrade());
+        let result = view::scripted(cx, None, || -> Result<()> {
+          for command in &commands {
+            tools.answer(command, engine, &app.host, data.as_deref())?;
+          }
+          let revision = data.as_deref().and_then(|data| {
+            let store = data.store.borrow();
+            store.pages.get(&id).map(|page| page.doc.nodes.latest())
+          });
+          tools.poll(engine, revision.unwrap_or(0))?;
+          Ok(())
+        });
+        if let Err(error) = result {
+          eprintln!("apps: developer tools: {error:#}");
+          tools.closed.set(true);
+        }
+        if tools.is_closed()
+          && let Err(error) = view::scripted(cx, None, || panel::release(engine))
+        {
+          eprintln!("apps: developer tools: {error:#}");
+        }
+        if let Some(handle) = view.handle.filter(|_| !commands.is_empty()) {
+          cx.refresh_window(handle);
+        }
+        if let Some(data) = data.filter(|_| tools.is_closed()) {
+          data.inspect.take();
+        }
+      }
+      app.devtools.retain(|_, tools| !tools.is_closed());
+      if !app.devtools.is_empty() || mcp {
+        let logs: Vec<_> = app.host.borrow_mut().logs.drain(..).collect();
+        let main_logs = std::mem::take(&mut app.main_logs);
+        for tools in app.devtools.values() {
+          if let Err(error) = tools.events(&logs).and_then(|()| tools.events(&main_logs)) {
+            eprintln!("apps: developer tools: {error:#}");
+            tools.closed.set(true);
+          }
+        }
+        crate::native::devtools::logs(&logs);
       }
       app.titles(Some(cx))?;
       let host = app.host.borrow();
@@ -947,7 +1074,7 @@ impl Desktop {
       self.pump(None, None)?;
       let mut pending = main.pending()?;
       for engine in self.views.values().flat_map(View::engines) {
-        pending |= engine.eval("__appsPending()", "apps:startup")? == "true";
+        pending |= engine.call_logged("__appsPending", &[], "apps:startup")? == "true";
       }
       pending |= self.queue.pending() || self.link.main_pending();
       if !pending || self.quit {
@@ -1229,7 +1356,7 @@ fn shrink_when_quiet(
     if let Ok(app) = runtime.try_borrow() {
       for view in app.views.values() {
         if let Some(page) = &view.renderer {
-          let _ = page.eval("__appsDomSweep?.(true)", "apps:trim");
+          let _ = page.call_logged("__appsDomSweep", &["true"], "apps:trim");
         }
       }
       let host = app.host.borrow();

@@ -22,6 +22,29 @@ pub enum Role {
   Renderer(u64),
 }
 
+// Bridge messages name a context as `main`, `preload:<window>` or `renderer:<window>`.
+impl std::fmt::Display for Role {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    match self {
+      Role::Main => f.write_str("main"),
+      Role::Preload(id) => write!(f, "preload:{id}"),
+      Role::Renderer(id) => write!(f, "renderer:{id}"),
+    }
+  }
+}
+
+impl std::str::FromStr for Role {
+  type Err = ();
+  fn from_str(text: &str) -> Result<Self, ()> {
+    match text.split_once(':') {
+      None if text == "main" => Ok(Role::Main),
+      Some(("preload", id)) => id.parse().map(Role::Preload).map_err(drop),
+      Some(("renderer", id)) => id.parse().map(Role::Renderer).map_err(drop),
+      _ => Err(()),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub struct Waker(Option<std::sync::Arc<dyn Fn() + Send + Sync>>);
 
@@ -73,7 +96,7 @@ impl Drop for WakeOnDrop {
 
 pub(crate) type Source = (&'static str, fn() -> &'static str);
 
-const NODE_SCRIPTS: [Source; 14] = [
+const NODE_SCRIPTS: [Source; 15] = [
   ("apps:ffi", || js!("node/ffi.js")),
   ("apps:sqlite", || js!("node/sqlite.js")),
   ("apps:events", || js!("events.js")),
@@ -83,6 +106,7 @@ const NODE_SCRIPTS: [Source; 14] = [
   ("apps:node-streams", || js!("node/stream.js")),
   ("apps:node-io", || js!("node/io.js")),
   ("apps:node-http", || js!("node/http.js")),
+  ("node:https", || js!("node/https.js")),
   ("apps:net", || js!("node/net.js")),
   ("apps:pty", || js!("node/pty.js")),
   ("apps:node-compat", || js!("node/compat.js")),
@@ -156,6 +180,9 @@ pub struct JavaScriptCore {
   // An older library has no such functions. Buffers are then copied, and shared buffers can't be sent.
   contents: payload::Contents,
   terminate: unsafe extern "C" fn(Ptr),
+  set_deferred: unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
+  run_deferred: unsafe extern "C" fn(Ptr) -> bool,
+  deferred_waker: std::cell::OnceCell<Box<Waker>>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
   create: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
@@ -182,6 +209,7 @@ pub struct JavaScriptCore {
   pub(crate) protect: unsafe extern "C" fn(Ptr, Ptr),
   pub(crate) unprotect: unsafe extern "C" fn(Ptr, Ptr),
   object_make: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr,
+  set_prototype: unsafe extern "C" fn(Ptr, Ptr, Ptr),
   pub(crate) global: unsafe extern "C" fn(Ptr) -> Ptr,
   pub(crate) function: unsafe extern "C" fn(Ptr, Ptr, Callback) -> Ptr,
   pub(crate) get: unsafe extern "C" fn(Ptr, Ptr, Ptr, *mut Ptr) -> Ptr,
@@ -209,7 +237,7 @@ pub struct JavaScriptCore {
   typed_from_buffer: unsafe extern "C" fn(Ptr, u32, Ptr, *mut Ptr) -> Ptr,
   memory: unsafe extern "C" fn(Ptr) -> Ptr,
   proxy_target: unsafe extern "C" fn(Ptr) -> Ptr,
-  json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
+  pub(crate) json_string: unsafe extern "C" fn(Ptr, Ptr, u32, *mut Ptr) -> Ptr,
   get_chars: unsafe extern "C" fn(Ptr, Ptr, *mut usize, *mut bool) -> *const c_void,
   get_bytes: unsafe extern "C" fn(Ptr, Ptr, *mut Ptr, *mut usize) -> bool,
   eval_enabled: unsafe extern "C" fn(Ptr, bool, Ptr),
@@ -368,6 +396,12 @@ impl JavaScriptCore {
         let path = library_path(&std::env::current_exe()?, std::env::consts::OS)?;
         let library = unsafe { open_library(&path) }
           .with_context(|| format!("Cannot load Bun JavaScriptCore from {}", path.display()))?;
+        // The newest function of jsc.patch.
+        ensure!(
+          unsafe { library.get::<Ptr>(b"JSContextGroupRunDeferredWork\0") }.is_ok(),
+          "{} is older than this runtime. Run bash scripts/build-jsc.sh",
+          path.display()
+        );
         let _ = LIBRARY.set((library, path));
         LIBRARY.get().unwrap()
       }
@@ -440,6 +474,9 @@ impl JavaScriptCore {
         inspectable: *library.get(b"JSGlobalContextSetInspectable\0")?,
         extra_memory: *library.get(b"JSReportExtraMemoryCost\0")?,
         terminate: *library.get(b"JSContextGroupTerminate\0")?,
+        set_deferred: *library.get(b"JSContextGroupSetDeferredWorkCallback\0")?,
+        run_deferred: *library.get(b"JSContextGroupRunDeferredWork\0")?,
+        deferred_waker: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
           bytes: *library.get(b"JSContentsGetBytes\0")?,
@@ -477,6 +514,7 @@ impl JavaScriptCore {
         protect: *library.get(b"JSValueProtect\0")?,
         unprotect: *library.get(b"JSValueUnprotect\0")?,
         object_make: *library.get(b"JSObjectMake\0")?,
+        set_prototype: *library.get(b"JSObjectSetPrototype\0")?,
         global: *library.get(b"JSContextGetGlobalObject\0")?,
         function: *library.get(b"JSObjectMakeFunctionWithCallback\0")?,
         get: *library.get(b"JSObjectGetProperty\0")?,
@@ -635,6 +673,26 @@ impl JavaScriptCore {
     over
   }
 
+  // Runs FinalizationRegistry callbacks and async Wasm results that are due. JSC wakes the thread when they are.
+  // Returns true while work is still to come, like an async Wasm compile, which keeps a script or worker alive.
+  pub(crate) fn run_deferred(&self) -> bool {
+    self.deferred_waker.get_or_init(|| {
+      extern "C" fn wake(waker: Ptr) {
+        unsafe { &*waker.cast::<Waker>() }.wake();
+      }
+      let waker = Box::new(Waker::current());
+      unsafe {
+        (self.set_deferred)(
+          self.group,
+          Some(wake),
+          ptr::from_ref(&*waker).cast_mut().cast(),
+        )
+      };
+      waker
+    });
+    self.timed(|| unsafe { (self.run_deferred)(self.group) })
+  }
+
   pub(crate) fn terminator(&self) -> Terminator {
     Terminator(self.group as usize, self.terminate)
   }
@@ -717,6 +775,9 @@ impl JavaScriptCore {
 
 impl Drop for JavaScriptCore {
   fn drop(&mut self) {
+    if self.deferred_waker.get().is_some() {
+      unsafe { (self.set_deferred)(self.group, None, ptr::null_mut()) };
+    }
     unsafe { (self.group_release)(self.group) };
   }
 }
@@ -1104,7 +1165,7 @@ unsafe extern "C" fn inspector_pause(ctx: Ptr, done: *mut bool) {
 }
 
 // Replace lone-surrogate escapes with \ufffd: serde_json rejects them.
-fn well_formed(json: &mut str) {
+pub(crate) fn well_formed(json: &mut str) {
   let mut from = 0;
   while let Some(at) = json.get(from..).and_then(|rest| rest.find('\\')) {
     let at = from + at;
@@ -1133,23 +1194,16 @@ impl JavaScriptCore {
     }
   }
 
+  // Calls `function` with JSON arguments. `name` is for errors.
   pub(crate) fn call_json<T>(
     &self,
     ctx: Ptr,
+    function: Ptr,
     name: &str,
     arguments: &[&str],
     read: impl FnOnce(Ptr) -> T,
   ) -> Result<T> {
-    let key = self.string(name);
     let mut exception = ptr::null_mut();
-    let function = unsafe { (self.get)(ctx, (self.global)(ctx), key, &mut exception) };
-    unsafe { (self.string_release)(key) };
-    ensure!(
-      exception.is_null()
-        && unsafe { (self.value_type)(ctx, function) } == 5
-        && unsafe { (self.is_function)(ctx, function) },
-      "Missing JavaScript function: {name}"
-    );
     let values: Vec<Ptr> = arguments
       .iter()
       .map(|argument| {

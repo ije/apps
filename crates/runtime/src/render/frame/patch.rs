@@ -122,7 +122,7 @@ pub(super) fn patch(build: &Build, window: &mut Window) {
     {
       let mut kept = view.kept.borrow_mut();
       for ancestor in ancestors.iter() {
-        kept.remove(ancestor);
+        kept.remove(&ancestor);
       }
     }
     if let renderer::Child::Node(node) = child {
@@ -151,7 +151,7 @@ pub(super) fn place(
         let ancestors = kept.get(&id)?.in_place()?;
         (!ancestors
           .last()
-          .is_some_and(|parent| built.contains(parent)))
+          .is_some_and(|parent| built.contains(&parent)))
         .then_some((ancestors.len(), id))
       })
       .collect()

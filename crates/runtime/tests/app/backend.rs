@@ -259,6 +259,54 @@ fn durable_browser_storage_crypto_keys_and_transactions() {
 }
 
 #[test]
+fn event_source_parses_streams_and_reconnects() {
+  run(
+    r#"
+        const assert=(v,m)=>{if(!v)throw Error(m)};
+        // Like Node.js and Electron, main has no global EventSource: it comes from undici.
+        assert(globalThis.EventSource===undefined,'No global EventSource in main');
+        const {EventSource}=__apps.undici;
+        const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), encode=text=>new TextEncoder().encode(text);
+        const seen=[];let connections=0;
+        const stream=parts=>new Response(new ReadableStream({async start(c){for(const part of parts){if(typeof part==='number')await wait(part);else if(part!=='open')c.enqueue(encode(part));}if(parts.at(-1)!=='open')c.close();}}),{headers:{'content-type':'text/event-stream; charset=utf-8'}});
+        const server=__apps.serve({hostname:'127.0.0.1',port:0,fetch(request){
+          const path=new URL(request.url).pathname;
+          if(path==='/wrong'){connections++;return new Response('data: x\n\n',{headers:{'content-type':'text/plain'}});}
+          if(path==='/cr')return stream(['data: one\rdata: two\r\r']);
+          if(path==='/now')return stream(['data: now\r\r','open']);
+          if(path==='/long')return stream(['data: ',...Array.from({length:300},()=>'x'.repeat(100)),'\n\n']);
+          seen.push([request.headers.get('accept'),request.headers.get('last-event-id')].join());
+          if(seen.length===1)return stream(['﻿retry: 50\n\n:comment\nid: 1\ndata: a\ndata: b\n\nevent: custom\ndata: c\r',20,'\n\r\n','data: lost']);
+          return stream(['data: d\rid\r\r','data:  two\nid: x\0y\n\n','open']);
+        }});
+        const source=new EventSource('http://127.0.0.1:'+server.port+'/events'),events=[];
+        assert(source.readyState===EventSource.CONNECTING&&source.onmessage===null&&source.url.endsWith('/events'),'Starts connecting');
+        source.onopen=()=>events.push('open');source.onerror=()=>events.push('error'+source.readyState);
+        source.onmessage=event=>{events.push([event.type,event.data,event.lastEventId,event.origin==='http://127.0.0.1:'+server.port].join());if(event.data===' two')source.close();};
+        source.addEventListener('custom',event=>events.push([event.type,event.data,event.lastEventId].join()));
+        for(let i=0;i<200&&source.readyState!==2;i++)await wait(10);
+        await wait(150);
+        assert(events.join('|')==='open|message,a\nb,1,true|custom,c,1|error0|open|message,d,,true|message, two,,true','Events: '+JSON.stringify(events));
+        assert(seen.join('|')==='text/event-stream,|text/event-stream,1','Requests: '+JSON.stringify(seen));
+        const wrong=new EventSource('http://127.0.0.1:'+server.port+'/wrong');
+        await new Promise(resolve=>wrong.onerror=resolve);await wait(100);
+        assert(wrong.readyState===2&&connections===1,'A wrong type ends the source');
+        const ended=[],cr=new EventSource('http://127.0.0.1:'+server.port+'/cr');cr.onmessage=event=>ended.push(event.data);
+        await new Promise(resolve=>cr.onerror=resolve);cr.close();
+        assert(ended.join()==='one\ntwo','A CR at the end of the stream ends the event: '+JSON.stringify(ended));
+        const now=new EventSource('http://127.0.0.1:'+server.port+'/now');
+        assert(await new Promise(resolve=>now.onmessage=event=>resolve(event.data))==='now','A CR at the end of a chunk ends the event at once');now.close();
+        const long=new EventSource('http://127.0.0.1:'+server.port+'/long');
+        assert((await new Promise(resolve=>long.onmessage=event=>resolve(event.data))).length===30000,'A line over many chunks');long.close();
+        now.readyState=5;assert(now.readyState===2&&Object.getOwnPropertyDescriptor(EventSource.prototype,'readyState').get,'readyState is read-only');
+        let failed=new SyntaxError();try{new EventSource('http://[bad')}catch(error){failed=error}
+        assert(failed instanceof DOMException&&failed.name==='SyntaxError','Invalid URL');
+        server.stop();
+    "#,
+  );
+}
+
+#[test]
 fn workers_never_block_on_post_and_own_no_process_state() {
   run(
     r#"
@@ -278,4 +326,57 @@ fn workers_never_block_on_post_and_own_no_process_state() {
         process.chdir(process.cwd());
     "#,
   );
+}
+
+// `clone-v1.json` holds IndexedDB values written by the clone codec of `main` at c61b06d.
+#[test]
+fn indexeddb_reads_values_of_the_first_clone_format() {
+  if std::env::var_os("APPS_STORAGE_TEST_CHILD").is_none() {
+    let root = std::env::temp_dir().join(format!("apps-clone-v1-{}", std::process::id()));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args([
+        "--exact",
+        "indexeddb_reads_values_of_the_first_clone_format",
+        "--nocapture",
+      ])
+      .env("APPS_STORAGE_TEST_CHILD", "1")
+      .env("APPS_DATA_DIR", &root)
+      .output()
+      .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+      output.status.success(),
+      "{}\n{}",
+      String::from_utf8_lossy(&output.stdout),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    return;
+  }
+  run(&format!(
+    r#"
+        const records={},fs=__apps.fs;
+        const req=request=>new Promise((resolve,reject)=>{{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)}});
+        const opening=indexedDB.open('old',1);opening.onupgradeneeded=()=>opening.result.createObjectStore('values');
+        let db=await req(opening),tx=db.transaction('values','readwrite');
+        for(const name in records)tx.objectStore('values').put(name,name);
+        await new Promise(resolve=>tx.oncomplete=resolve);db.close();
+        const folder=fs.readdirSync(process.env.APPS_DATA_DIR)[0],sql=new __apps.sqlite.DatabaseSync(process.env.APPS_DATA_DIR+'/'+folder+'/browser.sqlite');
+        for(const [name,text] of Object.entries(records))sql.prepare('UPDATE entries SET value=? WHERE value=?').run(text,JSON.stringify({{p:name}}));
+        sql.close();
+        db=await req(indexedDB.open('old',1));tx=db.transaction('values');
+        const v={{}};for(const name in records)v[name]=await req(tx.objectStore('values').get(name));
+        const views=v.views.map(view=>view.constructor.name+':'+view.byteOffset+':'+view.length).join();
+        const got=[v.date.getTime(),v.blob.constructor.name,v.blob.type,await v.blob.text(),v.file.name,v.file.lastModified,await v.file.text(),
+          v.error instanceof RangeError,v.error.message,v.error.cause.why,v.error.stack,v.map.get(1).a,v.set.has('s')&&v.set.has(3n),views,v.views[0][0],
+          v.dataview.getUint8(0),v.buffer.constructor.name+':'+[...v.buffer]+':'+v.buffer.byteOffset,v.bigint,v.cycle.self===v.cycle,v.arraybuffer.byteLength,
+          new Uint8Array(v.arraybuffer)[15],v.regexp.source+v.regexp.flags,Object.is(v.numbers[0],-0),Number.isNaN(v.numbers[1]),v.numbers[2],3 in v.numbers].join('|');
+        const want='5|Blob|text/plain|hi|a.txt|7|yo|true|r|1|RangeError: r\n    at old|2|true|Int8Array:8:8,Uint8Array:8:8,Uint8ClampedArray:8:8,Int16Array:8:4,Uint16Array:8:4,Int32Array:8:2,Uint32Array:8:2,Float32Array:8:2,Float64Array:8:1,BigInt64Array:8:1,BigUint64Array:8:1|9|5|Uint8Array:3,4,5:2|10|true|16|16|xgi|true|true|Infinity|true';
+        db.close();if(got!==want)throw Error(got);
+    "#,
+    std::fs::read_to_string(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/tests/app/clone-v1.json"
+    ))
+    .unwrap()
+  ));
 }

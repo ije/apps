@@ -720,6 +720,28 @@ impl State {
         let signal = args[1].as_str().context("Expected signal")?;
         Ok(json!(process.kill(signal)?))
       }
+      "input" => {
+        // On Unix a `File`, since the methods of `io::stdin()` add code. Windows keeps `io::stdin()`, which reads a
+        // console as UTF-8 and a missing handle as empty.
+        #[cfg(unix)]
+        let Ok(stdin) = std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned() else {
+          return Ok(Value::Null);
+        };
+        #[cfg(unix)]
+        let stdin: Box<dyn Read + Send> = Box::new(std::fs::File::from(stdin));
+        #[cfg(windows)]
+        let stdin: Box<dyn Read + Send> = Box::new(io::stdin());
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut process = Process::new(None, receiver, false);
+        process.pipe_out(
+          &sender,
+          &Waker::current(),
+          #[cfg(unix)]
+          Vec::new(),
+          vec![("fd0", stdin)],
+        )?;
+        Ok(json!(self.add(process)))
+      }
       "channel" => {
         #[cfg(unix)]
         {

@@ -2,7 +2,7 @@
 // Keep module code outside the loader scope. Strict mode blocks access through caller.
 const devtools = this.__appsDevtools ?? globalThis.__appsCompile !== undefined;
 const compile = this.__appsCompile ?? ((source) => (0, eval)(source));
-const chunk = this.__appsChunk ?? globalThis.__appsChunk;
+const chunk = this.__appsChunk ?? globalThis.__appsChunk, internal = this.__appsInternal ?? globalThis;
 const definitions = new Map(), modules = new Map(), starredBy = new Map(), chunks = new Map(), loaded = new Set(), bind = Object.defineProperties, slots = [];
 const namespaceOf = module => {
   if (module.namespace) return module.namespace;
@@ -74,6 +74,8 @@ const loadAsync = (ids, visiting, seen = new Set()) => ids.flatMap(id => {
   return definition.async ? [load(id, visiting)] : loadAsync([...definition.deps, ...definition.defers ?? []], visiting, seen);
 });
 const $appsImport = (id, defer) => Promise.resolve().then(() => defer ? Promise.all(loadAsync([id])) : load(id)).then(() => defer ? $appsImport.defer(id) : namespaceOf(modules.get(id)));
+// Development CSS modules add their sheet with this. `apps run` can swap its text.
+$appsImport.style = internal.__appsStyle;
 $appsImport.defer = id => deferred.get(id) ?? deferred.set(id, new Proxy(Object.create(null), {
   get: (_, key) => exported(key) ? evaluated(id)[key] : key === Symbol.toStringTag ? 'Deferred Module' : undefined,
   has: (_, key) => exported(key) ? key in evaluated(id) : key === Symbol.toStringTag,
@@ -172,7 +174,7 @@ const load = (id, ancestors = new Set()) => {
   module.state = 1;
   if (module.definition.preload) {
     const publish = api => { for (const name of Object.keys(api)) Object.defineProperty(module.namespace, name, { enumerable: true, value: api[name] }); Object.preventExtensions(module.namespace); module.state = 2; refreshStars(id); };
-    const result = globalThis.__appsImportPreload();
+    const result = internal.__appsImportPreload();
     if (result instanceof Promise) module.promise = result.then(publish);
     else publish(result);
     return module.promise;
@@ -193,7 +195,7 @@ const load = (id, ancestors = new Set()) => {
   const pending = [];
   const execute = () => {
     for (const item of module.definition.imports ?? []) {
-      if (item.local && item.name !== '*' && !Object.hasOwn(namespaceOf(modules.get(item.id)), item.name)) throw Error(`Missing export ${item.name} from ${item.id}`);
+      if (item.local && item.name !== '*' && !modules.get(item.id).commonjs && !Object.hasOwn(namespaceOf(modules.get(item.id)), item.name)) throw Error(`Missing export ${item.name} from ${item.id}`);
     }
     if (module.definition.flat) {
       const { factory, args } = module.definition;
@@ -230,9 +232,9 @@ return (body, execute) => {
     return;
   }
   const entry = id => {
-    const start = () => { if (id === entries[0]) globalThis.__appsStart?.(namespaceOf(modules.get(id)).default); };
+    const start = () => { if (id === entries[0]) internal.__appsStart?.(namespaceOf(modules.get(id)).default); };
     const result = load(id);
-    if (result instanceof Promise) globalThis.__appsTrackModule(result.then(start));
+    if (result instanceof Promise) internal.__appsTrackModule(result.then(start));
     else start();
   };
   // Run one entry per __appsNext call. Microtasks between scripts must still see the classic script as
@@ -240,7 +242,7 @@ return (body, execute) => {
   if (this !== globalThis) {
     const pending = entries.slice();
     // Like browsers, an error in one script goes to the window `error` event, and the next script still runs.
-    this.__appsNext = () => { globalThis.__appsScript?.(null); if (!pending.length) return false; try { entry(pending.shift()); } catch (error) { if (!globalThis.reportError) throw error; reportError(error); } return true; };
+    this.__appsNext = () => { internal.__appsScript?.(null); if (!pending.length) return false; try { entry(pending.shift()); } catch (error) { if (!globalThis.reportError) throw error; reportError(error); } return true; };
     return;
   }
   let failed = false, failure;

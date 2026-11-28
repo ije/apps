@@ -50,7 +50,7 @@ fn run_cli() -> Result<i32> {
         .is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h"))
   {
     println!(
-      "apps {}\n\napps run [entry] [--watch|-W] [--devtools|-D] [--enable-devtools-mcp] [--devtools-mcp-port <port>] [--] [app arguments]\napps build [entry] [--out-dir <directory>] [--platform <macos|linux|windows>] [--arch <x64|arm64>] [--bytecode|--no-bytecode] [--aot]\napps skill\n\nRun and build default to main in package.json, then index.ts, index.mts, index.mjs or index.js. Watching is off by default. Apps with type rust use Cargo for their main executable.\nOther arguments after the entry, and all arguments after --, go to the app in process.argv.\n--watch, -W       Restart when main code changes, and reload pages when only page code changes.\n--devtools, -D    Open Developer Tools.\n--enable-devtools-mcp       Serve devtools to agents at http://127.0.0.1:<port>, over plain HTTP and MCP (/mcp).\n--devtools-mcp-port <port>  Port of the devtools server. Default 19876, 0 picks a free port.\nCmd+Alt+I, F12    Show or hide Developer Tools. As in Chrome, Cmd+Alt+J opens the console and Cmd+Shift+C picks an element. Ctrl+Shift+I, J and C on Windows and Linux.\nCmd+Alt+F         Show or hide the FPS HUD of a window. Ctrl+Alt+F on Windows and Linux.\n--no-bytecode     Don't pack the bytecode of the app's scripts and of the runtime. Builds for this machine pack it by default, so the app starts faster and uses less memory.\n--bytecode        Pack the bytecode, and fail when this machine can't make it for the target.\n--aot             Compile the app's modules to native code in app.dylib (macOS arm64) or app.so (Linux). Ignored with the jsExecute or httpImport feature.\napps skill        Print the agent skill that explains the devtools server.\n\nPlatform and architecture default to this machine. Explicit targets use dist/<platform>-<arch>.\nSet APPS_RUNTIME to a matching runtime executable.\nBun JavaScriptCore is bundled with every app. Set APPS_JSC_LIBRARY to a matching shared library.",
+      "apps {}\n\napps run [entry] [--watch|-W] [--devtools|-D] [--enable-devtools-mcp] [--devtools-mcp-port <port>] [--] [app arguments]\napps build [entry] [--out-dir <directory>] [--platform <macos|linux|windows>] [--arch <x64|arm64>] [--bytecode|--no-bytecode] [--aot] [--sourcemap]\napps skill\n\nRun and build default to main in package.json, then index.ts, index.mts, index.mjs or index.js. Watching is off by default. Apps with type rust use Cargo for their main executable.\nOther arguments after the entry, and all arguments after --, go to the app in process.argv.\n--watch, -W       Restart when main code changes, and reload pages when only page code changes.\n--devtools, -D    Open Developer Tools.\n--enable-devtools-mcp       Serve devtools to agents at the printed URL, http://127.0.0.1:<port>/<token>, over plain HTTP and MCP (<URL>/mcp).\n--devtools-mcp-port <port>  Port of the devtools server. Default 19876, 0 picks a free port.\nCmd+Alt+I, F12    Show or hide Developer Tools. As in Chrome, Cmd+Alt+J opens the console and Cmd+Shift+C picks an element. Ctrl+Shift+I, J and C on Windows and Linux.\nCmd+Alt+F         Show or hide the FPS HUD of a window. Ctrl+Alt+F on Windows and Linux.\n--no-bytecode     Don't pack the bytecode of the app's scripts and of the runtime. Builds for this machine pack it by default, so the app starts faster and uses less memory.\n--bytecode        Pack the bytecode, and fail when this machine can't make it for the target.\n--aot             Compile the app's modules to native code in app.dylib (macOS arm64) or app.so (Linux). Ignored with the jsExecute or httpImport feature.\n--sourcemap       Write a source map for each script of the app, like app.js.map, to the output directory.\napps skill        Print the agent skill that explains the devtools server.\n\nPlatform and architecture default to this machine. Explicit targets use dist/<platform>-<arch>.\nSet APPS_RUNTIME to a matching runtime executable.\nBun JavaScriptCore is bundled with every app. Set APPS_JSC_LIBRARY to a matching shared library.",
       env!("CARGO_PKG_VERSION")
     );
     return Ok(0);
@@ -73,6 +73,7 @@ fn run_cli() -> Result<i32> {
   let mut target = host;
   let mut explicit_target = false;
   let mut aot = false;
+  let mut sourcemap = false;
   let mut watch = false;
   let mut devtools = false;
   let mut mcp = false;
@@ -96,6 +97,7 @@ fn run_cli() -> Result<i32> {
           .context("Invalid devtools MCP port")?;
       }
       "--aot" if command == "build" => aot = true,
+      "--sourcemap" if command == "build" => sourcemap = true,
       "--out-dir" if command == "build" => {
         out = Some(std::path::absolute(
           args.next().context("Expected output directory")?,
@@ -129,6 +131,11 @@ fn run_cli() -> Result<i32> {
   ensure!(
     !aot || bytecode != Some(true),
     "--aot and --bytecode can't be combined"
+  );
+  // AOT code runs in compiled entry files, so the places in its stacks are not those of app.js.
+  ensure!(
+    !aot || !sourcemap,
+    "--aot and --sourcemap can't be combined"
   );
   let entry = match entry {
     Some(entry) => entry,
@@ -182,26 +189,15 @@ fn run_cli() -> Result<i32> {
       })
   };
   match command.as_str() {
-    "run" => {
-      let mcp = match (mcp, mcp_port) {
-        (false, _) => None,
-        (true, 0) => Some(
-          std::net::TcpListener::bind(("127.0.0.1", 0))?
-            .local_addr()?
-            .port(),
-        ),
-        (true, port) => Some(port),
-      };
-      commands::run::run(
-        &entry,
-        &runtime,
-        rust.as_deref(),
-        watch,
-        devtools,
-        mcp,
-        &app_args,
-      )
-    }
+    "run" => commands::run::run(
+      &entry,
+      &runtime,
+      rust.as_deref(),
+      watch,
+      devtools,
+      mcp.then_some(mcp_port),
+      &app_args,
+    ),
     "build" => {
       let out = out.unwrap_or_else(|| {
         let out = root.join("dist");
@@ -223,6 +219,7 @@ fn run_cli() -> Result<i32> {
         target,
         bytecode,
         aot,
+        sourcemap,
       )
       .map(|_| 0)
     }

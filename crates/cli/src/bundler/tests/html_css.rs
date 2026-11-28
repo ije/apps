@@ -116,6 +116,103 @@ fn page_script_asset_paths_become_bundled_assets() {
 }
 
 #[test]
+fn page_script_srcset_strings_bundle_their_files() {
+  let dir = tempfile::tempdir().unwrap();
+  let app = dir.path().join("app");
+  fs::create_dir_all(app.join("img")).unwrap();
+  fs::write(app.join("img/a.png"), b"a").unwrap();
+  fs::write(app.join("img/b.png"), b"b").unwrap();
+  fs::write(app.join("img/my pic.png"), b"c").unwrap();
+  fs::write(
+    app.join("page.js"),
+    "document.createElement('img').srcset = '/img/a.png 1x, /img/b.png 2x'; console.log('/img/a.png 100w,/img/b.png 200w', '/img/a.png 1x, data:image/png;base64,AA 2x', '/img/a.png two', '/img/my pic.png', '/img/a.png,/img/b.png');",
+  )
+  .unwrap();
+  fs::write(
+    app.join("index.html"),
+    "<script type='module' src='./page.js'></script>",
+  )
+  .unwrap();
+  let entry = app.join("main.js");
+  fs::write(&entry, "console.log(import.meta.resolve('./index.html'));").unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  let root = app.canonicalize().unwrap();
+  let [a, b, pic] = ["a", "b", "my pic"]
+    .map(|name| asset_name(&root, &root.join(format!("img/{name}.png"))).unwrap());
+  let output = files.values().cloned().collect::<String>();
+  for wanted in [
+    format!("apps:///{a} 1x, apps:///{b} 2x"),
+    format!("apps:///{a} 100w,apps:///{b} 200w"),
+    format!(r#"\"apps:///{pic}\""#),
+    r#"\"/img/a.png,/img/b.png\""#.into(),
+    r#"\"/img/a.png 1x, data:image/png;base64,AA 2x\""#.into(),
+    r#"\"/img/a.png two\""#.into(),
+  ] {
+    assert!(output.contains(&wanted), "{wanted}: {output}");
+  }
+}
+
+#[test]
+fn page_script_stylesheets_become_bundled_sheets() {
+  let dir = tempfile::tempdir().unwrap();
+  let app = dir.path().join("app");
+  fs::create_dir_all(app.join("themes")).unwrap();
+  fs::write(app.join("themes/cover.png"), b"png").unwrap();
+  fs::write(app.join("themes/base.css"), ".base { color: red }").unwrap();
+  fs::write(
+    app.join("themes/dark.css"),
+    "@import './base.css'; body { background: url(cover.png) }",
+  )
+  .unwrap();
+  fs::write(app.join("themes/light.css"), "body { color: black }").unwrap();
+  fs::write(app.join("themes/blue.css"), "body { color: blue }").unwrap();
+  fs::write(app.join("themes/broken.css"), "@import './missing.css';").unwrap();
+  fs::write(
+    app.join("page.js"),
+    "import light from './themes/light.css?url'; document.querySelector('link').href = matchMedia('(prefers-color-scheme: dark)').matches ? '/themes/dark.css' : light; console.log('/themes/missing.css', `/themes/dark.css`, '/themes/broken.css');",
+  )
+  .unwrap();
+  fs::write(
+    app.join("index.html"),
+    "<link rel=stylesheet href=themes/light.css><link rel=stylesheet href=themes/base.css><link rel='alternate stylesheet' href=themes/blue.css><script type='module' src='./page.js'></script>",
+  )
+  .unwrap();
+  let entry = app.join("main.js");
+  fs::write(&entry, "console.log(import.meta.resolve('./index.html'));").unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  let root = app.canonicalize().unwrap();
+  let cover = asset_name(&root, &root.join("themes/cover.png")).unwrap();
+  let sheets: Vec<_> = files
+    .keys()
+    .filter(|name| name.starts_with("sheet-"))
+    .collect();
+  // The sheet of an HTML link is only in its page, unless a script names it: other pages can load it then. An
+  // alternate sheet is not in the page, so it has a file.
+  assert_eq!(
+    sheets,
+    [
+      "sheet-themes/blue.css",
+      "sheet-themes/dark.css",
+      "sheet-themes/light.css"
+    ],
+    "{:?}",
+    files.keys().collect::<Vec<_>>()
+  );
+  let dark = &files["sheet-themes/dark.css"];
+  assert!(
+    dark.contains(".base") && dark.contains(&format!("apps:///{cover}")),
+    "{dark}"
+  );
+  let output = files.values().cloned().collect::<String>();
+  assert!(
+    output.contains(r#"? \"apps:///themes/dark.css\" : "#)
+      && output.contains(r#"console.log(\"/themes/missing.css\", \"apps:///themes/dark.css\", \"/themes/broken.css\")"#)
+      && output.contains(r#"$appsDefault = \"apps:///themes/light.css\""#),
+    "{output}"
+  );
+}
+
+#[test]
 fn production_optimizes_html_scripts() {
   let dir = tempfile::tempdir().unwrap();
   fs::write(dir.path().join("page.ts"), "const unused: string = 'UNUSED_PAGE_MARKER'; await Promise.resolve(); document.querySelector('h1').textContent = '</script>';").unwrap();
@@ -413,7 +510,8 @@ fn resolved_html_survives_relocation() {
       None,
     )
     .unwrap();
-    assert_eq!(watched.borrow().len(), 5);
+    // Four of them are the `.env` files, which don't exist.
+    assert_eq!(watched.borrow().len(), 9);
     assert_eq!(
       files.keys().filter(|name| name.ends_with(".html")).count(),
       1
@@ -850,9 +948,31 @@ fn fallback_page_names_do_not_collide() {
 
 #[test]
 fn package_marks_system_web_views_of_app_code() {
-  for (page, webview) in [
-    ("document.createElement('iframe')", true),
-    ("import 'lib'", false),
+  for (page, html, main, webview) in [
+    ("document.createElement('iframe')", "", "", true),
+    ("el.innerHTML = `<webview src=${url}>`", "", "", true),
+    (
+      "",
+      "",
+      "import {WebContentsView as View} from '@pierre/apps'; View;",
+      true,
+    ),
+    ("import 'lib'", "", "", false),
+    ("const text = 'an iframe'", "", "", false),
+    ("", "<iframe src=https://example.com></iframe>", "", true),
+    (
+      "",
+      "",
+      "import {app} from '@pierre/apps'; import 'electron'; app;",
+      false,
+    ),
+    ("", "<script src=old.js></script>", "", true),
+    (
+      "",
+      "<script>document.createElement('webview')</script>",
+      "",
+      true,
+    ),
   ] {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("node_modules/lib");
@@ -861,15 +981,35 @@ fn package_marks_system_web_views_of_app_code() {
     fs::write(lib.join("index.js"), "globalThis.tags = ['iframe'];").unwrap();
     fs::write(dir.path().join("page.ts"), page).unwrap();
     fs::write(
+      dir.path().join("old.js"),
+      "document.body.innerHTML = '<iframe>';",
+    )
+    .unwrap();
+    fs::write(
       dir.path().join("index.html"),
-      "<script type=module src=page.ts></script>",
+      format!("{html}<script type=module src=page.ts></script>"),
     )
     .unwrap();
     let entry = dir.path().join("app.ts");
-    fs::write(&entry, "import.meta.resolve('./index.html')").unwrap();
-    let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
-    let package = files["package.json"].as_str();
-    assert_eq!(package.contains(r#""webview":true"#), webview, "{page}");
+    fs::write(&entry, format!("{main}import.meta.resolve('./index.html')")).unwrap();
+    let cache = Rc::new(Cache::default());
+    for _ in 0..2 {
+      let files = compile(
+        &entry,
+        Realm::Main,
+        None,
+        Rc::default(),
+        false,
+        Some(cache.clone()),
+      )
+      .unwrap();
+      let package = files["package.json"].as_str();
+      assert_eq!(
+        package.contains(r#""webview":true"#),
+        webview,
+        "{page}{html}{main}"
+      );
+    }
   }
 }
 
@@ -896,4 +1036,22 @@ fn referenced_legacy_variant_definitions_apply() {
     .pop()
     .unwrap();
   assert_eq!(style["display"], "none");
+}
+
+#[test]
+fn classic_scripts_with_bad_syntax_warn_in_dev_and_fail_the_build() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("index.html"),
+    "<script src=\"old.js\"></script>",
+  )
+  .unwrap();
+  fs::write(dir.path().join("old.js"), "var a = 1;\nvar b = ;\n").unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, "import {app, BrowserWindow} from '@pierre/apps'; app.whenReady().then(() => new BrowserWindow().loadFile(import.meta.resolve('./index.html')));").unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert!(files.values().any(|text| text.contains("var b = ;")));
+  let error = compile(&entry, Realm::Main, None, Rc::default(), true, None).unwrap_err();
+  let message = format!("{error:#}");
+  assert!(message.contains("old.js:2:9]"), "{message}");
 }

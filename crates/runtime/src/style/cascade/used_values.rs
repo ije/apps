@@ -160,11 +160,9 @@ impl NodePass<'_> {
       || [Prop::FONT_SIZE, Prop::LINE_HEIGHT]
         .into_iter()
         .any(|prop| {
-          style.get(prop).is_some_and(|value| {
-            ["vw", "vh", "vi", "vb", "vmin", "vmax"]
-              .iter()
-              .any(|unit| value.contains(unit))
-          })
+          style
+            .get(prop)
+            .is_some_and(crate::css::value::units::reads_viewport)
         });
     let size = match style.get(Prop::FONT_SIZE).unwrap_or("medium") {
       "xx-small" => Some(9.),
@@ -288,18 +286,24 @@ impl NodePass<'_> {
       Prop::COLUMN_RULE_WIDTH,
       Prop::OUTLINE_OFFSET,
     ] {
-      let Some(value) = style.get(prop) else {
-        continue;
+      let px = match style.get(prop) {
+        None => continue,
+        Some("thin") => "1px",
+        Some("medium") => "3px",
+        Some("thick") => "5px",
+        Some(_) => "",
       };
-      // Keywords and whole device pixels, the common case, stay without parsing.
+      if !px.is_empty() {
+        style.insert(prop, px);
+      }
+      let value = style.get(prop).unwrap_or_default();
+      // Whole device pixels, the common case, stay without parsing.
       let whole = |number: &str| {
         number
           .parse::<f32>()
           .is_ok_and(|number| (number * ratio).fract() == 0.)
       };
-      if matches!(value, "0" | "thin" | "medium" | "thick")
-        || zoom == 1. && value.strip_suffix("px").is_some_and(whole)
-      {
+      if value == "0" || zoom == 1. && value.strip_suffix("px").is_some_and(whole) {
         continue;
       }
       let Some(width) = units.resolve(value, f32::NAN) else {

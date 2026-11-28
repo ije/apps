@@ -66,6 +66,8 @@ struct Window {
   native: Option<(WindowId, WindowControl)>,
   input: bool,
   frames: bool,
+  // The last `setBounds()` that the native window applied.
+  sized: u64,
 }
 
 pub(crate) struct Main {
@@ -221,7 +223,10 @@ impl Main {
     for message in messages {
       let sender = match &message {
         ToMain::Bridge(message) | ToMain::Sync(message, _) => {
-          message.value["sender"]["preload"].as_u64()
+          match message.value[0].as_str().map(str::parse) {
+            Some(Ok(crate::jsc::Role::Preload(id))) => Some(id),
+            _ => None,
+          }
         }
         ToMain::Open(id, ..) => Some(*id),
         _ => None,
@@ -233,7 +238,11 @@ impl Main {
         && self.engine.is_some()
         && matches!(
           message,
-          ToMain::Event(..) | ToMain::Bridge(_) | ToMain::Sync(..) | ToMain::Open(..)
+          ToMain::Event(..)
+            | ToMain::Bridge(_)
+            | ToMain::Sync(..)
+            | ToMain::Open(..)
+            | ToMain::Navigate(..)
         )
       {
         later.push_back(message);
@@ -247,7 +256,7 @@ impl Main {
           }
         }
         (ToMain::Bridge(message), Some(engine)) => {
-          if let Err(error) = engine.deliver(message) {
+          if let Err(error) = engine.deliver("__appsBridgeDeliver", message) {
             eprintln!("apps: {error:#}");
           }
         }
@@ -293,7 +302,17 @@ impl Main {
             Err(error) => eprintln!("apps: developer tools: {error:#}"),
           }
         }
-        (ToMain::OpenTools, None) => {}
+        (ToMain::Navigate(id, data), Some(engine)) => {
+          let args = [&id.to_string(), &data.to_string()];
+          if let Err(error) = engine.call_logged(
+            "__appsEvent",
+            &["\"navigate\"", args[0], args[1]],
+            "apps:navigate",
+          ) {
+            eprintln!("apps: {error}");
+          }
+        }
+        (ToMain::OpenTools | ToMain::Navigate(..), None) => {}
         (ToMain::Event(..) | ToMain::Sync(..) | ToMain::Open(..), None) => {}
       }
     }
@@ -330,22 +349,22 @@ impl Main {
     let changed = std::mem::take(&mut *self.changed.borrow_mut());
     if let Some(engine) = &self.engine {
       for id in changed {
-        let state = self
-          .windows
-          .borrow()
-          .get(&id)
-          .and_then(|window| window.native.as_ref())
-          .map(|(_, control)| (control.state(), control.is_active()));
+        let state = self.windows.borrow().get(&id).and_then(|window| {
+          let (_, control) = window.native.as_ref()?;
+          Some((control.state(), control.is_active(), window.sized))
+        });
         match state {
-          Some((Some(state), focused)) => {
-            let (id, state) = (id.to_string(), state_json(&state, focused).to_string());
+          Some((Some(state), focused, sized)) => {
+            let mut state = state_json(&state, focused);
+            state["sized"] = sized.into();
+            let (id, state) = (id.to_string(), state.to_string());
             if let Err(error) =
               engine.call_logged("__appsEvent", &["\"state\"", &id, &state], "apps:state")
             {
               eprintln!("apps: {error}");
             }
           }
-          Some((None, _)) => self.changed.borrow_mut().push(id),
+          Some((None, ..)) => self.changed.borrow_mut().push(id),
           None => {}
         }
       }
@@ -492,6 +511,13 @@ impl Main {
     let Some(id) = args[1].as_u64() else {
       return;
     };
+    if action == "sized" {
+      if let Some(window) = self.windows.borrow_mut().get_mut(&id) {
+        window.sized = args[2].as_u64().unwrap_or(0);
+        self.changed.borrow_mut().push(id);
+      }
+      return;
+    }
     if action == "input" || action == "willChange" {
       if let Some(window) = self.windows.borrow_mut().get_mut(&id) {
         *match action {
@@ -552,21 +578,37 @@ impl Main {
         });
       (window.clone(), parent)
     };
+    // A state event read before the native window applies new bounds must not bring back the old ones. The
+    // main queue runs this after the change.
+    let sized = || {
+      if let ("bounds", Some(sized)) = (action, args[6].as_u64()) {
+        let link = self.link.clone();
+        renderer::post_main(Box::new(move || {
+          link.main(ToMain::Native(
+            json!({"op":"window","args":["sized",id,sized]}),
+          ))
+        }));
+      }
+    };
     let number = |index: usize| px(args[index].as_f64().unwrap_or(0.) as f32);
     let on = args[2] == true;
     let state = || window.state().unwrap_or_default();
     let change = match action {
       "title" => return window.set_title(args[2].as_str().unwrap_or("")),
-      "bounds" if cfg!(target_os = "macos") => WindowChange::Frame(Rect::new(
-        point(number(2), number(3)),
-        size(number(4), number(5)),
-      )),
+      // On Windows a size change keeps the position, which can be newer than the cached one of the script.
+      "bounds" if cfg!(target_os = "macos") || cfg!(windows) && args[7] == true => {
+        WindowChange::Frame(Rect::new(
+          point(number(2), number(3)),
+          size(number(4), number(5)),
+        ))
+      }
       "bounds" => {
         let state = state();
-        return window.resize(size(
+        window.resize(size(
           number(4) - (state.frame.size.width - state.content.size.width),
           number(5) - (state.frame.size.height - state.content.size.height),
         ));
+        return sized();
       }
       "buttons" => return window.set_button_visibility(on),
       "buttonPosition" => {
@@ -628,33 +670,38 @@ impl Main {
       _ => return,
     };
     window.change(change);
+    sized();
   }
 
-  fn invoke(&self, mut message: Value) {
-    let Some(window) = message["sender"]["preload"].as_u64() else {
+  // A message from a preload script to a Rust handler: sender, kind, call ID, channel and the JSON of its arguments.
+  fn invoke(&self, message: Value) {
+    let Ok(crate::jsc::Role::Preload(window)) = message[0].as_str().unwrap_or_default().parse()
+    else {
       return;
     };
-    let id = message["id"].take();
-    let channel = message["channel"].as_str().unwrap_or_default();
+    let id = message[2].clone();
+    let channel = message[3].as_str().unwrap_or_default();
     let handler = self
       .handlers
       .borrow()
       .get(channel)
       .cloned()
       .with_context(|| format!("No Rust handler registered for {channel:?}"));
-    let args = serde_json::from_str(message["args"].as_str().unwrap_or_default())
-      .map_err(anyhow::Error::from);
+    let mut args = message[4].as_str().unwrap_or_default().to_owned();
+    crate::jsc::well_formed(&mut args);
+    let args = serde_json::from_str(&args).map_err(anyhow::Error::from);
     let link = self.link.clone();
     self.spawn(Box::new(move || {
       let result = handler.and_then(|handler| handler(window, args?));
-      let mut reply = json!({"kind":"reply","sender":"main","id":id});
-      match result {
-        Ok(value) => reply["value"] = json!({"type":"value","value":value}),
-        Err(error) => {
-          reply["error"] =
-            json!({"type":"error","id":0,"name":"Error","value":format!("{error:#}"),"stack":""})
-        }
-      }
+      // The reply holds a clone in the form of `structuredClone`: a plain value, or the graph of an error.
+      let (error, text) = match result {
+        Ok(value) => (Value::Null, json!({"p": value})),
+        Err(error) => (
+          json!("error"),
+          json!({"value":{"r":0},"nodes":[["error","Error",format!("{error:#}"),null]]}),
+        ),
+      };
+      let reply = json!(["main", "reply", id, error, text.to_string()]);
       link.page(ToPage::Bridge(window, reply.into()));
     }));
   }
@@ -896,6 +943,39 @@ mod tests {
       assert_eq!(reply.try_recv().is_ok(), id == 902);
     }
     assert_eq!(runs(), "event,open902");
+  }
+
+  #[test]
+  fn nested_loops_defer_navigations_until_main_can_ask_its_listener() {
+    let api = JavaScriptCore::load().unwrap();
+    let host = Rc::new(RefCell::new(Host::default()));
+    let engine = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+    engine
+      .eval(
+        "globalThis.runs=[];globalThis.__appsEvent=(name,id,data)=>runs.push(name+id+data.url)",
+        "test",
+      )
+      .unwrap();
+    let link = Link::new();
+    let main = Main::new(Some(engine), host, link.clone(), api);
+    let runs = || {
+      main
+        .engine
+        .as_ref()
+        .unwrap()
+        .eval("runs.join()", "test")
+        .unwrap()
+    };
+    main.driving.set(true);
+    link.main(ToMain::Navigate(
+      7,
+      json!({"url":"apps:///a.html","allowed":true}),
+    ));
+    main.receive();
+    assert!(runs().is_empty() && link.main_pending() && !link.shared_queue().pending());
+    main.driving.set(false);
+    main.receive();
+    assert_eq!(runs(), "navigate7apps:///a.html");
   }
 
   #[test]

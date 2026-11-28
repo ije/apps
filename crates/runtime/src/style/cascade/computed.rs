@@ -18,6 +18,12 @@ pub(crate) const SELECT_NONE: u16 = 8;
 pub(crate) const SELECT_ALL: u16 = 16;
 pub(crate) const SELECT_TEXT: u16 = 32;
 pub(crate) const COUNTED: u16 = 64;
+// The properties that make a node count.
+pub(crate) const COUNTERS: [Prop; 3] = [
+  Prop::COUNTER_RESET,
+  Prop::COUNTER_INCREMENT,
+  Prop::COUNTER_SET,
+];
 pub(crate) const AGENT_DISPLAY: u16 = 128;
 // Table parts lay out as grids (tables), `contents` (row groups, rows) and blocks (cells, captions). Their role,
 // the index of their display here, is in the high byte of the style flags. Rows and row groups outside a table
@@ -127,6 +133,24 @@ impl ComputedStyles {
       return Some(pair);
     }
     self.extras(id).generated.as_ref()
+  }
+
+  // The style of a node and the styles of all its pseudo-elements.
+  pub(crate) fn every(&self, id: usize) -> impl Iterator<Item = &Style> {
+    let extras = self.extras(id);
+    let lists = (extras.text.iter().flat_map(|list| list.iter()))
+      .chain(extras.scrollbars.iter().flat_map(|list| list.iter()))
+      .flatten();
+    let own = [
+      &extras.selection,
+      &extras.backdrop,
+      &extras.backdrop_start,
+      &extras.starting,
+    ];
+    std::iter::once(&*self.values[id])
+      .chain(self.generated(id).into_iter().flat_map(|pair| pair.iter()))
+      .chain(lists)
+      .chain(own.into_iter().flatten().map(|style| &**style))
   }
 
   // Puts the values of an animation frame in place of the cascade ones, and the cascade ones in the lists. A
@@ -287,13 +311,17 @@ pub(crate) struct ComputedStyles {
   frame_pseudos: FxHashMap<usize, Rc<[Style; 2]>>,
   pub user_select: Chunked<(UserSelect, usize)>,
   pub children: FxHashMap<usize, Vec<usize>>,
-  pub list_items: FxHashMap<usize, i64>,
+  pub list_items: Rc<FxHashMap<usize, i64>>,
   pub registry: Rc<Registry>,
   pub authored: FxHashMap<usize, Rc<Style>>,
   // The own flags of the nodes that an anonymous table changed. Their own styles are in `authored`.
   pub(crate) anonymous: FxHashMap<usize, u16>,
   pub(crate) containers: Chunked<Option<Rc<Container>>>,
-  pub(crate) counted: bool,
+  // What the next pass numbers lists and counters from, when this pass numbered them.
+  pub(crate) counting: Option<super::counters::Counting>,
+  // The nodes whose counter texts a numbering changed in the passes after the first number, so their boxes build
+  // again.
+  pub(crate) numbered: Rc<(u64, Vec<usize>)>,
   pub(crate) anchors: Option<Rc<AnchorNodes>>,
   // What the anchors give the boxes.
   pub(crate) anchored: Rc<FxHashMap<usize, Rc<Used>>>,

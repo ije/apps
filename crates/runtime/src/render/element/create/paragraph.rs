@@ -311,12 +311,7 @@ pub(super) fn beside(
         .take_while(|&up| up != id)
         .collect();
     let lifted = Build {
-      ancestors: build
-        .ancestors
-        .iter()
-        .copied()
-        .chain(path.into_iter().rev())
-        .collect(),
+      ancestors: (path.into_iter().rev()).fold(build.ancestors.clone(), |path, up| path.push(up)),
       flex_parent: false,
       perspective: None,
       zone: None,

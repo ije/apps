@@ -28,6 +28,8 @@ pub struct PageState {
   pub pixel_ratio: f32,
   pub(crate) paint_requested: bool,
   pub(crate) transition: Option<std::rc::Rc<super::transition::Capture>>,
+  // The sheets that the links of the page HTML had, by URL, so a script can set a link back to one of them.
+  pub(crate) linked: rustc_hash::FxHashMap<String, std::rc::Rc<crate::css::sheet::Stylesheet>>,
 }
 
 impl PageState {

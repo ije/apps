@@ -157,6 +157,7 @@ fn many_due_timers_return_to_the_event_loop_between_frames() {
 
 #[test]
 fn weak_sweeps_free_detached_nodes_and_preserve_live_subtrees() {
+  apps_runtime::host::context::expose_hooks();
   let (engine, host) = page();
   engine.eval(r#"globalThis.kept=document.createElement('section');kept.innerHTML='<b>saved</b>';kept.firstChild.addEventListener('test',()=>kept.value=42);document.body.append(kept);globalThis.live=kept.firstChild;kept.remove();"#, "test").unwrap();
   for _ in 0..15 {
@@ -173,36 +174,103 @@ fn weak_sweeps_free_detached_nodes_and_preserve_live_subtrees() {
 }
 
 #[test]
-fn weak_finalizers_run_without_finalization_registry() {
-  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
-  engine.eval("globalThis.released=0;globalThis.registry=new __appsFinalizers(()=>released++);(()=>{for(let i=0;i<10000;i++)registry.register({},i)})()", "test").unwrap();
-  for _ in 0..20 {
+fn finalization_registry_callbacks_run_after_gc_and_wake_the_thread_once() {
+  let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  apps_runtime::jsc::Waker::install({
+    let wakes = wakes.clone();
+    move || {
+      wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+  });
+  let released = |engine: &JsContext| {
+    engine
+      .eval("released", "test")
+      .unwrap()
+      .parse::<usize>()
+      .unwrap()
+  };
+  for engine in [
+    JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap(),
+    page().0,
+  ] {
+    engine.eval("globalThis.released=0;globalThis.registry=new FinalizationRegistry(()=>released++);(()=>{for(let i=0;i<10000;i++)registry.register({},i)})()", "test").unwrap();
+    engine.tick().unwrap();
+    wakes.store(0, std::sync::atomic::Ordering::Relaxed);
+    engine.collect_garbage();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    engine.tick().unwrap();
+    assert!(
+      released(&engine) >= 9000,
+      "{} callbacks ran",
+      released(&engine)
+    );
+    engine.tick().unwrap();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+  }
+}
+
+#[test]
+fn finalization_registry_errors_are_reported_and_the_other_callbacks_run() {
+  let listen = [
+    "process.on('uncaughtException', error => caught.push(error.message))",
+    "addEventListener('error', event => { event.preventDefault(); caught.push(event.error.message); })",
+  ];
+  let engines = [
+    JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap(),
+    page().0,
+  ];
+  for (engine, listen) in engines.iter().zip(listen) {
+    engine.eval(&format!("globalThis.caught=[];globalThis.released=0;{listen};globalThis.registry=new FinalizationRegistry(value=>{{released++;throw Error('boom '+value)}});(()=>{{for(let i=0;i<100;i++)registry.register({{}},i)}})()"), "test").unwrap();
+    engine.tick().unwrap();
     engine.collect_garbage();
     engine.tick().unwrap();
-    if engine
-      .eval("released", "test")
-      .unwrap()
-      .parse::<usize>()
-      .unwrap()
-      >= 9000
-    {
-      break;
-    }
-    engine
-      .eval(
-        "(()=>{const values=Array.from({length:10000},()=>({}));})()",
-        "test",
-      )
-      .unwrap();
+    assert_eq!(
+      engine
+        .eval(
+          "[released > 90, caught.length === released, caught[0]?.startsWith('boom')].join()",
+          "test"
+        )
+        .unwrap(),
+      "true,true,true"
+    );
   }
-  assert!(
-    engine
-      .eval("released", "test")
-      .unwrap()
-      .parse::<usize>()
-      .unwrap()
-      >= 9000
-  );
+}
+
+#[test]
+fn a_script_stopped_in_deferred_work_leaves_the_page_working() {
+  let host = page().1;
+  let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let engine = JsContext::new_interruptible(
+    JavaScriptCore::load().unwrap(),
+    host,
+    Role::Renderer(1),
+    Some(stop.clone()),
+  )
+  .unwrap();
+  engine.eval("globalThis.spun=false;globalThis.registry=new FinalizationRegistry(()=>{if(!spun){spun=true;for(;;);}});(()=>{for(let i=0;i<100;i++)registry.register({},i)})()", "test").unwrap();
+  engine.tick().unwrap();
+  engine.collect_garbage();
+  let stopper = std::thread::spawn({
+    let stop = stop.clone();
+    move || {
+      std::thread::sleep(Duration::from_millis(200));
+      stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+  });
+  let _ = engine.tick();
+  stopper.join().unwrap();
+  stop.store(false, std::sync::atomic::Ordering::Release);
+  engine
+    .eval(
+      "globalThis.done=0;Promise.resolve().then(()=>done=1);setTimeout(()=>done+=1,0)",
+      "test",
+    )
+    .unwrap();
+  for _ in 0..20 {
+    engine.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+  }
+  assert_eq!(engine.eval("done", "test").unwrap(), "2");
 }
 
 #[test]

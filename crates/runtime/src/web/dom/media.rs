@@ -29,7 +29,7 @@ fn new_canvas(node: &Node) -> Result<crate::render::raster::canvas::Canvas> {
 // Added to the node of a drawable element, this draws its snapshot and not the image of the node.
 const SNAPSHOT: usize = 1 << 32;
 
-pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
+pub(super) fn decoded(doc: &mut Document, state: &mut PageState) -> Result<Value> {
   let decoded = std::mem::take(
     &mut *state
       .media
@@ -38,12 +38,33 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
       .unwrap_or_else(PoisonError::into_inner),
   );
   let mut results = Vec::with_capacity(decoded.len());
+  let sheets = std::mem::take(
+    &mut *state
+      .media
+      .sheets
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner),
+  );
+  for (id, request, text) in sheets {
+    let current = state.media.decoding.get(&id) == Some(&request) && id < doc.nodes.len();
+    if current {
+      state.media.decoding.remove(&id);
+      doc.nodes[id].stylesheet = text
+        .as_deref()
+        .map(|text| Rc::new(crate::css::sheet::Stylesheet::parse(text)));
+      state.styles.cache.cssom.remove(&id);
+      state.styles.invalidate();
+      state.dirty = true;
+    }
+    results.push(json!([request, current && text.is_some()]));
+  }
   for (id, request, result) in decoded {
     if state.media.decoding.get(&id) != Some(&request) {
       results.push(json!([request, null]));
       continue;
     }
     state.media.decoding.remove(&id);
+    let density = state.media.densities.get(&id).copied().unwrap_or(1.);
     state.dirty |= result.is_ok();
     if result.is_ok() {
       state.layout.relayout(id);
@@ -53,9 +74,10 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
       match result {
         Ok(Ok(image)) => {
           let size = image.size();
-          state
-            .layout
-            .set_natural(id, [size.width as u32 as f32, size.height as u32 as f32]);
+          state.layout.set_natural(
+            id,
+            [size.width as u32 as f32, size.height as u32 as f32].map(|side| side / density),
+          );
           state.media.svg_images.remove(&id);
           state
             .media
@@ -64,6 +86,7 @@ pub(super) fn decoded(state: &mut PageState) -> Result<Value> {
           json!([size.width as u32, size.height as u32])
         }
         Ok(Err((text, size))) => {
+          let size = size.map(|side| side / density);
           state.layout.set_natural(id, size);
           state.media.retired.extend(state.media.images.remove(&id));
           state.media.svg_images.insert(id, (text.into(), size));
@@ -368,6 +391,7 @@ pub(super) fn canvas_bind(id: usize, args: &Value, state: &mut PageState) -> Res
 
 pub(super) fn image(id: usize, args: &Value, state: &mut PageState) -> Result<Value> {
   let bytes = crate::web::bytes(&args[1])?;
+  state.media.set_density(id, &args[2]);
   Ok(state.media.load_image(id, move || Ok(bytes)))
 }
 

@@ -24,8 +24,11 @@ use tokio::sync::mpsc::{self, Receiver, Sender, error::TryRecvError};
 use url::{Url, quirks};
 
 static NETWORK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-static ROOTS: OnceLock<Arc<NativeRoots>> = OnceLock::new();
+static TLS: [OnceLock<Arc<rustls::ClientConfig>>; 2] = [OnceLock::new(), OnceLock::new()];
+static ROOTS: [OnceLock<Arc<NativeRoots>>; 2] = [OnceLock::new(), OnceLock::new()];
+type Verifier = Option<Arc<rustls::client::WebPkiServerVerifier>>;
+// The OS roots, and the OS roots with NODE_EXTRA_CA_CERTS for Node APIs.
+static LOADED: OnceLock<[Verifier; 2]> = OnceLock::new();
 
 // Boxed, so all network tasks share one compiled task.
 pub(crate) fn boxed(
@@ -56,10 +59,7 @@ pub(crate) fn network() -> Result<&'static tokio::runtime::Runtime> {
 }
 
 #[derive(Debug)]
-pub(crate) struct NativeRoots(
-  OnceLock<Option<Arc<rustls::client::WebPkiServerVerifier>>>,
-  rustls::crypto::WebPkiSupportedAlgorithms,
-);
+pub(crate) struct NativeRoots(bool, rustls::crypto::WebPkiSupportedAlgorithms);
 
 impl rustls::client::danger::ServerCertVerifier for NativeRoots {
   fn verify_server_cert(
@@ -70,17 +70,8 @@ impl rustls::client::danger::ServerCertVerifier for NativeRoots {
     ocsp_response: &[u8],
     now: rustls::pki_types::UnixTime,
   ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-    // Loading the OS root certificates takes about 100 ms, so wait for the first TLS handshake.
     self
-      .0
-      .get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-          .build()
-          .ok()
-      })
-      .as_ref()
+      .verifier()
       .ok_or_else(|| rustls::Error::General("No root certificates".into()))?
       .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
   }
@@ -108,24 +99,70 @@ impl rustls::client::danger::ServerCertVerifier for NativeRoots {
   }
 }
 
-pub(crate) fn roots() -> Arc<NativeRoots> {
-  ROOTS
+impl NativeRoots {
+  fn verifier(&self) -> Option<&Arc<rustls::client::WebPkiServerVerifier>> {
+    LOADED.get_or_init(|| {
+      use rustls::pki_types::{CertificateDer, pem::PemObject};
+      let mut roots = rustls::RootCertStore::empty();
+      roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+      let build = |roots| {
+        rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+          .build()
+          .ok()
+      };
+      let plain = build(roots.clone());
+      let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS") else {
+        return [plain.clone(), plain];
+      };
+      match std::fs::read(&path) {
+        Ok(pem) => {
+          roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&pem).flatten());
+          [plain, build(roots)]
+        }
+        Err(error) => {
+          eprintln!(
+            "Warning: Ignoring extra certs from `{}`, load failed: {error}",
+            path.display()
+          );
+          [plain.clone(), plain]
+        }
+      }
+    })[usize::from(self.0)]
+    .as_ref()
+  }
+}
+
+// Loading the OS root certificates takes about 100 ms, so it runs on a thread of its own, not on the network thread.
+pub(crate) async fn load_roots() {
+  if LOADED.get().is_none() {
+    let (done, loaded) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+      roots(false).verifier();
+      let _ = done.send(());
+    });
+    let _ = loaded.await;
+  }
+}
+
+/// `node` adds the certificates of NODE_EXTRA_CA_CERTS, as Node.js does for its APIs.
+pub(crate) fn roots(node: bool) -> Arc<NativeRoots> {
+  ROOTS[usize::from(node)]
     .get_or_init(|| {
       Arc::new(NativeRoots(
-        OnceLock::new(),
+        node,
         rustls::crypto::ring::default_provider().signature_verification_algorithms,
       ))
     })
     .clone()
 }
 
-pub(crate) fn tls() -> Arc<rustls::ClientConfig> {
-  TLS
+pub(crate) fn tls(node: bool) -> Arc<rustls::ClientConfig> {
+  TLS[usize::from(node)]
     .get_or_init(|| {
       Arc::new(
         rustls::ClientConfig::builder()
           .dangerous()
-          .with_custom_certificate_verifier(roots())
+          .with_custom_certificate_verifier(roots(node))
           .with_no_client_auth(),
       )
     })
@@ -136,7 +173,7 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
   let client: Client<_, http_body_util::Empty<bytes::Bytes>> =
     Client::builder(hyper_util::rt::TokioExecutor::new()).build(hyper_rustls::HttpsConnector::new(
       Connector(false),
-      tls(),
+      tls(false),
       false,
       Arc::new(hyper_rustls::DefaultServerNameResolver::default()),
     ));
@@ -225,6 +262,27 @@ impl Drop for Listening {
 pub(crate) static LOCAL_NETWORK: std::sync::atomic::AtomicBool =
   std::sync::atomic::AtomicBool::new(false);
 
+// The error of an address that the private-network rule blocks.
+#[derive(Debug)]
+pub(crate) struct PrivateNetwork;
+impl std::fmt::Display for PrivateNetwork {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Pages cannot access private networks")
+  }
+}
+impl std::error::Error for PrivateNetwork {}
+impl PrivateNetwork {
+  // Only this rule ends an `EventSource`. Other permission errors, like a sandbox or a firewall, let it connect again.
+  fn caused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+      cause
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .is_some_and(|inner| inner.is::<PrivateNetwork>())
+    })
+  }
+}
+
 // Check every resolved address, including redirects. Permit private networks only on loopback ports bound by
 // this app.
 pub(crate) async fn connect(
@@ -233,7 +291,8 @@ pub(crate) async fn connect(
   restricted: bool,
 ) -> std::io::Result<tokio::net::TcpStream> {
   let mut addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-    .await?
+    .await
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::NotFound, error))?
     .collect();
   if restricted && !LOCAL_NETWORK.load(std::sync::atomic::Ordering::Relaxed) {
     let listening = LISTENING
@@ -251,7 +310,7 @@ pub(crate) async fn connect(
     if addresses.is_empty() {
       return Err(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
-        "Pages cannot access private networks",
+        PrivateNetwork,
       ));
     }
   }
@@ -346,9 +405,14 @@ impl tower_service::Service<hyper::Uri> for Connector {
         } else {
           80
         });
-      let stream = tokio::time::timeout(Duration::from_secs(30), connect(host, port, restricted))
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+      let connecting =
+        tokio::time::timeout(Duration::from_secs(30), connect(host, port, restricted));
+      let (stream, ()) = if uri.scheme_str() == Some("https") {
+        tokio::join!(connecting, load_roots())
+      } else {
+        (connecting.await, ())
+      };
+      let stream = stream.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
       Ok(hyper_util::rt::TokioIo::new(stream))
     })
   }
@@ -369,6 +433,11 @@ impl Drop for Fetch {
 
 pub struct State {
   renderer: bool,
+  // The main process trusts NODE_EXTRA_CA_CERTS in fetch and WebSocket, as Node.js does. Pages and
+  // preloads have the web fetch and WebSocket, so they don't, though preloads are Node contexts.
+  main: bool,
+  // Set by other contexts when they queue a storage event or a channel message for this one.
+  pub(crate) events: Arc<std::sync::atomic::AtomicBool>,
   platform: crate::web::platform::State,
   servers: crate::web::serve::State,
   sockets: crate::web::websocket::State,
@@ -379,6 +448,12 @@ pub struct State {
   fetches: HashMap<u64, Fetch>,
   agent: Option<Agent>,
   assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
+  // Files of the app that the blocking pool has read for `fetch()`.
+  reads: (
+    std::sync::mpsc::Sender<crate::jsc::payload::Payload>,
+    std::sync::mpsc::Receiver<crate::jsc::payload::Payload>,
+  ),
+  canceled: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(crate) fn url(input: &str, base: Option<&str>, set: Option<(&str, &str)>) -> Result<Url> {
@@ -417,21 +492,27 @@ pub(crate) fn url(input: &str, base: Option<&str>, set: Option<(&str, &str)>) ->
 impl State {
   pub(crate) fn new(
     renderer: bool,
+    main: bool,
     assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     run_worker: crate::web::worker::Run,
   ) -> Self {
+    let events = Arc::<std::sync::atomic::AtomicBool>::default();
     Self {
       renderer,
+      main,
       platform: Default::default(),
       servers: Default::default(),
       sockets: Default::default(),
-      workers: crate::web::worker::State::new(run_worker),
+      workers: crate::web::worker::State::new(run_worker, renderer, events.clone()),
       tcp: Default::default(),
-      storage: Default::default(),
+      storage: crate::web::storage::State::new(events.clone()),
+      events,
       next_id: 0,
       fetches: HashMap::new(),
       agent: None,
       assets,
+      reads: std::sync::mpsc::channel(),
+      canceled: HashMap::new(),
     }
   }
 
@@ -446,15 +527,61 @@ impl State {
         url::form_urlencoded::parse(args[0].as_str().context("Expected query")?.as_bytes())
           .collect::<Vec<_>>()
       )),
+      // A read of a small file costs less than a hop to the pool, so it returns the bytes at once.
       "asset" => {
         let url = Url::parse(args[0].as_str().context("Expected URL")?)?;
-        let name = url.path().trim_start_matches('/');
-        let path = self.assets.get(name);
-        Ok(match path.map(std::fs::read) {
-          Some(Ok(data)) => crate::jsc::payload::write(data),
-          _ => Value::Null,
-        })
+        let Some(path) = self.assets.get(url.path().trim_start_matches('/')).cloned() else {
+          return Ok(Value::Null);
+        };
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 256 << 10) {
+          return Ok(std::fs::read(&path).map_or(Value::Null, crate::jsc::payload::write));
+        }
+        self.next_id += 1;
+        let (id, sender, wake) = (
+          self.next_id,
+          self.reads.0.clone(),
+          crate::jsc::Waker::current(),
+        );
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.canceled.insert(id, cancel.clone());
+        crate::node::blocking(move || {
+          let canceled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+          let data = (!canceled()).then(|| std::fs::read(path).ok()).flatten();
+          let event = match data.filter(|_| !canceled()) {
+            Some(data) => {
+              crate::jsc::payload::Payload::with_bytes(json!({"id": id}), "bytes", data)
+            }
+            None => json!({"id": id}).into(),
+          };
+          if sender.send(event).is_ok() {
+            wake.wake();
+          }
+        })?;
+        Ok(json!(id))
       }
+      "asset.cancel" => {
+        if let Some(cancel) = self
+          .canceled
+          .remove(&args[0].as_u64().context("Expected read ID")?)
+        {
+          cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(Value::Null)
+      }
+      "asset.poll" => Ok(json!(
+        self
+          .reads
+          .1
+          .try_iter()
+          .map(|event| {
+            let value = event.into_value();
+            self
+              .canceled
+              .remove(&value["id"].as_u64().unwrap_or_default());
+            value
+          })
+          .collect::<Vec<_>>()
+      )),
       "fetch.start" => {
         ensure!(self.fetches.len() < 256, "Too many active fetch requests");
         let mut url = Url::parse(args[0]["url"].as_str().context("Expected URL")?)?;
@@ -491,7 +618,7 @@ impl State {
         let mut body = bytes::Bytes::from(bytes(&args[0]["body"])?);
         let redirect = args[0]["redirect"].as_str().unwrap_or("follow").to_owned();
         let network = network()?;
-        let renderer = self.renderer;
+        let (renderer, main) = (self.renderer, self.main);
         let agent = self
           .agent
           .get_or_insert_with(|| {
@@ -499,7 +626,7 @@ impl State {
               .pool_timer(hyper_util::rt::TokioTimer::new())
               .build(hyper_rustls::HttpsConnector::new(
                 Connector(renderer),
-                tls(),
+                tls(main),
                 false,
                 Arc::new(hyper_rustls::DefaultServerNameResolver::default()),
               ))
@@ -596,7 +723,18 @@ impl State {
                         }
                         Ok(())
                     }.await;
-                    if let Err(error) = result { let _ = events_tx.send(json!({"kind": "error", "message": format!("{error:#}")}).into()).await; wake.wake(); }
+                    if let Err(error) = result {
+                        let mut event = json!({"kind": "error", "message": format!("{error:#}"), "blocked": PrivateNetwork::caused(&error)});
+                        // Node contexts get the system error, as the `cause` of Node's fetch has it.
+                        if let Some(io) = error.chain().find_map(|error| error.downcast_ref::<std::io::Error>()).filter(|_| !renderer) {
+                            let lookup = io.kind() == std::io::ErrorKind::NotFound && io.raw_os_error().is_none();
+                            event["code"] = (if lookup { "ENOTFOUND" } else { crate::node::code(io) }).into();
+                            event["errno"] = (if lookup { Some(-3008) } else { crate::node::errno(io) }).into();
+                            event["syscall"] = (if lookup { "getaddrinfo" } else { "connect" }).into();
+                        }
+                        let _ = events_tx.send(event.into()).await;
+                        wake.wake();
+                    }
                 }));
         self.next_id += 1;
         self.fetches.insert(
@@ -666,7 +804,7 @@ impl State {
         Some(("serve", op)) => self
           .servers
           .call(op, args, &mut self.sockets, &mut self.tcp),
-        Some(("socket", op)) => self.sockets.call(op, args, self.renderer),
+        Some(("socket", op)) => self.sockets.call(op, args, self.renderer, self.main),
         Some(("crypto", op)) => crate::web::crypto::call(op, args),
         Some(("worker", op)) => self.workers.call(op, args),
         Some(("tcp", op)) => self.tcp.call(op, args),
@@ -730,4 +868,21 @@ pub(crate) unsafe extern "C" fn url_parts(
     }
     Ok(api.array(ctx, &items))
   })
+}
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn only_the_private_network_rule_blocks() {
+    let blocked = |inner: std::io::Error| {
+      super::PrivateNetwork::caused(&anyhow::Error::new(inner).context("Fetch failed"))
+    };
+    let denied = std::io::ErrorKind::PermissionDenied;
+    assert!(blocked(std::io::Error::new(denied, super::PrivateNetwork)));
+    assert!(!blocked(std::io::Error::new(
+      denied,
+      "Operation not permitted"
+    )));
+    assert!(!blocked(std::io::Error::from(denied)));
+  }
 }

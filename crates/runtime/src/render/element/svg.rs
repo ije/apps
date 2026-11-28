@@ -415,15 +415,9 @@ pub(super) fn svg_layer(
         point(bounds.left() + px(area[0]), bounds.top() + px(area[1])),
         size(px(area[2]), px(area[3])),
       );
-      // A box outside the content mask, or far outside the window, keeps no raster. The layout mirror places
-      // boxes in layers too, which paint without the clips around them. A far box paints again in each
-      // frame, so it rasters when it comes near.
-      let far = far(&state.geometry.mirror, id, window.viewport_size(), 1.);
-      if far || target.intersect(mask).is_empty() {
-        match far {
-          true => window.paint_volatile(),
-          false => window.cull(),
-        }
+      // A box outside the content mask keeps no raster.
+      if target.intersect(mask).is_empty() {
+        window.cull();
         if let Some((_, old)) = state.rasters.svgs.remove(&id)
           && Arc::strong_count(&old) == 1
         {
@@ -467,9 +461,6 @@ pub(super) fn svg_layer(
           .get(&id)
           .is_some_and(|entry| entry.6 != area)
       {
-        if let Some(entry) = state.rasters.svg_boxes.get_mut(&id) {
-          entry.6 = area;
-        }
         let shared = state
           .rasters
           .svg_cache
@@ -481,6 +472,16 @@ pub(super) fn svg_layer(
               .find(|image| [image.size().width as u32, image.size().height as u32] == raster)
           })
           .cloned();
+        // A box far outside the window makes no raster, but draws the one it has, as a copy of its last paint
+        // does, until `forget` drops it. The layout mirror places boxes in layers too, which paint without the
+        // clips around them. A far box paints again in each frame, so it rasters when it comes near.
+        if shared.is_none() && far(&state.geometry.mirror, id, window.viewport_size(), 1.) {
+          window.paint_volatile();
+          return;
+        }
+        if let Some(entry) = state.rasters.svg_boxes.get_mut(&id) {
+          entry.6 = area;
+        }
         let image = match (
           &shared,
           state.rasters.svg_trees.remove(&id).filter(|_| inline),
