@@ -183,14 +183,11 @@ fn page_script_stylesheets_become_bundled_sheets() {
     .keys()
     .filter(|name| name.starts_with("sheet-"))
     .collect();
-  // The sheet of an HTML link is there too, so a script can set the link back to it.
+  // The sheet of an HTML link is only in its page, also when a script names it. An alternate sheet is not in the
+  // page, so it has a file.
   assert_eq!(
     sheets,
-    [
-      "sheet-themes/blue.css",
-      "sheet-themes/dark.css",
-      "sheet-themes/light.css"
-    ],
+    ["sheet-themes/blue.css", "sheet-themes/dark.css"],
     "{:?}",
     files.keys().collect::<Vec<_>>()
   );

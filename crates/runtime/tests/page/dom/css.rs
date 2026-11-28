@@ -1254,20 +1254,14 @@ fn keyframes_append_rule_only_appends() {
 fn script_links_load_bundled_sheets_and_drop_them_when_removed() {
   let host = Rc::new(RefCell::new(Host::default()));
   let app = apps_runtime::bundle::AppInfo {
-    scripts: std::sync::Arc::new(std::collections::HashMap::from([
-      (
-        "sheet-themes/dark.css".into(),
-        bytes::Bytes::from_static(b".x { width: 10px }"),
-      ),
-      (
-        "sheet-themes/light.css".into(),
-        bytes::Bytes::from_static(b".x { width: 20px }"),
-      ),
-    ])),
+    scripts: std::sync::Arc::new(std::collections::HashMap::from([(
+      "sheet-themes/dark.css".into(),
+      bytes::Bytes::from_static(b".x { width: 10px }"),
+    )])),
     ..Default::default()
   };
   host.borrow_mut().app = Rc::new(app);
-  // As the build gives it: the HTML link has its sheet, and the build sheets have its file too.
+  // As the build gives it: the HTML link has its sheet in the page, and only the sheet that a script names has a file.
   let mut page = Page {
     doc: apps_runtime::bundle::page(
       "<html><head><link id=theme rel=stylesheet href=themes/light.css apps-sheet='.x { width: 20px }'></head><body><div id=a class=x></div></body></html>",
@@ -1280,6 +1274,8 @@ fn script_links_load_bundled_sheets_and_drop_them_when_removed() {
   engine
     .eval(
       r#"__appsSetLocation('apps:///index.html'); globalThis.testResult = 'pending';
+      // As a window does when it loads the page, before its scripts run.
+      __appsImages(document);
       const width = () => getComputedStyle(document.getElementById('a')).width;
       const loaded = link => new Promise(resolve => { link.onload = () => resolve('load'); link.onerror = () => resolve('error'); });
       (async () => {

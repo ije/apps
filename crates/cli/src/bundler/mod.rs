@@ -190,11 +190,14 @@ impl Shared {
 
   // The URL of a style sheet that a `<link>` can load at runtime. Its file in the bundle is `sheet-` and its
   // URL path. A sheet that fails to compile stays out of the bundle, with a warning.
-  fn sheet(&self, path: &Path, text: Option<String>) -> Option<String> {
+  fn sheet(&self, path: &Path) -> Option<String> {
     if let Some((name, _)) = self.pages.borrow().get(path) {
-      return Some(format!("apps:///{}", &name["sheet-".len()..]));
+      return Some(match name.strip_prefix("sheet-") {
+        Some(url) => format!("apps:///{url}"),
+        None => format!("apps:///{}", self.app_url(path, "sheet~", "css")),
+      });
     }
-    let text = match text.map_or_else(|| css::css(path, None, &mut Vec::new(), self), Ok) {
+    let text = match css::css(path, None, &mut Vec::new(), self) {
       Ok(text) => text,
       Err(error) => {
         eprintln!(
@@ -210,6 +213,15 @@ impl Shared {
       .borrow_mut()
       .insert(path.to_owned(), (format!("sheet-{url}"), text));
     Some(format!("apps:///{url}"))
+  }
+
+  // A sheet that the HTML of a page links is in that page, and the runtime gives it to a link that a script sets
+  // back to its URL. So it gets no file of its own, also when a script names it.
+  fn linked(&self, path: &Path) {
+    self
+      .pages
+      .borrow_mut()
+      .insert(path.to_owned(), (String::new(), String::new()));
   }
 
   // The name of a bundled page.
@@ -330,7 +342,9 @@ impl Shared {
   // Adds the pages, script chunks, native addons, assets and package metadata to the output.
   fn finish(&self, files: &mut BBTreeMap<String, String>, main: Option<&Path>) -> Result<()> {
     for (_, (name, source)) in self.pages.take() {
-      files.insert(name, source);
+      if !name.is_empty() {
+        files.insert(name, source);
+      }
     }
     for (index, code) in self.scripts.take().into_iter().enumerate() {
       files.insert(format!("script-{index}.js"), code);
@@ -575,7 +589,7 @@ impl Builder {
       return Ok(Some(format!("apps:///script-{index}.js")));
     }
     if path.extension().is_some_and(|extension| extension == "css") {
-      return Ok(self.shared.sheet(path, None));
+      return Ok(self.shared.sheet(path));
     }
     let Some(name) = self.shared.asset_name(path) else {
       return Ok(None);

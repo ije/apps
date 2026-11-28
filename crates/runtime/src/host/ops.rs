@@ -978,25 +978,38 @@ impl Host {
             .is_some_and(|node| node.tag == "link"),
           "Invalid link"
         );
-        if args[3] == true && page.doc.nodes[node].stylesheet.is_some() {
+        if args[3] == true
+          && let Some(sheet) = page.doc.nodes[node].stylesheet.clone()
+        {
+          // The page links its HTML sheets before its scripts run, so these are the sheets of the page HTML.
+          if let Some(url) = args[1]
+            .as_str()
+            .zip(state.base.as_ref())
+            .and_then(|(url, base)| base.join(url).ok())
+          {
+            state.linked.entry(url.into()).or_insert(sheet);
+          }
           return Ok(json!(true));
         }
         state.media.decoding.remove(&node);
         let http = self.app.features.has(crate::bundle::Feature::HttpImport);
-        let text = match (args[1].as_str(), args[2].as_str()) {
-          (_, Some(text)) => http.then(|| text.to_owned()),
+        let parse = |text: &str| std::rc::Rc::new(crate::css::sheet::Stylesheet::parse(text));
+        let sheet = match (args[1].as_str(), args[2].as_str()) {
+          (_, Some(text)) => http.then(|| parse(text)),
           (None, _) => None,
           (Some(url), _) => {
             let base = state.base.as_ref().context("Missing page URL")?;
             let url = base.join(url)?;
-            if matches!(url.scheme(), "http" | "https") {
+            if let Some(sheet) = state.linked.get(url.as_str()) {
+              Some(sheet.clone())
+            } else if matches!(url.scheme(), "http" | "https") {
               if http {
                 return Ok(json!("remote"));
               }
               None
             } else if url.scheme() == "apps" {
               let text = self.app.scripts.get(&format!("sheet-{}", &url.path()[1..]));
-              text.map(|text| String::from_utf8_lossy(text).into_owned())
+              text.map(|text| parse(&String::from_utf8_lossy(text)))
             } else {
               // A local page links only the files in its own folder.
               let folder = base.to_file_path().ok();
@@ -1010,8 +1023,7 @@ impl Host {
             }
           }
         };
-        let found = text.is_some();
-        let sheet = text.map(|text| std::rc::Rc::new(crate::css::sheet::Stylesheet::parse(&text)));
+        let found = sheet.is_some();
         if sheet.is_some() || page.doc.nodes[node].stylesheet.is_some() {
           page.doc.nodes[node].stylesheet = sheet;
           state.styles.cache.cssom.remove(&node);

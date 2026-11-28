@@ -90,8 +90,7 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
         None => {
           let path = shared.local(parent, href)?;
           let text = css(&path, None, &mut Vec::new(), shared)?;
-          // A script can set the `href` of a link back to this file.
-          shared.sheet(&path, Some(text.clone()));
+          shared.linked(&path);
           text
         }
       };
@@ -108,7 +107,7 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
       && let Ok(path) = shared.local(parent, href)
     {
       // An alternate sheet loads when a script makes it a stylesheet.
-      shared.sheet(&path, None);
+      shared.sheet(&path);
     } else if node.tag == "script" {
       let (classic, preload) = match node
         .attrs
