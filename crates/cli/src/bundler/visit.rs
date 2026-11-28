@@ -941,42 +941,45 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
         }
         && value.starts_with('/')
       {
-        // A root-relative path of an app file names the bundled file, also in a `srcset` list of such paths.
-        let srcset = value.contains([' ', ',']);
-        let mut urls = String::new();
-        for candidate in value.split(',') {
-          let (file, descriptor) = candidate
-            .trim()
-            .split_once(' ')
-            .map_or((candidate.trim(), ""), |(file, descriptor)| {
-              (file, descriptor.trim())
-            });
-          let mut url = None;
-          if let Some(file) = file.strip_prefix('/')
-            && Path::new(file)
-              .extension()
-              .is_some_and(|extension| is_asset(extension) || !srcset && extension == "css")
-            && (descriptor.is_empty()
-              || descriptor
-                .strip_suffix(['x', 'w'])
-                .is_some_and(|number| number.parse::<f32>().is_ok()))
-            && let Ok(path) = self.builder.shared.root.join(file).canonicalize()
-            && path.starts_with(&self.builder.shared.root)
-          {
-            url = self.builder.url_of(&path)?;
-          }
-          let Some(url) = url else {
-            urls.clear();
-            break;
+        // A root-relative path of an app file names the bundled file. A `srcset` list of such paths, each with a
+        // density or width, names each one.
+        let builder = &mut self.builder;
+        let mut asset = |file: &str, sheets: bool| -> Result<Option<String>> {
+          let Some(file) = file.strip_prefix('/') else {
+            return Ok(None);
           };
-          if !urls.is_empty() {
-            urls.push_str(", ");
+          if !Path::new(file)
+            .extension()
+            .is_some_and(|extension| is_asset(extension) || sheets && extension == "css")
+          {
+            return Ok(None);
           }
-          urls.push_str(&url);
-          if !descriptor.is_empty() {
-            urls.push(' ');
-            urls.push_str(descriptor);
+          match builder.shared.root.join(file).canonicalize() {
+            Ok(path) if path.starts_with(&builder.shared.root) => builder.url_of(&path),
+            _ => Ok(None),
           }
+        };
+        let mut urls = asset(value, true)?.unwrap_or_default();
+        if urls.is_empty() {
+          let mut candidates = Vec::new();
+          for candidate in value.split(',') {
+            let url = match candidate.split_whitespace().collect::<Vec<_>>()[..] {
+              [file, descriptor]
+                if descriptor
+                  .strip_suffix(['x', 'w'])
+                  .is_some_and(|number| number.parse::<f32>().is_ok_and(|number| number > 0.)) =>
+              {
+                asset(file, false)?.map(|url| candidate.replacen(file, &url, 1))
+              }
+              _ => None,
+            };
+            let Some(url) = url else {
+              candidates.clear();
+              break;
+            };
+            candidates.push(url);
+          }
+          urls = candidates.join(",");
         }
         if !urls.is_empty() {
           self.cacheable = false;

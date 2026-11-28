@@ -122,9 +122,10 @@ fn page_script_srcset_strings_bundle_their_files() {
   fs::create_dir_all(app.join("img")).unwrap();
   fs::write(app.join("img/a.png"), b"a").unwrap();
   fs::write(app.join("img/b.png"), b"b").unwrap();
+  fs::write(app.join("img/my pic.png"), b"c").unwrap();
   fs::write(
     app.join("page.js"),
-    "document.createElement('img').srcset = '/img/a.png 1x, /img/b.png 2x'; console.log('/img/a.png 100w,/img/b.png 200w', '/img/a.png 1x, data:image/png;base64,AA 2x', '/img/a.png two');",
+    "document.createElement('img').srcset = '/img/a.png 1x, /img/b.png 2x'; console.log('/img/a.png 100w,/img/b.png 200w', '/img/a.png 1x, data:image/png;base64,AA 2x', '/img/a.png two', '/img/my pic.png', '/img/a.png,/img/b.png');",
   )
   .unwrap();
   fs::write(
@@ -136,14 +137,16 @@ fn page_script_srcset_strings_bundle_their_files() {
   fs::write(&entry, "console.log(import.meta.resolve('./index.html'));").unwrap();
   let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
   let root = app.canonicalize().unwrap();
-  let [a, b] =
-    ["a", "b"].map(|name| asset_name(&root, &root.join(format!("img/{name}.png"))).unwrap());
+  let [a, b, pic] = ["a", "b", "my pic"]
+    .map(|name| asset_name(&root, &root.join(format!("img/{name}.png"))).unwrap());
   let output = files.values().cloned().collect::<String>();
   for wanted in [
     format!("apps:///{a} 1x, apps:///{b} 2x"),
-    format!("apps:///{a} 100w, apps:///{b} 200w"),
-    "/img/a.png 1x, data:image/png;base64,AA 2x".into(),
-    "/img/a.png two".into(),
+    format!("apps:///{a} 100w,apps:///{b} 200w"),
+    format!(r#"\"apps:///{pic}\""#),
+    r#"\"/img/a.png,/img/b.png\""#.into(),
+    r#"\"/img/a.png 1x, data:image/png;base64,AA 2x\""#.into(),
+    r#"\"/img/a.png two\""#.into(),
   ] {
     assert!(output.contains(&wanted), "{wanted}: {output}");
   }
