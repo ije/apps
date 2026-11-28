@@ -721,6 +721,11 @@ impl State {
         Ok(json!(process.kill(signal)?))
       }
       "input" => {
+        // A `File` and not `io::stdin()`, whose reader methods would add code.
+        #[cfg(unix)]
+        let stdin = || std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned();
+        #[cfg(windows)]
+        let stdin = || std::os::windows::io::AsHandle::as_handle(&io::stdin()).try_clone_to_owned();
         let (sender, receiver) = mpsc::sync_channel(8);
         let mut process = Process::new(None, receiver, false);
         process.pipe_out(
@@ -728,7 +733,7 @@ impl State {
           &Waker::current(),
           #[cfg(unix)]
           Vec::new(),
-          vec![("fd0", Box::new(io::stdin()))],
+          vec![("fd0", Box::new(std::fs::File::from(stdin()?)))],
         )?;
         Ok(json!(self.add(process)))
       }
