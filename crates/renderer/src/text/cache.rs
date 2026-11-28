@@ -3,6 +3,7 @@ use crate::{Pixels, px};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
   cell::{Cell, RefCell},
+  collections::VecDeque,
   hash::BuildHasher,
   mem,
   rc::Rc,
@@ -19,15 +20,19 @@ pub struct Span {
   pub nowrap: bool,
 }
 
-const KEEP_FRAMES: u32 = 60;
+const KEEP_FRAMES: usize = 60;
 const BUDGET: usize = 4 << 20;
 
 #[derive(Default)]
 pub(super) struct Cache(RefCell<State>);
 
+// Entries are least recently used first by `used`, a count of lookups. A wrapped entry shares the text
+// and the line of its unwrapped entry, which counts their bytes and is used each time it is.
 #[derive(Default)]
 struct State {
-  frame: u32,
+  tick: u64,
+  // The tick at the end of each of the last frames.
+  ends: VecDeque<u64>,
   bytes: usize,
   entries: FxHashMap<u64, Entry>,
 }
@@ -40,7 +45,9 @@ struct Entry {
   wrap: Option<Wrapping>,
   line: Rc<Line>,
   breaks: Rc<[u32]>,
-  used: Cell<u32>,
+  // The key of the unwrapped entry.
+  base: Option<u64>,
+  used: Cell<u64>,
   bytes: usize,
 }
 
@@ -53,16 +60,23 @@ impl Cache {
 
   pub(super) fn end_frame(&self) {
     let state = &mut *self.0.borrow_mut();
-    let frame = state.frame;
-    let keep = if state.bytes > BUDGET { 1 } else { KEEP_FRAMES };
+    let end = state.ends.back().copied().unwrap_or(0);
+    let old = match state.ends.len() {
+      KEEP_FRAMES => state.ends.pop_front().unwrap_or(0),
+      _ => 0,
+    };
     let mut freed = 0;
     state.entries.retain(|_, entry| {
-      let kept = frame.wrapping_sub(entry.used.get()) < keep;
+      let kept = entry.used.get() > old;
       freed += if kept { 0 } else { entry.bytes };
       kept
     });
     state.bytes -= freed;
-    state.frame = frame.wrapping_add(1);
+    // The lines of this frame stay, so a page with more text than the budget does not shape each frame.
+    if state.bytes > BUDGET {
+      state.trim(BUDGET * 3 / 4, end);
+    }
+    state.ends.push_back(state.tick);
   }
 
   pub(super) fn get(
@@ -76,7 +90,8 @@ impl Cache {
   ) -> Found {
     let hash = FxBuildHasher.hash_one((text, font_size, spans, levels, wrap));
     {
-      let state = self.0.borrow();
+      let state = &mut *self.0.borrow_mut();
+      state.tick += 1;
       if let Some(entry) = state.entries.get(&hash)
         && *entry.text == *text
         && entry.font_size == font_size
@@ -84,7 +99,7 @@ impl Cache {
         && entry.levels.as_deref() == levels
         && entry.wrap.as_ref() == wrap
       {
-        entry.used.set(state.frame);
+        state.touch(entry);
         return (entry.text.clone(), entry.line.clone(), entry.breaks.clone());
       }
     }
@@ -144,9 +159,23 @@ impl Cache {
         (Rc::<str>::from(text), Rc::new(line), Rc::default())
       }
     };
-    let bytes = text.len()
-      + line.glyphs.len() * mem::size_of::<super::Glyph>()
-      + breaks.len() * mem::size_of::<u32>();
+    let base = wrap.map(|_| {
+      FxBuildHasher.hash_one((text.as_ref(), font_size, spans, levels, None::<&Wrapping>))
+    });
+    let shared = match base {
+      Some(_) => 0,
+      None => {
+        text.len()
+          + mem::size_of_val(&line.glyphs[..])
+          + line.levels.len()
+          + mem::size_of_val(&line.rights[..])
+      }
+    };
+    let bytes = shared
+      + mem::size_of::<Entry>()
+      + mem::size_of_val(spans)
+      + levels.map_or(0, <[u8]>::len)
+      + mem::size_of_val(&*breaks);
     let state = &mut *self.0.borrow_mut();
     let entry = Entry {
       text: text.clone(),
@@ -156,19 +185,47 @@ impl Cache {
       wrap: wrap.copied(),
       line: line.clone(),
       breaks: breaks.clone(),
-      used: Cell::new(state.frame),
+      base,
+      used: Cell::new(0),
       bytes,
     };
+    state.touch(&entry);
     state.bytes += bytes;
     if let Some(old) = state.entries.insert(hash, entry) {
       state.bytes -= old.bytes;
     }
     // No frame sweeps the cache of a worker canvas, so a limit keeps it bounded.
-    if state.bytes > 4 * BUDGET {
-      state.entries.clear();
-      state.bytes = 0;
+    if state.bytes > 2 * BUDGET {
+      state.trim(BUDGET, u64::MAX);
     }
     (text, line, breaks)
+  }
+}
+
+impl State {
+  fn touch(&self, entry: &Entry) {
+    entry.used.set(self.tick);
+    if let Some(base) = entry.base.and_then(|base| self.entries.get(&base)) {
+      base.used.set(self.tick);
+    }
+  }
+
+  // Removes the least recently used entries that were not used after `keep`, until `bytes` fits. A wrapped
+  // entry leaves before its unwrapped entry.
+  fn trim(&mut self, bytes: usize, keep: u64) {
+    let mut order: Vec<_> = (self.entries.iter())
+      .filter(|(_, entry)| entry.used.get() <= keep)
+      .map(|(&key, entry)| (entry.used.get(), entry.base.is_none(), key))
+      .collect();
+    order.sort_unstable();
+    for (_, _, key) in order {
+      if self.bytes <= bytes {
+        break;
+      }
+      if let Some(entry) = self.entries.remove(&key) {
+        self.bytes -= entry.bytes;
+      }
+    }
   }
 }
 
@@ -298,6 +355,88 @@ mod tests {
     assert_eq!(cache.0.borrow().bytes, 0);
   }
 
+  fn span(len: usize, font: FontId) -> [Span; 1] {
+    [Span {
+      len,
+      font,
+      size: px(16.),
+      letter_spacing: px(0.),
+      word_spacing: px(0.),
+      inset: [px(0.); 2],
+      nowrap: false,
+    }]
+  }
+
+  #[test]
+  fn wrapped_lines_count_only_their_own_bytes() {
+    let text = crate::TextSystem::new();
+    let (cache, fonts) = (&text.cache, &*text.fonts);
+    let word = "word ".repeat(2000);
+    let spans = span(word.len(), text.face(&crate::Font::new("Helvetica")));
+    cache.get(fonts, &word, px(16.), &spans, None, None);
+    let line = cache.0.borrow().bytes;
+    let wrap = Wrapping {
+      width: Some(px(100.)),
+      ..Default::default()
+    };
+    cache.get(fonts, &word, px(16.), &spans, None, Some(&wrap));
+    let breaks = cache.0.borrow().bytes - line;
+    assert!(line > word.len() && breaks < line / 2, "{line} {breaks}");
+  }
+
+  #[test]
+  fn over_the_budget_the_least_recently_used_lines_leave() {
+    let text = crate::TextSystem::new();
+    let (cache, fonts) = (&text.cache, &*text.fonts);
+    let spans = span(4008, text.face(&crate::Font::new("Helvetica")));
+    let get = |index: usize| {
+      let line = format!("{}{index:08}", "x".repeat(4000));
+      cache.get(fonts, &line, px(16.), &spans, None, None).1
+    };
+    // Each frame shapes 1.5 MB of new lines and the first line again.
+    let count = (3 << 19) / cache_bytes(&text, &get(0));
+    let first = get(0);
+    for frame in 0..3 {
+      for index in 1..count {
+        get(frame * count + index);
+      }
+      get(0);
+      cache.end_frame();
+    }
+    let state = cache.0.borrow();
+    assert!(state.bytes <= BUDGET, "{}", state.bytes);
+    drop(state);
+    // The first line and the lines of the last two frames stay, the oldest lines left.
+    let kept = |index: usize| {
+      let line = format!("{}{index:08}", "x".repeat(4000));
+      let key = (
+        line.as_str(),
+        px(16.),
+        &spans[..],
+        None::<&[u8]>,
+        None::<&Wrapping>,
+      );
+      cache
+        .0
+        .borrow()
+        .entries
+        .contains_key(&FxBuildHasher.hash_one(key))
+    };
+    assert!(Rc::ptr_eq(&first, &get(0)) && !kept(1));
+    assert!(
+      (count + 1..3 * count)
+        .filter(|index| index % count != 0)
+        .all(kept)
+    );
+  }
+
+  fn cache_bytes(text: &crate::TextSystem, line: &Line) -> usize {
+    let state = text.cache.0.borrow();
+    (state.entries.values())
+      .find(|entry| std::ptr::eq(&*entry.line, line))
+      .map_or(1, |entry| entry.bytes)
+  }
+
   #[test]
   fn a_cache_without_frames_stays_bounded() {
     let text = crate::TextSystem::new();
@@ -322,8 +461,12 @@ mod tests {
         None,
         None,
       );
-      assert!(cache.0.borrow().bytes <= 4 * BUDGET);
+      assert!(cache.0.borrow().bytes <= 2 * BUDGET);
     }
+    // The newest lines stay.
+    let newest = format!("{word}{:08}", 255);
+    let (_, line, _) = cache.get(fonts, &newest, px(16.), &spans, None, None);
+    assert_eq!(Rc::strong_count(&line), 2);
   }
 
   #[test]
