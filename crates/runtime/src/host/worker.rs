@@ -58,8 +58,8 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
     )?;
   }
   job.online();
-  engine.eval_page(std::str::from_utf8(&job.source)?, "apps:worker")?;
-  while engine.eval_page(NEXT, "apps:worker")? == "true" {}
+  engine.eval_page(std::str::from_utf8(&job.source)?, &job.url)?;
+  while engine.eval_page(NEXT, &job.url)? == "true" {}
   while !job.stop.load(Ordering::Acquire) {
     let delay = engine.tick()?;
     if job.ends && delay != 0 && engine.call("__appsAlive", &[])? != "true" {

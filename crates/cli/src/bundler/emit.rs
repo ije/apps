@@ -450,6 +450,8 @@ pub(super) fn bundle(
       let mut program = Parser::new(&allocator, wrapper, SourceType::cjs())
         .parse()
         .program;
+      // The body comes from `source`, so the wrapper must have no places in its own text.
+      Unplaced.visit_program(&mut program);
       let Some(Statement::ExpressionStatement(statement)) = program.body.first_mut() else {
         bail!("Missing module factory: {id}");
       };
@@ -770,6 +772,14 @@ fn joined(
     }
   }
   builder.into_sourcemap().to_json_string()
+}
+
+struct Unplaced;
+
+impl VisitMut<'_> for Unplaced {
+  fn visit_span(&mut self, span: &mut Span) {
+    *span = Span::default();
+  }
 }
 
 struct Slots<'a, 'b> {

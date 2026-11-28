@@ -285,12 +285,16 @@ impl Desktop {
           .and_then(|src| src.strip_prefix("apps:///"))
         else {
           let text = doc.text(id);
-          return (!text.is_empty()).then_some((kind, Cow::Owned(text)));
+          return (!text.is_empty()).then_some((kind, Cow::Owned(text), "apps:page"));
         };
-        let source = bundled
-          .get(name)
-          .and_then(|source| std::str::from_utf8(source).ok())
-          .map(|source| (kind, Cow::Borrowed(source)));
+        // Stacks name the bundled file, so a build's source map of that name applies.
+        let source = bundled.get_key_value(name).and_then(|(name, source)| {
+          Some((
+            kind,
+            Cow::Borrowed(std::str::from_utf8(source).ok()?),
+            name.as_str(),
+          ))
+        });
         if source.is_none() {
           eprintln!("apps: missing bundled script {name}");
         }
@@ -315,7 +319,7 @@ impl Desktop {
     }
     view.preload = None;
     view.renderer = None;
-    let preload = (trusted && scripts.iter().any(|(kind, _)| *kind == "preload"))
+    let preload = (trusted && scripts.iter().any(|(kind, ..)| *kind == "preload"))
       .then(|| JsContext::new(self.api.clone(), self.host.clone(), Role::Preload(id)))
       .transpose()?
       .map(Rc::new);
@@ -330,10 +334,10 @@ impl Desktop {
                     "apps:check",
                 )?;
     }
-    for (kind, script) in &scripts {
+    for (kind, script, name) in &scripts {
       if *kind == "preload"
         && let Some(preload) = &preload
-        && let Err(error) = preload.eval(script, "apps:preload")
+        && let Err(error) = preload.eval(script, name)
       {
         if cx.is_none() {
           return Err(error);
@@ -363,8 +367,8 @@ impl Desktop {
     use crate::host::context::NEXT;
     for (mut source, url) in scripts
       .iter()
-      .filter(|(kind, _)| *kind == "module")
-      .map(|(_, script)| (&**script, "apps:page"))
+      .filter(|(kind, ..)| *kind == "module")
+      .map(|(_, script, name)| (&**script, *name))
       .chain([("__appsLoaded()", "apps:loaded")])
     {
       loop {
@@ -378,7 +382,7 @@ impl Desktop {
             true
           }
         };
-        if url != "apps:page" || source == NEXT && !more {
+        if url == "apps:loaded" || source == NEXT && !more {
           break;
         }
         source = NEXT;

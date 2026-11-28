@@ -132,6 +132,11 @@ fn run_cli() -> Result<i32> {
     !aot || bytecode != Some(true),
     "--aot and --bytecode can't be combined"
   );
+  // AOT code runs in compiled entry files, so the places in its stacks are not those of app.js.
+  ensure!(
+    !aot || !sourcemap,
+    "--aot and --sourcemap can't be combined"
+  );
   let entry = match entry {
     Some(entry) => entry,
     None => {

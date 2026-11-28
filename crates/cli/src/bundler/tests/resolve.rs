@@ -937,3 +937,59 @@ fn production_source_maps_point_to_source_lines() {
     );
   }
 }
+
+#[test]
+fn production_source_maps_cover_pages_preloads_and_workers() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    ("package.json", r#"{"name":"maps","preload":"preload.ts"}"#),
+    (
+      "lib.ts",
+      "type T = string;\nexport function fail(where: string): T {\n  throw new Error('boom ' + where);\n}\n",
+    ),
+    (
+      "preload.ts",
+      "import { ipcRenderer } from 'electron';\nimport { fail } from './lib';\ntry { fail('preload'); } catch {}\nexport const done = () => ipcRenderer.send('done');\n",
+    ),
+    (
+      "page.ts",
+      "import { done } from './preload';\nimport { fail } from './lib';\ntry { fail('page'); } catch {}\ndone();\n",
+    ),
+    (
+      "w.ts",
+      "import { parentPort } from 'node:worker_threads';\nparentPort!.postMessage(1);\n",
+    ),
+    (
+      "index.html",
+      "<script type=\"module\" src=\"./page.ts\"></script>",
+    ),
+    (
+      "main.ts",
+      "import { app, BrowserWindow } from '@pierre/apps';\nimport { Worker } from 'node:worker_threads';\nnew Worker(new URL('./w.ts', import.meta.url));\napp.whenReady().then(() => new BrowserWindow().loadFile('index.html'));\n",
+    ),
+  ] {
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  let files = compile_with_maps(
+    &dir.path().join("main.ts"),
+    Realm::Main,
+    None,
+    Rc::default(),
+    true,
+    None,
+    true,
+  )
+  .unwrap();
+  let scripts: Vec<_> = files
+    .keys()
+    .filter(|name| name.starts_with("script-") && name.ends_with(".js"))
+    .collect();
+  assert!(scripts.len() >= 2, "{:?}", files.keys().collect::<Vec<_>>());
+  for name in scripts {
+    let map = oxc_sourcemap::SourceMap::from_json_string(&files[&format!("{name}.map")]).unwrap();
+    assert!(
+      map.get_sources().any(|source| source.ends_with(".ts")),
+      "{name}"
+    );
+  }
+}
