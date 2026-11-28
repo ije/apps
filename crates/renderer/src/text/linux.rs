@@ -166,7 +166,7 @@ impl Shelf {
   }
 
   fn render(&mut self, glyph: &GlyphRaster) -> Option<swash::scale::image::Image> {
-    let face = &self.faces[glyph.font as usize];
+    let face = self.faces.get(glyph.font as usize)?;
     let swash = face.font.as_swash();
     let mut builder = self
       .scaler
@@ -214,7 +214,10 @@ impl Shelf {
       if from >= to {
         continue;
       }
-      let face = &self.faces[span.font as usize];
+      // Without installed fonts, the stand-in font of `Fonts` has no face.
+      let Some(face) = self.faces.get(span.font as usize) else {
+        continue;
+      };
       let size = span.size.0;
       attrs.add_span(
         from - start..to - start,
@@ -407,7 +410,18 @@ impl TextSystem {
 
   pub fn metrics(&self, font: FontId) -> FaceMetrics {
     let shelf = &mut *self.0.borrow_mut();
-    let face = &shelf.faces[font as usize];
+    let Some(face) = shelf.faces.get(font as usize) else {
+      return FaceMetrics {
+        ascent: 0.8,
+        descent: -0.2,
+        line_gap: 0.,
+        cap_height: 0.7,
+        x_height: 0.5,
+        bounds: Rect::new(point(0., -0.2), size(1., 1.)),
+        em_ascent: 0.8,
+        tall: false,
+      };
+    };
     let swash = face.font.as_swash();
     let metrics = swash.metrics(&face.coords);
     let em = f32::from(metrics.units_per_em.max(1));
@@ -457,20 +471,31 @@ impl TextSystem {
 
   pub fn substitutions(&self, font: FontId) -> (Vec<u8>, Vec<[u8; 4]>) {
     let shelf = self.0.borrow();
-    let swash = shelf.faces[font as usize].font.as_swash();
-    let table = swash.table(tag_from_bytes(b"GSUB"));
+    let swash = shelf
+      .faces
+      .get(font as usize)
+      .map(|face| face.font.as_swash());
+    let table = swash.and_then(|swash| swash.table(tag_from_bytes(b"GSUB")));
     (table.map_or_else(Vec::new, <[u8]>::to_vec), Vec::new())
   }
 
   pub fn glyph(&self, font: FontId, ch: char) -> Option<GlyphId> {
     let shelf = self.0.borrow();
-    let glyph = shelf.faces[font as usize].font.as_swash().charmap().map(ch);
+    let glyph = shelf
+      .faces
+      .get(font as usize)?
+      .font
+      .as_swash()
+      .charmap()
+      .map(ch);
     (glyph != 0).then_some(glyph)
   }
 
   pub fn advance(&self, font: FontId, glyph: GlyphId) -> f32 {
     let shelf = self.0.borrow();
-    let face = &shelf.faces[font as usize];
+    let Some(face) = shelf.faces.get(font as usize) else {
+      return 0.;
+    };
     let swash = face.font.as_swash();
     let em = f32::from(swash.metrics(&face.coords).units_per_em.max(1));
     swash.glyph_metrics(&face.coords).advance_width(glyph) / em
@@ -478,7 +503,7 @@ impl TextSystem {
 
   pub fn ink(&self, font: FontId, glyph: GlyphId, size: f32) -> Option<[f32; 4]> {
     let shelf = &mut *self.0.borrow_mut();
-    let face = &shelf.faces[font as usize];
+    let face = shelf.faces.get(font as usize)?;
     let mut builder = shelf.scaler.builder(face.font.as_swash()).size(size);
     builder = builder.variations(
       face
@@ -501,7 +526,7 @@ impl TextSystem {
   ) -> Option<[f32; 2]> {
     use swash::zeno::{Command, PathData};
     let shelf = &mut *self.0.borrow_mut();
-    let face = &shelf.faces[font as usize];
+    let face = shelf.faces.get(font as usize)?;
     let outline = (shelf.scaler.builder(face.font.as_swash()).size(size))
       .variations((face.axes.iter()).map(|(tag, value)| (tag_from_bytes(tag), *value)))
       .build()
