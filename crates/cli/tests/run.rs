@@ -516,6 +516,63 @@ mod process {
   }
 
   #[test]
+  fn watch_reloads_pages_that_read_the_text_of_a_changed_css_module() {
+    let mut app = App::new();
+    let reloads = app.directory.path().join("reloads");
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexec cat <&$fd > \"$APPS_RUN_RELOADS\"\n",
+    )
+    .unwrap();
+    fs::write(
+      app.root.join("index.js"),
+      "import {BrowserWindow} from 'electron'; new BrowserWindow().loadFile('index.html');",
+    )
+    .unwrap();
+    fs::write(
+      app.root.join("index.html"),
+      "<script type=module src=./page.js></script>",
+    )
+    .unwrap();
+    fs::write(app.root.join("a.css"), "p{color:red}").unwrap();
+    fs::write(app.root.join("b.css"), "b{color:red}").unwrap();
+    fs::write(
+      app.root.join("page.js"),
+      "import './a.css'; import text from './b.css'; new CSSStyleSheet().replaceSync(text);",
+    )
+    .unwrap();
+    app.child = Some(
+      app
+        .command()
+        .arg("--watch")
+        .env("APPS_RUN_RELOADS", &reloads)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    let mut count = 0;
+    let mut next = |file: &str, text: &str| {
+      fs::write(app.root.join(file), text).unwrap();
+      count += 1;
+      let deadline = Instant::now() + Duration::from_secs(60);
+      loop {
+        let text = fs::read_to_string(&reloads).unwrap_or_default();
+        if text.ends_with('\n')
+          && let Some(line) = text.lines().nth(count - 1)
+        {
+          break serde_json::from_str::<serde_json::Value>(line).unwrap()["pages"]["index.html"]
+            .clone();
+        }
+        assert!(Instant::now() < deadline, "Expected update {count}");
+        std::thread::sleep(Duration::from_millis(25));
+      }
+    };
+    assert!(next("a.css", "p{color:blue}").is_array());
+    assert_eq!(next("b.css", "b{color:blue}"), "reload");
+  }
+
+  #[test]
   fn dev_apps_read_the_terminal_on_stdin() {
     let app = App::new();
     fs::write(

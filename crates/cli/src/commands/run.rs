@@ -609,6 +609,18 @@ fn update(
                 let module: Value =
                   serde_json::from_str(line.strip_prefix("$appsDefine(")?.strip_suffix(");")?)
                     .ok()?;
+                // Code that reads the text of the module keeps the old text, so the page reloads.
+                let id = &module["id"];
+                if [
+                  format!("{{\"id\":{id},\"local\":\""),
+                  format!("$appsImport({id})"),
+                  format!("$appsRequire({id})"),
+                ]
+                .iter()
+                .any(|mark| b.contains(mark.as_str()))
+                {
+                  return None;
+                }
                 serde_json::from_str::<[Value; 2]>(
                   module["code"]
                     .as_str()?
