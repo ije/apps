@@ -379,6 +379,11 @@ pub struct State {
   fetches: HashMap<u64, Fetch>,
   agent: Option<Agent>,
   assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
+  // Files of the app that the blocking pool has read for `fetch()`.
+  reads: (
+    std::sync::mpsc::Sender<crate::jsc::payload::Payload>,
+    std::sync::mpsc::Receiver<crate::jsc::payload::Payload>,
+  ),
 }
 
 pub(crate) fn url(input: &str, base: Option<&str>, set: Option<(&str, &str)>) -> Result<Url> {
@@ -432,6 +437,7 @@ impl State {
       fetches: HashMap::new(),
       agent: None,
       assets,
+      reads: std::sync::mpsc::channel(),
     }
   }
 
@@ -448,13 +454,34 @@ impl State {
       )),
       "asset" => {
         let url = Url::parse(args[0].as_str().context("Expected URL")?)?;
-        let name = url.path().trim_start_matches('/');
-        let path = self.assets.get(name);
-        Ok(match path.map(std::fs::read) {
-          Some(Ok(data)) => crate::jsc::payload::write(data),
-          _ => Value::Null,
-        })
+        let path = self.assets.get(url.path().trim_start_matches('/')).cloned();
+        self.next_id += 1;
+        let (id, sender, wake) = (
+          self.next_id,
+          self.reads.0.clone(),
+          crate::jsc::Waker::current(),
+        );
+        crate::node::blocking(move || {
+          let event = match path.map(std::fs::read) {
+            Some(Ok(data)) => {
+              crate::jsc::payload::Payload::with_bytes(json!({"id": id}), "bytes", data)
+            }
+            _ => json!({"id": id}).into(),
+          };
+          if sender.send(event).is_ok() {
+            wake.wake();
+          }
+        })?;
+        Ok(json!(id))
       }
+      "asset.poll" => Ok(json!(
+        self
+          .reads
+          .1
+          .try_iter()
+          .map(crate::jsc::payload::Payload::into_value)
+          .collect::<Vec<_>>()
+      )),
       "fetch.start" => {
         ensure!(self.fetches.len() < 256, "Too many active fetch requests");
         let mut url = Url::parse(args[0]["url"].as_str().context("Expected URL")?)?;

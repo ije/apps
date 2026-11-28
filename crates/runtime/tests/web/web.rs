@@ -47,6 +47,59 @@ fn web_apis_in_every_context() {
 }
 
 #[test]
+fn fetch_reads_app_files_off_the_page_thread() {
+  let folder = std::env::temp_dir().join(format!("apps-fetch-assets-{}", std::process::id()));
+  std::fs::create_dir_all(&folder).unwrap();
+  std::fs::write(folder.join("data.wasm"), b"\0asm").unwrap();
+  std::fs::write(folder.join("empty.txt"), b"").unwrap();
+  let assets = [
+    ("data.wasm", "data.wasm"),
+    ("empty.txt", "empty.txt"),
+    ("gone.png", "gone.png"),
+  ]
+  .map(|(name, file)| (name.to_owned(), folder.join(file)));
+  let host = Rc::new(RefCell::new(Host::default()));
+  host.borrow_mut().app = Rc::new(apps_runtime::bundle::AppInfo {
+    assets: std::sync::Arc::new(assets.into_iter().collect()),
+    ..Default::default()
+  });
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: apps_runtime::dom::Document::parse("<body></body>"),
+      ..Default::default()
+    },
+  );
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .eval(
+      r#"globalThis.testResult = 'pending';
+      (async () => {
+        const response = await fetch('apps:///data.wasm'), bytes = new Uint8Array(await response.arrayBuffer());
+        if (response.headers.get('content-type') !== 'application/wasm' || bytes.join() !== '0,97,115,109') throw Error('file');
+        if (await (await fetch('apps:///empty.txt')).text() !== '') throw Error('empty file');
+        if ((await fetch('apps:///data.wasm', { method: 'HEAD' })).body !== null) throw Error('HEAD');
+        for (const url of ['apps:///gone.png', 'apps:///unknown.js']) if (!await fetch(url).then(() => false, error => error instanceof TypeError)) throw Error(url);
+        const controller = new AbortController(), aborted = fetch('apps:///data.wasm', { signal: controller.signal }); controller.abort();
+        if (!await aborted.then(() => false, error => error.name === 'AbortError')) throw Error('abort');
+      })().then(() => { testResult = 'ok'; }, error => { testResult = String(error); });"#,
+      "test",
+    )
+    .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(30);
+  let result = loop {
+    engine.tick().unwrap();
+    let result = engine.eval("testResult", "test").unwrap();
+    if result != "pending" || Instant::now() > deadline {
+      break result;
+    }
+    std::thread::sleep(Duration::from_millis(1));
+  };
+  let _ = std::fs::remove_dir_all(&folder);
+  assert_eq!(result, "ok");
+}
+
+#[test]
 fn fetch_streams_redirects_and_abort() {
   use std::{
     io::{Read, Write},
