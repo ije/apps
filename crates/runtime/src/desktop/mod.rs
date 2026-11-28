@@ -729,54 +729,7 @@ impl Desktop {
           }
         }
       }
-      for (&id, tools) in &app.devtools {
-        let Some(view) = app.views.get(&id) else {
-          continue;
-        };
-        let Some(engine) = view.renderer.as_deref() else {
-          continue;
-        };
-        let (commands, data) = (tools.commands(), view.data.upgrade());
-        let result = view::scripted(cx, None, || -> Result<()> {
-          for command in &commands {
-            tools.answer(command, engine, &app.host, data.as_deref())?;
-          }
-          let revision = data.as_deref().and_then(|data| {
-            let store = data.store.borrow();
-            store.pages.get(&id).map(|page| page.doc.nodes.latest())
-          });
-          tools.poll(engine, revision.unwrap_or(0))?;
-          Ok(())
-        });
-        if let Err(error) = result {
-          eprintln!("apps: developer tools: {error:#}");
-          tools.closed.set(true);
-        }
-        if tools.is_closed()
-          && let Err(error) = view::scripted(cx, None, || panel::release(engine))
-        {
-          eprintln!("apps: developer tools: {error:#}");
-        }
-        if let Some(handle) = view.handle.filter(|_| !commands.is_empty()) {
-          cx.refresh_window(handle);
-        }
-        if let Some(data) = data.filter(|_| tools.is_closed()) {
-          data.inspect.take();
-        }
-      }
-      app.devtools.retain(|_, tools| !tools.is_closed());
       let mcp = crate::native::devtools::enabled();
-      if !app.devtools.is_empty() || mcp {
-        let logs: Vec<_> = app.host.borrow_mut().logs.drain(..).collect();
-        let main_logs = std::mem::take(&mut app.main_logs);
-        for tools in app.devtools.values() {
-          if let Err(error) = tools.events(&logs).and_then(|()| tools.events(&main_logs)) {
-            eprintln!("apps: developer tools: {error:#}");
-            tools.closed.set(true);
-          }
-        }
-        crate::native::devtools::logs(&logs);
-      }
       // Page scripts that the tools run can force a layout, like other page tasks.
       let raw: *mut App = cx;
       // SAFETY: a forced layout uses `cx` only inside a script call, while `poll` waits for it.
@@ -840,6 +793,54 @@ impl Desktop {
             cx.refresh_window(handle);
           }
         }
+      }
+      // After the events above, so the panel and its logs see what their listeners changed.
+      for (&id, tools) in &app.devtools {
+        let Some(view) = app.views.get(&id) else {
+          continue;
+        };
+        let Some(engine) = view.renderer.as_deref() else {
+          continue;
+        };
+        let (commands, data) = (tools.commands(), view.data.upgrade());
+        let result = view::scripted(cx, None, || -> Result<()> {
+          for command in &commands {
+            tools.answer(command, engine, &app.host, data.as_deref())?;
+          }
+          let revision = data.as_deref().and_then(|data| {
+            let store = data.store.borrow();
+            store.pages.get(&id).map(|page| page.doc.nodes.latest())
+          });
+          tools.poll(engine, revision.unwrap_or(0))?;
+          Ok(())
+        });
+        if let Err(error) = result {
+          eprintln!("apps: developer tools: {error:#}");
+          tools.closed.set(true);
+        }
+        if tools.is_closed()
+          && let Err(error) = view::scripted(cx, None, || panel::release(engine))
+        {
+          eprintln!("apps: developer tools: {error:#}");
+        }
+        if let Some(handle) = view.handle.filter(|_| !commands.is_empty()) {
+          cx.refresh_window(handle);
+        }
+        if let Some(data) = data.filter(|_| tools.is_closed()) {
+          data.inspect.take();
+        }
+      }
+      app.devtools.retain(|_, tools| !tools.is_closed());
+      if !app.devtools.is_empty() || mcp {
+        let logs: Vec<_> = app.host.borrow_mut().logs.drain(..).collect();
+        let main_logs = std::mem::take(&mut app.main_logs);
+        for tools in app.devtools.values() {
+          if let Err(error) = tools.events(&logs).and_then(|()| tools.events(&main_logs)) {
+            eprintln!("apps: developer tools: {error:#}");
+            tools.closed.set(true);
+          }
+        }
+        crate::native::devtools::logs(&logs);
       }
       app.titles(Some(cx))?;
       let host = app.host.borrow();
