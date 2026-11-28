@@ -178,6 +178,9 @@ export interface Server<WebSocketData = undefined> {
   upgrade(request: Request, options?: { protocol?: string; data?: WebSocketData }): ServerWebSocket<WebSocketData>
   /** Resolves when the server has closed. */
   stop(force?: boolean): Promise<void>
+  /** Lets a headless script or worker end while the server listens. Requests in flight still keep it alive. */
+  unref(): void
+  ref(): void
 }
 
 export declare function serve<WebSocketData = undefined>(options: ServeOptions<WebSocketData>): Server<WebSocketData>

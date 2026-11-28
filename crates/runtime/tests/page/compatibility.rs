@@ -1007,7 +1007,7 @@ fn node_http_classes_ports_and_errors() {
         assert.strictEqual(inUse.message,`listen EADDRINUSE: address already in use 127.0.0.1:${port}`);assert.ok(inUse.code==='EADDRINUSE'&&inUse.syscall==='listen'&&inUse.port===port);
         await new Promise(resolve=>server.close(resolve));
         assert.strictEqual(await new Promise(resolve=>server.close(resolve)).then(error=>error.code),'ERR_SERVER_NOT_RUNNING');
-        const refused=await new Promise(resolve=>http.get(`http://127.0.0.1:${port}/`).on('error',resolve));
+        const refused=await new Promise(resolve=>http.get(`http://127.0.0.1:${port}/`,{agent:false}).on('error',resolve));
         assert.ok(refused.code==='ECONNREFUSED'&&refused.syscall==='connect'&&refused.message===`connect ECONNREFUSED 127.0.0.1:${port}`);
         const tcp=net.createServer(socket=>socket.end('bye'));await new Promise(resolve=>tcp.listen(String(port),'127.0.0.1',resolve));
         assert.deepStrictEqual(tcp.address(),{address:'127.0.0.1',family:'IPv4',port});

@@ -414,12 +414,12 @@
   delete globalThis.__appsBytes;
   const netModule = once(() => net = installNet(call, events.EventEmitter, stream(), node.Buffer, bytes));
   const http = once(() => installHTTP(servers.serve, stream(), events.EventEmitter, netModule()));
-  const clientRequest = once(() => class ClientRequest extends http().http.ClientRequest {
+  const clientRequest = once(() => class ClientRequest extends http().FetchRequest {
     constructor(options) {
       options = typeof options === 'string' ? { url: options } : { ...options };
       if (!['follow', 'error'].includes(options.redirect ??= 'follow')) throw new TypeError(`Unsupported redirect mode: ${options.redirect}`);
-      super(options.url ?? `${options.protocol ?? 'http:'}//${options.host ?? (options.hostname ?? 'localhost') + (options.port ? ':' + options.port : '')}${options.path ?? '/'}`, { method: options.method, headers: options.headers });
-      Object.assign(this, { _redirect: options.redirect, chunkedEncoding: false });
+      super(options.url ?? `${options.protocol ?? 'http:'}//${options.host ?? (options.hostname ?? 'localhost') + (options.port ? ':' + options.port : '')}${options.path ?? '/'}`, options);
+      this.chunkedEncoding = false;
     }
     followRedirect() {}
     getUploadProgress() { const total = this._chunks.reduce((size, chunk) => size + chunk.length, 0); return { active: this.headersSent && !this.res, started: this.headersSent, current: this.res ? total : 0, total }; }

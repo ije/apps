@@ -8,6 +8,7 @@ globalThis.__appsServe = call => {
       if (typeof hostname !== 'string' || !hostname) throw new TypeError('Invalid hostname');
       const address = call('web.serve.start', { port, hostname });
       let close;
+      const state = { handler, close: () => close(), connect: options.connect, referenced: true };
       const closed = new Promise(resolve => close = resolve);
       const server = Object.freeze({
         port: address.port, hostname,
@@ -28,8 +29,10 @@ globalThis.__appsServe = call => {
           return socket;
         },
         stop(force = false) { call('web.serve.stop', address.id, !!force); if (force && servers.delete(address.id)) close(); return closed; },
+        ref() { state.referenced = true; }, unref() { state.referenced = false; },
       });
-      servers.set(address.id, { handler, server, close, connect: options.connect });
+      state.server = server;
+      servers.set(address.id, state);
       return server;
     },
     poll() {
@@ -101,6 +104,6 @@ globalThis.__appsServe = call => {
         })().catch(error => console.error(error?.stack ?? String(error)));
       }
     },
-    pending: () => servers.size > 0,
+    pending: () => { if (signals.size) return true; for (const state of servers.values()) if (state.referenced) return true; return false; },
   };
 };

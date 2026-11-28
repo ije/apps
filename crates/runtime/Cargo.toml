@@ -92,6 +92,10 @@ name = "child_process"
 path = "tests/node/child_process.rs"
 
 [[test]]
+name = "http"
+path = "tests/node/http.rs"
+
+[[test]]
 name = "ffi"
 path = "tests/node/ffi.rs"
 
