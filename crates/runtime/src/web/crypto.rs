@@ -1,4 +1,5 @@
 use crate::{jsc::payload::write, web::bytes};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, consts::U16};
 use anyhow::{Context, Result, bail, ensure};
 use ring::{
   aead, hmac,
@@ -27,6 +28,85 @@ fn der<'a>(input: &mut &'a [u8], tag: u8) -> Result<&'a [u8]> {
   let value = &input[offset..offset + length];
   *input = &input[offset + length..];
   Ok(value)
+}
+
+// CBC with PKCS #7 padding when `args[5]` is set, or CTR from byte `args[5]` with the counter in the low `args[6]` bits.
+fn aes<C: BlockCipherEncrypt<BlockSize = U16> + BlockCipherDecrypt>(
+  cipher: C,
+  args: &Value,
+  iv: [u8; 16],
+  data: &mut Vec<u8>,
+) -> Result<()> {
+  if args[0] == "ctr" {
+    let offset = args[5].as_u64().unwrap_or(0);
+    let mask = u128::MAX >> (128 - args[6].as_u64().unwrap_or(128).clamp(1, 128));
+    let (start, mut block, mut skip) = (
+      u128::from_be_bytes(iv),
+      u128::from(offset / 16),
+      (offset % 16) as usize,
+    );
+    let (mut stream, mut at) = ([[0; 16]; 64], 0);
+    while at < data.len() {
+      for item in &mut stream {
+        *item = (start & !mask | start.wrapping_add(block) & mask).to_be_bytes();
+        block += 1;
+      }
+      cipher.encrypt_blocks(Array::cast_slice_from_core_mut(&mut stream));
+      let keys = &stream.as_flattened()[skip..];
+      let end = data.len().min(at + keys.len());
+      data[at..end]
+        .iter_mut()
+        .zip(keys)
+        .for_each(|(byte, key)| *byte ^= key);
+      (at, skip) = (end, 0);
+    }
+    return Ok(());
+  }
+  let (decrypt, pad) = (args[4] == true, args[5] == true);
+  if pad && !decrypt {
+    let count = 16 - data.len() % 16;
+    data.resize(data.len() + count, count as u8);
+  }
+  ensure!(
+    data.len().is_multiple_of(16) && !(pad && decrypt && data.is_empty()),
+    "wrong final block length"
+  );
+  let (blocks, _) = Array::<u8, U16>::slice_as_chunks_mut(data);
+  if decrypt {
+    let previous = blocks.to_vec();
+    cipher.decrypt_blocks(blocks);
+    for (block, chain) in blocks
+      .iter_mut()
+      .zip(std::iter::once(Array::from(iv)).chain(previous))
+    {
+      block
+        .iter_mut()
+        .zip(&chain)
+        .for_each(|(byte, key)| *byte ^= key);
+    }
+  } else {
+    let mut chain = Array::from(iv);
+    for block in blocks {
+      block
+        .iter_mut()
+        .zip(&chain)
+        .for_each(|(byte, key)| *byte ^= key);
+      cipher.encrypt_block(block);
+      chain = *block;
+    }
+  }
+  if pad && decrypt {
+    let count = usize::from(data[data.len() - 1]);
+    ensure!(
+      (1..=16).contains(&count)
+        && data[data.len() - count..]
+          .iter()
+          .all(|byte| usize::from(*byte) == count),
+      "bad decrypt"
+    );
+    data.truncate(data.len() - count);
+  }
+  Ok(())
 }
 
 pub(crate) fn call(op: &str, args: &Value) -> Result<Value> {
@@ -200,6 +280,30 @@ pub(crate) fn call(op: &str, args: &Value) -> Result<Value> {
           .len();
         data.truncate(size);
       }
+      Ok(write(data))
+    }
+    "aes" => {
+      let key = bytes(&args[1])?;
+      let iv: [u8; 16] = bytes(&args[2])?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid initialization vector"))?;
+      let mut data = bytes(&args[3])?;
+      match key.len() {
+        16 => aes(aes::Aes128::new_from_slice(&key)?, args, iv, &mut data)?,
+        24 => aes(aes::Aes192::new_from_slice(&key)?, args, iv, &mut data)?,
+        32 => aes(aes::Aes256::new_from_slice(&key)?, args, iv, &mut data)?,
+        _ => bail!("Invalid key length"),
+      }
+      Ok(write(data))
+    }
+    "chacha20" => {
+      use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+      let mut data = bytes(&args[2])?;
+      let mut cipher = chacha20::ChaCha20::new_from_slices(&bytes(&args[0])?, &bytes(&args[1])?)
+        .map_err(|_| anyhow::anyhow!("Invalid key length"))?;
+      // The AEAD keeps block 0 for the Poly1305 key.
+      cipher.seek(64 + args[3].as_u64().unwrap_or(0));
+      cipher.apply_keystream(&mut data);
       Ok(write(data))
     }
     "pbkdf2" | "hkdf" => crate::node::system::call(op, args),

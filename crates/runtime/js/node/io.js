@@ -166,14 +166,14 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
   const invalidTag = length => Object.assign(new TypeError(`Invalid authentication tag length: ${length}`), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
   const invalidState = name => Object.assign(new Error(`Invalid state for operation ${name}`), { code: 'ERR_CRYPTO_INVALID_STATE' });
   class Cipher extends stream.Transform {
-    #decrypt; #key; #iv; #mode; #chunks = []; #aad = new Uint8Array(0); #tag = null; #tagLength = 16; #done = false; #pad = new Uint8Array(0); #size = 0; #decoder = null;
+    #decrypt; #key; #iv; #mode; #chunks = []; #aad = new Uint8Array(0); #tag = null; #tagLength = 16; #done = false; #size = 0; #decoder = null; #rest = Buffer.alloc(0); #padding = true;
     constructor(decrypt, algorithm, key, iv, options) {
       super();
-      const match = /^(?:aes-(128|256)-gcm|(chacha20-poly1305))$/i.exec(algorithm), bits = match?.[1] ?? 256;
+      const match = /^(?:aes(128|192|256)|aes-(128|192|256)-(cbc|ctr)|aes-(128|256)-(gcm)|(chacha20-poly1305))$/i.exec(algorithm);
       if (!match) throw Object.assign(new Error('Unknown cipher'), { code: 'ERR_CRYPTO_UNKNOWN_CIPHER' });
-      this.#decrypt = decrypt; this.#key = secret(key); this.#iv = input(iv, undefined, true); this.#mode = match[2] ? 'chacha20-poly1305' : null;
-      if (this.#key.length * 8 !== Number(bits)) throw Object.assign(new RangeError('Invalid key length'), { code: 'ERR_CRYPTO_INVALID_KEYLEN' });
-      if (this.#iv.length !== 12) throw Object.assign(new TypeError('Invalid initialization vector'), { code: 'ERR_CRYPTO_INVALID_IV' });
+      this.#decrypt = decrypt; this.#key = secret(key); this.#iv = input(iv, undefined, true); this.#mode = (match[3] ?? match[5] ?? match[6] ?? 'cbc').toLowerCase();
+      if (this.#key.length * 8 !== Number(match[1] ?? match[2] ?? match[4] ?? 256)) throw Object.assign(new RangeError('Invalid key length'), { code: 'ERR_CRYPTO_INVALID_KEYLEN' });
+      if (this.#iv.length !== (this.#mode === 'cbc' || this.#mode === 'ctr' ? 16 : 12)) throw Object.assign(new TypeError('Invalid initialization vector'), { code: 'ERR_CRYPTO_INVALID_IV' });
       // ring verifies only 16-byte tags, so a decipher rejects the shorter tags that Node also takes.
       const length = options?.authTagLength;
       if (length !== undefined && !(Number.isInteger(length) && (decrypt ? length === 16 : length === 4 || length === 8 || length >= 12 && length <= 16))) throw invalidTag(length);
@@ -182,43 +182,57 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
     _transform(chunk, encoding, callback) { callback(null, this.update(chunk, encoding)); }
     _flush(callback) { try { callback(null, this.final()); } catch (error) { callback(error); } }
     #text(data, encoding) { if (!encoding || encoding === 'buffer') return data; this.#decoder ??= new StringDecoder(encoding); return this.#decoder.write(data); }
+    get #aead() { return this.#mode === 'gcm' || this.#mode === 'chacha20-poly1305'; }
     update(data, inputEncoding, outputEncoding) {
       if (this.#done) throw Object.assign(new Error('Unsupported state'), { code: 'ERR_CRYPTO_INVALID_STATE' });
-      const bytes = input(data, inputEncoding), end = this.#size + bytes.length;
-      // Encrypt zeros to obtain the data-independent keystream. Double the pad size to keep total
-      // work linear.
-      if (end > this.#pad.length) { const size = Math.max(end, this.#pad.length * 2, 4096); this.#pad = output(call('web.crypto.encrypt', this.#key, this.#iv, new Uint8Array(0), new Uint8Array(size), null, this.#mode)).subarray(0, size); }
-      const out = Buffer.allocUnsafe(bytes.length);
-      for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] ^ this.#pad[this.#size + i];
-      this.#chunks.push(Buffer.from(bytes));
-      this.#size = end;
+      let bytes = input(data, inputEncoding), out;
+      if (this.#mode === 'cbc') {
+        if (this.#rest.length) bytes = Buffer.concat([this.#rest, bytes]);
+        // A decipher keeps the last block for final(), which removes the padding.
+        const end = Math.max(0, bytes.length - (bytes.length % 16 || (this.#decrypt && this.#padding ? 16 : 0)));
+        this.#rest = Buffer.from(bytes.subarray(end));
+        out = output(call('web.crypto.aes', 'cbc', this.#key, this.#iv, bytes.subarray(0, end), this.#decrypt, false));
+        if (end) this.#iv = Buffer.from((this.#decrypt ? bytes : out).subarray(end - 16, end));
+      } else {
+        // GCM encrypts with AES-CTR from counter 2 in the last 32 bits, and ChaCha20-Poly1305 with ChaCha20 from block 1.
+        out = output(this.#mode === 'chacha20-poly1305' ? call('web.crypto.chacha20', this.#key, this.#iv, bytes, this.#size) : call('web.crypto.aes', 'ctr', this.#key, this.#mode === 'gcm' ? Buffer.concat([this.#iv, Buffer.of(0, 0, 0, 2)]) : this.#iv, bytes, false, this.#size, this.#mode === 'gcm' ? 32 : 128));
+        if (this.#aead) this.#chunks.push(Buffer.from(bytes));
+        this.#size += bytes.length;
+      }
       return this.#text(out, outputEncoding);
     }
     final(outputEncoding) {
       if (this.#done) throw Object.assign(new Error('Unsupported state'), { code: 'ERR_CRYPTO_INVALID_STATE' });
       this.#done = true;
-      const data = Buffer.concat(this.#chunks), tail = outputEncoding && outputEncoding !== 'buffer' ? this.#decoder?.end() ?? '' : Buffer.alloc(0);
-      this.#chunks = []; this.#pad = new Uint8Array(0);
-      if (this.#decrypt) {
-        if (!this.#tag) throw new Error('Unsupported state or unable to authenticate data');
-        try { call('web.crypto.decrypt', this.#key, this.#iv, this.#aad, data, this.#tag, this.#mode); }
-        catch { throw new Error('Unsupported state or unable to authenticate data'); }
-        return tail;
+      let out = Buffer.alloc(0);
+      if (this.#mode === 'cbc') {
+        try { out = output(call('web.crypto.aes', 'cbc', this.#key, this.#iv, this.#rest, this.#decrypt, this.#padding)); }
+        catch (error) { throw error.message === 'bad decrypt' ? Object.assign(new Error('error:1C800064:Provider routines::bad decrypt'), { code: 'ERR_OSSL_BAD_DECRYPT' }) : Object.assign(new Error('error:1C80006B:Provider routines::wrong final block length'), { code: 'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH' }); }
+        this.#rest = Buffer.alloc(0);
+      } else if (this.#aead) {
+        const data = Buffer.concat(this.#chunks);
+        this.#chunks = [];
+        if (this.#decrypt) {
+          if (!this.#tag) throw new Error('Unsupported state or unable to authenticate data');
+          try { call('web.crypto.decrypt', this.#key, this.#iv, this.#aad, data, this.#tag, this.#mode === 'gcm' ? null : this.#mode); }
+          catch { throw new Error('Unsupported state or unable to authenticate data'); }
+        } else {
+          const sealed = output(call('web.crypto.encrypt', this.#key, this.#iv, this.#aad, data, null, this.#mode === 'gcm' ? null : this.#mode));
+          this.#tag = sealed.subarray(sealed.length - 16);
+        }
       }
-      const sealed = output(call('web.crypto.encrypt', this.#key, this.#iv, this.#aad, data, null, this.#mode));
-      this.#tag = sealed.subarray(sealed.length - 16);
-      return tail;
+      return outputEncoding && outputEncoding !== 'buffer' ? this.#text(out, outputEncoding) + (this.#decoder?.end() ?? '') : out;
     }
-    setAAD(data) { this.#aad = input(data, undefined, true); return this; }
+    setAAD(data) { if (!this.#aead) throw invalidState('setAAD'); this.#aad = input(data, undefined, true); return this; }
     getAuthTag() { if (this.#decrypt || !this.#tag) throw invalidState('getAuthTag'); return Buffer.from(this.#tag.subarray(0, this.#tagLength)); }
     setAuthTag(tag) {
-      if (!this.#decrypt || this.#tag || this.#done) throw invalidState('setAuthTag');
+      if (!this.#decrypt || !this.#aead || this.#tag || this.#done) throw invalidState('setAuthTag');
       tag = input(tag);
       if (tag.length !== this.#tagLength) throw invalidTag(tag.length);
       this.#tag = Buffer.from(tag);
       return this;
     }
-    setAutoPadding() { return this; }
+    setAutoPadding(padding = true) { if (this.#done) throw invalidState('setAutoPadding'); this.#padding = !!padding; return this; }
   }
   const fail = (code, message, Type = Error) => { throw Object.assign(new Type(message), { code }); };
   const unsupported = () => fail('ERR_OSSL_UNSUPPORTED', 'error:1E08010C:DECODER routines::unsupported');
@@ -407,7 +421,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
     createHmac: (algorithm, secret) => new Hash(digest(algorithm), key(secret)),
     hash: (algorithm, data, encoding = 'hex') => new Hash(algorithm).update(data).digest(encoding),
     getHashes: () => [...hashes],
-    getCiphers: () => ['aes-128-gcm', 'aes-256-gcm', 'chacha20-poly1305'],
+    getCiphers: () => ['aes-128-cbc', 'aes-128-ctr', 'aes-128-gcm', 'aes-192-cbc', 'aes-192-ctr', 'aes-256-cbc', 'aes-256-ctr', 'aes-256-gcm', 'aes128', 'aes192', 'aes256', 'chacha20-poly1305'],
     getFips: () => 0,
     getCurves: () => ['prime256v1', 'secp384r1'],
     KeyObject, Sign, Verify,

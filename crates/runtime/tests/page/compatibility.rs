@@ -1505,6 +1505,54 @@ fn node_zlib_streams_give_output_in_chunks_and_wait_for_readers() {
 }
 
 #[test]
+fn node_aes_cbc_ctr_and_streamed_aeads_match_node() {
+  run(
+    r##"
+        const {assert,crypto}=__apps,k=Buffer.alloc(32,1),k24=Buffer.alloc(24,5),k16=Buffer.alloc(16,9),iv=Buffer.alloc(16,2);
+        const parts=(data,size)=>{const list=[];for(let i=0;i<data.length;i+=size)list.push(data.subarray(i,i+size));return list.length?list:[data];};
+        const run=(cipher,data,size)=>Buffer.concat([...parts(Buffer.from(data),size).map(part=>cipher.update(part)),cipher.final()]);
+        const both=(algorithm,key,iv,data,hex,padding=true)=>{for(const size of [1,5,16,17,1000]){
+          const encrypted=run(crypto.createCipheriv(algorithm,key,iv).setAutoPadding(padding),data,size);assert.strictEqual(encrypted.toString('hex'),hex,algorithm+' '+size);
+          assert.ok(run(crypto.createDecipheriv(algorithm,key,iv).setAutoPadding(padding),encrypted,size).equals(Buffer.from(data)),algorithm+' decrypt '+size);}};
+        both('aes-256-cbc',k,iv,'hello world','f563737a376afbed282274255a7fcabd');
+        both('aes-192-cbc',k24,iv,'x'.repeat(32),'caa53f55d848fa7016c4f9b865bb3ce680549cfc6d86bdc666304bd7c1df03527535afe6b70fd071b55c602eebe518e5');
+        both('aes128',k16,iv,Buffer.alloc(16),'b4f65fca53525d4b667bd506daf77e81',false);
+        both('aes-128-ctr',k16,Buffer.from('ff'.repeat(16),'hex'),'counter wraps past 2^128 here!!!!','5e2db4405c9b19c1a850590959b85029f78de23c3f7eb43f9c7b8a993c6afe7b12');
+        both('aes-256-ctr',k,Buffer.from('000000000000000000000000ffffffff','hex'),'carry into the high bits of the counter','a849fece1712fcd2c3688549c38f9a2213819bbfa65e93bdc98765b02f27747413b504711388a7');
+        both('aes-192-ctr',k24,iv,'short','0021867ce7');
+        const chacha=crypto.createCipheriv('chacha20-poly1305',k,Buffer.alloc(12,3),{authTagLength:16});
+        assert.strictEqual(Buffer.concat([chacha.update('chacha streaming '),chacha.update('in two parts'),chacha.final()]).toString('hex'),'ed60e7280e21ea58c6a52cd1b92227d75d197077bd0153a811ee33965c');
+        assert.strictEqual(chacha.getAuthTag().toString('hex'),'8d772b3bc5aa4ef486a73da0101d4a34');
+        const code=fn=>{try{fn();return 'none';}catch(error){return error.code+' '+error.message;}};
+        assert.deepStrictEqual([
+          code(()=>{const d=crypto.createDecipheriv('aes-256-cbc',k,iv);d.update(Buffer.alloc(16));d.final();}),
+          code(()=>{const d=crypto.createDecipheriv('aes-256-cbc',k,iv);d.update(Buffer.alloc(15));d.final();}),
+          code(()=>{const d=crypto.createCipheriv('aes-256-cbc',k,iv).setAutoPadding(false);d.update(Buffer.alloc(15));d.final();}),
+          code(()=>crypto.createDecipheriv('aes-256-cbc',k,iv).final()),
+          code(()=>crypto.createCipheriv('aes-256-cbc',k,Buffer.alloc(12))),
+          code(()=>crypto.createCipheriv('aes-256-cbc',k,iv).setAAD(Buffer.alloc(1))),
+          code(()=>crypto.createCipheriv('aes-192-gcm',k24,Buffer.alloc(12))),
+        ],[
+          'ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt','ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH error:1C80006B:Provider routines::wrong final block length',
+          'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH error:1C80006B:Provider routines::wrong final block length','ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH error:1C80006B:Provider routines::wrong final block length',
+          'ERR_CRYPTO_INVALID_IV Invalid initialization vector','ERR_CRYPTO_INVALID_STATE Invalid state for operation setAAD','ERR_CRYPTO_UNKNOWN_CIPHER Unknown cipher',
+        ]);
+        assert.strictEqual(crypto.createDecipheriv('aes-256-cbc',k,iv).setAutoPadding(false).final().length,0);
+        const s=crypto.webcrypto.subtle,cbc=await s.importKey('raw',new Uint8Array(16).fill(9),'AES-CBC',true,['encrypt','decrypt']),counter=new Uint8Array(16).fill(255);counter[0]=7;
+        const sealed=await s.encrypt({name:'AES-CBC',iv:new Uint8Array(16).fill(2)},cbc,new TextEncoder().encode('subtle cbc'));
+        assert.strictEqual(Buffer.from(sealed).toString('hex'),'5e78055a721e277adf878ea4db4dbb0e');
+        assert.strictEqual(new TextDecoder().decode(await s.decrypt({name:'AES-CBC',iv:new Uint8Array(16).fill(2)},cbc,sealed)),'subtle cbc');
+        const ctr=await s.importKey('raw',new Uint8Array(32).fill(1),'AES-CTR',true,['encrypt','decrypt']);
+        assert.strictEqual(Buffer.from(await s.encrypt({name:'AES-CTR',counter,length:8},ctr,new Uint8Array(40).fill(3))).toString('hex'),'35c9789fd0cd7b61f97d2d400edf1a0bf0b18723dc863c9b48b024716f906afddb68a055d7048c6d');
+        assert.deepStrictEqual(await s.exportKey('jwk',ctr),{key_ops:['encrypt','decrypt'],ext:true,alg:'A256CTR',kty:'oct',k:'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'});
+        const name=promise=>promise.then(()=>'none',error=>error.name);
+        assert.deepStrictEqual([await name(s.decrypt({name:'AES-CBC',iv:new Uint8Array(16)},cbc,new Uint8Array(16))),await name(s.encrypt({name:'AES-CTR',counter,length:0},ctr,new Uint8Array(4)))],['OperationError','OperationError']);
+        const generated=await s.generateKey({name:'AES-CBC',length:128},true,['encrypt']);assert.deepStrictEqual([generated.algorithm.name,generated.algorithm.length],['AES-CBC',128]);
+    "##,
+  );
+}
+
+#[test]
 fn node_event_targets_timerify_loop_use_and_net_addresses_match_node() {
   run(
     r#"

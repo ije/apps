@@ -5,7 +5,7 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
   const bytes = (value, kept) => value instanceof ArrayBuffer ? new Uint8Array(value) : ArrayBuffer.isView(value) ? (!kept && value instanceof Uint8Array && value.length && Object.getPrototypeOf(value) === Uint8Array.prototype ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) : (() => { throw new TypeError('Expected bytes'); })();
   const encode = value => value.toBase64({ alphabet: 'base64url', omitPadding: true });
   const decode = value => Uint8Array.fromBase64(value.replaceAll('-', '+').replaceAll('_', '/'));
-  const names = ['HMAC', 'AES-GCM', 'ECDSA', 'Ed25519', 'RSASSA-PKCS1-v1_5', 'RSA-PSS', 'PBKDF2', 'HKDF', 'SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
+  const names = ['HMAC', 'AES-GCM', 'AES-CBC', 'AES-CTR', 'ECDSA', 'Ed25519', 'RSASSA-PKCS1-v1_5', 'RSA-PSS', 'PBKDF2', 'HKDF', 'SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
   const name = algorithm => { const value = String(typeof algorithm === 'string' ? algorithm : algorithm?.name); return names.find(known => known.toUpperCase() === value.toUpperCase()) ?? value; };
   const fail = (message, type = 'NotSupportedError') => { throw new DOMException(message, type); };
   const sizes = { 'SHA-1': 20, 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64 };
@@ -25,7 +25,8 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
   const trim = value => { let i = 0; while (i < value.length - 1 && !value[i]) i++; return value.subarray(i); };
   const int = value => { value = trim(value); return tlv(2, ...(value[0] > 127 ? [Uint8Array.of(0)] : []), value); };
   const oid = hex => tlv(6, Uint8Array.fromHex(hex));
-  const secretLength = (kind, algorithm) => algorithm.length ?? (kind === 'AES-GCM' ? 256 : sizes[name(algorithm.hash ?? 'SHA-256')] > 32 ? 1024 : 512);
+  const aes = kind => kind === 'AES-GCM' || kind === 'AES-CBC' || kind === 'AES-CTR';
+  const secretLength = (kind, algorithm) => algorithm.length ?? (aes(kind) ? 256 : sizes[name(algorithm.hash ?? 'SHA-256')] > 32 ? 1024 : 512);
   class CryptoKey {
     constructor(token, data) {
       if (token !== keys) throw new TypeError('Illegal constructor');
@@ -58,18 +59,18 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
         return { privateKey: create({ ...key, private: decodeBytes(material.private), type: 'private', extractable: !!extractable, usages: usages.filter(u => u === 'sign') }), publicKey: create({ ...key, type: 'public', extractable: true, usages: usages.filter(u => u === 'verify') }) };
       }
       if (oids[kind]) fail('RSA key generation is not supported');
-      if (!['HMAC', 'AES-GCM'].includes(kind)) fail('Unsupported key algorithm');
+      if (kind !== 'HMAC' && !aes(kind)) fail('Unsupported key algorithm');
       const length = secretLength(kind, algorithm);
-      if (!Number.isInteger(length) || length <= 0 || length % 8 || (kind === 'AES-GCM' && ![128, 256].includes(length))) fail('Invalid key length', 'OperationError');
+      if (!Number.isInteger(length) || length <= 0 || length % 8 || (aes(kind) && ![128, 256].includes(length))) fail('Invalid key length', 'OperationError');
       const secret = new Uint8Array(length / 8); base.getRandomValues(secret);
       return subtle.importKey('raw', secret, algorithm, extractable, usages);
     },
     async importKey(format, input, algorithm, extractable, usages) {
       const kind = name(algorithm), kdf = kind === 'PBKDF2' || kind === 'HKDF'; usages = Array.from(usages);
       let data, allowed;
-      if (kind === 'HMAC' || kind === 'AES-GCM' || kdf) {
+      if (kind === 'HMAC' || aes(kind) || kdf) {
         const secret = format === 'raw' ? bytes(input, true) : format === 'jwk' && !kdf && input.kty === 'oct' ? decode(input.k) : fail('Unsupported secret key format');
-        if (!secret.length || (kind === 'AES-GCM' && ![16, 32].includes(secret.length))) fail('Invalid key length', 'DataError');
+        if (!secret.length || (aes(kind) && ![16, 32].includes(secret.length))) fail('Invalid key length', 'DataError');
         if (kdf && extractable) fail('Derivation keys are not extractable', 'SyntaxError');
         allowed = kind === 'HMAC' ? ['sign', 'verify'] : kdf ? ['deriveBits', 'deriveKey'] : ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'];
         data = { type: 'secret', private: secret.slice(), algorithm: { name: kind, ...(kdf ? {} : { length: secret.length * 8 }), ...(kind === 'HMAC' ? { hash: { name: name(algorithm.hash ?? 'SHA-256') } } : {}) } };
@@ -122,12 +123,12 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
       if (rsa) { const fields = items(der(secret ? data.private : data.public)[1]).slice(+secret); return { ...common, kty: 'RSA', alg: (kind === 'RSA-PSS' ? 'PS' : 'RS') + hash.name.slice(4), ...Object.fromEntries(fields.map(([, value], i) => [['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi'][i], encode(trim(value))])) }; }
       if (namedCurve) { const size = curves[namedCurve][1]; return { ...common, kty: 'EC', crv: namedCurve, x: encode(data.public.subarray(1, 1 + size)), y: encode(data.public.subarray(1 + size)), ...d }; }
       if (kind === 'Ed25519') return { ...common, kty: 'OKP', crv: kind, alg: kind, x: encode(data.public), ...d };
-      return { ...common, kty: 'oct', k: encode(data.private), alg: kind === 'HMAC' ? 'HS' + hash.name.slice(4) : 'A' + data.algorithm.length + 'GCM' };
+      return { ...common, kty: 'oct', k: encode(data.private), alg: kind === 'HMAC' ? 'HS' + hash.name.slice(4) : 'A' + data.algorithm.length + kind.slice(4) };
     },
     async deriveBits(algorithm, key, length) { return derive(algorithm, access(key, 'deriveBits', algorithm), length); },
     async deriveKey(algorithm, key, derived, extractable, usages) {
       const data = access(key, 'deriveKey', algorithm), kind = name(derived);
-      if (kind !== 'HMAC' && kind !== 'AES-GCM') fail('Unsupported derived key algorithm');
+      if (kind !== 'HMAC' && !aes(kind)) fail('Unsupported derived key algorithm');
       return subtle.importKey('raw', derive(algorithm, data, secretLength(kind, derived)), derived, extractable, usages);
     },
   };
@@ -141,9 +142,11 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
     catch (error) { fail(error.message, 'OperationError'); }
   };
   const cipher = (operation, usage = operation) => async (algorithm, key, input) => {
-    const data = access(key, usage, algorithm);
-    if (data.algorithm.name !== 'AES-GCM' || (algorithm.tagLength !== undefined && algorithm.tagLength !== 128)) fail('Only AES-GCM with a 128 bit tag is supported');
-    try { return decodeBytes(call('web.crypto.' + operation, data.private, bytes(algorithm.iv), algorithm.additionalData ? bytes(algorithm.additionalData) : [], bytes(input))).buffer; }
+    const data = access(key, usage, algorithm), kind = data.algorithm.name;
+    if (!aes(kind) || (kind === 'AES-GCM' && algorithm.tagLength !== undefined && algorithm.tagLength !== 128)) fail('Only AES-GCM with a 128 bit tag, AES-CBC and AES-CTR are supported');
+    if (kind === 'AES-CTR' && !(algorithm.length >= 1 && algorithm.length <= 128)) fail('Invalid counter length', 'OperationError');
+    const args = kind === 'AES-GCM' ? ['web.crypto.' + operation, data.private, bytes(algorithm.iv), algorithm.additionalData ? bytes(algorithm.additionalData) : [], bytes(input)] : ['web.crypto.aes', kind.slice(4).toLowerCase(), data.private, bytes(kind === 'AES-CBC' ? algorithm.iv : algorithm.counter), bytes(input), operation === 'decrypt', kind === 'AES-CBC' || 0, algorithm.length];
+    try { return decodeBytes(call(...args)).buffer; }
     catch (error) { fail(error.message, 'OperationError'); }
   };
   const wrap = cipher('encrypt', 'wrapKey'), unwrap = cipher('decrypt', 'unwrapKey');
