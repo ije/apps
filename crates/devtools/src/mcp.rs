@@ -118,7 +118,9 @@ static ONE_THREAD: AtomicBool = AtomicBool::new(false);
 // The start, the process CPU time then, and the threads that profile.
 type Running = (Instant, f64, Vec<Option<u64>>);
 static PROFILE: Mutex<Option<Running>> = Mutex::new(None);
-static LOGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+// The last 1000 console messages, the number of the newest one, and the newest one that `console` without
+// `since` gave.
+static LOGS: Mutex<(VecDeque<String>, u64, u64)> = Mutex::new((VecDeque::new(), 0, 0));
 
 thread_local! {
     static CHANNEL: OnceCell<(mpsc::Receiver<Call>, u64)> = const { OnceCell::new() };
@@ -677,8 +679,8 @@ const TOOLS: &str = r#"[
     "lines": {"type": "boolean", "description": "Scroll deltas are mouse wheel lines instead of trackpad pixels."},
     "phase": {"type": "string", "enum": ["began", "changed", "ended", "momentum", "momentum_ended"], "description": "Where a trackpad scroll is in its gesture. With it, the scroll reaches its offset over the next frames. Without it, the box bounces back 100 ms after the last scroll."}
   }, "required": ["action"]}},
-  {"name": "console", "description": "Returns console messages and uncaught errors from all contexts since the last call.", "inputSchema": {"type": "object", "properties": {
-    "keep": {"type": "boolean", "description": "Keep the messages for the next call."}
+  {"name": "console", "description": "Returns console messages and uncaught errors from all contexts. Each message starts with its number. Without `since`, it gives the messages after the last call without `since`.", "inputSchema": {"type": "object", "properties": {
+    "since": {"type": "integer", "description": "Give only the messages after this number, and leave the messages of the calls without `since` as they are. Use it when more clients read the console."}
   }}},
   {"name": "memory", "description": "Reports process memory, the JavaScript heap and DOM sizes. Can collect garbage first or write a heap snapshot.", "inputSchema": {"type": "object", "properties": {
     "window": {"type": "integer", "description": "Window id from `windows`. Defaults to the first window."},
@@ -791,7 +793,7 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
   else {
     return;
   };
-  let mut state = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+  let mut state = lock(&LOGS);
   for log in logs {
     let text = if log["type"] == "error" {
       format!("[error] {}", log["message"].as_str().unwrap_or(""))
@@ -810,10 +812,12 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
         log["params"]["text"].as_str().unwrap_or("")
       )
     };
-    if state.len() == 1000 {
-      state.pop_front();
+    if state.0.len() == 1000 {
+      state.0.pop_front();
     }
-    state.push_back(text);
+    state.1 += 1;
+    let number = state.1;
+    state.0.push_back(format!("{number} {text}"));
   }
 }
 
@@ -1326,10 +1330,15 @@ fn input(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Value>>
 }
 
 fn console(args: &Value) -> Value {
-  let mut logs = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
-  let text = logs.iter().cloned().collect::<Vec<_>>().join("\n");
-  if args["keep"] != true {
-    logs.clear();
+  let mut logs = lock(&LOGS);
+  let (list, last, read) = &mut *logs;
+  let since = args["since"].as_u64().unwrap_or(*read);
+  let start = list
+    .len()
+    .saturating_sub(last.saturating_sub(since) as usize);
+  let text = list.range(start..).cloned().collect::<Vec<_>>().join("\n");
+  if args["since"].is_null() {
+    *read = *last;
   }
   if text.is_empty() {
     "No console messages.".into()
