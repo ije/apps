@@ -152,7 +152,7 @@ fn oversized_windows_open_and_report_their_size() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -221,7 +221,7 @@ fn page_zoom_shrinks_the_viewport_and_survives_reloads() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -262,7 +262,7 @@ fn run_window_test(main: &str, page: &str) -> std::process::Output {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -651,7 +651,7 @@ fn native_theme_updates_hidden_renderers_and_cached_styles() {
         ["index.html", page],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -748,7 +748,7 @@ fn native_browser_window_geometry_state_and_close() {
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -928,7 +928,7 @@ fn native_browser_window_extras_and_child_windows() {
         ["app.js", format!("$appsDefine({});", serde_json::json!({"id":0,"imports":[],"exports":[],"stars":[],"code":main}))],
     ], "pages": []});
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .env("APPS_WINDOW_LIST", &binary)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())

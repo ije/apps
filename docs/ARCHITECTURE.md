@@ -27,7 +27,7 @@ The runtime separates JavaScript API objects from native state. [js](../crates/r
 ```mermaid
 flowchart LR
     Source[App source and package.json] --> Bundler[CLI bundler]
-    Bundler --> Dev[Development bundle over stdin]
+    Bundler --> Dev[Development bundle over a pipe]
     Bundler --> Package[Executable, app.bundle, and libraries]
     Dev --> Runtime[apps-runtime or Rust app binary]
     Package --> Runtime
@@ -262,7 +262,9 @@ The allocator belongs to `apps-runtime`, so a Rust app cannot define another glo
 
 ## Development and distribution
 
-`apps run` compiles a development bundle and sends it to the app over stdin as a JSON line. With `--watch`, changes to pages and chunks used only by pages reload the open bundled pages. Main code, shared chunks, and other bundle changes restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable.
+`apps run` compiles a development bundle and sends it to the app as a JSON line on its own pipe: descriptor 3 on macOS and Linux, an inherited handle on Windows. The app gets the terminal on stdin, as a built app does.
+
+With `--watch`, changes to pages and chunks used only by pages reload the open bundled pages. Main code, shared chunks, and other bundle changes restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable.
 
 With `APPS_TRACE_FCP=1`, the first frame with text or images prints its time. [fcp.mjs](../scripts/fcp.mjs) starts a built app several times and prints the median time from process start to that frame.
 

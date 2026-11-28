@@ -6,9 +6,9 @@ use notify::Watcher;
 use std::{
   cell::RefCell,
   collections::BTreeSet,
-  io::{BufWriter, Write},
+  io::{BufWriter, PipeWriter, Write},
   path::{Path, PathBuf},
-  process::{ChildStdin, Command, Stdio},
+  process::Command,
   rc::Rc,
   sync::{
     Arc,
@@ -109,7 +109,7 @@ pub fn run(
   let mut watched = BTreeSet::<PathBuf>::new();
   let mut child = None;
   let mut writer = None;
-  let mut input: Option<ChildStdin> = None;
+  let mut input: Option<PipeWriter> = None;
   let mut running: Option<BBTreeMap<String, String>> = None;
   // A private folder (0700), so no other user can read the bundle or plant a link. Drop removes it.
   let dev_folder = rust.is_none().then(tempfile::tempdir).transpose()?;
@@ -162,9 +162,40 @@ pub fn run(
       }
       if let Some(files) = bundle.take() {
         let mut cmd = Command::new(binary.as_ref().unwrap());
+        // The bundle and its updates go on their own pipe, so the app reads the terminal on stdin.
+        let (reader, sender) = std::io::pipe()?;
+        #[cfg(unix)]
+        let fd = {
+          use std::os::{fd::AsRawFd, unix::process::CommandExt};
+          let fd = reader.as_raw_fd();
+          unsafe {
+            cmd.pre_exec(move || {
+              let done = if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+              } else {
+                libc::dup2(fd, 3)
+              };
+              if done < 0 {
+                return Err(std::io::Error::last_os_error());
+              }
+              Ok(())
+            });
+          }
+          3
+        };
+        #[cfg(windows)]
+        let fd = {
+          use std::os::windows::io::AsRawHandle;
+          use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+          let handle = reader.as_raw_handle();
+          unsafe {
+            SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?
+          };
+          handle as usize
+        };
         if rust.is_some() {
           cmd
-            .env("APPS_RUST_DEV", "1")
+            .env("APPS_RUST_DEV", fd.to_string())
             .env("APPS_RUST_LIBRARIES", &runtime)
             .env_remove("APPS_RUST_DEVTOOLS")
             .env_remove("APPS_RUST_MCP_PORT");
@@ -176,7 +207,7 @@ pub fn run(
           }
         } else {
           cmd
-            .arg("--bundle-stdin")
+            .arg(format!("--bundle-fd={fd}"))
             .args(devtools.then_some("--devtools"))
             .args(mcp.map(|port| format!("--devtools-mcp={port}")))
             .arg("--")
@@ -193,16 +224,15 @@ pub fn run(
             .args(args)
             .env("APPS_JSC_LIBRARY", &library)
             .current_dir(root)
-            .stdin(Stdio::piped())
             .spawn()?,
         );
-        let stdin = child.as_mut().unwrap().stdin.take().unwrap();
+        drop(reader);
         let dev_bundle = dev_bundle.clone();
         running = watch.then(|| files.clone());
         writer = Some(
           std::thread::Builder::new()
             .name("apps-bundle".into())
-            .spawn(move || -> Result<ChildStdin> {
+            .spawn(move || -> Result<PipeWriter> {
               let bundle = Bundle {
                 files,
                 ..Default::default()
@@ -212,10 +242,10 @@ pub fn run(
               if let Some(path) = &dev_bundle {
                 write_dev_bundle(path, &bundle)?;
               }
-              let mut stdin = BufWriter::new(stdin);
-              serde_json::to_writer(&mut stdin, &bundle)?;
-              stdin.write_all(b"\n")?;
-              Ok(stdin.into_inner()?)
+              let mut sender = BufWriter::new(sender);
+              serde_json::to_writer(&mut sender, &bundle)?;
+              sender.write_all(b"\n")?;
+              Ok(sender.into_inner()?)
             })?,
         );
         if watch {

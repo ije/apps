@@ -51,6 +51,7 @@ mod process {
   use super::*;
   use std::{
     fs,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Child, ExitStatus, Stdio},
@@ -69,7 +70,7 @@ mod process {
       let root = directory.path().canonicalize().unwrap().join("project");
       fs::create_dir(&root).unwrap();
       let runtime = directory.path().join("runtime");
-      fs::write(&runtime, "#!/bin/sh\nhead -n 1 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexit \"${APPS_RUN_EXIT:-0}\"\n").unwrap();
+      fs::write(&runtime, "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexit \"${APPS_RUN_EXIT:-0}\"\n").unwrap();
       fs::set_permissions(runtime, fs::Permissions::from_mode(0o755)).unwrap();
       Self {
         directory,
@@ -188,7 +189,7 @@ mod process {
     assert_eq!(
       app.launches(),
       format!(
-        "--bundle-stdin -- {ts}\n--bundle-stdin --devtools -- {js}\n--bundle-stdin --devtools -- {js}\n--bundle-stdin --devtools -- {js}\n--bundle-stdin -- {js} a --flag -W\n"
+        "--bundle-fd=3 -- {ts}\n--bundle-fd=3 --devtools -- {js}\n--bundle-fd=3 --devtools -- {js}\n--bundle-fd=3 --devtools -- {js}\n--bundle-fd=3 -- {js} a --flag -W\n"
       )
     );
   }
@@ -284,7 +285,7 @@ mod process {
       app
         .launches()
         .lines()
-        .all(|line| line.starts_with("--bundle-stdin --devtools -- "))
+        .all(|line| line.starts_with("--bundle-fd=3 --devtools -- "))
     );
     assert!(!app.root.join(".apps").exists());
   }
@@ -295,7 +296,7 @@ mod process {
     let reloads = app.directory.path().join("reloads");
     fs::write(
             app.directory.path().join("runtime"),
-            "#!/bin/sh\nhead -n 1 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexec cat > \"$APPS_RUN_RELOADS\"\n",
+            "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexec cat <&3 > \"$APPS_RUN_RELOADS\"\n",
         )
         .unwrap();
     let entry = app.root.join("index.js");
@@ -335,6 +336,24 @@ mod process {
   }
 
   #[test]
+  fn dev_apps_read_the_terminal_on_stdin() {
+    let app = App::new();
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nread line\nprintf '%s\\n' \"$line\" >> \"$APPS_RUN_LOG\"\n",
+    )
+    .unwrap();
+    fs::write(app.root.join("index.js"), "console.log(1);").unwrap();
+    let mut child = app.command().stdin(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(app.launches(), "hello\n");
+    let bundle: apps_runtime::bundle::Bundle =
+      serde_json::from_slice(&fs::read(app.directory.path().join("bundle.json")).unwrap()).unwrap();
+    assert!(bundle.files["app.js"].contains("console.log(1)"));
+  }
+
+  #[test]
   fn watch_waits_for_a_fix_when_the_first_build_fails() {
     let mut app = App::new();
     let entry = app.root.join("index.js");
@@ -371,7 +390,7 @@ mod process {
     app.wait(1);
     fs::write(&entry, "console.log(2);").unwrap();
     app.wait(2);
-    let line = format!("--bundle-stdin -- {}\n", entry.display());
+    let line = format!("--bundle-fd=3 -- {}\n", entry.display());
     assert_eq!(app.launches(), line.repeat(2));
   }
 
@@ -399,7 +418,7 @@ mod process {
       let mut app = App::new();
       fs::write(
                 app.directory.path().join("runtime"),
-                "#!/bin/sh\nhead -n 1 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$$\" >> \"$APPS_RUN_LOG\"\nexec sleep 30\n",
+                "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$$\" >> \"$APPS_RUN_LOG\"\nexec sleep 30\n",
             )
             .unwrap();
       let entry = app.root.join("index.js");

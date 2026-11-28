@@ -27,7 +27,7 @@ fn runs_a_streamed_bundle_with_project_assets_and_metadata() {
         ..Default::default()
     };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .args(["--bundle-stdin", "--check"])
+    .args(["--bundle-fd=0", "--check"])
     .current_dir(directory.path())
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -99,7 +99,7 @@ fn runs_runtime_scripts_and_app_code_from_bundled_bytecode() {
 #[test]
 fn rejects_invalid_streamed_bundles_and_conflicting_arguments() {
   for (input, error) in [
-    ("{", "Cannot read the app bundle from stdin"),
+    ("{", "Cannot read the app bundle"),
     (r#"{"files":[],"pages":[]}"#, "Missing app.js"),
     (
       r#"{"files":[["app.js",""],["app.js",""]],"pages":[]}"#,
@@ -107,7 +107,7 @@ fn rejects_invalid_streamed_bundles_and_conflicting_arguments() {
     ),
   ] {
     let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-      .args(["--bundle-stdin", "--check"])
+      .args(["--bundle-fd=0", "--check"])
       .stdin(Stdio::piped())
       .stderr(Stdio::piped())
       .spawn()
@@ -127,13 +127,13 @@ fn rejects_invalid_streamed_bundles_and_conflicting_arguments() {
     );
   }
   let output = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .args([".", "--bundle-stdin", "--check"])
+    .args([".", "--bundle-fd=0", "--check"])
     .stdin(Stdio::null())
     .output()
     .unwrap();
   assert!(!output.status.success());
   assert!(
-    String::from_utf8_lossy(&output.stderr).contains("Cannot use a directory with --bundle-stdin")
+    String::from_utf8_lossy(&output.stderr).contains("Cannot use a directory with --bundle-fd")
   );
 }
 
@@ -188,7 +188,7 @@ fn process_exit_argv_and_non_utf8_environment() {
     ..Default::default()
   };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .args(["--bundle-stdin", "--", "/app/main.js", "a", "--b"])
+    .args(["--bundle-fd=0", "--", "/app/main.js", "a", "--b"])
     .env(
       "APPS_BAD",
       <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"),
@@ -248,7 +248,7 @@ fn a_busy_window_keeps_timers_captures_and_the_exit_code() {
     ..Default::default()
   };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -266,4 +266,51 @@ fn a_busy_window_keeps_timers_captures_and_the_exit_code() {
   for step in ["TIMER true", "FRAMES true", "PNG true"] {
     assert!(text.contains(step), "{step}: {text}");
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_on_its_own_descriptor_leaves_stdin_to_the_app() {
+  use std::os::{fd::AsRawFd, unix::process::CommandExt};
+  let code = "process.stdout.write('got ' + globalThis.__apps.fs.readFileSync(0, 'utf8'));";
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([(
+      "app.js".into(),
+      format!("$appsDefine({definition});"),
+    )]),
+    ..Default::default()
+  };
+  let (reader, mut sender) = std::io::pipe().unwrap();
+  let fd = reader.as_raw_fd();
+  let mut command = Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
+  unsafe {
+    command.pre_exec(move || {
+      if libc::dup2(fd, 3) < 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    });
+  }
+  let mut child = command
+    .args(["--bundle-fd=3", "--check"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  drop(reader);
+  serde_json::to_writer(&mut sender, &bundle).unwrap();
+  sender.write_all(b"\n").unwrap();
+  child.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+  let output = child.wait_with_output().unwrap();
+  assert!(
+    String::from_utf8_lossy(&output.stdout).starts_with("got hello\n"),
+    "{}{}",
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  drop(sender);
 }

@@ -47,7 +47,7 @@ fn run_hidden(main: &str, pages: &[(&str, &str)]) -> String {
     command.env("APPS_FORCE_COLOR_PROFILE", "display-p3");
   }
   let mut child = command
-    .arg("--bundle-stdin")
+    .arg("--bundle-fd=0")
     .args(port.map(|port| format!("--devtools-mcp={port}")))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
