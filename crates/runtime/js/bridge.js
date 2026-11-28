@@ -81,9 +81,10 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
     return result;
   };
   const answer=(response,target)=>{if(response?.thrown)throw decode(response.thrown,target);return decode(response.immediate,target);};
-  let lastCall=0;
+  // A reloaded context counts from 1 again, so the prefix keeps a late reply for the old context unmatched.
+  let lastCall=0;const callPrefix=random()+':';
   const rpc=(target,message)=>{
-    const id=++lastCall;let resolve,reject;
+    const id=callPrefix+ ++lastCall;let resolve,reject;
     const promise=new Promise((a,b)=>{resolve=a;reject=b;});
     pending.set(id,{resolve,reject,recipient:peer(target)});
     let response;

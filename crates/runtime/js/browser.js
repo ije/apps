@@ -292,9 +292,9 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       super();
       this.#partition = partition;
       this.cookies = Object.assign(new EventEmitter(), {
-        get: (filter = {}) => this.#contents()._request('cookies.get', { filter }),
+        get: (filter = {}) => this.#live()?._request('cookies.get', { filter }) ?? Promise.resolve([]),
         set: details => this.#contents()._request('cookies.set', { details }),
-        remove: (url, name) => this.#contents()._request('cookies.remove', { filter: { url: String(url), name: String(name) } }),
+        remove: (url, name) => this.#live()?._request('cookies.remove', { filter: { url: String(url), name: String(name) } }) ?? Promise.resolve(),
         flushStore: async () => {},
       });
       const noop = () => {};
@@ -302,10 +302,12 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       this.serviceWorkers = new EventEmitter();
       this.protocol = globalThis.__apps?.protocol;
     }
-    #contents() { if (!partitions.has(this.#partition)) partitions.set(this.#partition, new WebContents({ partition: this.#partition })); return partitions.get(this.#partition); }
+    #contents() { return this.#live() ?? partitions.set(this.#partition, new WebContents({ partition: this.#partition })).get(this.#partition); }
+    // A hidden web view costs a WebKit process, so reads and clears start none.
+    #live() { if (partitions.has(this.#partition)) return partitions.get(this.#partition); for (const item of contents.values()) if (item.session === this) return item; }
     get storagePath() { return null; }
     get availableSpellCheckerLanguages() { return []; }
-    clearStorageData() { return this.#contents()._request('clearStorage', {}); }
+    clearStorageData() { return this.#live()?._request('clearStorage', {}) ?? Promise.resolve(); }
     clearCache() { return this.clearStorageData(); }
     clearAuthCache() { return Promise.resolve(); }
     clearHostResolverCache() { return Promise.resolve(); }
@@ -359,12 +361,14 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     nativeApp = app;
     focused = focusedWindow;
     let ownsInstance = false, badge = '', badgeCount = 0;
+    // Windows and Linux have no lock yet, so each instance owns it.
+    const darwin = process.platform === 'darwin';
     app.requestSingleInstanceLock = (additionalData = null) => {
-      ownsInstance = native('app.singleInstance', { id: String(identifier), argv: process.argv, cwd: process.cwd(), data: additionalData });
-      observeApp = true; return ownsInstance;
+      ownsInstance = !darwin || native('app.singleInstance', { id: String(identifier), argv: process.argv, cwd: process.cwd(), data: additionalData });
+      observeApp ||= darwin; return ownsInstance;
     };
     app.hasSingleInstanceLock = () => ownsInstance;
-    app.releaseSingleInstanceLock = () => { native('app.releaseInstance'); ownsInstance = false; };
+    app.releaseSingleInstanceLock = () => { if (darwin) native('app.releaseInstance'); ownsInstance = false; };
     app.setAsDefaultProtocolClient = scheme => process.platform === 'darwin' && native('app.protocolClient', { action: 'set', scheme: String(scheme) });
     app.isDefaultProtocolClient = scheme => process.platform === 'darwin' && native('app.protocolClient', { action: 'is', scheme: String(scheme) });
     app.removeAsDefaultProtocolClient = () => false;
@@ -558,7 +562,8 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     }
     static setApplicationMenu(menu) {
       if (menu != null && !(menu instanceof Menu)) throw new TypeError('Expected a Menu');
-      if (menuReady || nativeApp?.isReady()) { applicationItems = new Map(); native('menu.set', menu ? serialize(menu, applicationItems) : null); menuReady = true; }
+      // Windows and Linux windows have no menu bar yet, so they keep the menu only.
+      if (process.platform === 'darwin' && (menuReady || nativeApp?.isReady())) { applicationItems = new Map(); native('menu.set', menu ? serialize(menu, applicationItems) : null); menuReady = true; }
       applicationMenu = menu ?? null;
       menuActive = menuReady && [...applicationItems.values()].some(item => !item.submenu && item.type !== 'separator' && (!item.role || /^((force)?reload|resetzoom|zoomin|zoomout)$/i.test(item.role)));
     }

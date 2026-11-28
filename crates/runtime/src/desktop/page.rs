@@ -155,6 +155,7 @@ impl Desktop {
         renderer: None,
         fullscreen: super::HtmlFullscreen::Off,
         focused: true,
+        dropped: false,
       },
     );
     Ok(())

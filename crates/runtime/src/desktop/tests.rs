@@ -95,6 +95,7 @@ fn navigation_trust_and_optional_preloads() {
     )
     .unwrap();
   desktop.pump(None, None).unwrap();
+  assert!(desktop.views[&1].dropped);
   step(&mut desktop, "", false, "0");
   let load = |path: &std::path::Path| format!("win.loadFile({})", serde_json::json!(path));
   step(&mut desktop, &load(&user.join("page.html")), false, "0");
@@ -494,7 +495,7 @@ fn window_state_events_and_close_follow_electron() {
   );
   assert_eq!(
     desktop.commands()[1],
-    serde_json::json!(["bounds", 1, 0, 72, 200, 100])
+    serde_json::json!(["bounds", 1, 0, 72, 200, 100, 2])
   );
   for script in [
     "win.setSize('x', 1)",
@@ -999,4 +1000,111 @@ fn web_contents_load_until_their_last_load_ends() {
     "win.load('<p>third</p>').catch(()=>{});win.destroy()",
   );
   assert_eq!(eval(&desktop, "win.webContents.isLoading()"), "false");
+}
+
+#[test]
+fn late_replies_never_reach_a_reloaded_preload() {
+  let page = "<script type='preload'>globalThis.ask=channel=>__apps.ipcRenderer.invoke(channel).then(value=>globalThis.answer=value)</script>";
+  let code = "globalThis.answers={};__apps.ipcMain.handle('slow',()=>new Promise(resolve=>answers.slow=resolve));__apps.ipcMain.handle('fast',()=>new Promise(resolve=>answers.fast=resolve));__apps.app.whenReady().then(()=>{globalThis.win=new __apps.BrowserWindow();win.loadFile('apps:///page.html')})";
+  let mut desktop = app(code, &[("page.html", page)], std::path::PathBuf::new());
+  let run = |desktop: &mut Desktop| {
+    for _ in 0..4 {
+      desktop.pump(None, None).unwrap();
+      desktop.js().tick().unwrap();
+      desktop.views[&1].preload.as_ref().unwrap().tick().unwrap();
+    }
+  };
+  desktop.views[&1]
+    .preload
+    .clone()
+    .unwrap()
+    .eval("ask('slow')", "test")
+    .unwrap();
+  run(&mut desktop);
+  desktop.js().eval("win.reload()", "test").unwrap();
+  run(&mut desktop);
+  let preload = desktop.views[&1].preload.clone().unwrap();
+  preload.eval("ask('fast')", "test").unwrap();
+  run(&mut desktop);
+  desktop.js().eval("answers.slow('old')", "test").unwrap();
+  run(&mut desktop);
+  assert_eq!(
+    preload.eval("String(globalThis.answer)", "test").unwrap(),
+    "undefined"
+  );
+  desktop.js().eval("answers.fast('new')", "test").unwrap();
+  run(&mut desktop);
+  assert_eq!(preload.eval("answer", "test").unwrap(), "new");
+}
+
+#[test]
+fn focus_ready_to_show_and_late_states_follow_electron() {
+  let code = r#"
+        const {app, BrowserWindow} = __apps;
+        globalThis.shown = 0;
+        app.whenReady().then(() => {
+            globalThis.a = new BrowserWindow({width: 400, height: 300});
+            globalThis.b = new BrowserWindow({width: 400, height: 300});
+            a.on('ready-to-show', () => shown++);
+            a.load('<p>a</p>');
+        });
+    "#;
+  let mut desktop = app(code, &[], std::path::PathBuf::new());
+  let eval = |desktop: &Desktop, script: &str| desktop.js().eval(script, "test").unwrap();
+  assert_eq!(
+    eval(
+      &desktop,
+      "a.focus(); b.focus(); [__apps.BrowserWindow.getFocusedWindow() === b, a.isFocused()].join()"
+    ),
+    "true,false"
+  );
+  eval(&desktop, "a.webContents.reload()");
+  desktop.pump(None, None).unwrap();
+  eval(&desktop, "a.load('<p>again</p>')");
+  desktop.pump(None, None).unwrap();
+  assert_eq!(eval(&desktop, "shown"), "1");
+  let state = |width: i32, sized: u64| {
+    format!(
+      "__appsEvent('state',1,{{frame:[0,0,{width},300],content:[0,28,{width},272],minimized:false,maximized:false,fullscreen:false,visible:true,focused:true,resizing:false,sized:{sized}}})"
+    )
+  };
+  eval(&desktop, &state(400, 0));
+  eval(&desktop, "a.setSize(500, 400)");
+  eval(&desktop, &state(400, 0));
+  assert_eq!(eval(&desktop, "a.getSize().join()"), "500,400");
+  let sized = desktop
+    .commands()
+    .into_iter()
+    .find(|command| command[0] == "bounds")
+    .unwrap()[6]
+    .as_u64()
+    .unwrap();
+  eval(&desktop, &state(500, sized));
+  assert_eq!(eval(&desktop, "a.getSize().join()"), "500,300");
+}
+
+#[test]
+fn session_reads_start_no_hidden_web_view() {
+  let code = "globalThis.result=[];__apps.app.whenReady().then(()=>{const session=__apps.session.defaultSession;session.cookies.get({}).then(value=>result.push(JSON.stringify(value)),()=>result.push('error'));session.clearStorageData().then(()=>result.push('cleared'),()=>result.push('error'));globalThis.id=new __apps.BrowserWindow().webContents.id})";
+  let desktop = app(code, &[], std::path::PathBuf::new());
+  desktop.js().tick().unwrap();
+  assert_eq!(
+    desktop
+      .js()
+      .eval("result.join('|') + '|' + id", "test")
+      .unwrap(),
+    "[]|cleared|1"
+  );
+}
+
+#[test]
+fn uncaught_exceptions_of_main_log_and_go_on() {
+  let code = "setTimeout(()=>{throw Error('timer failure')});queueMicrotask(()=>{throw Error('task failure')});setImmediate(()=>{throw Error('immediate failure')});setTimeout(()=>globalThis.after=1,5)";
+  let desktop = app(code, &[], std::path::PathBuf::new());
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  while desktop.js().eval("typeof after", "test").unwrap() != "number" {
+    assert!(std::time::Instant::now() < deadline);
+    desktop.js().tick().unwrap();
+  }
+  assert!(!desktop.quit && desktop.link.exit_code() == 0);
 }

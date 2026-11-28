@@ -66,6 +66,8 @@ struct Window {
   native: Option<(WindowId, WindowControl)>,
   input: bool,
   frames: bool,
+  // The last `setBounds()` that the native window applied.
+  sized: u64,
 }
 
 pub(crate) struct Main {
@@ -330,22 +332,22 @@ impl Main {
     let changed = std::mem::take(&mut *self.changed.borrow_mut());
     if let Some(engine) = &self.engine {
       for id in changed {
-        let state = self
-          .windows
-          .borrow()
-          .get(&id)
-          .and_then(|window| window.native.as_ref())
-          .map(|(_, control)| (control.state(), control.is_active()));
+        let state = self.windows.borrow().get(&id).and_then(|window| {
+          let (_, control) = window.native.as_ref()?;
+          Some((control.state(), control.is_active(), window.sized))
+        });
         match state {
-          Some((Some(state), focused)) => {
-            let (id, state) = (id.to_string(), state_json(&state, focused).to_string());
+          Some((Some(state), focused, sized)) => {
+            let mut state = state_json(&state, focused);
+            state["sized"] = sized.into();
+            let (id, state) = (id.to_string(), state.to_string());
             if let Err(error) =
               engine.call_logged("__appsEvent", &["\"state\"", &id, &state], "apps:state")
             {
               eprintln!("apps: {error}");
             }
           }
-          Some((None, _)) => self.changed.borrow_mut().push(id),
+          Some((None, ..)) => self.changed.borrow_mut().push(id),
           None => {}
         }
       }
@@ -492,6 +494,13 @@ impl Main {
     let Some(id) = args[1].as_u64() else {
       return;
     };
+    if action == "sized" {
+      if let Some(window) = self.windows.borrow_mut().get_mut(&id) {
+        window.sized = args[2].as_u64().unwrap_or(0);
+        self.changed.borrow_mut().push(id);
+      }
+      return;
+    }
     if action == "input" || action == "willChange" {
       if let Some(window) = self.windows.borrow_mut().get_mut(&id) {
         *match action {
@@ -552,21 +561,34 @@ impl Main {
         });
       (window.clone(), parent)
     };
+    // A state event read before the native window applies new bounds must not bring back the old ones. The
+    // main queue runs this after the change.
+    let sized = || {
+      if let ("bounds", Some(sized)) = (action, args[6].as_u64()) {
+        let link = self.link.clone();
+        renderer::post_main(Box::new(move || {
+          link.main(ToMain::Native(
+            json!({"op":"window","args":["sized",id,sized]}),
+          ))
+        }));
+      }
+    };
     let number = |index: usize| px(args[index].as_f64().unwrap_or(0.) as f32);
     let on = args[2] == true;
     let state = || window.state().unwrap_or_default();
     let change = match action {
       "title" => return window.set_title(args[2].as_str().unwrap_or("")),
-      "bounds" if cfg!(target_os = "macos") => WindowChange::Frame(Rect::new(
+      "bounds" if cfg!(any(target_os = "macos", windows)) => WindowChange::Frame(Rect::new(
         point(number(2), number(3)),
         size(number(4), number(5)),
       )),
       "bounds" => {
         let state = state();
-        return window.resize(size(
+        window.resize(size(
           number(4) - (state.frame.size.width - state.content.size.width),
           number(5) - (state.frame.size.height - state.content.size.height),
         ));
+        return sized();
       }
       "buttons" => return window.set_button_visibility(on),
       "buttonPosition" => {
@@ -628,6 +650,7 @@ impl Main {
       _ => return,
     };
     window.change(change);
+    sized();
   }
 
   fn invoke(&self, mut message: Value) {

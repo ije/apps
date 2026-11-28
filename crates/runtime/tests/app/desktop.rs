@@ -362,7 +362,7 @@ fn pages_see_the_window_frame_and_levels_apply() {
 #[test]
 #[cfg(target_os = "macos")]
 #[ignore = "requires the macOS window server"]
-fn native_captures_repeat_and_fatal_errors_exit_with_failure() {
+fn native_captures_repeat_and_timer_errors_keep_the_app() {
   let capture = r#"
         const { app, BrowserWindow } = __apps;
         app.whenReady().then(async () => {
@@ -373,15 +373,14 @@ fn native_captures_repeat_and_fatal_errors_exit_with_failure() {
             console.log('CAPTURE_OK'); app.quit();
         });
     "#;
-  let fatal = "__apps.app.whenReady().then(() => { new __apps.BrowserWindow(); setTimeout(() => { throw Error('FATAL_IN_TIMER'); }, 50); });";
-  for (main, success, marker) in [
-    (capture, true, "CAPTURE_OK"),
-    (fatal, false, "FATAL_IN_TIMER"),
-  ] {
+  let timer = "__apps.app.whenReady().then(() => { new __apps.BrowserWindow({ show: false }); setTimeout(() => { throw Error('ERROR_IN_TIMER'); }, 50); setTimeout(() => { console.log('WENT_ON'); __apps.app.quit(); }, 200); });";
+  for (main, marker) in [(capture, "CAPTURE_OK"), (timer, "ERROR_IN_TIMER")] {
     let output = run_window_test(main, "<body style='background:red'>x</body>");
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     assert!(
-      output.status.success() == success && output.status.code().is_some() && text.contains(marker),
+      output.status.success()
+        && text.contains(marker)
+        && (main == capture || text.contains("WENT_ON")),
       "{:?} {text}",
       output.status
     );
@@ -955,5 +954,34 @@ fn native_browser_window_extras_and_child_windows() {
   assert!(
     output.status.success() && stdout.contains("BROWSER_WINDOW_EXTRAS_OK"),
     "{stdout}\n{stderr}"
+  );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn late_window_states_keep_the_size_of_set_size() {
+  let main = r#"
+        const { app, BrowserWindow } = __apps;
+        app.whenReady().then(async () => {
+            setTimeout(() => process.exit(3), 8000);
+            const win = new BrowserWindow({ width: 300, height: 200, show: false });
+            await win.loadFile('apps:///index.html');
+            for (let i = 1; i <= 40; i++) {
+                win.setSize(300 + i * 4, 200);
+                await new Promise(resolve => setImmediate(resolve));
+                const [width] = win.getSize();
+                if (width !== 300 + i * 4) throw Error(`getSize() gave ${width} after setSize(${300 + i * 4})`);
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (win.getSize()[0] !== 460) throw Error('Final size ' + win.getSize());
+            console.log('SIZE_OK'); app.quit();
+        });
+    "#;
+  let output = run_window_test(main, "<body></body>");
+  let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+  assert!(
+    output.status.success() && text.contains("SIZE_OK"),
+    "{text}"
   );
 }
