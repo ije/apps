@@ -159,7 +159,6 @@ pub struct JavaScriptCore {
   set_deferred: unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
   run_deferred: unsafe extern "C" fn(Ptr) -> bool,
   deferred_waker: std::cell::OnceCell<Box<Waker>>,
-  deferred_pending: std::cell::Cell<bool>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
   create: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
@@ -453,7 +452,6 @@ impl JavaScriptCore {
         set_deferred: *library.get(b"JSContextGroupSetDeferredWorkCallback\0")?,
         run_deferred: *library.get(b"JSContextGroupRunDeferredWork\0")?,
         deferred_waker: Default::default(),
-        deferred_pending: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
           bytes: *library.get(b"JSContentsGetBytes\0")?,
@@ -650,7 +648,8 @@ impl JavaScriptCore {
   }
 
   // Runs FinalizationRegistry callbacks and async Wasm results that are due. JSC wakes the thread when they are.
-  pub(crate) fn run_deferred(&self) {
+  // Returns true while work is still to come, like an async Wasm compile, which keeps a script or worker alive.
+  pub(crate) fn run_deferred(&self) -> bool {
     self.deferred_waker.get_or_init(|| {
       extern "C" fn wake(waker: Ptr) {
         unsafe { &*waker.cast::<Waker>() }.wake();
@@ -665,13 +664,7 @@ impl JavaScriptCore {
       };
       waker
     });
-    let pending = self.timed(|| unsafe { (self.run_deferred)(self.group) });
-    self.deferred_pending.set(pending);
-  }
-
-  // An async Wasm compile and such keep a script or worker alive, as in Node.
-  pub(crate) fn deferred_pending(&self) -> bool {
-    self.deferred_pending.get()
+    self.timed(|| unsafe { (self.run_deferred)(self.group) })
   }
 
   pub(crate) fn terminator(&self) -> Terminator {

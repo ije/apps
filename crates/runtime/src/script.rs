@@ -38,7 +38,7 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
     let delay = engine.tick()?;
     if delay != 0
       && !engine.addons_pending()
-      && !api.deferred_pending()
+      && !api.run_deferred()
       && engine.call("__appsAlive", &[])? != "true"
     {
       let code = engine.call("__appsFinish", &[])?;

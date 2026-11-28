@@ -1904,32 +1904,52 @@ fn process_rejection_events_follow_late_await() {
 fn pending_async_wasm_keeps_scripts_and_workers_alive() {
   // A 4 MB module of 20000 functions, so the compile ends after the script.
   let module = "const leb=n=>{const o=[];do{let b=n&127;n>>>=7;if(n)b|=128;o.push(b)}while(n);return o};const N=20000,body=[0,...Array(200).fill(1),11],fn=[...leb(body.length),...body],code=[...leb(N)];for(let i=0;i<N;i++)code.push(...fn);const sec=(id,c)=>[id,...leb(c.length),...c];const bytes=new Uint8Array([0,97,115,109,1,0,0,0,...sec(1,[1,96,0,0]),...sec(3,[...leb(N),...Array(N).fill(0)]),...sec(10,code)]);";
-  let main = format!("{module}WebAssembly.compile(bytes).then(()=>console.log('compiled'));");
-  let worker = format!(
-    "new(require('node:worker_threads').Worker)(`const{{parentPort}}=require('node:worker_threads');{module}WebAssembly.compile(bytes).then(()=>parentPort.postMessage('compiled'))`,{{eval:true}}).on('message',console.log);"
-  );
+  // Compiles that start in top-level code, in a timer and in a worker's message handler.
+  let compile = "WebAssembly.compile(bytes).then(()=>done('compiled'))";
+  let worker = |start: String| {
+    format!(
+      "const w=new(require('node:worker_threads').Worker)(`const{{parentPort}}=require('node:worker_threads'),done=m=>parentPort.postMessage(m);{module}{start}`,{{eval:true}});w.on('message',console.log);w.postMessage(1);"
+    )
+  };
+  let mut files = vec![
+    ("package.json".to_owned(), "{}".to_owned()),
+    (
+      "main.js".to_owned(),
+      format!("const done=console.log;{module}{compile};"),
+    ),
+    (
+      "timer.js".to_owned(),
+      format!("const done=console.log;{module}setTimeout(()=>{compile},0);"),
+    ),
+    ("worker.js".to_owned(), worker(format!("{compile};"))),
+    (
+      "worker-timer.js".to_owned(),
+      worker(format!("setTimeout(()=>{compile},0);")),
+    ),
+    (
+      "worker-message.js".to_owned(),
+      worker(format!("parentPort.once('message',()=>{compile});")),
+    ),
+  ];
+  files.sort();
   let dir = tempfile::tempdir().unwrap();
   let bundle = dir.path().join("bundle.json");
-  std::fs::write(
-    &bundle,
-    serde_json::json!({"files":[["main.js",main],["package.json","{}"],["worker.js",worker]]})
-      .to_string(),
-  )
-  .unwrap();
-  for script in ["main.js", "worker.js"] {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-      .arg(script)
-      .env("ELECTRON_RUN_AS_NODE", "1")
-      .env("APPS_DEV_BUNDLE", &bundle)
-      .output()
-      .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-      output.status.success() && stdout.contains("compiled"),
-      "{script}: {stdout} {}",
-      String::from_utf8_lossy(&output.stderr)
-    );
-  }
+  std::fs::write(&bundle, serde_json::json!({ "files": files }).to_string()).unwrap();
+  let exited: Vec<_> = files
+    .iter()
+    .filter(|(name, _)| name.ends_with(".js"))
+    .filter(|(script, _)| {
+      let output = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+        .arg(script)
+        .env("ELECTRON_RUN_AS_NODE", "1")
+        .env("APPS_DEV_BUNDLE", &bundle)
+        .output()
+        .unwrap();
+      !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("compiled")
+    })
+    .map(|(script, _)| script.as_str())
+    .collect();
+  assert!(exited.is_empty(), "Exited before the compile: {exited:?}");
 }
 
 #[test]
