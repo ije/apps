@@ -628,7 +628,7 @@ impl Shared {
           let _ = ShowWindow(hwnd, SW_HIDE);
         }
         // As in Electron, the next visible window below takes the focus.
-        WindowChange::Blur => {
+        WindowChange::Blur if IsWindowVisible(hwnd).as_bool() => {
           let mut next = GetWindow(hwnd, GW_HWNDNEXT);
           while let Ok(window) = next {
             if IsWindowVisible(window).as_bool() {
@@ -638,6 +638,7 @@ impl Shared {
             next = GetWindow(window, GW_HWNDNEXT);
           }
         }
+        WindowChange::Blur => {}
         WindowChange::Restore => {
           let _ = ShowWindow(hwnd, SW_RESTORE);
         }

@@ -160,6 +160,7 @@ void *apps_browser_create(void *parent, const char *optionsJSON, const char *scr
 double apps_browser_dock(void *handle, double width) {
     AppsBrowser *owner = (__bridge AppsBrowser *)handle;
     NSView *view = owner.view;
+    if (!view) return 0;
     if (!owner.page) owner.page = view.superview;
     NSView *page = owner.page, *content = page.superview;
     if (!content) return 0;
@@ -194,6 +195,7 @@ void apps_browser_destroy(void *handle) {
 
 void apps_browser_attach(void *handle, void *parent) {
     AppsBrowser *owner = (__bridge AppsBrowser *)handle;
+    if (!owner.view) return;
     NSView *previous = owner.view.superview, *next = (__bridge NSView *)parent;
     NSRect frame = owner.view.frame;
     double top = previous && !previous.isFlipped ? previous.bounds.size.height - NSMaxY(frame) : frame.origin.y;
@@ -208,6 +210,7 @@ void apps_browser_attach(void *handle, void *parent) {
 
 void apps_browser_bounds(void *handle, double x, double y, double width, double height) {
     AppsBrowser *owner = (__bridge AppsBrowser *)handle;
+    if (!owner.view) return;
     NSView *parent = owner.view.superview;
     owner.view.hidden = !owner.visible || width <= 0 || height <= 0;
     owner.view.frame = NSMakeRect(x, parent && !parent.isFlipped ? parent.bounds.size.height - y - height : y, MAX(0, width), MAX(0, height));
@@ -220,6 +223,7 @@ char *apps_browser_command(void *handle, const char *operation, const char *argu
     NSString *op = AppsString(operation);
     id args = AppsValue(argumentsJSON);
     WKWebView *view = owner.view;
+    if (!view && ![op hasPrefix:@"cookies."] && ![op isEqualToString:@"clearStorage"]) return strdup("This browser has no view");
     if ([op isEqualToString:@"loadURL"]) {
         NSURL *url = [NSURL URLWithString:args];
         if (!url || ![@[@"https", @"http", @"file", @"about", @"data"] containsObject:url.scheme.lowercaseString]) return strdup("Unsupported browser URL scheme");

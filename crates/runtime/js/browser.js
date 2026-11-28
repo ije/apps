@@ -302,8 +302,8 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
       this.serviceWorkers = new EventEmitter();
       this.protocol = globalThis.__apps?.protocol;
     }
-    // On macOS the data store works without a view. Elsewhere a hidden web view holds it, so a partition in
-    // memory, which has no data before its first view, starts none.
+    // On macOS the data store works without a view, and only the network process of WebKit starts. Elsewhere a
+    // hidden web view holds it, so a partition in memory, which has no data before its first view, starts none.
     #contents() { return this.#live() ?? partitions.set(this.#partition, new WebContents({ partition: this.#partition, store: true })).get(this.#partition); }
     #live() { if (partitions.has(this.#partition)) return partitions.get(this.#partition); for (const item of contents.values()) if (item.session === this) return item; }
     #data(operation, arguments_, empty = null) { return this.#live() || process.platform === 'darwin' || this.isPersistent() ? this.#contents()._request(operation, arguments_) : Promise.resolve(empty); }
