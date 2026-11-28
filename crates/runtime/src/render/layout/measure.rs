@@ -17,6 +17,8 @@ pub(crate) struct Measure {
   lead: Option<f32>,
   // The layout of a grid with its rows, without inherited tracks and baselines.
   grid: Option<std::rc::Rc<super::grid::Grid>>,
+  // The last frame that read the measure.
+  used: std::cell::Cell<u32>,
 }
 
 #[derive(Default)]
@@ -56,12 +58,28 @@ pub(crate) struct Measurements {
   pub(crate) forced: rustc_hash::FxHashSet<usize>,
   // Boxes that start or stop to skip their contents, which the next build builds again.
   pub(crate) waking: Vec<usize>,
+  // The box that a measure measures now, and the number of its ancestors.
+  pub(crate) depth: Option<(usize, usize)>,
+  pub(crate) frame: u32,
 }
 
 impl Measurements {
   fn find(&self, (id, width, height): Key) -> Option<&Measure> {
     let list = self.boxes.get(&id)?;
-    list.iter().find(|measure| measure.key == (width, height))
+    let measure = list.iter().find(|measure| measure.key == (width, height))?;
+    measure.used.set(self.frame);
+    Some(measure)
+  }
+
+  // A new frame. Over the limit, the boxes that the last frame didn't measure forget their measures.
+  pub(crate) fn evict(&mut self) {
+    if self.boxes.len() > 32768 {
+      let last = self.frame;
+      self
+        .boxes
+        .retain(|_, list| list.iter().any(|measure| measure.used.get() == last));
+    }
+    self.frame = self.frame.wrapping_add(1);
   }
 
   fn find_mut(&mut self, (id, width, height): Key) -> &mut Measure {
@@ -74,6 +92,7 @@ impl Measurements {
       None => {
         list.push(Measure {
           key: (width, height),
+          used: self.frame.into(),
           ..Measure::default()
         });
         list.len() - 1
@@ -179,5 +198,29 @@ impl Measurements {
       Some(&Some(text)) => text || preserve || !blank,
       None => preserve || !blank,
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn many_measures_keep_the_ones_that_the_last_frame_read() {
+    let mut measured = Measurements::default();
+    for id in 0..40000 {
+      measured.set_size((id, None, None, false), [1.; 4]);
+    }
+    // The frame that made the measures read them too.
+    measured.evict();
+    assert_eq!(measured.boxes.len(), 40000);
+    for id in 0..10 {
+      assert!(measured.size((id, None, None, false)).is_some());
+    }
+    measured.evict();
+    assert_eq!(measured.boxes.len(), 10);
+    // Under the limit, measures stay also when no frame reads them.
+    measured.evict();
+    assert_eq!(measured.boxes.len(), 10);
   }
 }

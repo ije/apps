@@ -226,11 +226,17 @@ pub struct Fonts {
   /// An added face has a `unicode-range`.
   segmented: Cell<bool>,
   generation: Cell<usize>,
+  // Counts the clears that make the font ids of laid-out text invalid. An added face keeps them.
+  cleared: Cell<usize>,
 }
 
 impl Fonts {
   pub(crate) fn generation(&self) -> usize {
     self.generation.get()
+  }
+
+  pub(crate) fn cleared(&self) -> usize {
+    self.cleared.get()
   }
 
   pub(crate) fn shape(&self, text: &str, font_size: Pixels, spans: &[Span]) -> Line {
