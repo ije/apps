@@ -647,7 +647,8 @@ impl JavaScriptCore {
     self.busy.get() >= std::time::Duration::from_millis(20)
   }
 
-  // When `shrink_due` can be true next, if no script runs before. A run first needs a sample 1 s after the last.
+  // When `shrink_due` can be true next, if no script runs before. 20 ms of runs first need a sample 1 s after
+  // the last, and less can't change what the sample decides.
   pub(crate) fn shrink_at(&self) -> Option<std::time::Instant> {
     use std::time::Duration;
     if !self.shrink_pending() {
@@ -655,7 +656,7 @@ impl JavaScriptCore {
     }
     let (at, before) = self.busy_mark.get();
     let next = at + Duration::from_secs(1);
-    if self.busy.get() > before {
+    if self.busy.get().saturating_sub(before) >= Duration::from_millis(20) {
       return Some(next);
     }
     let late = self.shrunk.get() + Duration::from_secs(300);
@@ -1066,6 +1067,25 @@ mod tests {
       ["a\u{fffd}", "\\ud83d", "\n\u{fffd}", "\u{1f}"]
     );
     assert!(!in_place(b"heap"));
+  }
+
+  #[test]
+  fn small_runs_of_an_idle_loop_do_not_wake_it_each_second() {
+    use std::time::{Duration, Instant};
+    let api = JavaScriptCore::load().unwrap();
+    api.timed(|| std::thread::sleep(Duration::from_millis(30)));
+    let (end, mut wakes) = (Instant::now() + Duration::from_millis(3500), 0);
+    loop {
+      api.timed(|| ());
+      let at = api.shrink_at().unwrap();
+      if at >= end {
+        break;
+      }
+      std::thread::sleep(at.saturating_duration_since(Instant::now()));
+      wakes += 1;
+      assert!(!api.shrink_due());
+    }
+    assert_eq!(wakes, 1);
   }
 
   #[test]
