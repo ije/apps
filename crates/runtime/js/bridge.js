@@ -2,7 +2,7 @@ globalThis.__appsBridge = (call,role,EventEmitter,hooks={}) => {
   const pending=new Map(),functions=new Map(),functionIds=new WeakMap(),handlers=new Map(),queue=[],refs=new Map(),refIds=new WeakMap(),facades=new Map(),emitter=EventEmitter?new EventEmitter():null;
   const random=crypto.randomUUID.bind(crypto),{encode:wire,decode:unwire,files}=hooks.codec,stringify=JSON.stringify.bind(JSON),parse=JSON.parse.bind(JSON);
   // A target is 'main', 'preload:<window>' or 'renderer:<window>'.
-  const native=hooks.native,send=(target,kind,id=0,extra=null,[text,buffers]=[])=>native('bridge.dispatch',target,kind,id,extra,text,buffers);
+  const native=hooks.native,send=(target,kind,id=0,extra=null,[text,buffers]=[])=>native('bridge.dispatch',target,kind,id,extra==null?null:String(extra),text,buffers);
   const uncloneable=()=>{throw new Error('An object could not be cloned.');};
   const capability=(action,target,once)=>{const id=random();functions.set(id,{action,recipient:target,persistent:!once,once,count:1});return id;};
   // [the JSON text of a value, its buffers]. Only contextBridge values (`strict` false) can hold functions and promises.

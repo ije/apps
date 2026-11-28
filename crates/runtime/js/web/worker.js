@@ -11,8 +11,13 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   const wasm = value => globalThis.WebAssembly !== undefined && (value instanceof WebAssembly.Memory || value instanceof WebAssembly.Module);
   const uncloneable = () => { throw new DOMException('An object could not be cloned.', 'DataCloneError'); }, detached = () => { throw new DOMException('An ArrayBuffer is detached and could not be cloned.', 'DataCloneError'); };
   // Dropped files keep their index on the way to the preload script, for `webUtils.getPathForFile()`.
-  const files = new WeakMap(), errors = /^(Eval|Range|Reference|Syntax|Type|URI)Error$/, boxes = [Number, String, Boolean, BigInt];
+  const files = new WeakMap(), boxes = [Number, String, Boolean, BigInt];
+  // Clone text can come from a page, so its names find classes only in these fixed lists, never on `globalThis`.
+  const errors = Object.assign(Object.create(null), { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError });
   const TypedArray = Object.getPrototypeOf(Uint8Array), typedName = Object.getOwnPropertyDescriptor(TypedArray.prototype, Symbol.toStringTag).get;
+  // Values of the first format name subclasses too, like `Buffer`.
+  const views = Object.assign(Object.create(null), { DataView, Buffer: Uint8Array });
+  for (const name of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']) if (globalThis[name]) views[name] = globalThis[name];
   // True when a JSON round trip gives the same value as a structured clone: no shared objects and no types
   // that JSON changes.
   const plain = value => {
@@ -67,7 +72,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
       else if (value instanceof Set) node = ['set', [...value].map(visit)];
       else if (value instanceof DOMException) node = ['dom', value.name, value.message];
       // As in Chrome, a clone keeps the own message and cause, and its prototype only for the standard names.
-      else if (value instanceof Error) { const message = Object.getOwnPropertyDescriptor(value, 'message'), cause = Object.getOwnPropertyDescriptor(value, 'cause'), { name, stack } = value; node = ['error', errors.test(name) ? name : 'Error', message && 'value' in message ? String(message.value) : null, typeof stack === 'string' ? stack : null, ...cause && 'value' in cause ? [visit(cause.value)] : []]; }
+      else if (value instanceof Error) { const message = Object.getOwnPropertyDescriptor(value, 'message'), cause = Object.getOwnPropertyDescriptor(value, 'cause'), { name, stack } = value; node = ['error', typeof name === 'string' && errors[name] ? name : 'Error', message && 'value' in message ? String(message.value) : null, typeof stack === 'string' ? stack : null, ...cause && 'value' in cause ? [visit(cause.value)] : []]; }
       else if ((box = boxes.find(Type => value instanceof Type))) node = ['boxed', visit(box.prototype.valueOf.call(value))];
       else if (value instanceof Blob) node = ['blob', value.type, visit(blobBytes(value)), value.name ?? null, value.lastModified ?? null, files.get(value) ?? null];
       else if (globalThis.ImageData && value instanceof ImageData) node = ['pixels', visit(value.data), value.width, value.height];
@@ -80,7 +85,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   };
   // the plain form holds the value itself, not a copy, so serialize the result at once.
   const encode = (value, buffers, transfer, extend) => plain(value) ? { p: value } : graph(value, buffers, transfer, extend);
-  const failure = (name, message) => Object.assign(new (errors.test(name) ? globalThis[name] : Error)(message), { name });
+  const failure = (name, message) => Object.assign(new (errors[name] ?? Error)(message), { name });
   // `revive` makes the value of a node that `extend` gave.
   const decode = (wire, buffers, revive) => {
     if (!wire) return undefined;
@@ -102,13 +107,9 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
         case 'element': result = ElementImage._revive(node[1], new Uint8Array(visit(node[2]))); break;
         case 'buffer': result = typeof node[1] === 'number' ? (received ??= buffers())[node[1]].buffer : (typeof node[1] === 'string' ? decodeBytes(node[1]) : new Uint8Array(node[1])).buffer; break;
         case 'view': {
-          // Values of the first format name subclasses too, like `Buffer`: they get their typed array class.
-          const buffer = visit(node[2]);
-          let Type = globalThis[node[1]];
-          while (Type?.prototype instanceof TypedArray && Object.getPrototypeOf(Type) !== TypedArray) Type = Object.getPrototypeOf(Type);
-          if (node[1] === 'DataView') result = new DataView(buffer, node[3], node[4]);
-          else if (Object.getPrototypeOf(Type ?? 0) === TypedArray) result = new Type(buffer, node[3], node[4] / Type.BYTES_PER_ELEMENT);
-          else throw new DOMException('Invalid clone data', 'DataCloneError');
+          const buffer = visit(node[2]), Type = views[node[1]];
+          if (!Type) throw new DOMException('Invalid clone data', 'DataCloneError');
+          result = Type === DataView ? new DataView(buffer, node[3], node[4]) : new Type(buffer, node[3], node[4] / Type.BYTES_PER_ELEMENT);
           break;
         }
         case 'date': result = new Date(visit(node[1])); break;
@@ -119,7 +120,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
         case 'object': result = {}; break;
         case 'dom': result = new DOMException(node[2], node[1]); break;
         // As in Chrome, an error without a stack gets none, not the frames of this decode.
-        case 'error': result = new (errors.test(node[1]) ? globalThis[node[1]] : Error)(node[2] ?? undefined); if (node[3] === null) delete result.stack; else result.stack = node[3]; break;
+        case 'error': result = new (errors[node[1]] ?? Error)(node[2] ?? undefined); if (node[3] === null) delete result.stack; else result.stack = node[3]; break;
         case 'boxed': result = Object(visit(node[1])); break;
         case 'wasm': result = (received ??= buffers())[node[1]]; break;
         case 'blob': result = node[3] === null ? new Blob([visit(node[2])], { type: node[1] }) : new File([visit(node[2])], node[3], { type: node[1], lastModified: node[4] }); if (node[5] != null) files.set(result, node[5]); break;

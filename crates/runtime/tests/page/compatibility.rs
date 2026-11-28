@@ -908,6 +908,25 @@ fn page_workers_from_strings_need_js_execute() {
 }
 
 #[test]
+fn clone_text_from_a_page_reads_no_named_globals_and_odd_channels_act_as_before() {
+  let (_host, main, preload) = contexts();
+  preload.eval(r#"
+        globalThis.ran=[];for(const name of ['probeView','probeError'])Object.defineProperty(globalThis,name,{get(){ran.push(name);return Uint8Array}});
+        for(const node of [['view','probeView',{r:1},0,0],['error','probeError','m',null]])try{__appsBridgeReceive('renderer:1','release',0,null,JSON.stringify({value:{r:0},nodes:[node,['buffer','']]}))}catch{}
+        globalThis.odd='pending';__apps.ipcRenderer.send({},1);__apps.ipcRenderer.invoke({}).then(()=>odd='resolved',e=>odd=e.message);
+    "#, "test").unwrap();
+  for _ in 0..3 {
+    main.tick().unwrap();
+    preload.tick().unwrap();
+  }
+  assert_eq!(preload.eval("ran.join()", "test").unwrap(), "");
+  assert_eq!(
+    preload.eval("odd", "test").unwrap(),
+    "Error invoking remote method '[object Object]': Error: No handler registered for '[object Object]'"
+  );
+}
+
+#[test]
 fn messages_with_many_buffers_cross_the_bridge() {
   let (host, main, preload) = contexts();
   main

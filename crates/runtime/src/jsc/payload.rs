@@ -300,7 +300,8 @@ pub(crate) fn input<'a>(
   let mut roots = Roots {
     api,
     ctx,
-    values: Vec::with_capacity(count as usize),
+    // A length from JavaScript is not proof of items, so reserve only a little ahead.
+    values: Vec::with_capacity((count as usize).min(1024)),
   };
   for index in 0..count as u32 {
     let value = unsafe { (api.get_index)(ctx, values, index, &mut error) };
@@ -308,7 +309,7 @@ pub(crate) fn input<'a>(
     unsafe { (api.protect)(ctx, value) };
     roots.values.push(value);
   }
-  let mut buffers = Vec::with_capacity(count as usize);
+  let mut buffers = Vec::with_capacity(roots.values.len());
   let mut total = 0usize;
   for &value in &roots.values {
     let bytes = view(api, ctx, value)?;
