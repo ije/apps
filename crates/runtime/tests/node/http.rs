@@ -235,3 +235,14 @@ fn unreferenced_servers_and_idle_sockets_do_not_keep_scripts_alive() {
     "#,
   );
 }
+
+#[test]
+fn gunzip_takes_a_numeric_flush_option() {
+  run(
+    r#"
+        const {assert,zlib}=__apps,gunzip=zlib.createGunzip({flush:zlib.constants.Z_SYNC_FLUSH,finishFlush:zlib.constants.Z_SYNC_FLUSH});let text='';
+        gunzip.on('data',chunk=>text+=chunk);await new Promise((resolve,reject)=>{gunzip.on('end',resolve);gunzip.on('error',reject);gunzip.end(zlib.gzipSync('hello'));});
+        assert.strictEqual(text,'hello');
+    "#,
+  );
+}

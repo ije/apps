@@ -347,7 +347,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     if (!(this instanceof Transform)) return new Transform(options);
     Duplex.call(this, options);
     if (options.transform) this._transform = options.transform;
-    if (options.flush) this._flush = options.flush;
+    if (typeof options.flush === 'function') this._flush = options.flush;
   }
   inherit(Transform, Duplex);
   define(Transform, class {
