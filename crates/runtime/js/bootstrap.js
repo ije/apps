@@ -446,12 +446,12 @@
   const quitApp = code => call('quit', finish(code));
   // Wait for the watchdog to stop the worker. Code after exit() must not run.
   const exit = code => { call('process.exit', finish(code)); for (;;); };
+  const store = (target, name, value) => { target[name] = String(value); if (name === 'UV_THREADPOOL_SIZE' && nodeRole) call('node.pool', target[name]); return true; };
   const env = new Proxy(info.env, {
-    set: (target, name, value) => { target[name] = String(value); return true; },
+    set: store,
     defineProperty: (target, name, descriptor) => {
       if (descriptor.configurable !== true || descriptor.writable !== true || descriptor.enumerable !== true || !('value' in descriptor)) throw Object.assign(new TypeError("'process.env' only accepts a configurable, writable, and enumerable data descriptor"), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
-      target[name] = String(descriptor.value);
-      return true;
+      return store(target, name, descriptor.value);
     },
   });
   const memoryUsage = () => ({ rss: memoryUsage.rss(), heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });

@@ -281,12 +281,42 @@ struct Pool {
   jobs: std::collections::VecDeque<Job>,
   idle: usize,
   threads: usize,
+  // 0 until the first job reads `UV_THREADPOOL_SIZE`.
+  size: usize,
 }
 static POOL: Mutex<Pool> = Mutex::new(Pool {
   jobs: std::collections::VecDeque::new(),
   idle: 0,
   threads: 0,
+  size: 0,
 });
+
+// The pool size for a `UV_THREADPOOL_SIZE` value, read like libuv: `atoi`, then 1 to 1024.
+fn pool_size(text: Option<&str>) -> usize {
+  let Some(text) = text.map(str::trim_start) else {
+    return 4;
+  };
+  let (negative, digits) = match text.as_bytes().first() {
+    Some(b'-') => (true, &text[1..]),
+    Some(b'+') => (false, &text[1..]),
+    _ => (false, text),
+  };
+  let value = digits
+    .bytes()
+    .take_while(u8::is_ascii_digit)
+    .fold(0i32, |value, digit| {
+      value.wrapping_mul(10).wrapping_add(i32::from(digit - b'0'))
+    });
+  match (if negative {
+    value.wrapping_neg()
+  } else {
+    value
+  }) as u32
+  {
+    0 => 1,
+    size => size.min(1024) as usize,
+  }
+}
 static READY: std::sync::Condvar = std::sync::Condvar::new();
 
 pub(crate) fn blocking(job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
@@ -294,13 +324,10 @@ pub(crate) fn blocking(job: impl FnOnce() + Send + 'static) -> std::io::Result<(
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
   pool.jobs.push_back(Box::new(job));
-  static SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("UV_THREADPOOL_SIZE")
-      .ok()
-      .and_then(|size| size.parse().ok())
-      .map_or(4, |size: usize| size.clamp(1, 1024))
-  });
-  if pool.idle < pool.jobs.len() && pool.threads < *SIZE {
+  if pool.size == 0 {
+    pool.size = pool_size(std::env::var("UV_THREADPOOL_SIZE").ok().as_deref());
+  }
+  if pool.idle < pool.jobs.len() && pool.threads < pool.size {
     let spawned = std::thread::Builder::new()
       .name("apps-pool".into())
       .spawn(|| {
@@ -687,6 +714,16 @@ impl State {
         self
           .codecs
           .remove(&args[0].as_u64().context("Expected zlib ID")?);
+        Ok(Value::Null)
+      }
+      // `process.env.UV_THREADPOOL_SIZE` sets the size until the pool starts, as in Node.
+      "pool" => {
+        let mut pool = POOL
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.threads == 0 {
+          pool.size = pool_size(args[0].as_str());
+        }
         Ok(Value::Null)
       }
       "loop" => {

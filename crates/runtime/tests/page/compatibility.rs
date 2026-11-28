@@ -2236,7 +2236,7 @@ fn uv_threadpool_size_sets_the_size_of_the_file_pool() {
   }
   // Each read of a FIFO holds a pool thread until a writer opens it.
   let script = format!(
-    "const fs=require('fs'),fifos={};for(const fifo of fifos)fs.readFile(fifo,()=>{{}});
+    "if(process.argv[2])process.env.UV_THREADPOOL_SIZE=process.argv[2];const fs=require('fs'),fifos={};for(const fifo of fifos)fs.readFile(fifo,()=>{{}});
     Promise.race([fs.promises.stat('/').then(()=>'free'),new Promise(resolve=>setTimeout(()=>resolve('full'),2000))]).then(state=>{{console.log(state);for(const fifo of fifos)fs.closeSync(fs.openSync(fifo,'w'));process.exit(0);}});",
     serde_json::to_string(&fifos).unwrap()
   );
@@ -2246,10 +2246,10 @@ fn uv_threadpool_size_sets_the_size_of_the_file_pool() {
     serde_json::json!({"files":[["pool.js",script]],"pages":[]}).to_string(),
   )
   .unwrap();
-  let state = |size: Option<&str>| {
+  let state = |size: Option<&str>, set: &str| {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
     command
-      .arg("pool.js")
+      .args(["pool.js", set])
       .env("ELECTRON_RUN_AS_NODE", "1")
       .env("APPS_DEV_BUNDLE", &bundle)
       .env_remove("UV_THREADPOOL_SIZE");
@@ -2259,8 +2259,14 @@ fn uv_threadpool_size_sets_the_size_of_the_file_pool() {
     let output = command.output().unwrap();
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
   };
-  assert_eq!(state(None), "full");
-  assert_eq!(state(Some("6")), "free");
+  assert_eq!(state(None, ""), "full");
+  assert_eq!(state(Some("6"), ""), "free");
+  assert_eq!(state(None, "6"), "free");
+  // Like libuv's `atoi`: a negative size is a large one, and 0 is 1.
+  assert_eq!(state(Some("8abc"), ""), "free");
+  assert_eq!(state(Some("-1"), ""), "free");
+  assert_eq!(state(Some("0"), "6"), "free");
+  assert_eq!(state(Some("6"), "0"), "full");
 }
 
 #[cfg(unix)]
