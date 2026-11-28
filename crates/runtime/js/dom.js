@@ -70,13 +70,7 @@
   };
   // Parsed `<webview>` records wait for a wrapper until the next layout. A wrapper registers its guest.
   let parsedWebviews = null, pickFiles, openSelect;
-  // Computed values that scripts read in this task, while the page and its layout stay the same. Host calls that
-  // are not in `pure` can change them. Rust changes the page only after all microtasks ran, so the values go after
-  // 8 microtasks without a read.
-  let computedCache = null, computedAt = -1, computedLaid = -1, computedHops = 0, expiring = false;
-  const expire = () => { if (++computedHops < 8) microtask(expire); else { expiring = false; computedCache = null; } };
-  const pure = new Set(['dom.computed', 'dom.matches', 'dom.client', 'dom.layout', 'dom.reflow', 'dom.fragments', 'dom.hitTest']);
-  const call = (name, ...args) => { flush(); if (computedCache && !pure.has(name)) computedCache = null; if (name === 'dom.html') { changed = true; shape++; } if (name === 'dom.scroll') { scrolled = true; scrolledAt = geometry[2]; version++; } else if (name === 'dom.html' || name === 'dom.focus' || name === 'dom.target' || name === 'dom.hover' || name === 'dom.active' || name === 'dom.font' || name === 'dom.animation' || name === 'dom.sheet' || name === 'dom.adopt' || name === 'dom.constructed' && args[0] || name === 'dom.popoverSource') { stale = true; staleAt = geometry[2]; version++; } return host(name, ...args); };
+  const call = (name, ...args) => { flush(); if (name === 'dom.html') { changed = true; shape++; } if (name === 'dom.scroll') { scrolled = true; scrolledAt = geometry[2]; version++; } else if (name === 'dom.html' || name === 'dom.focus' || name === 'dom.target' || name === 'dom.hover' || name === 'dom.active' || name === 'dom.font' || name === 'dom.animation' || name === 'dom.sheet' || name === 'dom.adopt' || name === 'dom.constructed' && args[0] || name === 'dom.popoverSource') { stale = true; staleAt = geometry[2]; version++; } return host(name, ...args); };
   // Keep mirror arrays private. Retain constructors and avoid prototype getters. A nonzero first float means
   // Rust moved the buffer.
   const F32 = Float32Array, U8 = Uint8Array;
@@ -3996,14 +3990,7 @@
     if (kind.startsWith('::view-transition')) { const pseudo = kind.replace(/\s+/g, '').replace(/\([^)]*$/, '$&)'), own = node === document.documentElement && transition?._pseudos?.get(pseudo); if (own) { id = own; kind = ''; } else { const style = standIn(pseudo); if (style) return style; } }
     let names = null;
     // Container queries need sizes, so the first read of a page lays it out like Chrome does.
-    return declaration({ computed: name => { if (timelineShorthand.test(name)) { const parts = (shorthands ?? loadShorthands()).get(name); return shorthandValue(name, parts.map(part => call('dom.computed', id, part, kind)), parts); } relayout(name);
-      if (kind) return call('dom.computed', id, name, kind);
-      if (!computedCache || computedAt !== version || computedLaid !== geometry[2]) { computedCache = new Map(); computedAt = version; computedLaid = geometry[2]; }
-      computedHops = 0; if (!expiring) { expiring = true; microtask(expire); }
-      let values = computedCache.get(id), value = values?.get(name);
-      if (value === undefined) { if (!values) computedCache.set(id, values = new Map()); values.set(name, value = call('dom.computed', id, name, kind)); }
-      return value;
-    }, names: () => names ??= call('dom.computed', id, null, kind) });
+    return declaration({ computed: name => { if (timelineShorthand.test(name)) { const parts = (shorthands ?? loadShorthands()).get(name); return shorthandValue(name, parts.map(part => call('dom.computed', id, part, kind)), parts); } relayout(name); return call('dom.computed', id, name, kind); }, names: () => names ??= call('dom.computed', id, null, kind) });
   };
   const relayout = name => { if (!laid || /^(width|height|min-|max-|margin|padding|inset|top|right|bottom|left|transform|perspective-origin|grid-template)/.test(name)) layout(); };
   // CSS Typed OM: its globals make the classes of typed_om.js on first use.
