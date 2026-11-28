@@ -611,6 +611,26 @@ fn adopted_style_sheets_keep_order_and_stay_out_of_the_tree() {
 }
 
 #[test]
+fn computed_reads_in_one_task_follow_each_change() {
+  checked_page(
+    "<html><head><style>.wide { width: 50px }</style></head><body><div id=box style='width: 80px'></div><i id=i></i></body></html>",
+    r#"
+        const box = document.getElementById('box'), i = document.getElementById('i'), style = getComputedStyle(box);
+        check('a first read', () => style.width === '80px' && getComputedStyle(box).width === '80px');
+        box.classList.add('wide'); box.style.removeProperty('width');
+        check('a class and an inline style', () => style.width === '50px' && getComputedStyle(box).width === '50px');
+        i.style.setProperty('--n', 'a');
+        check('a custom property', () => getComputedStyle(i).getPropertyValue('--n') === 'a');
+        CSS.registerProperty({ name: '--n', syntax: '<length>', inherits: false, initialValue: '3px' });
+        check('a registered property', () => getComputedStyle(i).getPropertyValue('--n') === '3px');
+        check('no focus style', () => getComputedStyle(i).color === 'rgb(0, 0, 0)');
+        document.head.append(Object.assign(document.createElement('style'), { textContent: 'i:focus { color: red }' })); i.tabIndex = 0; i.focus();
+        check('a focus and a new sheet', () => getComputedStyle(i).color === 'rgb(255, 0, 0)');
+        "#,
+  );
+}
+
+#[test]
 fn css_global_supports_escape_and_register_property() {
   let (_, engine) = css_page(
     "<html><head><style>.x{width:var(--w)}</style></head><body><div class=x id=x><p id=c></p></div></body></html>",
