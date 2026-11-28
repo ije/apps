@@ -1295,7 +1295,7 @@
       return this._style = declaration({ read: () => { const now = this.getAttribute('style') ?? ''; if (now !== text) { text = now; list = declare(now); keys = null; } return list; }, write });
     }
     set style(value) { this.style.cssText = value; }
-    get innerHTML() { return inXML(this) ? [...this.childNodes].map(kid => new XMLSerializer().serializeToString(kid)).join('') : serialize(this._m, true) || own(this._m); }
+    get innerHTML() { return inXML(this) ? this._m.kids.map(of).map(kid => new XMLSerializer().serializeToString(kid)).join('') : serialize(this._m, true) || own(this._m); }
     set innerHTML(value) { setHTML(this, value); }
     get outerHTML() { return inXML(this) ? new XMLSerializer().serializeToString(this) : serialize(this._m); }
     set outerHTML(value) { const parent = this.parentNode; if (!parent) return; if (parent.nodeType === 9) throw new DOMException('Cannot replace the document element', 'NoModificationAllowedError'); reactionDepth++; try { this.replaceWith(parseFragment(value, parent.nodeType === 1 ? parent : null)); } finally { leave(); } }
@@ -2067,7 +2067,7 @@
       if (this.localName === 'video' && source && !(this._ready > 1)) resource(resolved(source), 'Poster').then(data => this._posterToken === token && decode(this, data)).catch(() => {});
     }
     _select(force = false) {
-      const element = this.getAttribute('src') === null ? [...this.children].find(child => child.localName === 'source' && child.hasAttribute('src') && (!child.type || this.canPlayType(child.type))) : this;
+      const element = this.getAttribute('src') === null ? this._m.kids.map(of).find(child => child.localName === 'source' && child.hasAttribute('src') && (!child.type || this.canPlayType(child.type))) : this;
       if (!element && !this._network) return;
       this._close();
       const token = this._token = {};
@@ -2653,11 +2653,11 @@
           else if (space !== ns && !attrs.has('xmlns')) out += ' xmlns="' + xmlText(space ?? '', true) + '"';
           for (const [key, space] of node._spaces ?? []) { const prefix = key.slice(0, key.indexOf(':')); if (attrs.has(key) && key.includes(':') && prefix !== 'xml' && prefix !== 'xmlns' && prefixes[prefix] !== space) { prefixes[prefix] = space; out += ' xmlns:' + prefix + '="' + xmlText(space, true) + '"'; } }
           for (const [key, value] of attrs) out += ' ' + key + '="' + xmlText(value, true) + '"';
-          const kids = (html && name === 'template' ? node.content : node).childNodes;
+          const kids = (html && name === 'template' ? node.content : node)._m.kids.map(of);
           if (!kids.length && (!html || voids.test(name))) { out += html ? ' />' : '/>'; continue; }
           out += '>'; stack.push('</' + name + '>');
           for (let i = kids.length; i--;) stack.push([kids[i], node.prefix ? attrs.get('xmlns') ?? ns : space, prefixes]);
-        } else { const kids = node.childNodes; for (let i = kids.length; i--;) stack.push([kids[i], ns, outer]); }
+        } else { const kids = node._m.kids; for (let i = kids.length; i--;) stack.push([of(kids[i]), ns, outer]); }
       }
       return out;
     }
@@ -2941,7 +2941,7 @@
       const range = this.ranges[0], caret = !!range?.collapsed && !!active?.isContentEditable && active.contains(range.startContainer);
       if (!range) return;
       const nodes = rangeNodes(range).map(({node,start,end}) => [node._id,start,end]);
-      if (caret && !nodes.length) { const { startContainer: parent, startOffset: offset } = range, child = parent.nodeType === 1 ? parent.childNodes[offset] ?? parent.lastChild : null; if (child?.localName === 'br') nodes.push([child._id, 0, 0]); }
+      if (caret && !nodes.length) { const { startContainer: parent, startOffset: offset } = range, child = parent.nodeType === 1 ? of(parent._m.kids[offset]) ?? parent.lastChild : null; if (child?.localName === 'br') nodes.push([child._id, 0, 0]); }
       call('dom.selection', 0, nodes, caret, sync);
     }
     addRange(range) { if (!this.rangeCount && range.startContainer.isConnected) this._setRange(range); }
@@ -5097,7 +5097,7 @@
     if (block === host) {
       let top = range.startContainer; while (top.parentNode !== host) top = top.parentNode;
       let next = top === host ? null : top.nextSibling; while (next && !/^(div|p|li|h[1-6]|blockquote|pre|ul|ol|table)$/.test(next.localName)) next = next.nextSibling;
-      if (next) tail.setEndBefore(next); else tail.setEnd(host, host.childNodes.length);
+      if (next) tail.setEndBefore(next); else tail.setEnd(host, host._m.kids.length);
       // Warning: the new line goes into the page before its content, so that undo records where the content went.
       const fragment = extract(), line = document.createElement('div'); host.insertBefore(line, next); line.append(fragment);
       if (!line.textContent && !line.querySelector('br')) line.replaceChildren(document.createElement('br'));
@@ -5113,7 +5113,7 @@
   const insertText = (range, text) => {
     const node = range.startContainer, at = range.startOffset;
     if (node.nodeType === 3) { node.insertData(at, text); return [node, at]; }
-    const before = node.childNodes[at - 1], after = node.childNodes[at], created = document.createTextNode(text);
+    const before = of(node._m.kids[at - 1]), after = of(node._m.kids[at]), created = document.createTextNode(text);
     if (before?.nodeType === 3) { const length = before.length; before.appendData(text); return [before, length]; }
     if (after?.nodeType === 3) { after.insertData(0, text); return [after, 0]; }
     const placeholder = [after, before].find(br => br?.localName === 'br' && !br.nextSibling && !br.previousSibling);
@@ -5209,9 +5209,9 @@
           if (last !== first && !last.contains(first) && last.isConnected && start.isConnected) {
             // Like Chrome, the <br> that ends the last block stays behind.
             if (last.lastChild?.localName === 'br') last.lastChild.remove();
-            const moved = [...last.childNodes]; let gone = last;
-            while (gone.parentNode !== target && !gone.parentNode.contains(first) && gone.parentNode.childNodes.every(node => node === gone || node.nodeType === 3 && !/[^ \t\n\r]/.test(node.data))) gone = gone.parentNode;
-            let after = start.nodeType === 3 ? start : start.childNodes[offset - 1];
+            const moved = last._m.kids.map(of); let gone = last;
+            while (gone.parentNode !== target && !gone.parentNode.contains(first) && gone.parentNode._m.kids.map(of).every(node => node === gone || node.nodeType === 3 && !/[^ \t\n\r]/.test(node.data))) gone = gone.parentNode;
+            let after = start.nodeType === 3 ? start : of(start._m.kids[offset - 1]);
             while (after && !after.nextSibling && after.parentNode !== first && after.parentNode !== target) after = after.parentNode;
             // Warning: move the nodes before the block goes, so that undo records the move.
             if (after) after.after(...moved); else start.prepend(...moved);
@@ -5224,10 +5224,10 @@
           // Text and inline elements that the delete emptied go, and the caret moves into the text beside them.
           let node = range.startContainer, at = range.startOffset;
           while (node !== target && (node.nodeType === 3 ? !node.length : emptyInline(node))) { at = index(node._m); const parent = node.parentNode; node.remove(); node = parent; }
-          for (let next = node.nodeType === 1 ? node.childNodes[at] : node.nextSibling; next && (emptyInline(next) || next.nodeType === 3 && !next.length);) { const gone = next; next = next.nextSibling; gone.remove(); }
+          for (let next = node.nodeType === 1 ? of(node._m.kids[at]) : node.nextSibling; next && (emptyInline(next) || next.nodeType === 3 && !next.length);) { const gone = next; next = next.nextSibling; gone.remove(); }
           // Like Chrome, a block that the delete emptied keeps a <br> for its line.
           if (node !== target && node.nodeType === 1 && blockTag.test(node.localName) && !node.firstChild) node.append(document.createElement('br'));
-          let before = node.nodeType === 1 && node.childNodes[at - 1], after = node.nodeType === 1 && node.childNodes[at];
+          let before = node.nodeType === 1 && of(node._m.kids[at - 1]), after = node.nodeType === 1 && of(node._m.kids[at]);
           while (before?.nodeType === 1 && !blockTag.test(before.localName) && before.lastChild) before = before.lastChild;
           while (after?.nodeType === 1 && !blockTag.test(after.localName) && after.firstChild) after = after.firstChild;
           if (before?.nodeType === 3) [node, at] = [before, before.length]; else if (after?.nodeType === 3) [node, at] = [after, 0];
@@ -5245,7 +5245,7 @@
           if (inside && lead) first.replaceData(0, lead === first.length ? 0 : lead, ' ');
           selection.collapse(first, inside ? 0 : lead);
         }
-        else if (inputType === 'insertLineBreak' && !plain) { const br = document.createElement('br'); range.insertNode(br); if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.data && !br.nextSibling.nextSibling) br.after(document.createElement('br')); selection.collapse(br.parentNode, br.parentNode.childNodes.indexOf(br) + 1); style = []; }
+        else if (inputType === 'insertLineBreak' && !plain) { const br = document.createElement('br'); range.insertNode(br); if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.data && !br.nextSibling.nextSibling) br.after(document.createElement('br')); selection.collapse(br.parentNode, index(br._m) + 1); style = []; }
         else {
           let [node, at] = text ? insertText(range, text) : [range.startContainer, range.startOffset];
           if (node.nodeType === 3 && !plain && !mark) {
@@ -5404,7 +5404,7 @@
     const id=++nextPick,list=[],items=[],rect=select.getBoundingClientRect();let selected=-1;
     const add=(option,group)=>{if(option.hidden)return;if(option._current)selected=items.length;list[items.length]=option;items.push([(group?'  ':'')+option.label,+disabled(option)]);};
     selectedness(select);
-    for(const kid of select.children){if(kid.localName==='option')add(kid);else if(kid.localName==='hr')items.push(null);else if(kid.localName==='optgroup'&&!kid.hidden){items.push([kid.label,1]);for(const option of kid.children)if(option.localName==='option')add(option,true);}}
+    for(const kid of select._m.kids.map(of)){if(kid.localName==='option')add(kid);else if(kid.localName==='hr')items.push(null);else if(kid.localName==='optgroup'&&!kid.hidden){items.push([kid.label,1]);for(const option of kid._m.kids.map(of))if(option.localName==='option')add(option,true);}}
     picks.set(id,[select,list]);const scheme=getComputedStyle(select).colorScheme;call('dom.selectPopup',{id,x:rect.x,y:rect.y,width:rect.width,height:rect.height,selected,items,dark:scheme.includes('dark')&&(!scheme.includes('light')||matchMedia('(prefers-color-scheme: dark)').matches)});
   };
   // The menu takes the pointerup of the press that opened it.

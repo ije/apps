@@ -309,6 +309,8 @@ fn child_lists_stay_true_after_page_writes() {
         check('an insert after the page spliced children', () => p.children.length === 3 && p.children[0] === a && p.children[1] === i && p.children[2] === b);
         p.childNodes.length = 0; p.insertBefore(b, a);
         check('an insert after the page cleared childNodes', () => [t, b, a, i].every((node, at) => p.childNodes[at] === node) && p.childNodes.length === 4);
+        const q = document.createElement('div'); q.innerHTML = '<a></a><b></b>'; q.childNodes.reverse(); q.children.length = 0;
+        check('the runtime reads the tree, not the arrays of the page', () => new XMLSerializer().serializeToString(q) === '<div xmlns="http://www.w3.org/1999/xhtml"><a></a><b></b></div>');
         "#,
   );
 }
