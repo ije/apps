@@ -27,7 +27,7 @@ mod declared;
 mod highlight;
 mod hints;
 mod memo;
-mod moves;
+pub(super) mod moves;
 mod node;
 pub(super) mod rank;
 pub(super) mod scope;

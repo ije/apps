@@ -1059,3 +1059,63 @@ fn a_counter_set_in_a_pseudo_element_counts_after_a_class_change() {
     );
   }
 }
+
+#[test]
+fn tree_changes_that_touch_no_counter_number_nothing() {
+  let filler = "<div><p>filler <b>x</b></p></div>".repeat(100);
+  for counted in [false, true] {
+    let style = if counted {
+      "<style>.c{counter-reset:s}.c p{counter-increment:s}.c p::before{content:counter(s)}</style><div class=c><p>a</p></div>"
+    } else {
+      ""
+    };
+    let mut doc = Document::parse(&format!("{style}<main id=m>{filler}</main>"));
+    let main = element(&doc, "#m");
+    let mut cache = StyleCache::default();
+    let mut last = None;
+    let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    let gone = doc.nodes[main].children[3];
+    doc.nodes[gone].parent = None;
+    doc.nodes[main].children.retain(|&child| child != gone);
+    let added = doc.nodes.len();
+    doc.nodes.push(crate::dom::Node {
+      tag: "i".into(),
+      parent: Some(main),
+      ..Default::default()
+    });
+    doc.nodes.get_mut(main).unwrap().children.push(added);
+    crate::style::cascade::moves::SCANNED.with(|scanned| scanned.set(0));
+    let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    assert_eq!(
+      crate::style::cascade::moves::SCANNED.with(|scanned| scanned.get()),
+      0
+    );
+    let scopes = |out: &ComputedStyles| {
+      out
+        .counting
+        .as_ref()
+        .map(|counting| counting.scopes.clone())
+    };
+    assert_eq!(scopes(&first).is_some(), counted);
+    if let (Some(a), Some(b)) = (scopes(&first), scopes(&out)) {
+      assert!(Rc::ptr_eq(&a, &b));
+    }
+  }
+}
+
+#[test]
+fn removing_a_plain_wrapper_of_counted_nodes_counts_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c id=c><p>a</p><div id=w><section><p>b</p></section></div><p id=z>z</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let (c, w, z) = (element(&doc, "#c"), element(&doc, "#w"), element(&doc, "#z"));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(out.generated(z).unwrap()[0].get(Prop::CONTENT), Some("\"3\""));
+  doc.nodes[w].parent = None;
+  doc.nodes[c].children.retain(|&child| child != w);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(out.generated(z).unwrap()[0].get(Prop::CONTENT), Some("\"2\""));
+}

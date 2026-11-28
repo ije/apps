@@ -54,7 +54,7 @@ impl NodePass<'_> {
     style_cache: &mut StyleCache,
     out: &mut ComputedStyles,
     orphans: &mut Vec<usize>,
-  ) -> (Vec<usize>, bool) {
+  ) -> (Vec<(usize, usize)>, bool) {
     let (doc, context, walk, scopes, shadows, previous, registry, theme) = (
       self.doc,
       self.context,
@@ -112,8 +112,10 @@ impl NodePass<'_> {
     let mut changed = std::mem::take(&mut style_cache.changed);
     style_cache.stamp += 1;
     let stamp = style_cache.stamp << 8;
-    // A fast pass numbers the counters again only when one of their inputs changed.
+    // A fast pass numbers the counters again only when one of their inputs changed. Each entry is a node that must
+    // count, or `usize::MAX`, and the node to number again from.
     let mut recount = Vec::new();
+    let counting = previous.is_some_and(|previous| previous.counting.is_some());
     if fast {
       mark_moves(
         doc,
@@ -123,7 +125,7 @@ impl NodePass<'_> {
         matches,
         out,
         &mut changed,
-        &mut recount,
+        counting.then_some(&mut recount),
         (&unstyled, &empty),
       );
     }
@@ -221,7 +223,7 @@ impl NodePass<'_> {
                             }))
                         || before.is_some_and(|before| list_item(before) != list_item(&styles[id]))
                     {
-                        recount.push(doc.nodes[id].parent.unwrap_or(id));
+                        recount.push((usize::MAX, doc.nodes[id].parent.unwrap_or(id)));
                     }
                 }
                 counters |= style_flags[id] & COUNTED != 0;

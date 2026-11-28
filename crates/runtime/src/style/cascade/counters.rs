@@ -3,7 +3,7 @@ use crate::css::{
 };
 use crate::dom::Document;
 use crate::style::cascade::TreeWalk;
-use crate::style::cascade::computed::{ComputedStyles, DISPLAY_NONE, ExtrasMap};
+use crate::style::cascade::computed::{COUNTED, ComputedStyles, DISPLAY_NONE, ExtrasMap};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
@@ -58,7 +58,7 @@ pub(crate) fn number_lists(
   out: &mut ComputedStyles,
   previous: Option<&ComputedStyles>,
   fast: bool,
-  mut dirty: Vec<usize>,
+  dirty: Vec<(usize, usize)>,
   counters: bool,
 ) {
   let ComputedStyles {
@@ -81,6 +81,11 @@ pub(crate) fn number_lists(
     return;
   }
   let trees: Rc<[usize]> = walk.trees.iter().map(|tree| tree.0).collect();
+  let mut dirty: Vec<usize> = dirty
+    .into_iter()
+    .filter(|&(id, _)| id == usize::MAX || list_item(&styles[id]) || style_flags[id] & COUNTED != 0)
+    .map(|(_, at)| at)
+    .collect();
   let mut state = match last {
     Some((previous, last)) if *last.trees == *trees => {
       list_items.clone_from(&previous.list_items);
