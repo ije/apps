@@ -190,6 +190,33 @@ fn finalization_registry_callbacks_run_after_gc_and_wake_the_thread_once() {
 }
 
 #[test]
+fn finalization_registry_errors_are_reported_and_the_other_callbacks_run() {
+  let listen = [
+    "process.on('uncaughtException', error => caught.push(error.message))",
+    "addEventListener('error', event => { event.preventDefault(); caught.push(event.error.message); })",
+  ];
+  let engines = [
+    JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap(),
+    page().0,
+  ];
+  for (engine, listen) in engines.iter().zip(listen) {
+    engine.eval(&format!("globalThis.caught=[];globalThis.released=0;{listen};globalThis.registry=new FinalizationRegistry(value=>{{released++;throw Error('boom '+value)}});(()=>{{for(let i=0;i<100;i++)registry.register({{}},i)}})()"), "test").unwrap();
+    engine.tick().unwrap();
+    engine.collect_garbage();
+    engine.tick().unwrap();
+    assert_eq!(
+      engine
+        .eval(
+          "[released > 90, caught.length === released, caught[0]?.startsWith('boom')].join()",
+          "test"
+        )
+        .unwrap(),
+      "true,true,true"
+    );
+  }
+}
+
+#[test]
 fn a_script_stopped_in_deferred_work_leaves_the_page_working() {
   let host = page().1;
   let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

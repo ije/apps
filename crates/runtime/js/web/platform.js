@@ -120,7 +120,7 @@ globalThis.__appsPlatform = (call, node, codec) => {
     if (/[^\x00-\xff]/.test(text)) throw new DOMException('Expected a binary string', 'InvalidCharacterError');
     return codec.encode(text, 1).toBase64();
   };
-  const codecs = new FinalizationRegistry(id => call('web.platform.compression.close', id));
+  const codecs = new FinalizationRegistry(id => { try { call('web.platform.compression.close', id); } catch {} });
   const transform = (format, decompress) => {
     format = String(format);
     if (!['gzip', 'deflate', 'deflate-raw'].includes(format)) throw new TypeError('Invalid compression format');

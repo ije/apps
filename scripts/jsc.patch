@@ -17,10 +17,10 @@ index 2eec0af71a6..fa882521192 100644
          throwException(globalObject, scope, toJS(globalObject, exception));
          return JSValue::encode(jsUndefined());
 diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
-index 81101c17f7a..479841aff65 100644
+index 81101c17f7a..3e8ed39c1cb 100644
 --- a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
 +++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
-@@ -27,11 +27,34 @@
+@@ -27,11 +27,35 @@
  #include "JSAPIGlobalObject.h"
  
  #include "GlobalObjectMethodTable.h"
@@ -45,6 +45,7 @@ index 81101c17f7a..479841aff65 100644
 +#include <wtf/text/MakeString.h>
 +#endif
  #include "StructureCreateInlines.h"
++#include "TopExceptionScope.h"
  
  namespace JSC {
  
@@ -55,7 +56,7 @@ index 81101c17f7a..479841aff65 100644
  const ClassInfo JSAPIGlobalObject::s_info = { "GlobalObject"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSAPIGlobalObject) };
  
  #if !JSC_OBJC_API_ENABLED
-@@ -44,10 +67,10 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
+@@ -44,10 +68,10 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
          &javaScriptRuntimeFlags,
          &shouldInterruptScriptBeforeTimeout,
          nullptr, // moduleTypeIsAllowed
@@ -70,7 +71,7 @@ index 81101c17f7a..479841aff65 100644
          nullptr, // moduleLoaderEvaluate
          &promiseRejectionTracker,
          &reportUncaughtExceptionAtEventLoop,
-@@ -64,6 +87,9 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
+@@ -64,18 +88,142 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
  #if USE(BUN_JSC_ADDITIONS)
          nullptr, // requireBuiltinModule
          nullptr, // nativeBinding
@@ -80,10 +81,23 @@ index 81101c17f7a..479841aff65 100644
  #endif
      };
      return &table;
-@@ -74,8 +100,120 @@ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globa
-     Base::reportUncaughtExceptionAtEventLoop(globalObject, exception);
  }
  
++// Errors of deferred work, like FinalizationRegistry callbacks, go to the global reportError(), as in browsers.
+ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObject, Exception* exception)
+ {
+-    Base::reportUncaughtExceptionAtEventLoop(globalObject, exception);
++    VM& vm = globalObject->vm();
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    JSValue report = globalObject->get(globalObject, Identifier::fromString(vm, "reportError"_s));
++    if (!scope.exception() && report.isCallable()) {
++        MarkedArgumentBuffer arguments;
++        arguments.append(exception->value());
++        call(globalObject, report, JSC::getCallData(report), jsUndefined(), arguments);
++    }
++    scope.clearExceptionExceptTermination();
++}
++
 +// A handler for a rejected promise calls the rejection callback with (promise, reason, true) in a microtask, so it
 +// can fire rejectionhandled. `await` adds handlers without `then`.
 +void JSAPIGlobalObject::promiseRejectionTracker(JSGlobalObject* globalObject, JSPromise* promise, JSPromiseRejectionOperation operation)
@@ -184,8 +198,8 @@ index 81101c17f7a..479841aff65 100644
 +    JSObject* meta = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
 +    meta->putDirect(vm, Identifier::fromString(vm, "url"_s), key);
 +    return meta;
-+}
-+
+ }
+ 
  #endif
  
 +template<typename Visitor>
@@ -1504,6 +1518,40 @@ index 7a808c5a5a6..9acb1d32dc1 100644
      bool m_runTasks { true };
      bool m_shouldStopRunLoopWhenAllTicketsFinish { false };
      bool m_currentlyRunningTask { false };
+diff --git a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
+index 110236ea101..bba5c6670c2 100644
+--- a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
++++ b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
+@@ -29,6 +29,7 @@
+ #include "AOTRemovableFeature.h"
+ #include "AbstractSlotVisitor.h"
+ #include "DeferredWorkTimer.h"
++#include "TopExceptionScope.h"
+ #include "GlobalObjectMethodTable.h"
+ #include "JSCInlines.h"
+ #include "JSInternalFieldObjectImplInlines.h"
+@@ -180,14 +181,19 @@ void JSFinalizationRegistry::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionSc
+ void JSFinalizationRegistry::runFinalizationCleanup(JSGlobalObject* globalObject)
+ {
+     VM& vm = globalObject->vm();
+-    auto scope = DECLARE_THROW_SCOPE(vm);
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     while (JSValue value = takeDeadHoldingsValue()) {
+         auto args = WTF::toArray<EncodedJSValue>({
+             JSValue::encode(value),
+         });
+         call(globalObject, callback(), ArgList { args.data(), args.size() }, "This should not be visible: please report a bug to bugs.webkit.org"_s);
+-        RETURN_IF_EXCEPTION(scope, void());
++        // A callback that throws is reported, and the other holdings still get their callbacks.
++        if (Exception* exception = scope.exception()) {
++            if (!scope.clearExceptionExceptTermination())
++                return;
++            globalObject->globalObjectMethodTable()->reportUncaughtExceptionAtEventLoop(globalObject, exception);
++        }
+     }
+ }
+ 
 diff --git a/Source/JavaScriptCore/runtime/JSGlobalObject.h b/Source/JavaScriptCore/runtime/JSGlobalObject.h
 index 72b4bf59581..9ec4f8bf939 100644
 --- a/Source/JavaScriptCore/runtime/JSGlobalObject.h
