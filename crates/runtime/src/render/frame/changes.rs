@@ -570,9 +570,8 @@ pub(super) fn remeasure(
 ) {
   dom.layout.measurements.noted.clear();
   dom.layout.measurements.lines.clear();
-  if dom.layout.cull.frame != cx.frame {
+  if dom.layout.cull.frame[..3] != cx.frame[..3] {
     dom.layout.measurements.boxes.clear();
-    // Text keeps the fonts that it resolved, so a font load must build it again.
     dom.layout.measurements.texts.clear();
     dom.layout.grids.clear();
     cx.view.walked.borrow_mut().clear();

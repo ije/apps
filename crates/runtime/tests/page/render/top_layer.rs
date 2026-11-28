@@ -330,3 +330,58 @@ fn view_transitions_cross_fade_captures_and_end() {
     )],
   );
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn popovers_that_open_or_close_build_only_their_boxes_and_the_boxes_around_them() {
+  let mut page = String::from(
+    "<body id=body style='margin:0'><style>.r{height:20px}#wrap{transform:translateX(0);position:relative;\
+     overflow:hidden;width:200px;height:100px}[popover]{display:block;width:100px;height:50px;padding:0;border:0;\
+     background:rgb(0,0,255)}[popover]:popover-open{background:rgb(255,0,0)}</style>\
+     <div id=wrap><div id=pop popover=manual><span id=inner>in</span></div></div>",
+  );
+  for index in 0..50 {
+    page.push_str(&format!("<div id=r{index} class=r>row {index}</div>"));
+  }
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            await load('pop.html');
+            const place = async name => console.log(name + ' ' + await run(`(r => [r.x, r.y, document.elementFromPoint(200, 150).id].join())(document.getElementById('pop').getBoundingClientRect())`) + ' ' + await pixel(200, 150));
+            await place('CLOSED');
+            await step('open', () => run("document.getElementById('pop').showPopover()"));
+            await place('OPEN');
+            await step('close', () => run("document.getElementById('pop').hidePopover()"));
+            await place('AGAIN');
+            await load('open.html');
+            await place('FRESH');
+            "#
+    ),
+    &[
+      ("pop.html", &page),
+      (
+        "open.html",
+        &format!("{page}<script>document.getElementById('pop').showPopover()</script>"),
+      ),
+    ],
+  );
+  let place = |name: &str| {
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("{text}")).to_owned()
+  };
+  // Bitmaps are BGRA, so the open popover is red.
+  assert!(place("OPEN ").ends_with(",pop 0,0,255"), "{text}");
+  assert_eq!(place("OPEN "), place("FRESH "), "{text}");
+  assert_eq!(place("AGAIN "), place("CLOSED "), "{text}");
+  assert_ne!(place("OPEN "), place("CLOSED "), "{text}");
+  for step in ["open", "close"]
+    .into_iter()
+    .filter(|_| cfg!(debug_assertions))
+  {
+    let built = built(&text, step);
+    assert!(
+      built.contains(&"pop") && !built.iter().any(|id| id.starts_with('r')),
+      "{step} builds {built:?}"
+    );
+  }
+}

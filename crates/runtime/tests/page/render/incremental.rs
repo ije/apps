@@ -793,3 +793,65 @@ fn columns_break_text_rows_and_move_kept_boxes_like_chrome() {
     "each column of the text takes pointer events"
   );
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn font_loads_build_only_the_boxes_that_use_the_family() {
+  let font = base64::Engine::encode(
+    &base64::engine::general_purpose::STANDARD,
+    include_bytes!("../../fonts/test.woff2"),
+  );
+  let mut page = format!(
+    "<body id=body style='margin:0;font:10px sans-serif'><style>@font-face{{font-family:Late;\
+     src:url(data:font/woff2;base64,{font});unicode-range:U+0416}}.r{{height:20px}}</style>\
+     <div id=box><p id=late style='font-family:Late,sans-serif;margin:0'><span id=a>AB</span></p>\
+     <p id=other style='font-family:Added,sans-serif;margin:0'><span id=b>AB</span></p></div>"
+  );
+  for index in 0..50 {
+    page.push_str(&format!("<div id=r{index} class=r>row {index}</div>"));
+  }
+  let add =
+    format!("new FontFace('Added', Uint8Array.from(atob('{font}'), c => c.charCodeAt(0)).buffer)");
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const widths = async name => console.log(name + ' ' + await run("['a', 'b'].map(id => document.getElementById(id).getBoundingClientRect().width).join()"));
+            await load('fonts.html');
+            await widths('BEFORE');
+            await step('range', () => run("document.getElementById('a').textContent = 'ABЖ'"));
+            await step('face', () => run("{add}; 0"));
+            await widths('AFTER');
+            await load('fresh.html');
+            await widths('FRESH');
+            "#
+    ),
+    &[
+      ("fonts.html", &page),
+      (
+        "fresh.html",
+        &format!(
+          "{}<script>{add}</script>",
+          page.replacen(">AB<", ">ABЖ<", 1)
+        ),
+      ),
+    ],
+  );
+  let widths = |name: &str| {
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("{text}")).to_owned()
+  };
+  // The added face draws `AB` 15px wide at 10px, unlike the fallback.
+  assert!(widths("AFTER ").ends_with(",15"), "{text}");
+  assert_ne!(widths("BEFORE "), widths("AFTER "), "{text}");
+  assert_eq!(widths("AFTER "), widths("FRESH "), "{text}");
+  for (step, own) in [("range", "late"), ("face", "other")]
+    .into_iter()
+    .filter(|_| cfg!(debug_assertions))
+  {
+    let built = built(&text, step);
+    assert!(
+      built.contains(&own) && !built.iter().any(|id| id.starts_with('r')),
+      "{step} builds {built:?}"
+    );
+  }
+}

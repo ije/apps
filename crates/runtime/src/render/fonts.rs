@@ -109,6 +109,8 @@ pub struct Fonts {
   // The rules whose faces were added, at their places.
   pub(crate) placed: Vec<Option<crate::css::sheet::FontFace>>,
   pub(crate) loads: u32,
+  // The families that got faces since the last frame.
+  pub(crate) families: Vec<String>,
   pub(crate) text: (u64, Vec<u64>),
   pub(crate) system: Option<std::rc::Rc<renderer::TextSystem>>,
 }
