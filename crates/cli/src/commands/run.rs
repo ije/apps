@@ -258,6 +258,14 @@ pub fn run(
         if !watch {
           return Ok(status.code().unwrap_or(1));
         }
+        // The runtime stops with 75 when an update does not fit its files.
+        if status.code() == Some(75) && running.is_some() {
+          if let Some(writer) = writer.take() {
+            let _ = writer.join();
+          }
+          bundle = running.take();
+          continue;
+        }
         println!("apps: App exited with {status}; waiting for changes");
       }
       if !watch {
@@ -515,7 +523,7 @@ fn same<'a>(
   count
 }
 
-// The changed files as `[kept start, kept end, new middle]`, or null when removed, and what each page whose
+// The changed files as `[kept start, kept end, new middle, old length]`, or null when removed, and what each page whose
 // files changed does: reload, or swap the text of its sheets when only CSS changed.
 fn update(
   old: &BBTreeMap<String, String>,
@@ -548,7 +556,10 @@ fn update(
     while !a.is_char_boundary(a.len() - end) {
       end -= 1;
     }
-    patch.insert(name.clone(), json!([start, end, &b[start..b.len() - end]]));
+    patch.insert(
+      name.clone(),
+      json!([start, end, &b[start..b.len() - end], a.len()]),
+    );
   }
   let mut pages = serde_json::Map::new();
   for page in new.keys().filter(|name| name.ends_with(".html")) {

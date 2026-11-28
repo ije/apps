@@ -325,3 +325,37 @@ fn a_bundle_on_its_own_descriptor_leaves_stdin_to_the_app() {
   );
   drop(sender);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_update_on_another_base_stops_the_app_for_a_restart() {
+  let code = "setTimeout(() => {}, 5000);";
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([
+      ("app.js".into(), format!("$appsDefine({definition});")),
+      ("index.html".into(), "<p>one</p>".into()),
+    ]),
+    ..Default::default()
+  };
+  let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .args(["--bundle-fd=0", "--check"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut input = child.stdin.take().unwrap();
+  serde_json::to_writer(&mut input, &bundle).unwrap();
+  let update = serde_json::json!({"files": {"index.html": [3, 4, "two", 99]}, "pages": {"index.html": "reload"}});
+  writeln!(input, "\n{update}").unwrap();
+  let output = child.wait_with_output().unwrap();
+  assert_eq!(
+    output.status.code(),
+    Some(75),
+    "{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+}

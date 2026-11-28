@@ -114,8 +114,8 @@ impl Desktop {
     Self::create(bundle, false)
   }
 
-  // Each line from `apps run` holds the changed files, as `[kept start, kept end, new middle]` or `null` for a
-  // removed file, and what each changed page does: `"reload"`, or a list of sheets to swap.
+  // Each line from `apps run` holds the changed files, as `[kept start, kept end, new middle, old length]` or
+  // `null` for a removed file, and what each changed page does: `"reload"`, or a list of sheets to swap.
   pub fn reload_from(&self, mut input: impl std::io::BufRead + Send + 'static) {
     let link = self.link.clone();
     let (mut pages, mut scripts) = (self.files.clone(), self.template.app.scripts.clone());
@@ -127,27 +127,25 @@ impl Desktop {
           .read_until(b'\n', &mut line)
           .is_ok_and(|read| read > 0)
         {
+          let (mut next_pages, mut next_scripts) = ((*pages).clone(), (*scripts).clone());
           let update = serde_json::from_slice::<serde_json::Value>(&line)
             .ok()
             .filter(|update| {
-              let (pages, scripts) = (Arc::make_mut(&mut pages), Arc::make_mut(&mut scripts));
               update["files"]
                 .as_object()
                 .into_iter()
                 .flatten()
                 .all(|(name, patch)| {
-                  let old = pages
+                  let old = next_pages
                     .get(name)
                     .map(String::as_bytes)
-                    .or_else(|| scripts.get(name).map(|bytes| &bytes[..]))
+                    .or_else(|| next_scripts.get(name).map(|bytes| &bytes[..]))
                     .unwrap_or_default();
                   let new = match patch.as_array().map(Vec::as_slice) {
-                    Some([start, end, middle]) => {
-                      let (start, end) = (
-                        start.as_u64().unwrap_or(u64::MAX) as usize,
-                        end.as_u64().unwrap_or(u64::MAX) as usize,
-                      );
-                      if start.saturating_add(end) > old.len() {
+                    Some([start, end, middle, length]) => {
+                      let [start, end, length] = [start, end, length]
+                        .map(|value| value.as_u64().unwrap_or(u64::MAX) as usize);
+                      if length != old.len() || start.saturating_add(end) > old.len() {
                         return false;
                       }
                       Some(
@@ -159,18 +157,19 @@ impl Desktop {
                         .concat(),
                       )
                     }
-                    _ => None,
+                    Some(_) => return false,
+                    None => None,
                   };
                   if name.ends_with(".html") {
                     match new.map(String::from_utf8) {
-                      Some(Ok(new)) => pages.insert(name.clone(), new),
+                      Some(Ok(new)) => next_pages.insert(name.clone(), new),
                       Some(Err(_)) => return false,
-                      None => pages.remove(name),
+                      None => next_pages.remove(name),
                     };
                   } else if name.starts_with("script-") {
                     match new {
-                      Some(new) => scripts.insert(name.clone(), new.into()),
-                      None => scripts.remove(name),
+                      Some(new) => next_scripts.insert(name.clone(), new.into()),
+                      None => next_scripts.remove(name),
                     };
                   }
                   true
@@ -178,13 +177,18 @@ impl Desktop {
             });
           match update {
             Some(update) => {
+              (pages, scripts) = (Arc::new(next_pages), Arc::new(next_scripts));
               *RELOADED.lock().unwrap_or_else(|error| error.into_inner()) =
                 Some((pages.clone(), scripts.clone()));
               link.page(ToPage::All(
                 serde_json::json!({"op":"reload","pages":update["pages"]}),
               ));
             }
-            None => eprintln!("apps: cannot read the bundle update"),
+            // `apps run` starts the app again with the whole bundle.
+            None => {
+              eprintln!("apps: the bundle update does not fit the app; restarting");
+              std::process::exit(75);
+            }
           }
           line.clear();
         }

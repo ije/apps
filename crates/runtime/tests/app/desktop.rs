@@ -1031,7 +1031,7 @@ fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
   assert_eq!(report[1], seen["index"][1], "The page reloaded");
   assert_eq!(report[2], "rgb(3, 3, 3),rgb(4, 4, 4)");
   let end = other.len() - "<b>one".len();
-  let update = serde_json::json!({"files": {"other.html": ["<b>".len(), end, "two"]}, "pages": {"other.html": "reload"}});
+  let update = serde_json::json!({"files": {"other.html": ["<b>".len(), end, "two", other.len()]}, "pages": {"other.html": "reload"}});
   writeln!(input, "{update}").unwrap();
   let report = next();
   assert_eq!(report[0], "other");

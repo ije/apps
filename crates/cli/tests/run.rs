@@ -356,7 +356,7 @@ mod process {
     assert_eq!(update["pages"], serde_json::json!({"index.html": "reload"}));
     let patch = update["files"].as_object().unwrap();
     assert_eq!(patch.len(), 1);
-    let [_, _, middle] = patch
+    let [_, _, middle, _] = patch
       .values()
       .next()
       .unwrap()
@@ -479,6 +479,40 @@ mod process {
     fs::write(app.root.join("child.js"), "console.log('child 2');").unwrap();
     has("child 2");
     assert_eq!(app.launches().lines().count(), 1);
+  }
+
+  #[test]
+  fn watch_restarts_an_app_whose_update_does_not_fit() {
+    let mut app = App::new();
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\n[ -f \"$APPS_RUN_BUNDLE.once\" ] && exec cat <&$fd > /dev/null\ntouch \"$APPS_RUN_BUNDLE.once\"\nhead -n 1 <&$fd > /dev/null\nexit 75\n",
+    )
+    .unwrap();
+    let main =
+      "import {BrowserWindow} from 'electron'; new BrowserWindow().loadFile('index.html');";
+    fs::write(app.root.join("index.js"), main).unwrap();
+    fs::write(
+      app.root.join("index.html"),
+      "<script type=module src=./page.js></script>",
+    )
+    .unwrap();
+    fs::write(app.root.join("page.js"), "console.log('page 1');").unwrap();
+    app.child = Some(
+      app
+        .command()
+        .arg("--watch")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    fs::write(app.root.join("page.js"), "console.log('page 2');").unwrap();
+    app.wait(2);
+    let bundle: apps_runtime::bundle::Bundle =
+      serde_json::from_slice(&fs::read(app.directory.path().join("bundle.json")).unwrap()).unwrap();
+    assert!(bundle.files.values().any(|code| code.contains("page 2")));
   }
 
   #[test]
