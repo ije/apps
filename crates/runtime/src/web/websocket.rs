@@ -205,6 +205,15 @@ impl State {
             .headers_mut()
             .insert("sec-websocket-protocol", protocols.join(", ").parse()?);
         }
+        if let Some(headers) = args[2].as_object() {
+          ensure!(!renderer, "Pages can't set WebSocket headers");
+          for (name, value) in headers {
+            request.headers_mut().append(
+              hyper::header::HeaderName::from_bytes(name.as_bytes())?,
+              value.as_str().context("Expected a header value")?.parse()?,
+            );
+          }
+        }
         let id = self.start(async move {
           let host = url.host_str().context("Missing WebSocket host")?;
           let port = url

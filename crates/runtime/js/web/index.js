@@ -558,10 +558,13 @@ globalThis.__appsWeb = (call, codec) => {
         if (address.protocol === 'http:') address.protocol = 'ws:';
         if (address.protocol === 'https:') address.protocol = 'wss:';
         if (!['ws:', 'wss:'].includes(address.protocol) || address.hash) throw new DOMException('Invalid WebSocket URL', 'SyntaxError');
+        // As in Node, outside pages the second argument can be `{ protocols, headers }`.
+        let headers = null;
+        if (typeof protocols === 'object' && protocols !== null && !(Symbol.iterator in protocols)) ({ protocols = [], headers = null } = protocols);
         protocols = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
         if (new Set(protocols).size !== protocols.length || protocols.some(p => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(p))) throw new DOMException('Invalid WebSocket protocols', 'SyntaxError');
         this.url = address.href;
-        this._socket = call('web.socket.connect', this.url, protocols);
+        this._socket = call('web.socket.connect', this.url, protocols, headers && Object.fromEntries(new Headers(headers)));
       }
       sockets.set(this._socket, this);
     }

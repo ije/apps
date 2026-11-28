@@ -970,7 +970,10 @@ fn node_http_and_websocket_adapters() {
         const wss=new __apps.ws.WebSocketServer({server});wss.on('connection',ws=>ws.on('message',data=>ws.send(data)));
         const ws=new __apps.ws.WebSocket(`ws://127.0.0.1:${address.port}/`);
         const result=await new Promise((resolve,reject)=>{ws.on('open',()=>ws.send('echo'));ws.on('message',data=>resolve(data.toString()));ws.on('error',reject);});
-        assert(result==='echo','WebSocket adapter');ws.close();wss.close();server.close();
+        assert(result==='echo','WebSocket adapter');ws.close();
+        const seen=new Promise(resolve=>wss.once('connection',(_,request)=>resolve([request.headers['x-token'],request.headers['sec-websocket-protocol']])));
+        const headed=new WebSocket(`ws://127.0.0.1:${address.port}/`,{protocols:['chat'],headers:{'X-Token':'abc'}});
+        const [token,protocol]=await seen;assert(token==='abc'&&protocol==='chat','WebSocket headers '+token+' '+protocol);headed.close();wss.close();server.close();
     "#,
   );
 }
