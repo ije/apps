@@ -262,3 +262,15 @@ fn url_search_params_subclasses_can_override_keys_and_entries() {
     "#,
   );
 }
+
+#[test]
+fn large_downloads_take_buffered_bytes_in_one_event() {
+  run(
+    r#"
+        const {assert,http}=__apps,size=8<<20,server=http.createServer((req,res)=>res.end(Buffer.alloc(size,1)));
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const [bytes,events]=await new Promise(resolve=>http.get({host:'127.0.0.1',port:server.address().port,agent:false},res=>{let bytes=0,events=0;res.socket.on('data',chunk=>{bytes+=chunk.length;events++;});res.resume();res.on('end',()=>resolve([bytes,events]));}));
+        assert.ok(bytes>size/2&&events<size/16384,`${events} events`);server.close();
+    "#,
+  );
+}

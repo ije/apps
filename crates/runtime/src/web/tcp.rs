@@ -273,17 +273,45 @@ async fn run(
           let Ok(permit) = output.reserve().await else {
             return Ok(());
           };
-          let size = match reader.read(&mut bytes).await {
+          let mut size = match reader.read(&mut bytes).await {
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => 0,
             result => result.map_err(io("read"))?,
           };
-          permit.send(if size == 0 {
+          let (mut data, mut last) = (bytes[..size].to_vec(), None);
+          // After a full read, take what already waits in the socket into the same event.
+          while size == bytes.len() && data.len() < 256 << 10 {
+            match futures_util::FutureExt::now_or_never(reader.read(&mut bytes)) {
+              Some(Ok(more @ 1..)) => {
+                data.extend_from_slice(&bytes[..more]);
+                size = more;
+              }
+              None => break,
+              result => {
+                last = result;
+                break;
+              }
+            }
+          }
+          let ended = data.is_empty();
+          permit.send(if ended {
             json!({"kind":"end"}).into()
           } else {
-            Payload::with_bytes(json!({"kind":"data"}), "bytes", bytes[..size].to_vec())
+            Payload::with_bytes(json!({"kind":"data"}), "bytes", data)
           });
           wake.wake();
-          if size == 0 {
+          if ended {
+            return Ok(());
+          }
+          if let Some(result) = last {
+            if let Err(error) = result
+              && error.kind() != std::io::ErrorKind::UnexpectedEof
+            {
+              return Err(io("read")(error));
+            }
+            if let Ok(permit) = output.reserve().await {
+              permit.send(json!({"kind":"end"}).into());
+              wake.wake();
+            }
             return Ok(());
           }
         }
