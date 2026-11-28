@@ -1965,6 +1965,9 @@ fn structured_clone_follows_chrome() {
         const back=await new Promise(resolve=>{{echo.once('message',resolve);echo.postMessage(cloneCases());}});
         assert.strictEqual(cloneCheck(back),cloneExpected);await echo.terminate();
         for(const value of [()=>1,Symbol('s'),{{f(){{}}}},new WeakMap(),Promise.resolve()])assert.throws(()=>structuredClone(value),{{name:'DataCloneError',message:'An object could not be cloned.'}});
+        const detached=new ArrayBuffer(4);detached.transfer();
+        assert.throws(()=>structuredClone(detached),{{name:'DataCloneError'}});assert.throws(()=>structuredClone(1,{{transfer:[detached]}}),{{name:'DataCloneError'}});
+        const bare=new Error('x');delete bare.stack;assert.strictEqual(structuredClone(bare).stack,undefined);
     "#
   ));
 }

@@ -9,7 +9,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   const shared = value => globalThis.SharedArrayBuffer !== undefined && value instanceof SharedArrayBuffer;
   // A compiled module and a shared memory are the same object in every thread that gets them.
   const wasm = value => globalThis.WebAssembly !== undefined && (value instanceof WebAssembly.Memory || value instanceof WebAssembly.Module);
-  const uncloneable = () => { throw new DOMException('An object could not be cloned.', 'DataCloneError'); };
+  const uncloneable = () => { throw new DOMException('An object could not be cloned.', 'DataCloneError'); }, detached = () => { throw new DOMException('An ArrayBuffer is detached and could not be cloned.', 'DataCloneError'); };
   // Dropped files keep their index on the way to the preload script, for `webUtils.getPathForFile()`.
   const files = new WeakMap(), errors = /^(Eval|Range|Reference|Syntax|Type|URI)Error$/, boxes = [Number, String, Boolean, BigInt];
   const TypedArray = Object.getPrototypeOf(Uint8Array), typedName = Object.getOwnPropertyDescriptor(TypedArray.prototype, Symbol.toStringTag).get;
@@ -57,7 +57,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
       else if (globalThis.ImageBitmap && value instanceof ImageBitmap) { const [width, height, bytes] = value._wire(); fresh.add(bytes.buffer); node = ['bitmap', width, height, visit(bytes.buffer)]; }
       else if (globalThis.ElementImage && value instanceof ElementImage) { const [size, bytes] = value._wire(); fresh.add(bytes.buffer); node = ['element', size, visit(bytes.buffer)]; }
       else if (globalThis.OffscreenCanvas && value instanceof OffscreenCanvas) { if (!transfer?.includes(value)) throw new DOMException('An OffscreenCanvas must be transferred', 'DataCloneError'); node = ['offscreen', ...value._wire()]; }
-      else if (value instanceof ArrayBuffer) node = ['buffer', buffers ? buffers.push(value) - 1 : new Uint8Array(value).toBase64()];
+      else if (value instanceof ArrayBuffer) node = value.detached ? detached() : ['buffer', buffers ? buffers.push(value) - 1 : new Uint8Array(value).toBase64()];
       else if (shared(value)) node = ['buffer', buffers ? buffers.push(value) - 1 : uncloneable()];
       else if (wasm(value)) node = ['wasm', buffers ? buffers.push(value) - 1 : uncloneable()];
       else if (ArrayBuffer.isView(value)) node = ['view', typedName.call(value) ?? 'DataView', visit(value.buffer), value.byteOffset, value.byteLength];
@@ -118,7 +118,8 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
         case 'array': result = []; break;
         case 'object': result = {}; break;
         case 'dom': result = new DOMException(node[2], node[1]); break;
-        case 'error': result = new (errors.test(node[1]) ? globalThis[node[1]] : Error)(node[2] ?? undefined); if (node[3] !== null) result.stack = node[3]; break;
+        // As in Chrome, an error without a stack gets none, not the frames of this decode.
+        case 'error': result = new (errors.test(node[1]) ? globalThis[node[1]] : Error)(node[2] ?? undefined); if (node[3] === null) delete result.stack; else result.stack = node[3]; break;
         case 'boxed': result = Object(visit(node[1])); break;
         case 'wasm': result = (received ??= buffers())[node[1]]; break;
         case 'blob': result = node[3] === null ? new Blob([visit(node[2])], { type: node[1] }) : new File([visit(node[2])], node[3], { type: node[1], lastModified: node[4] }); if (node[5] != null) files.set(result, node[5]); break;
@@ -138,6 +139,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   const transfers = options => {
     const values = Array.from(Array.isArray(options) ? options : options?.transfer ?? []);
     if (new Set(values).size !== values.length || values.some(v => !(v instanceof ArrayBuffer) && !(globalThis.ImageBitmap && v instanceof ImageBitmap) && !(globalThis.OffscreenCanvas && v instanceof OffscreenCanvas) && !(globalThis.ElementImage && v instanceof ElementImage))) throw new DOMException('Only ArrayBuffer, ImageBitmap, ElementImage and OffscreenCanvas can be transferred', 'DataCloneError');
+    if (values.some(v => v instanceof ArrayBuffer && v.detached)) detached();
     return values;
   };
   // Memory that the sender gives up, and shared memory, go as a number from `take`. The native side copies other
