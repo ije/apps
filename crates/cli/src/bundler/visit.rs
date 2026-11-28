@@ -338,6 +338,8 @@ impl Builder {
       required: Vec::new(),
       requires: Vec::new(),
       aliases: Vec::new(),
+      paths: HashMap::new(),
+      views: Vec::new(),
       resolved: serde_json::Map::new(),
       error: None,
     };
@@ -741,6 +743,9 @@ struct Linker<'a, 'b> {
   resolved: serde_json::Map<String, Value>,
   requires: Vec<oxc_semantic::SymbolId>,
   aliases: Vec<(oxc_semantic::SymbolId, &'static str)>,
+  // The paths that `const` bindings hold, and the options of system web views, which run no preload.
+  paths: HashMap<oxc_semantic::SymbolId, PathBuf>,
+  views: Vec<oxc_span::Span>,
   error: Option<anyhow::Error>,
 }
 
@@ -798,6 +803,15 @@ impl<'a> Linker<'a, '_> {
         "__dirname" => Some(folder),
         _ => None,
       },
+      Expression::Identifier(name) => self
+        .paths
+        .get(
+          &self
+            .scoping
+            .get_reference(name.reference_id())
+            .symbol_id()?,
+        )
+        .cloned(),
       Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
         "url" | "filename" if meta(&member.object) => Some(file()),
         "dirname" if meta(&member.object) => Some(folder),
@@ -901,6 +915,20 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
     walk_mut::walk_variable_declarator(self, declarator);
   }
 
+  fn visit_variable_declaration(&mut self, declaration: &mut VariableDeclaration<'a>) {
+    if declaration.kind == VariableDeclarationKind::Const {
+      for declarator in &declaration.declarations {
+        if let (BindingPattern::BindingIdentifier(name), Some(init)) =
+          (&declarator.id, declarator.init.as_ref())
+          && let Some(path) = self.local_path(init)
+        {
+          self.paths.insert(name.symbol_id(), path);
+        }
+      }
+    }
+    walk_mut::walk_variable_declaration(self, declaration);
+  }
+
   fn visit_import_specifier(&mut self, specifier: &mut ImportSpecifier<'a>) {
     let imported = specifier.imported.name();
     if specifier.local.name != imported
@@ -962,6 +990,17 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
         Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
         _ => None,
       };
+      let view = match &*expression {
+        Expression::NewExpression(view)
+          if matches!(name(&view.callee), Some("WebContentsView" | "BrowserView")) =>
+        {
+          match view.arguments.first() {
+            Some(Argument::ObjectExpression(options)) => Some(options.span),
+            _ => None,
+          }
+        }
+        _ => None,
+      };
       let script = match expression {
         Expression::NewExpression(worker)
           if matches!(name(&worker.callee), Some("Worker" | "SharedWorker")) =>
@@ -1007,20 +1046,45 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
             _ => None,
           })
       }
+      self.views.extend(view);
       if self.builder.realm == Realm::Main
         && let Expression::ObjectExpression(options) = &mut *expression
+        && !self.views.contains(&options.span)
         && let Some(Expression::ObjectExpression(preferences)) = named(options, "webPreferences")
         && let Some(preload) = named(preferences, "preload")
-        && let Some(path) = self.local_path(preload)
+        && !preload.is_null()
+        && !preload.is_undefined()
       {
-        let path = resolve_file(&path, entry_fields(false, false))
-          .with_context(|| format!("Cannot find the preload {}", path.display()))?;
-        self.cacheable = false;
-        let index = self.builder.shared.chunk(path, Realm::Preload)?;
-        let value = self
-          .allocator
-          .alloc_str(&format!("apps:///script-{index}.js"));
-        *preload = Expression::new_string_literal(preload.span(), value, None, &self.ast);
+        let app = !self
+          .path
+          .components()
+          .any(|part| part.as_os_str() == "node_modules");
+        match self
+          .local_path(preload)
+          .map(|path| (resolve_file(&path, entry_fields(false, false)), path))
+        {
+          Some((Ok(path), _)) => {
+            self.cacheable = false;
+            let index = self.builder.shared.chunk(path, Realm::Preload)?;
+            let value = self
+              .allocator
+              .alloc_str(&format!("apps:///script-{index}.js"));
+            *preload = Expression::new_string_literal(preload.span(), value, None, &self.ast);
+          }
+          Some((Err(error), path)) if app => {
+            return Err(error.context(format!("Cannot find the preload {}", path.display())));
+          }
+          None
+            if app
+              && !matches!(preload, Expression::StringLiteral(literal) if literal.value.starts_with("apps:///")) =>
+          {
+            eprintln!(
+              "apps: warning: the build can't read the webPreferences.preload path in {}, so it does not run",
+              self.path.display()
+            )
+          }
+          _ => {}
+        }
       }
       if let Expression::NewExpression(url) = expression
         && url.callee.is_specific_id("URL")
