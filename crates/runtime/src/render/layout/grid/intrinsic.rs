@@ -231,6 +231,7 @@ fn measure(
   let depth = (measured.depth)
     .and_then(|(at, depth)| {
       up(Some(id))
+        .take(257)
         .position(|node| node == at)
         .map(|steps| depth + steps)
     })
