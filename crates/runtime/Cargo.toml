@@ -5,12 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-aes = "0.9.4"
 anyhow.workspace = true
 base64.workspace = true
 bbtree.workspace = true
 bytes = "1.12.1"
-chacha20 = { version = "0.10.2", default-features = false, features = ["cipher"] }
 cpal.workspace = true
 cssparser = "0.38.0"
 crc32fast = "1.5.5"
@@ -63,6 +61,7 @@ rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "2e7216c20ac2a75d
 wuff = "0.2.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+aes = "0.9.4"
 apps-webgpu = { path = "../webgpu" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

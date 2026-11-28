@@ -1557,6 +1557,7 @@ fn node_aes_cbc_ctr_and_streamed_aeads_match_node() {
         both('aes-128-ctr',k16,Buffer.from('ff'.repeat(16),'hex'),'counter wraps past 2^128 here!!!!','5e2db4405c9b19c1a850590959b85029f78de23c3f7eb43f9c7b8a993c6afe7b12');
         both('aes-256-ctr',k,Buffer.from('000000000000000000000000ffffffff','hex'),'carry into the high bits of the counter','a849fece1712fcd2c3688549c38f9a2213819bbfa65e93bdc98765b02f27747413b504711388a7');
         both('aes-192-ctr',k24,iv,'short','0021867ce7');
+        both('aes-128-ctr',k16,Buffer.from('0000000000000000fffffffffffffffe','hex'),'carry past 2^64 '.repeat(4),'c9f0b2809d649dd540cd65701c8d9e4fb88ff7c034248d3c0a4dfb11279417f7f22384f3f8a59ea29f42159e211e16ef82152669c758f34cd0ea0817e1df0f62');
         const chacha=crypto.createCipheriv('chacha20-poly1305',k,Buffer.alloc(12,3),{authTagLength:16});
         assert.strictEqual(Buffer.concat([chacha.update('chacha streaming '),chacha.update('in two parts'),chacha.final()]).toString('hex'),'ed60e7280e21ea58c6a52cd1b92227d75d197077bd0153a811ee33965c');
         assert.strictEqual(chacha.getAuthTag().toString('hex'),'8d772b3bc5aa4ef486a73da0101d4a34');
@@ -1584,6 +1585,9 @@ fn node_aes_cbc_ctr_and_streamed_aeads_match_node() {
         assert.deepStrictEqual(await s.exportKey('jwk',ctr),{key_ops:['encrypt','decrypt'],ext:true,alg:'A256CTR',kty:'oct',k:'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'});
         const name=promise=>promise.then(()=>'none',error=>error.name);
         assert.deepStrictEqual([await name(s.decrypt({name:'AES-CBC',iv:new Uint8Array(16)},cbc,new Uint8Array(16))),await name(s.encrypt({name:'AES-CTR',counter,length:0},ctr,new Uint8Array(4)))],['OperationError','OperationError']);
+        const zero=await s.importKey('raw',new Uint8Array(16),'AES-CTR',false,['encrypt']),full=new Uint8Array(16).fill(255),wrap=(length,size)=>s.encrypt({name:'AES-CTR',counter:full,length},zero,new Uint8Array(size)).then(data=>Buffer.from(data).toString('hex').slice(0,80),error=>error.name);
+        assert.deepStrictEqual([await wrap(1,32),await wrap(1,33),await wrap(8,4096),await wrap(8,4097),await name(s.encrypt({name:'AES-CTR',counter:full},zero,new Uint8Array(4)))],
+          ['3f5b8cc9ea855a0afa7347d23e8d664e5c005e72c1418c44f569f2ea33ba54f3','OperationError','3f5b8cc9ea855a0afa7347d23e8d664e3bd141ee84a0e6414a26e7a4f281f8a232a9d98f0375f170','OperationError','TypeError']);
         const generated=await s.generateKey({name:'AES-CBC',length:128},true,['encrypt']);assert.deepStrictEqual([generated.algorithm.name,generated.algorithm.length],['AES-CBC',128]);
     "##,
   );

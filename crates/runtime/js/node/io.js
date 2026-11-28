@@ -166,7 +166,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
   const invalidTag = length => Object.assign(new TypeError(`Invalid authentication tag length: ${length}`), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
   const invalidState = name => Object.assign(new Error(`Invalid state for operation ${name}`), { code: 'ERR_CRYPTO_INVALID_STATE' });
   class Cipher extends stream.Transform {
-    #decrypt; #key; #iv; #mode; #chunks = []; #aad = new Uint8Array(0); #tag = null; #tagLength = 16; #done = false; #size = 0; #decoder = null; #rest = Buffer.alloc(0); #padding = true;
+    #decrypt; #key; #iv; #mode; #chunks = []; #aad = new Uint8Array(0); #tag = null; #tagLength = 16; #done = false; #size = 0; #decoder = null; #rest = Buffer.alloc(0); #padding = true; #counter; #pad = new Uint8Array(0);
     constructor(decrypt, algorithm, key, iv, options) {
       super();
       const match = /^(?:aes(128|192|256)|aes-(128|192|256)-(cbc|ctr)|aes-(128|256)-(gcm)|(chacha20-poly1305))$/i.exec(algorithm);
@@ -178,6 +178,8 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
       const length = options?.authTagLength;
       if (length !== undefined && !(Number.isInteger(length) && (decrypt ? length === 16 : length === 4 || length === 8 || length >= 12 && length <= 16))) throw invalidTag(length);
       this.#tagLength = length ?? 16;
+      // GCM encrypts with AES-CTR from counter 2 in the last 32 bits.
+      this.#counter = this.#mode === 'gcm' ? Buffer.concat([this.#iv, Buffer.of(0, 0, 0, 2)]) : this.#iv;
     }
     _transform(chunk, encoding, callback) { callback(null, this.update(chunk, encoding)); }
     _flush(callback) { try { callback(null, this.final()); } catch (error) { callback(error); } }
@@ -187,15 +189,24 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
       if (this.#done) throw Object.assign(new Error('Unsupported state'), { code: 'ERR_CRYPTO_INVALID_STATE' });
       let bytes = input(data, inputEncoding), out;
       if (this.#mode === 'cbc') {
-        if (this.#rest.length) bytes = Buffer.concat([this.#rest, bytes]);
         // A decipher keeps the last block for final(), which removes the padding.
-        const end = Math.max(0, bytes.length - (bytes.length % 16 || (this.#decrypt && this.#padding ? 16 : 0)));
-        this.#rest = Buffer.from(bytes.subarray(end));
-        out = output(call('web.crypto.aes', 'cbc', this.#key, this.#iv, bytes.subarray(0, end), this.#decrypt, false));
-        if (end) this.#iv = Buffer.from((this.#decrypt ? bytes : out).subarray(end - 16, end));
+        const length = this.#rest.length + bytes.length, end = Math.max(0, length - (length % 16 || (this.#decrypt && this.#padding ? 16 : 0)));
+        if (end) {
+          const head = end - this.#rest.length;
+          out = output(call('web.crypto.aes', 'cbc', this.#key, this.#iv, head === bytes.length ? bytes : bytes.subarray(0, head), this.#decrypt, false, null, this.#rest.length ? this.#rest : null));
+          this.#iv = Buffer.from((this.#decrypt ? (head >= 16 ? bytes.subarray(head - 16, head) : Buffer.concat([this.#rest, bytes]).subarray(end - 16, end)) : out.subarray(end - 16, end)));
+          this.#rest = Buffer.from(bytes.subarray(head));
+        } else { out = Buffer.alloc(0); this.#rest = Buffer.concat([this.#rest, bytes]); }
+      } else if (this.#mode === 'chacha20-poly1305') {
+        // ring has no ChaCha20 keystream, so it seals zeros. The pad doubles, so the work stays linear.
+        const end = this.#size + bytes.length;
+        if (end > this.#pad.length) { const size = Math.max(end, this.#pad.length * 2, 4096); this.#pad = output(call('web.crypto.encrypt', this.#key, this.#iv, new Uint8Array(0), new Uint8Array(size), null, this.#mode)).subarray(0, size); }
+        out = Buffer.allocUnsafe(bytes.length);
+        for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] ^ this.#pad[this.#size + i];
+        this.#chunks.push(Buffer.from(bytes));
+        this.#size = end;
       } else {
-        // GCM encrypts with AES-CTR from counter 2 in the last 32 bits, and ChaCha20-Poly1305 with ChaCha20 from block 1.
-        out = output(this.#mode === 'chacha20-poly1305' ? call('web.crypto.chacha20', this.#key, this.#iv, bytes, this.#size) : call('web.crypto.aes', 'ctr', this.#key, this.#mode === 'gcm' ? Buffer.concat([this.#iv, Buffer.of(0, 0, 0, 2)]) : this.#iv, bytes, false, this.#size, this.#mode === 'gcm' ? 32 : 128));
+        out = output(call('web.crypto.aes', 'ctr', this.#key, this.#counter, bytes, false, this.#size, this.#mode === 'gcm' ? 32 : 128));
         if (this.#aead) this.#chunks.push(Buffer.from(bytes));
         this.#size += bytes.length;
       }
@@ -219,6 +230,7 @@ globalThis.__appsNodeIO = ({ call, sync, asyncCall, output, codes, Buffer, strea
         } else {
           const sealed = output(call('web.crypto.encrypt', this.#key, this.#iv, this.#aad, data, null, this.#mode === 'gcm' ? null : this.#mode));
           this.#tag = sealed.subarray(sealed.length - 16);
+          this.#pad = new Uint8Array(0);
         }
       }
       return outputEncoding && outputEncoding !== 'buffer' ? this.#text(out, outputEncoding) + (this.#decoder?.end() ?? '') : out;

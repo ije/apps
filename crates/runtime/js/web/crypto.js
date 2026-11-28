@@ -144,7 +144,12 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
   const cipher = (operation, usage = operation) => async (algorithm, key, input) => {
     const data = access(key, usage, algorithm), kind = data.algorithm.name;
     if (!aes(kind) || (kind === 'AES-GCM' && algorithm.tagLength !== undefined && algorithm.tagLength !== 128)) fail('Only AES-GCM with a 128 bit tag, AES-CBC and AES-CTR are supported');
-    if (kind === 'AES-CTR' && !(algorithm.length >= 1 && algorithm.length <= 128)) fail('Invalid counter length', 'OperationError');
+    if (kind === 'AES-CTR') {
+      if (typeof algorithm.length !== 'number') throw new TypeError('Expected a counter length');
+      if (!(algorithm.length >= 1 && algorithm.length <= 128)) fail('Invalid counter length', 'OperationError');
+      // More blocks than counter values would use one keystream block twice.
+      if (Math.ceil(bytes(input).length / 16) > 2 ** algorithm.length) fail('The input is too long for the counter length', 'OperationError');
+    }
     const args = kind === 'AES-GCM' ? ['web.crypto.' + operation, data.private, bytes(algorithm.iv), algorithm.additionalData ? bytes(algorithm.additionalData) : [], bytes(input)] : ['web.crypto.aes', kind.slice(4).toLowerCase(), data.private, bytes(kind === 'AES-CBC' ? algorithm.iv : algorithm.counter), bytes(input), operation === 'decrypt', kind === 'AES-CBC' || 0, algorithm.length];
     try { return decodeBytes(call(...args)).buffer; }
     catch (error) { fail(error.message, 'OperationError'); }
