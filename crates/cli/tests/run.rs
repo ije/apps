@@ -422,6 +422,66 @@ mod process {
   }
 
   #[test]
+  fn forked_children_of_preloads_find_their_code_after_changes() {
+    let mut app = App::new();
+    let reloads = app.directory.path().join("reloads");
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$APPS_DEV_BUNDLE\" >> \"$APPS_RUN_LOG\"\nexec cat <&$fd > \"$APPS_RUN_RELOADS\"\n",
+    )
+    .unwrap();
+    fs::write(
+      app.root.join("package.json"),
+      r#"{"main":"index.js","preload":"preload.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+      app.root.join("index.js"),
+      "import {BrowserWindow} from 'electron'; new BrowserWindow().loadFile('index.html');",
+    )
+    .unwrap();
+    fs::write(app.root.join("index.html"), "<p>page</p>").unwrap();
+    fs::write(
+      app.root.join("preload.js"),
+      "import {fork} from 'node:child_process'; fork(import.meta.resolve('./child.js'));",
+    )
+    .unwrap();
+    fs::write(app.root.join("child.js"), "console.log('child 1');").unwrap();
+    app.child = Some(
+      app
+        .command()
+        .arg("--watch")
+        .env("APPS_RUN_RELOADS", &reloads)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    let path = PathBuf::from(app.launches().trim());
+    let has = |text: &str| {
+      let deadline = Instant::now() + Duration::from_secs(60);
+      loop {
+        let found = fs::read(&path)
+          .ok()
+          .and_then(|bytes| serde_json::from_slice::<apps_runtime::bundle::Bundle>(&bytes).ok())
+          .is_some_and(|bundle| bundle.files.values().any(|code| code.contains(text)));
+        if found {
+          return;
+        }
+        assert!(
+          Instant::now() < deadline,
+          "Expected {text} in the dev bundle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+      }
+    };
+    has("child 1");
+    fs::write(app.root.join("child.js"), "console.log('child 2');").unwrap();
+    has("child 2");
+    assert_eq!(app.launches().lines().count(), 1);
+  }
+
+  #[test]
   fn dev_apps_read_the_terminal_on_stdin() {
     let app = App::new();
     fs::write(

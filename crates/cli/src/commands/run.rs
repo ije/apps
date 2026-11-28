@@ -354,6 +354,13 @@ pub fn run(
             let (assets, _) = (std::mem::take(&mut asset), std::mem::take(&mut addon));
             if !restart && let Some(old) = &running {
               let (patch, pages) = update(old, &next, assets);
+              let chunks = headless(&next);
+              if let Some(path) = &dev_bundle
+                && !main_files(old, &chunks).eq(main_files(&next, &chunks))
+                && let Err(error) = write_dev_bundle(path, &next)
+              {
+                eprintln!("apps: {error:#}");
+              }
               if pages.is_empty() {
                 continue;
               }
@@ -422,9 +429,19 @@ pub fn run(
   result
 }
 
-// Forked children read script chunks of main from this file, so replace it whole.
+// The chunks that main and children like `fork()` can run without a window, with what they load.
+fn headless(files: &BBTreeMap<String, String>) -> BTreeSet<String> {
+  let mut chunks = reach(files, "app.js");
+  for name in reach(files, "processes.json") {
+    chunks.extend(reach(files, &name));
+    chunks.insert(name);
+  }
+  chunks
+}
+
+// Children with ELECTRON_RUN_AS_NODE read their script chunks from this file, so replace it whole.
 fn write_dev_bundle(path: &Path, files: &BBTreeMap<String, String>) -> Result<()> {
-  let chunks = reach(files, "app.js");
+  let chunks = headless(files);
   if chunks.is_empty() {
     return Ok(());
   }
