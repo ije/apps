@@ -1370,6 +1370,61 @@ fn node_fs_descriptors_handles_and_streams() {
   ));
 }
 
+#[cfg(unix)]
+#[test]
+fn node_fs_watchers_share_one_thread_and_route_events() {
+  let threads = || {
+    #[cfg(target_os = "macos")]
+    unsafe {
+      let mut info: libc::proc_taskinfo = std::mem::zeroed();
+      let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+      libc::proc_pidinfo(
+        libc::getpid(),
+        libc::PROC_PIDTASKINFO,
+        0,
+        (&raw mut info).cast(),
+        size,
+      );
+      info.pti_threadnum as usize
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_dir("/proc/self/task").map_or(0, Iterator::count)
+  };
+  let dir = tempfile::tempdir().unwrap();
+  let root = serde_json::to_string(dir.path()).unwrap();
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+  let before = threads();
+  engine
+    .eval(&format!("const {{fs,path}}=__apps;globalThis.folders=Array.from({{length:300}},(_,i)=>{{const folder=path.join({root},'d'+i);fs.mkdirSync(folder);return fs.watch(folder);}});"), "watch")
+    .unwrap();
+  let watching = threads();
+  // Other tests of this binary start threads too, so the bound is loose.
+  assert!(
+    watching < before + 30,
+    "300 watchers took {} threads",
+    watching - before
+  );
+  engine.eval(&format!(r#"globalThis.result='pending';(async()=>{{
+    const {{fs,path,assert}}=__apps,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    const until=async test=>{{for(let i=0;i<500&&!test();i++)await sleep(10);assert.ok(test(),JSON.stringify(seen));}};
+    const folder=path.join({root},'a'),seen={{flat:[],deep:[],closed:[]}};fs.mkdirSync(path.join(folder,'sub'),{{recursive:true}});
+    const flat=fs.watch(folder,(_,name)=>seen.flat.push(name)),deep=fs.watch(folder,{{recursive:true}},(_,name)=>seen.deep.push(name)),closed=fs.watch(folder,(_,name)=>seen.closed.push(name));
+    closed.close();await sleep(300);
+    fs.writeFileSync(path.join(folder,'sub','x.txt'),'1');fs.writeFileSync(path.join(folder,'y.txt'),'1');
+    await until(()=>seen.deep.includes(path.join('sub','x.txt'))&&seen.flat.includes('y.txt'));
+    assert.ok(!seen.flat.includes(path.join('sub','x.txt'))&&!seen.closed.length,JSON.stringify(seen));
+    deep.close();await sleep(300);fs.writeFileSync(path.join(folder,'z.txt'),'1');await until(()=>seen.flat.includes('z.txt'));
+    flat.close();for(const watcher of folders)watcher.close();
+  }})().then(()=>result='ok',e=>result=String(e)+'\n'+e.stack);"#), "route").unwrap();
+  let deadline = Instant::now() + Duration::from_secs(60);
+  while engine.eval("result", "test").unwrap() == "pending" {
+    engine.tick().unwrap();
+    assert!(Instant::now() < deadline, "Test timed out");
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(engine.eval("result", "test").unwrap(), "ok");
+}
+
 #[test]
 fn node_zlib_streams_crypto_digests_and_os_priority() {
   run(
