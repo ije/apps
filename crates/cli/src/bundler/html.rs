@@ -165,8 +165,13 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
       let allocator = oxc_allocator::Allocator::default();
       let parsed =
         oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script()).parse();
+      // In dev, only this script fails when it runs, as in a browser.
       if !parsed.diagnostics.is_empty() {
-        return Err(report(parsed.diagnostics, &file, &source));
+        let error = report(parsed.diagnostics, &file, &source);
+        if shared.production {
+          return Err(error);
+        }
+        eprintln!("apps: warning: {error:#}");
       }
       let chunk = shared.script(source);
       let entry = (PathBuf::from(format!("apps:///script-{chunk}.js")), None);

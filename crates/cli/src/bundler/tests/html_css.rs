@@ -942,7 +942,7 @@ fn referenced_legacy_variant_definitions_apply() {
 }
 
 #[test]
-fn classic_scripts_with_bad_syntax_fail_the_build() {
+fn classic_scripts_with_bad_syntax_warn_in_dev_and_fail_the_build() {
   let dir = tempfile::tempdir().unwrap();
   fs::write(
     dir.path().join("index.html"),
@@ -952,9 +952,9 @@ fn classic_scripts_with_bad_syntax_fail_the_build() {
   fs::write(dir.path().join("old.js"), "var a = 1;\nvar b = ;\n").unwrap();
   let entry = dir.path().join("main.ts");
   fs::write(&entry, "import {app, BrowserWindow} from '@pierre/apps'; app.whenReady().then(() => new BrowserWindow().loadFile(import.meta.resolve('./index.html')));").unwrap();
-  for production in [false, true] {
-    let error = compile(&entry, Realm::Main, None, Rc::default(), production, None).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(message.contains("old.js:2:9]"), "{message}");
-  }
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert!(files.values().any(|text| text.contains("var b = ;")));
+  let error = compile(&entry, Realm::Main, None, Rc::default(), true, None).unwrap_err();
+  let message = format!("{error:#}");
+  assert!(message.contains("old.js:2:9]"), "{message}");
 }
