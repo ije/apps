@@ -237,40 +237,51 @@ fn unreferenced_servers_and_idle_sockets_do_not_keep_scripts_alive() {
 }
 
 #[test]
+fn expect_continue_and_flushed_heads_go_out_when_the_socket_connects() {
+  run(
+    r#"
+        const {assert,http}=__apps,net=__apps.module.createRequire()('net'),heads=[];
+        const server=net.createServer(socket=>{let data='';socket.on('data',chunk=>{data+=chunk.toString('latin1');
+            if(data.includes('\r\n\r\n')&&!socket.head){socket.head=true;heads.push(data.slice(0,data.indexOf('\r\n\r\n')));if(/expect: 100-continue/i.test(data))socket.write('HTTP/1.1 100 Continue\r\n\r\n');}
+            if(data.endsWith('0\r\n\r\n'))socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');});});
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const port=server.address().port,events=[];
+        const body=await new Promise((resolve,reject)=>{const req=http.request({host:'127.0.0.1',port,method:'POST',agent:false,headers:{Expect:'100-continue'}},res=>{let body='';res.on('data',chunk=>body+=chunk);res.on('end',()=>resolve(body));});
+            req.on('continue',()=>{events.push('continue');req.end('data');});req.on('error',reject);});
+        assert.deepStrictEqual([body,events,heads[0].includes('Expect: 100-continue')],['ok',['continue'],true]);
+        const req=http.request({host:'127.0.0.1',port,method:'PUT',agent:false});req.on('error',()=>{});req.flushHeaders();
+        assert.throws(()=>req.setHeader('X-Late','1'),{code:'ERR_HTTP_HEADERS_SENT'});
+        while(heads.length<2)await new Promise(resolve=>setTimeout(resolve,5));
+        assert.ok(heads[1].startsWith('PUT / HTTP/1.1\r\n'));req.destroy();server.close();
+    "#,
+  );
+}
+
+#[test]
+fn agents_emit_free_and_remove_sockets_like_node() {
+  run(
+    r#"
+        const {assert,http}=__apps,server=http.createServer((req,res)=>res.end('ok'));
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const agent=new http.Agent({keepAlive:true}),seen=[];
+        agent.on('free',(socket,options)=>seen.push(['free',options.host,socket._httpMessage!==null]));
+        await new Promise(resolve=>http.get({host:'127.0.0.1',port:server.address().port,agent},res=>{res.socket.once('free',()=>seen.push(['socket',res.socket._httpMessage!==null]));res.resume();res.on('end',resolve);}));
+        while(!Object.keys(agent.freeSockets).length)await new Promise(resolve=>setTimeout(resolve,5));
+        assert.deepStrictEqual(seen,[['free','127.0.0.1',true],['socket',true]]);
+        const [name]=Object.keys(agent.freeSockets),socket=agent.freeSockets[name][0];
+        agent.removeSocket(socket,{host:'127.0.0.1',port:server.address().port});
+        assert.deepStrictEqual(Object.keys(agent.freeSockets),[]);socket.destroy();server.close();
+    "#,
+  );
+}
+
+#[test]
 fn gunzip_takes_a_numeric_flush_option() {
   run(
     r#"
         const {assert,zlib}=__apps,gunzip=zlib.createGunzip({flush:zlib.constants.Z_SYNC_FLUSH,finishFlush:zlib.constants.Z_SYNC_FLUSH});let text='';
         gunzip.on('data',chunk=>text+=chunk);await new Promise((resolve,reject)=>{gunzip.on('end',resolve);gunzip.on('error',reject);gunzip.end(zlib.gzipSync('hello'));});
         assert.strictEqual(text,'hello');
-    "#,
-  );
-}
-
-#[test]
-fn process_has_the_node_to_string_tag() {
-  run("__apps.assert.strictEqual(Object.prototype.toString.call(process),'[object process]');");
-}
-
-#[test]
-fn url_search_params_subclasses_can_override_keys_and_entries() {
-  run(
-    r#"
-        const {assert}=__apps;
-        class Params extends URLSearchParams{keys(){return [...new Set(super.keys())].values();}*entries(){for(const name of this.keys())yield [name,this.get(name)];}}
-        assert.deepStrictEqual([...new Params([['a','1'],['a','2'],['b','3']]).entries()],[['a','1'],['b','3']]);
-    "#,
-  );
-}
-
-#[test]
-fn large_downloads_take_buffered_bytes_in_one_event() {
-  run(
-    r#"
-        const {assert,http}=__apps,size=8<<20,server=http.createServer((req,res)=>res.end(Buffer.alloc(size,1)));
-        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-        const [bytes,events]=await new Promise(resolve=>http.get({host:'127.0.0.1',port:server.address().port,agent:false},res=>{let bytes=0,events=0;res.socket.on('data',chunk=>{bytes+=chunk.length;events++;});res.resume();res.on('end',()=>resolve([bytes,events]));}));
-        assert.ok(bytes>size/2&&events<size/16384,`${events} events`);server.close();
     "#,
   );
 }
@@ -285,6 +296,65 @@ fn fetch_errors_have_node_codes_in_node_contexts() {
         assert.deepStrictEqual([error.code,error.syscall,error.message],['ECONNREFUSED','connect',`connect ECONNREFUSED 127.0.0.1:${port}`]);
         const failed=await fetch(`http://127.0.0.1:${port}/`).catch(error=>error);
         assert.ok(failed instanceof TypeError);assert.deepStrictEqual([failed.cause.code,failed.cause.syscall],['ECONNREFUSED','connect']);
+    "#,
+  );
+}
+
+#[test]
+fn responses_parse_like_llhttp_at_every_split() {
+  run(
+    r#"
+        const {assert,http,events:{EventEmitter}}=__apps;
+        class Fake extends EventEmitter{constructor(){super();this.writable=true;this.destroyed=false;this.readableLength=0;}write(){return true;}cork(){}uncork(){}setTimeout(){return this;}resume(){}pause(){}ref(){}unref(){}setNoDelay(){}setKeepAlive(){}destroy(){if(!this.destroyed){this.destroyed=true;queueMicrotask(()=>this.emit('close'));}return this;}end(){return this.destroy();}}
+        const parse=chunks=>new Promise(done=>{
+            const socket=new Fake(),req=http.request({host:'x',createConnection:()=>socket},res=>{let body='';res.on('error',()=>{});res.on('data',chunk=>body+=chunk.toString('latin1'));res.on('end',()=>done(JSON.stringify([res.statusCode,res.headers,body,res.trailers])));});
+            req.on('error',error=>done(error.code));req.end();
+            setTimeout(()=>{for(const chunk of chunks)socket.emit('data',Buffer.from(chunk,'latin1'));},0);
+        });
+        const ok='HTTP/1.1 200 OK\r\n',cases=[
+            [ok+'X-A: a\r\n b\r\nContent-Length: 2\r\n\r\nok','HPE_INVALID_HEADER_TOKEN'],
+            [ok+'X-A : v\r\nContent-Length: 2\r\n\r\nok','HPE_INVALID_HEADER_TOKEN'],
+            [ok+'X A: v\r\nContent-Length: 2\r\n\r\nok','HPE_INVALID_HEADER_TOKEN'],
+            [ok+': v\r\nContent-Length: 2\r\n\r\nok','HPE_INVALID_HEADER_TOKEN'],
+            [ok+'X-C: a\x00b\r\nContent-Length: 2\r\n\r\nok','HPE_INVALID_HEADER_TOKEN'],
+            ['HTTP/1.1 200 OK\nContent-Length: 2\n\nok','HPE_CR_EXPECTED'],
+            [ok+'Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n','HPE_INVALID_TRANSFER_ENCODING'],
+            [ok+'Transfer-Encoding: notchunked\r\nContent-Length: 2\r\n\r\nok','HPE_INVALID_CONTENT_LENGTH'],
+            [ok+'Content-Length: 2\r\nContent-Length: 2\r\n\r\nok','HPE_UNEXPECTED_CONTENT_LENGTH'],
+            [ok+'Content-Length: +2\r\n\r\nok','HPE_INVALID_CONTENT_LENGTH'],
+            [ok+'Content-Length: 99999999999999999999\r\n\r\nok','HPE_INVALID_CONTENT_LENGTH'],
+            ['ok no status','HPE_INVALID_CONSTANT'],
+            ['HTTP/2 200\r\n\r\n','HPE_INVALID_VERSION'],
+            [ok+'Transfer-Encoding: chunked\r\n\r\n2x\r\nok\r\n0\r\n\r\n','HPE_INVALID_CHUNK_SIZE'],
+            [ok+'Transfer-Encoding: chunked\r\n\r\n1 ; a=b\r\n!\r\n0\r\n\r\n','HPE_INVALID_CHUNK_SIZE'],
+            [ok+'Transfer-Encoding: chunked\r\n\r\n2\r\nokXX0\r\n\r\n','HPE_STRICT'],
+            [ok+'X-Big: '+'a'.repeat(20000)+'\r\nContent-Length: 2\r\n\r\nok','HPE_HEADER_OVERFLOW'],
+            [ok+'Transfer-Encoding: chunked\r\n\r\n0\r\n'+'X-T: '.padEnd(40,'v')+'\r\n'+Array(2500).fill('X-T: v\r\n').join('')+'\r\n','HPE_HEADER_OVERFLOW'],
+            ['HTTP/1.1 099 Weird\r\nContent-Length: 2\r\n\r\nok','[99,{"content-length":"2"},"ok",{}]'],
+            [ok+'Transfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n','[200,{"transfer-encoding":"gzip, chunked"},"ok",{}]'],
+            [ok+'X-NB: a\xa0 \r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Type: text/plain\r\nContent-Type: text/html\r\nLocation: /a\r\nLocation: /b\r\nX-Y: 1\r\nX-Y: 2\r\nCookie: c=1\r\nCookie: d=2\r\nContent-Length: 2\r\n\r\nok',
+             '[200,{"x-nb":"a ","set-cookie":["a=1","b=2"],"content-type":"text/plain","location":"/a","x-y":"1, 2","cookie":"c=1; d=2","content-length":"2"},"ok",{}]'],
+            ['HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n'+ok+'Transfer-Encoding: chunked\r\n\r\n3;e=1\r\nabc\r\n0a\r\n0123456789\r\n0\r\nX-T: t\r\n\r\n','[200,{"transfer-encoding":"chunked"},"abc0123456789",{"x-t":"t"}]'],
+        ];
+        for(const [text,expected] of cases){
+            assert.strictEqual(await parse([text]),expected,JSON.stringify(text.slice(0,60)));
+            const step=text.length>400?997:1;
+            for(let cut=1;cut<text.length;cut+=step){const got=await parse([text.slice(0,cut),text.slice(cut)]);if(got!==expected)assert.fail(`${JSON.stringify(text.slice(0,60))} cut at ${cut}: ${got}`);}
+        }
+    "#,
+  );
+}
+
+#[test]
+fn sockets_with_bytes_after_the_response_are_not_reused() {
+  run(
+    r#"
+        const {assert,http}=__apps,net=__apps.module.createRequire()('net');let connections=0;
+        const server=net.createServer(socket=>{connections++;let n=0;socket.on('data',chunk=>{if(!String(chunk).includes('\r\n\r\n'))return;socket.write(n++?'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood':'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA');});});
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const agent=new http.Agent({keepAlive:true}),get=()=>new Promise(resolve=>http.get({host:'127.0.0.1',port:server.address().port,agent},res=>{let body='';res.on('data',chunk=>body+=chunk);res.on('end',()=>resolve(body));}));
+        assert.strictEqual(await get(),'ok');await new Promise(resolve=>setTimeout(resolve,20));
+        assert.deepStrictEqual([await get(),connections],['ok',2]);agent.destroy();server.close();
     "#,
   );
 }
@@ -305,5 +375,33 @@ fn tls_calls_check_server_identity_and_net_honors_lookup() {
         await new Promise((resolve,reject)=>{socket.on('connect',resolve);socket.on('error',reject);});
         assert.deepStrictEqual([looked,socket.remoteAddress],[['example.test'],'127.0.0.1']);socket.destroy();
     "#),
+  );
+}
+
+#[test]
+fn large_downloads_take_buffered_bytes_in_one_event() {
+  run(
+    r#"
+        const {assert,http}=__apps,size=8<<20,server=http.createServer((req,res)=>res.end(Buffer.alloc(size,1)));
+        await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+        const [bytes,events]=await new Promise(resolve=>http.get({host:'127.0.0.1',port:server.address().port,agent:false},res=>{let bytes=0,events=0;res.socket.on('data',chunk=>{bytes+=chunk.length;events++;});res.resume();res.on('end',()=>resolve([bytes,events]));}));
+        assert.ok(bytes>size/2&&events<size/16384,`${events} events`);server.close();
+    "#,
+  );
+}
+
+#[test]
+fn process_has_the_node_to_string_tag() {
+  run("__apps.assert.strictEqual(Object.prototype.toString.call(process),'[object process]');");
+}
+
+#[test]
+fn url_search_params_subclasses_can_override_keys_and_entries() {
+  run(
+    r#"
+        const {assert}=__apps;
+        class Params extends URLSearchParams{keys(){return [...new Set(super.keys())].values();}*entries(){for(const name of this.keys())yield [name,this.get(name)];}}
+        assert.deepStrictEqual([...new Params([['a','1'],['a','2'],['b','3']]).entries()],[['a','1'],['b','3']]);
+    "#,
   );
 }
