@@ -319,11 +319,14 @@ pub(crate) fn number_lists(
       }
       counters.retain(|counter| counter.2 != PSEUDO);
     };
-    // Numbers the nodes of `pending` from `counters`, and returns the counters after them.
     let mut edited = Vec::new();
+    // Numbers the nodes of `pending` from `counters`, and returns the counters after them. It stops after a child of
+    // `stop` whose counters after it are the ones of the last count.
     let mut count = |scopes: &mut FxHashMap<usize, Rc<Scope>>,
                      mut pending: Vec<(usize, bool)>,
-                     mut counters: Vec<Counter>| {
+                     mut counters: Vec<Counter>,
+                     stop: usize| {
+      let mut sibling = None;
       while let Some((id, exit)) = pending.pop() {
         let node = &doc.nodes[id];
         let parent = node.parent.unwrap_or(usize::MAX);
@@ -332,6 +335,13 @@ pub(crate) fn number_lists(
           counters.retain(|counter| counter.2 != id);
           if let Some(scope) = scopes.get_mut(&id).and_then(Rc::get_mut) {
             scope.exit.clone_from(&counters);
+          }
+          if parent == stop
+            && sibling
+              .take()
+              .is_some_and(|old: Rc<Scope>| old.exit == counters)
+          {
+            break;
           }
           continue;
         }
@@ -356,7 +366,10 @@ pub(crate) fn number_lists(
             exit: Vec::new(),
             list,
           };
-          scopes.insert(id, Rc::new(scope));
+          let old = scopes.insert(id, Rc::new(scope));
+          if parent == stop {
+            sibling = old;
+          }
           // Like Chrome, lists reset `list-item` unless their `counter-reset` names it.
           if matches!(node.tag.as_str(), "ol" | "ul" | "menu")
             && style
@@ -417,7 +430,7 @@ pub(crate) fn number_lists(
     for root in roots {
       let old = scopes.get(&root).cloned();
       let entry = old.as_ref().map_or_else(Vec::new, |old| old.entry.clone());
-      let counters = count(scopes, vec![(root, false)], entry);
+      let counters = count(scopes, vec![(root, false)], entry, usize::MAX);
       let Some(old) = old.filter(|old| old.exit != counters) else {
         continue;
       };
@@ -440,13 +453,13 @@ pub(crate) fn number_lists(
           .map_or(0, |at| at + 1);
         let mut pending = vec![(parent, true)];
         pending.extend(siblings[after..].iter().rev().map(|&id| (id, false)));
-        count(scopes, pending, counters);
+        count(scopes, pending, counters, parent);
       } else {
         let mut tree = root;
         while let Some(parent) = doc.nodes[tree].parent {
           tree = parent;
         }
-        count(scopes, vec![(tree, false)], Vec::new());
+        count(scopes, vec![(tree, false)], Vec::new(), usize::MAX);
       }
     }
     if !edited.is_empty() {

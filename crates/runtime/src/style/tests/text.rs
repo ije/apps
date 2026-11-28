@@ -1109,13 +1109,47 @@ fn removing_a_plain_wrapper_of_counted_nodes_counts_again() {
     "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c id=c><p>a</p><div id=w><section><p>b</p></section></div><p id=z>z</p></div>{}",
     "<div><p>filler</p></div>".repeat(100)
   ));
-  let (c, w, z) = (element(&doc, "#c"), element(&doc, "#w"), element(&doc, "#z"));
+  let (c, w, z) = (
+    element(&doc, "#c"),
+    element(&doc, "#w"),
+    element(&doc, "#z"),
+  );
   let mut cache = StyleCache::default();
   let mut last = None;
   let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
-  assert_eq!(out.generated(z).unwrap()[0].get(Prop::CONTENT), Some("\"3\""));
+  assert_eq!(
+    out.generated(z).unwrap()[0].get(Prop::CONTENT),
+    Some("\"3\"")
+  );
   doc.nodes[w].parent = None;
   doc.nodes[c].children.retain(|&child| child != w);
   let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
-  assert_eq!(out.generated(z).unwrap()[0].get(Prop::CONTENT), Some("\"2\""));
+  assert_eq!(
+    out.generated(z).unwrap()[0].get(Prop::CONTENT),
+    Some("\"2\"")
+  );
+}
+
+#[test]
+fn a_list_change_numbers_its_next_siblings_only_up_to_a_list_that_ends_the_same() {
+  let filler = "<p>text</p>".repeat(100);
+  let mut doc = Document::parse(&format!(
+    "<style>h2{{counter-increment:h}}</style><h2>h</h2><ol id=a><li>a</li></ol>{filler}<ol id=b><li>b</li></ol>{filler}<ol id=c><li id=x>c</li></ol>{filler}"
+  ));
+  let [a, b, c, x] = ["#a", "#b", "#c", "#x"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "li".into(),
+    parent: Some(a),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(a).unwrap().children.push(added);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let scope = |out: &ComputedStyles, id| out.counting.as_ref().unwrap().scopes[&id].clone();
+  assert!(!Rc::ptr_eq(&scope(&first, b), &scope(&out, b)));
+  assert!(Rc::ptr_eq(&scope(&first, c), &scope(&out, c)));
+  assert_eq!([out.list_items[&added], out.list_items[&x]], [2, 1]);
 }
