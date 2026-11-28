@@ -1481,6 +1481,8 @@ fn node_fs_watch_changes_apply_once_per_task_and_nested_watches_keep_working() {
         const plain=fs.watch(x,(_,name)=>seen.plain.push(name)),upgrade=fs.watch(x,{{recursive:true}});await sleep(300);upgrade.close();await sleep(300);
         fs.writeFileSync(path.join(x,'three.txt'),'1');await until(()=>seen.plain.includes('three.txt'));plain.close();
         assert.throws(()=>fs.watch(path.join(root,'missing')),{{code:'ENOENT'}});
+        const top=[],whole=fs.watch(path.parse(root).root,{{recursive:true}},(_,name)=>top.push(name));await sleep(300);
+        fs.writeFileSync(path.join(root,'rooted.txt'),'1');await until(()=>top.some(name=>name.endsWith(path.join(path.basename(root),'rooted.txt'))));whole.close();
     "#
   ));
 }

@@ -293,13 +293,14 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
 
 // The part of `path` under `base`, empty for `base` itself. Bytes, because `Path` methods inline much code.
 fn under<'a>(path: &'a Path, base: &Path) -> Option<&'a [u8]> {
-  match path
-    .as_os_str()
-    .as_encoded_bytes()
-    .strip_prefix(base.as_os_str().as_encoded_bytes())?
-  {
-    [] => Some(&[]),
-    [separator, rest @ ..] if *separator == std::path::MAIN_SEPARATOR as u8 => Some(rest),
+  let (base, separator) = (
+    base.as_os_str().as_encoded_bytes(),
+    std::path::MAIN_SEPARATOR as u8,
+  );
+  match path.as_os_str().as_encoded_bytes().strip_prefix(base)? {
+    // A root like `/` or `C:\` ends with the separator.
+    rest if rest.is_empty() || base.ends_with(&[separator]) => Some(rest),
+    [first, rest @ ..] if *first == separator => Some(rest),
     _ => None,
   }
 }
@@ -531,19 +532,11 @@ impl State {
             .ok()
             .map(|index| list[index].1)
         };
-        let mut previous = std::mem::take(&mut self.applied);
-        if self.watcher.is_some()
-          && previous
-            .iter()
-            .all(|(path, recursive)| find(&wanted, path) == Some(*recursive))
-        {
-          if previous.len() == wanted.len() {
-            self.applied = previous;
-            return Ok(Value::Null);
-          }
-          self.applied = std::mem::take(&mut previous);
-        } else {
-          self.watcher = None;
+        if self.watcher.is_some() && self.applied == wanted {
+          return Ok(Value::Null);
+        }
+        let previous = std::mem::take(&mut self.applied);
+        if self.watcher.is_none() {
           let (watches, sender, wake) = (
             self.watches.clone(),
             self.sender.clone(),
@@ -617,6 +610,11 @@ impl State {
         let mut failed = Vec::new();
         let mut applied = Vec::with_capacity(wanted.len());
         let mut paths = watcher.paths_mut();
+        for (path, recursive) in &previous {
+          if find(&wanted, path) != Some(*recursive) {
+            let _ = paths.remove(path);
+          }
+        }
         let mode = |recursive| {
           if recursive {
             RecursiveMode::Recursive
@@ -625,14 +623,14 @@ impl State {
           }
         };
         for (path, recursive) in wanted {
-          if find(&self.applied, &path) == Some(recursive) {
+          if find(&previous, &path) == Some(recursive) {
             applied.push((path, recursive));
             continue;
           }
           match paths.add(&path, mode(recursive)) {
             Ok(()) => applied.push((path, recursive)),
             Err(error) => {
-              // A failed change to recursive keeps the old watch of the path.
+              // A failed change of mode keeps the old watch of the path.
               if let Some(old) = find(&previous, &path).filter(|old| *old != recursive)
                 && paths.add(&path, mode(old)).is_ok()
               {
