@@ -474,7 +474,7 @@ pub(crate) fn number_lists(
               .filter(|item| item.0 == "list-item")
               .map(|item| item.1)
               .peekable();
-            list.peek().is_some().then(|| list)
+            list.peek().is_some().then_some(list)
           };
           let explicit = value.or_else(|| named(Prop::COUNTER_SET, 0).and_then(Iterator::last));
           let step =
