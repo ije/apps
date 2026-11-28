@@ -332,6 +332,15 @@ fn node_stream_helpers_match_node() {
         const waiting=pulled([Buffer.alloc(0),Buffer.from('x'),null]);let read='';waiting.on('readable',()=>{let chunk;while((chunk=waiting.read())!==null)read+=chunk;});await new Promise(resolve=>waiting.on('end',resolve));assert.strictEqual(read,'x');
         const codes=[],corked=new Writable({write(){}});corked.cork();corked.write('a',error=>codes.push(error?.code));corked.write('b',error=>codes.push(error?.code));corked.destroy();await sleep(5);assert.deepStrictEqual([codes,corked.writableLength],[['ERR_STREAM_DESTROYED','ERR_STREAM_DESTROYED'],0]);
         const sink=new Writable({write(){}});sink.cork();const pending=Writable.toWeb(sink).getWriter().write(Buffer.from('a'));await sleep(1);sink.destroy();assert.strictEqual(await pending.then(()=>'resolved',error=>error.code),'ERR_STREAM_DESTROYED');
+        const numbers=()=>Readable.from([1,2,3,4,5]);
+        assert.deepStrictEqual([await numbers().map(async x=>x*2).toArray(),await numbers().filter(x=>x%2).toArray(),await numbers().take(2).toArray(),await numbers().drop(3).toArray(),await numbers().reduce((a,b)=>a+b),await numbers().reduce((a,b)=>a+b,10)],[[2,4,6,8,10],[1,3,5],[1,2],[4,5],15,25]);
+        const each=[];await numbers().forEach(x=>{each.push(x);});assert.deepStrictEqual(each,[1,2,3,4,5]);
+        await assert.rejects(Readable.from([]).reduce((a,b)=>a+b),{name:'TypeError',code:'ERR_MISSING_ARGS',message:'Reduce of an empty stream requires an initial value'});
+        let given;await numbers().map((x,o)=>{given=o.signal;return x;}).toArray();assert.ok(given instanceof AbortSignal);
+        const head=numbers();assert.deepStrictEqual(await head.take(1).toArray(),[1]);assert.ok(head.destroyed);
+        const disturbed=new Readable({read(){}});disturbed.push('x');assert.deepStrictEqual([disturbed.readableDidRead,stream.isDisturbed(disturbed)],[false,false]);
+        disturbed.read();assert.deepStrictEqual([disturbed.readableDidRead,stream.isDisturbed(disturbed)],[true,true]);
+        const aborted=new Readable({read(){}});aborted.destroy();assert.ok(stream.isDisturbed(aborted));
         const utf16=new Readable({read(){}});utf16.setEncoding('utf16le');for(const part of [[0x61,0],[0x3d],[0xd8,0x00,0xde]])utf16.push(Buffer.from(part));utf16.push(null);assert.strictEqual((await collect(utf16)).join(''),'a\u{1F600}');
     "##,
   );

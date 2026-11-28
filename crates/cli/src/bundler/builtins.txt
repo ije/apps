@@ -27,7 +27,7 @@ process globalThis.__apps.process platform arch pid title type version versions 
 querystring globalThis.__apps.querystring escape unescape unescapeBuffer stringify parse decode encode
 readline globalThis.__apps.readline Interface createInterface clearLine clearScreenDown cursorTo moveCursor emitKeypressEvents promises
 readline/promises globalThis.__apps.readline.promises Interface Readline createInterface
-stream globalThis.__apps.stream Stream Readable Writable Duplex Transform PassThrough finished pipeline addAbortSignal promises consumers compose duplexPair isErrored isReadable getDefaultHighWaterMark setDefaultHighWaterMark
+stream globalThis.__apps.stream Stream Readable Writable Duplex Transform PassThrough finished pipeline addAbortSignal promises consumers compose duplexPair isDisturbed isErrored isReadable getDefaultHighWaterMark setDefaultHighWaterMark
 stream/consumers globalThis.__apps.stream.consumers buffer arrayBuffer text json blob
 stream/promises globalThis.__apps.stream.promises finished pipeline
 stream/web globalThis.__apps.module.createRequire()("stream/web") ReadableStream WritableStream TransformStream ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStreamDefaultReader ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableByteStreamController WritableStreamDefaultWriter WritableStreamDefaultController TransformStreamDefaultController
