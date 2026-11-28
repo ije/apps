@@ -803,9 +803,12 @@ fn font_loads_build_only_the_boxes_that_use_the_family() {
   );
   let mut page = format!(
     "<body id=body style='margin:0;font:10px sans-serif'><style>@font-face{{font-family:Late;\
-     src:url(data:font/woff2;base64,{font});unicode-range:U+0416}}.r{{height:20px}}</style>\
+     src:url(data:font/woff2;base64,{font});unicode-range:U+0416}}.r{{height:20px}}.fl::first-letter,.fn::first-line,#ph::placeholder{{font-family:Added}}\
+     </style>\
      <div id=box><p id=late style='font-family:Late,sans-serif;margin:0'><span id=a>AB</span></p>\
-     <p id=other style='font-family:Added,sans-serif;margin:0'><span id=b>AB</span></p></div>"
+     <p id=other style='font-family:Added,sans-serif;margin:0'><span id=b>AB</span></p></div>\
+     <p class=fl style='margin:0'>ABAB<span id=c>x</span></p><p class=fn style='margin:0'>ABAB <span id=d>x</span></p>\
+     <input id=ph placeholder=ABAB style='font:10px sans-serif'>"
   );
   for index in 0..50 {
     page.push_str(&format!("<div id=r{index} class=r>row {index}</div>"));
@@ -816,13 +819,24 @@ fn font_loads_build_only_the_boxes_that_use_the_family() {
     &format!(
       r#"{STEPS}
             const widths = async name => console.log(name + ' ' + await run("['a', 'b'].map(id => document.getElementById(id).getBoundingClientRect().width).join()"));
+            // The x of text after a first letter and in a first line, and a hash of the pixels of a placeholder.
+            const pseudos = async name => {{
+                const box = JSON.parse(await run("JSON.stringify((b => [b.x, b.y, b.width, b.height].map(Math.round))(document.getElementById('ph').getBoundingClientRect()))"));
+                const bits = (await win.webContents.capturePage({{ x: box[0], y: box[1], width: box[2], height: box[3] }})).toBitmap();
+                let hash = 0;
+                for (const value of bits) hash = (hash * 31 + value) >>> 0;
+                console.log(name + ' ' + await run("['c', 'd'].map(id => document.getElementById(id).getBoundingClientRect().x).join()") + ' ' + hash);
+            }};
             await load('fonts.html');
             await widths('BEFORE');
+            await pseudos('PSEUDO_BEFORE');
             await step('range', () => run("document.getElementById('a').textContent = 'ABЖ'"));
             await step('face', () => run("{add}; 0"));
             await widths('AFTER');
+            await pseudos('PSEUDO_AFTER');
             await load('fresh.html');
             await widths('FRESH');
+            await pseudos('PSEUDO_FRESH');
             "#
     ),
     &[
@@ -844,6 +858,9 @@ fn font_loads_build_only_the_boxes_that_use_the_family() {
   assert!(widths("AFTER ").ends_with(",15"), "{text}");
   assert_ne!(widths("BEFORE "), widths("AFTER "), "{text}");
   assert_eq!(widths("AFTER "), widths("FRESH "), "{text}");
+  // `::first-letter`, `::first-line` and `::placeholder` take the new face too.
+  assert_eq!(widths("PSEUDO_AFTER "), widths("PSEUDO_FRESH "), "{text}");
+  assert_ne!(widths("PSEUDO_BEFORE "), widths("PSEUDO_AFTER "), "{text}");
   for (step, own) in [("range", "late"), ("face", "other")]
     .into_iter()
     .filter(|_| cfg!(debug_assertions))

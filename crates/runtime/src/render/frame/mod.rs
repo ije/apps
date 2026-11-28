@@ -186,11 +186,7 @@ impl ViewState {
       };
       let nodes = &mut dom.layout.layout_nodes;
       for id in 0..nodes.len().min(styles.values.len()) {
-        if named(&styles.values[id])
-          || styles
-            .generated(id)
-            .is_some_and(|pair| pair.iter().any(named))
-        {
+        if styles.every(id).any(named) {
           nodes[id] = None;
         }
       }
