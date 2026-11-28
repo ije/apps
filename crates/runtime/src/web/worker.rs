@@ -316,7 +316,9 @@ impl State {
             code: None,
           })
         });
-        let result = run(job);
+        // A panic must still end the worker with its error and exit events, so that `terminate()` resolves.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
+          .unwrap_or_else(|_| Err(anyhow::anyhow!("Worker thread panicked")));
         if let Some(key) = key {
           let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
           if shared.get(&key).is_some_and(|entry| entry.id == id) {
@@ -657,5 +659,23 @@ mod tests {
     assert!(super::CHANNELS.lock().unwrap().contains_key(&id));
     drop(state);
     assert!(!super::CHANNELS.lock().unwrap().contains_key(&id));
+  }
+
+  #[test]
+  fn a_worker_thread_that_panics_reports_an_error_and_its_exit() {
+    let mut state = super::State::new(|_| panic!("test panic"));
+    let mut start = serde_json::json!(["", true, false, false, null]);
+    state.call("start", &mut start).unwrap();
+    let mut events = String::new();
+    for _ in 0..500 {
+      let poll = state.call("poll", &mut serde_json::Value::Null).unwrap();
+      events += poll["$appsRaw"].as_str().unwrap();
+      if events.contains(r#""kind":"exit""#) {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(events.contains("Worker thread panicked"), "{events}");
+    assert!(events.contains(r#""code":1"#), "{events}");
   }
 }
