@@ -11,10 +11,15 @@ fn devtools_tools_wait_navigate_list_rules_and_keep_console_cursors() {
         await check('wait for a later element', 'wait', { window: win.id, selector: '#late' }, text => text === 'Done');
         const [status, text] = await tool('wait', { window: win.id, selector: '#never', timeout: 200 });
         if (status !== 400 || !text.includes('still false')) fail('wait timeout: ' + status + ' ' + text);
-        await check('wait for an async condition', 'wait', { window: win.id, expression: 'new Promise(ok => setTimeout(() => ok(1), 30))' }, text => text === 'Done');
+        await check('wait for an async condition', 'wait', { window: win.id, expression: 'new Promise(ok => setTimeout(() => ok(1), 30)) // soon' }, text => text === 'Done');
+        const [hidden, once] = await tool('wait', { window: win.id, expression: 'false', once: true, timeout: 100 });
+        if (hidden !== 400 || !once.includes('still false')) fail('wait has no hidden argument: ' + hidden + ' ' + once);
         const dom = JSON.parse(await check('rules', 'dom', { window: win.id, selector: '#box', rules: true }, () => true));
         const rules = dom.rules.map(rule => rule.selector + (rule.at ? ' ' + rule.at : '')).join('|');
-        if (rules !== '#box|.a @media (min-width: 1px)|.a|style attribute') fail('rules: ' + rules);
+        if (rules !== '#box|.a @media (min-width: 1px)|.a|#box @supports (display: grid)|#box @container (min-width: 99999px) (not checked)|#box|style attribute') fail('rules: ' + rules);
+        await run("const sheet = new CSSStyleSheet(); sheet.replaceSync('.a{order:1}'); document.adoptedStyleSheets = [sheet];");
+        const adopted = JSON.parse(await check('adopted rules', 'dom', { window: win.id, selector: '#box', rules: true }, () => true));
+        if (!adopted.rules.some(rule => rule.style.includes('order: 1'))) fail('adopted rules: ' + JSON.stringify(adopted.rules));
         await run("console.log('first')");
         const first = await check('console', 'console', {}, text => /^\d+ \[log\] .*first$/m.test(text));
         const number = parseInt(first.trim().split('\n').at(-1));
@@ -23,7 +28,13 @@ fn devtools_tools_wait_navigate_list_rules_and_keep_console_cursors() {
         await check('console since keeps the shared cursor', 'console', {}, text => !text.includes('first') && text.includes('second'));
         await check('console read', 'console', {}, text => text === 'No console messages.');
         await run("document.body.dataset.old = '1'");
+        const listeners = "String(__apps.BrowserWindow.fromId(" + win.id + ").webContents.listenerCount('did-fail-load'))";
+        const before = await check('listeners', 'evaluate', { expression: listeners }, () => true);
         await check('reload', 'navigate', { window: win.id }, text => text.endsWith('page.html'));
+        await check('reload again', 'navigate', { window: win.id }, text => text.endsWith('page.html'));
+        await check('reload leaves no listeners', 'evaluate', { expression: listeners }, text => text === before);
+        const [missing, error] = await tool('navigate', { window: 999 });
+        if (missing !== 400 || error !== 'Uncaught No window 999') fail('navigate error: ' + error);
         await check('reloaded', 'evaluate', { window: win.id, expression: 'document.body.dataset.old ?? "fresh"' }, text => text === 'fresh');
         await check('navigate', 'navigate', { window: win.id, url: 'apps:///other.html' }, text => text.endsWith('other.html'));
         await check('navigated', 'evaluate', { window: win.id, expression: 'document.title' }, text => text === 'other');
@@ -31,7 +42,7 @@ fn devtools_tools_wait_navigate_list_rules_and_keep_console_cursors() {
     &[
       (
         "page.html",
-        "<style>#box{color:red} @media (min-width: 1px){.a{color:blue}} @media (max-width: 1px){.a{color:green}} .a{& span{color:gray}}</style><body><div id='box' class='a' style='margin:1px'></div><script>setTimeout(() => document.body.append(Object.assign(document.createElement('p'), { id: 'late' })), 100)</script></body>",
+        "<style>#box{color:red} @media (min-width: 1px){.a{color:blue}} @media (max-width: 1px){.a{color:green}} .a{& span{color:gray}} @supports (display: grid){#box{order:3}} @supports (display: nonsense){#box{order:4}} @container (min-width: 99999px){#box{order:5}} #box{order:6}</style><body><div id='box' class='a' style='margin:1px'></div><script>setTimeout(() => document.body.append(Object.assign(document.createElement('p'), { id: 'late' })), 100)</script></body>",
       ),
       (
         "other.html",
