@@ -501,22 +501,8 @@ pub(crate) fn flags(
         || style
           .get(Prop::TEXT_EMPHASIS_STYLE)
           .is_some_and(|value| value != "none")
-        || style.iter().any(|(prop, value)| {
-          let bytes = value.as_bytes();
-          !prop.is_custom()
-            && bytes.iter().enumerate().any(|(index, &byte)| {
-              // Units take any case.
-              byte.eq_ignore_ascii_case(&b'v')
-                && bytes.get(index + 1).is_some_and(|next| {
-                  matches!(next.to_ascii_lowercase(), b'w' | b'h' | b'i' | b'b' | b'm')
-                })
-                && bytes[..index]
-                  .iter()
-                  .rev()
-                  .find(|byte| !matches!(byte.to_ascii_lowercase(), b's' | b'l' | b'd'))
-                  .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
-            })
-        }),
+        || (style.iter())
+          .any(|(prop, value)| !prop.is_custom() && css::value::units::reads_viewport(value)),
       READS_VIEWPORT,
     ),
   ]
