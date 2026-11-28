@@ -121,6 +121,7 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
     read(count) {
       const state = this._readableState;
       state.consumed = true;
+      this._pull();
       let chunk = null;
       if (state.buffer.length && count !== 0 && !(count > state.length && !state.ended)) {
         if (state.objectMode) chunk = state.buffer.shift();
@@ -205,22 +206,24 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
         if (!(state.ended && !state.length) && !this.destroyed) this.destroy();
       }
     }
-    map(fn, options) { const source = this, signal = options?.signal ?? new AbortController().signal; return Readable.from((async function* () { for await (const chunk of source) yield await fn(chunk, { signal }); })()); }
-    filter(fn, options) { const source = this, signal = options?.signal ?? new AbortController().signal; return Readable.from((async function* () { for await (const chunk of source) if (await fn(chunk, { signal })) yield chunk; })()); }
-    take(count) { const source = this; return Readable.from((async function* () { if (count <= 0) return; for await (const chunk of source) { yield chunk; if (--count <= 0) return; } })()); }
-    drop(count) { const source = this; return Readable.from((async function* () { for await (const chunk of source) if (count-- <= 0) yield chunk; })()); }
-    async forEach(fn, options) { const signal = options?.signal ?? new AbortController().signal; for await (const chunk of this) await fn(chunk, { signal }); }
-    async toArray() { const list = []; for await (const chunk of this) list.push(chunk); return list; }
+    map(fn, options) { check(fn, 'fn'); const signal = settings(options), source = this, given = signal ?? new AbortController().signal; return guard(signal, Readable.from((async function* () { for await (const chunk of source) yield await fn(chunk, { signal: given }); })())); }
+    filter(fn, options) { check(fn, 'fn'); const signal = settings(options), source = this, given = signal ?? new AbortController().signal; return guard(signal, Readable.from((async function* () { for await (const chunk of source) if (await fn(chunk, { signal: given })) yield chunk; })())); }
+    take(count, options) { const signal = settings(options), source = this; count = integer(count); return guard(signal, Readable.from((async function* () { for await (const chunk of source) { if (count-- > 0) yield chunk; if (count <= 0) return; } })())); }
+    drop(count, options) { const signal = settings(options), source = this; count = integer(count); return guard(signal, Readable.from((async function* () { for await (const chunk of source) if (count-- <= 0) yield chunk; })())); }
+    async forEach(fn, options) { check(fn, 'fn'); const signal = settings(options), given = signal ?? new AbortController().signal; guard(signal, this); for await (const chunk of this) await fn(chunk, { signal: given }); }
+    async toArray(options) { guard(settings(options), this); const list = []; for await (const chunk of this) list.push(chunk); return list; }
     async reduce(fn, ...initial) {
-      const signal = initial[1]?.signal ?? new AbortController().signal;
+      check(fn, 'reducer');
+      const signal = settings(initial[1]), given = signal ?? new AbortController().signal;
+      guard(signal, this);
       let empty = !initial.length, value = initial[0];
-      for await (const chunk of this) { value = empty ? chunk : await fn(value, chunk, { signal }); empty = false; }
+      for await (const chunk of this) { value = empty ? chunk : await fn(value, chunk, { signal: given }); empty = false; }
       if (empty) throw error(TypeError, 'ERR_MISSING_ARGS', 'Reduce of an empty stream requires an initial value');
       return value;
     }
     static from(iterable, options) {
       if (typeof iterable === 'string' || iterable instanceof Uint8Array) return new Readable({ objectMode: true, ...options, read() { this.push(iterable); this.push(null); } });
-      const iterator = iterable?.[Symbol.asyncIterator]?.() ?? iterable?.[Symbol.iterator]?.();
+      const asynchronous = typeof iterable?.[Symbol.asyncIterator] === 'function', iterator = iterable?.[Symbol.asyncIterator]?.() ?? iterable?.[Symbol.iterator]?.();
       if (!iterator) throw error(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "iterable" argument must be an instance of Iterable');
       let reading = false;
       return new Readable({ objectMode: true, highWaterMark: 1, ...options,
@@ -230,9 +233,10 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
           (async () => {
             try {
               for (;;) {
-                const next = await iterator.next();
+                // As in Node, a sync iterable pushes in the same call, so read() can return its first value.
+                const next = asynchronous ? await iterator.next() : iterator.next();
                 if (next.done) { this.push(null); break; }
-                const value = await next.value;
+                const value = typeof next.value?.then === 'function' ? await next.value : next.value;
                 if (value === null) throw error(TypeError, 'ERR_STREAM_NULL_VALUES', 'May not write null values to stream');
                 if (!this.push(value)) break;
               }
@@ -443,6 +447,19 @@ globalThis.__appsNodeStreams = (EventEmitter, Buffer, StringDecoder) => {
   const getDefaultHighWaterMark = objectMode => marks[+!!objectMode];
   const setDefaultHighWaterMark = (objectMode, value) => { if (typeof value !== 'number') throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number. Received type ${typeof value} (${String(value)})`); if (!Number.isInteger(value) || value < 0) throw error(RangeError, 'ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be ${Number.isInteger(value) ? '>= 0 && <= 9007199254740991' : 'an integer'}. Received ${value}`); marks[+!!objectMode] = value; };
   const isErrored = stream => !!(stream && (stream.errored ?? stream._readableState?.errored ?? stream._writableState?.errored));
+  const received = value => value == null ? ` Received ${value}` : typeof value === 'function' ? ` Received function ${value.name}` : typeof value === 'object' ? ` Received an instance of ${value.constructor?.name ?? 'Object'}` : ` Received type ${typeof value} (${typeof value === 'string' ? `'${value}'` : String(value)})`;
+  const check = (fn, name) => { if (typeof fn !== 'function') throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type function.${received(fn)}`); };
+  // Checks the options of a helper and returns its signal.
+  const settings = options => {
+    if (options == null) return;
+    if (typeof options !== 'object') throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${received(options)}`);
+    const { signal, concurrency } = options;
+    if (signal != null && !(signal instanceof AbortSignal)) throw error(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.signal" property must be an instance of AbortSignal.${received(signal)}`);
+    if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1)) throw error(RangeError, 'ERR_OUT_OF_RANGE', `The value of "options.concurrency" is out of range. It must be ${Number.isInteger(concurrency) ? '>= 1 && <= 9007199254740991' : 'an integer'}. Received ${concurrency}`);
+    return signal ?? undefined;
+  };
+  const guard = (signal, stream) => signal ? addAbortSignal(signal, stream) : stream;
+  const integer = count => { count = Number(count); if (Number.isNaN(count)) return 0; if (count < 0) throw error(RangeError, 'ERR_OUT_OF_RANGE', `The value of "number" is out of range. It must be >= 0. Received ${count}`); return count; };
   const isDisturbed = stream => !!(stream?.readableDidRead || stream?.readableAborted);
   const isReadable = stream => typeof stream?.readable !== 'boolean' ? null : !stream.destroyed && typeof stream.pipe === 'function' && stream.readable && !stream._readableState?.endEmitted;
   const waiting = Symbol('waiting');
