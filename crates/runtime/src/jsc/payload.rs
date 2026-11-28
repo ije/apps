@@ -1,4 +1,4 @@
-use super::{JavaScriptCore, Ptr, well_formed};
+use super::{JavaScriptCore, Ptr};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -289,7 +289,10 @@ pub(crate) fn input<'a>(
   }
   let count = unsafe { (api.to_number)(ctx, count, &mut error) };
   ensure!(
-    error.is_null() && count.is_finite() && (0. ..=65536.).contains(&count) && count.fract() == 0.,
+    error.is_null()
+      && count.is_finite()
+      && (0. ..=1048576.).contains(&count)
+      && count.fract() == 0.,
     "Invalid binary arguments"
   );
   // Protect all items before borrowing bytes: getters can trigger GC. Host operations must not run
@@ -297,7 +300,8 @@ pub(crate) fn input<'a>(
   let mut roots = Roots {
     api,
     ctx,
-    values: Vec::with_capacity(count as usize),
+    // A length from JavaScript is not proof of items, so reserve only a little ahead.
+    values: Vec::with_capacity((count as usize).min(1024)),
   };
   for index in 0..count as u32 {
     let value = unsafe { (api.get_index)(ctx, values, index, &mut error) };
@@ -305,7 +309,7 @@ pub(crate) fn input<'a>(
     unsafe { (api.protect)(ctx, value) };
     roots.values.push(value);
   }
-  let mut buffers = Vec::with_capacity(count as usize);
+  let mut buffers = Vec::with_capacity(roots.values.len());
   let mut total = 0usize;
   for &value in &roots.values {
     let bytes = view(api, ctx, value)?;
@@ -331,68 +335,61 @@ pub(crate) fn raw(json: String, buffers: Value) -> Value {
   json!({"$appsRaw": json, "$appsBuffers": buffers})
 }
 
-pub(crate) fn output(api: &JavaScriptCore, ctx: Ptr, mut payload: Payload) -> Ptr {
-  let mut buffers = Vec::new();
-  if !payload.buffers.is_empty() {
-    let mut used = std::collections::HashMap::new();
-    let mut pending = vec![&mut payload.value];
-    while let Some(value) = pending.pop() {
-      if let Some(index) = value.get("$appsBytes").and_then(Value::as_u64) {
-        if let Some(bytes) = payload.buffers.get_mut(index as usize) {
-          let next = *used.entry(index).or_insert_with(|| {
-            buffers.push(Vec::from(std::mem::take(bytes)));
-            buffers.len() - 1
-          });
-          *value = json!({"$appsBytes":next});
-        }
-      } else {
-        match value {
-          Value::Array(values) => pending.extend(values),
-          Value::Object(values) => pending.extend(values.values_mut()),
-          _ => {}
-        }
+// The arguments of a bridge call: the items of a JSON array. A `$appsBytes` marker, or an array of them, becomes
+// its buffers. Strings become JavaScript strings with one copy, so the text of a message is not escaped.
+fn output(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Vec<Ptr> {
+  let Payload { value, mut buffers } = payload;
+  let Value::Array(items) = value else {
+    return vec![result(api, ctx, Payload { value, buffers })];
+  };
+  items
+    .into_iter()
+    .map(|item| {
+      let value = argument(api, ctx, item, &mut buffers);
+      // Values kept in a heap Vec are invisible to JSC's stack scan.
+      unsafe { (api.protect)(ctx, value) };
+      value
+    })
+    .collect()
+}
+
+fn marker(value: &Value) -> Option<u64> {
+  value.get("$appsBytes").and_then(Value::as_u64)
+}
+
+fn argument(api: &JavaScriptCore, ctx: Ptr, value: Value, buffers: &mut [Bytes]) -> Ptr {
+  let mut bytes = |index: u64| {
+    buffer(
+      api,
+      ctx,
+      buffers
+        .get_mut(index as usize)
+        .map(std::mem::take)
+        .unwrap_or_default(),
+    )
+  };
+  match value {
+    Value::Array(items) if items.iter().all(|item| marker(item).is_some()) => {
+      let items: Vec<Ptr> = items
+        .iter()
+        .filter_map(marker)
+        .map(|index| {
+          let item = bytes(index);
+          unsafe { (api.protect)(ctx, item) };
+          item
+        })
+        .collect();
+      let array = api.array(ctx, &items);
+      for &item in &items {
+        unsafe { (api.unprotect)(ctx, item) };
       }
+      array
     }
+    value => match marker(&value) {
+      Some(index) => bytes(index),
+      None => result(api, ctx, value.into()),
+    },
   }
-  let source = api.string_owned(payload.value.to_string());
-  let text = unsafe { (api.make_string)(ctx, source) };
-  unsafe {
-    (api.string_release)(source);
-  }
-  if buffers.is_empty() {
-    return text;
-  }
-  let object = unsafe { (api.object_make)(ctx, ptr::null_mut(), ptr::null_mut()) };
-  unsafe {
-    (api.protect)(ctx, object);
-  }
-  let key = api.string("json");
-  unsafe {
-    (api.set)(ctx, object, key, text, 0, ptr::null_mut());
-    (api.string_release)(key);
-  }
-  for (index, bytes) in buffers.into_iter().enumerate() {
-    let bytes = Box::new(bytes);
-    let buffer = unsafe {
-      (api.make_buffer)(
-        ctx,
-        bytes.as_ptr().cast_mut().cast(),
-        bytes.len(),
-        Some(release),
-        Box::into_raw(bytes).cast(),
-        ptr::null_mut(),
-      )
-    };
-    let key = api.string(&index.to_string());
-    unsafe {
-      (api.set)(ctx, object, key, buffer, 0, ptr::null_mut());
-      (api.string_release)(key);
-    }
-  }
-  unsafe {
-    (api.unprotect)(ctx, object);
-  }
-  object
 }
 
 fn buffer_object(api: &JavaScriptCore, ctx: Ptr, bytes: bytes::Bytes) -> (Ptr, bool) {
@@ -460,15 +457,16 @@ pub(crate) fn result(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Ptr {
         .unwrap_or_else(|_| (api.null)(ctx)),
       Value::Array(values)
         if values.len() <= 32
-          && values
-            .iter()
-            .all(|value| !value.is_array() && !value.is_object()) =>
+          && values.iter().all(|value| match value {
+            Value::Array(items) => items.iter().all(|item| marker(item).is_some()),
+            value => !value.is_object() || marker(value).is_some(),
+          }) =>
       {
         // The items stay on the stack, where JSC's conservative scan keeps them alive.
         let mut items = [ptr::null_mut(); 32];
         let count = values.len();
         for (item, value) in items.iter_mut().zip(values) {
-          *item = result(api, ctx, value.into());
+          *item = argument(api, ctx, value, &mut buffers);
         }
         (api.make_array)(ctx, count, items.as_ptr(), ptr::null_mut())
       }
@@ -555,34 +553,27 @@ pub(crate) fn result(api: &JavaScriptCore, ctx: Ptr, payload: Payload) -> Ptr {
   }
 }
 
-// Calls the global function `function` of a context with a payload.
+// Calls `receiver`, a function of a context, with the items of a payload as its arguments.
 pub(crate) fn bridge(
   api: &JavaScriptCore,
   context: Ptr,
-  function: &str,
+  receiver: Ptr,
   payload: Payload,
 ) -> Result<Ptr> {
-  let name = api.string(function);
   let mut error = ptr::null_mut();
-  let receiver = unsafe { (api.get)(context, (api.global)(context), name, &mut error) };
-  unsafe {
-    (api.string_release)(name);
-  }
-  // JSC casts call targets to objects without checking, so a primitive would crash.
-  anyhow::ensure!(
-    error.is_null()
-      && unsafe { (api.value_type)(context, receiver) } == 5
-      && unsafe { (api.is_function)(context, receiver) },
-    "Bridge target is unavailable"
-  );
-  let argument = output(api, context, payload);
-  unsafe {
-    (api.protect)(context, argument);
-  }
-  let result =
-    unsafe { (api.invoke)(context, receiver, ptr::null_mut(), 1, &argument, &mut error) };
-  unsafe {
-    (api.unprotect)(context, argument);
+  let arguments = output(api, context, payload);
+  let result = unsafe {
+    (api.invoke)(
+      context,
+      receiver,
+      ptr::null_mut(),
+      arguments.len(),
+      arguments.as_ptr(),
+      &mut error,
+    )
+  };
+  for &argument in &arguments {
+    unsafe { (api.unprotect)(context, argument) };
   }
   if !error.is_null() {
     bail!("{}", api.text(context, error));
@@ -590,36 +581,43 @@ pub(crate) fn bridge(
   Ok(result)
 }
 
-pub(crate) fn receive(api: &JavaScriptCore, context: Ptr, payload: Payload) -> Result<Payload> {
-  let result = bridge(api, context, "__appsBridgeReceiveBytes", payload)?;
-  anyhow::ensure!(
-    !result.is_null() && unsafe { (api.value_type)(context, result) } == 5,
-    "Invalid bridge reply"
-  );
+// Delivers a bridge message and reads the answer: null, a boolean, or [mode, text, buffers].
+pub(crate) fn receive(
+  api: &JavaScriptCore,
+  context: Ptr,
+  receiver: Ptr,
+  payload: Payload,
+) -> Result<Payload> {
+  let result = bridge(api, context, receiver, payload)?;
+  match api.kind(context, result) {
+    2 => return Ok(Value::Bool(api.to_bool(context, result)).into()),
+    5 => {}
+    _ => return Ok(Value::Null.into()),
+  }
   unsafe {
     (api.protect)(context, result);
   }
-  let mut error = ptr::null_mut();
   let decoded = (|| -> Result<_> {
-    let name = api.string("json");
-    let json = unsafe { (api.get)(context, result, name, &mut error) };
-    unsafe {
-      (api.string_release)(name);
-    }
-    let mut json = api.text(context, json);
-    well_formed(&mut json);
-    let value = serde_json::from_str(&json)?;
-    let name = api.string("buffers");
-    let buffers = unsafe { (api.get)(context, result, name, &mut error) };
-    unsafe {
-      (api.string_release)(name);
-    }
-    let buffers = input(api, context, buffers)?
-      .0
-      .iter()
-      .map(|bytes| bytes::Bytes::copy_from_slice(bytes))
-      .collect();
-    Ok(Payload { value, buffers })
+    let item = |index| unsafe { (api.get_index)(context, result, index, ptr::null_mut()) };
+    let text = |value| match api.kind(context, value) {
+      4 => Value::String(api.text(context, value)),
+      _ => Value::Null,
+    };
+    let (mode, value) = (text(item(0)), text(item(1)));
+    let list = item(2);
+    let buffers = match api.kind(context, list) {
+      5 => input(api, context, list)?
+        .0
+        .iter()
+        .map(|bytes| Bytes::copy_from_slice(bytes))
+        .collect(),
+      _ => Vec::new(),
+    };
+    let markers = (0..buffers.len()).map(|index| json!({"$appsBytes": index}));
+    Ok(Payload {
+      value: json!([mode, value, markers.collect::<Vec<_>>()]),
+      buffers,
+    })
   })();
   unsafe {
     (api.unprotect)(context, result);

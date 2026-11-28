@@ -152,9 +152,11 @@ impl Desktop {
         title: None,
         titled: 0,
         preload: None,
+        script: options["preload"].as_str().map(str::to_owned),
         renderer: None,
         fullscreen: super::HtmlFullscreen::Off,
         focused: true,
+        dropped: false,
       },
     );
     Ok(())
@@ -263,7 +265,7 @@ impl Desktop {
             .is_ok_and(|path| std::fs::canonicalize(&root).is_ok_and(|root| path.starts_with(root)))
         });
     let bundled = self.host.borrow().app.scripts.clone();
-    let scripts = doc
+    let mut scripts = doc
       .nodes
       .iter()
       .enumerate()
@@ -297,6 +299,21 @@ impl Desktop {
         source
       })
       .collect::<Vec<_>>();
+    // The window preload runs after the preload scripts of the page, as Electron runs it after the session preloads.
+    if let Some(name) = self
+      .views
+      .get(&id)
+      .and_then(|view| view.script.as_ref())
+      .filter(|_| trusted)
+    {
+      match bundled
+        .get(name)
+        .and_then(|source| std::str::from_utf8(source).ok())
+      {
+        Some(source) => scripts.push(("preload", Cow::Borrowed(source))),
+        None => eprintln!("apps: missing bundled script {name}"),
+      }
+    }
     {
       let mut host = self.host.borrow_mut();
       host.load_page(id, doc);
@@ -325,8 +342,8 @@ impl Desktop {
       Role::Renderer(id),
     )?);
     if cx.is_none() {
-      renderer.eval(
-                    "addEventListener('error', event => queueMicrotask(() => { if (!event.defaultPrevented) __appsTrackModule(Promise.reject(event.error)); }))",
+      renderer.eval_page(
+                    "(s=>addEventListener('error', event => queueMicrotask(() => { if (!event.defaultPrevented) s.__appsTrackModule(Promise.reject(event.error)); })))(this.__appsInternal)",
                     "apps:check",
                 )?;
     }
@@ -341,34 +358,34 @@ impl Desktop {
         eprintln!("apps: preload script: {error:#}");
       }
     }
-    renderer.eval(
-      &format!("__appsSetLocation({})", serde_json::json!(location)),
+    renderer.call_logged(
+      "__appsSetLocation",
+      &[&serde_json::json!(location).to_string()],
       "apps:location",
     )?;
     if !view.focused {
-      renderer.eval("__appsDispatch('window:blur',[],{quiet:true})", "apps:blur")?;
+      renderer.call_logged(
+        "__appsDispatch",
+        &["\"window:blur\"", "[]", "{\"quiet\":true}"],
+        "apps:blur",
+      )?;
     }
-    renderer.eval("__appsSyncBridge()", "apps:bridge")?;
-    if let Err(error) = renderer.eval("__appsImages(document)", "apps:images") {
+    renderer.call_logged("__appsSyncBridge", &[], "apps:bridge")?;
+    if let Err(error) = renderer.call_logged("__appsImages", &[], "apps:images") {
       eprintln!("apps: {error}");
     }
-    let page = |source: &str, url: &str| {
-      if source == "__appsLoaded()" {
-        renderer.eval(source, url)
-      } else {
-        renderer.eval_page(source, url)
-      }
-    };
     // Run one page script per __appsNext call so JSC drains microtasks between scripts.
     use crate::host::context::NEXT;
-    for (mut source, url) in scripts
+    for script in scripts
       .iter()
       .filter(|(kind, _)| *kind == "module")
-      .map(|(_, script)| (&**script, "apps:page"))
-      .chain([("__appsLoaded()", "apps:loaded")])
+      .map(|(_, script)| &**script)
     {
+      let mut source = script;
       loop {
-        let more = match scripted(cx.as_deref_mut(), || page(source, url)) {
+        let more = match scripted(cx.as_deref_mut(), || {
+          renderer.eval_page(source, "apps:page")
+        }) {
           Ok(more) => more == "true",
           Err(error) => {
             if cx.is_none() {
@@ -378,11 +395,19 @@ impl Desktop {
             true
           }
         };
-        if url != "apps:page" || source == NEXT && !more {
+        if source == NEXT && !more {
           break;
         }
         source = NEXT;
       }
+    }
+    if let Err(error) = scripted(cx.as_deref_mut(), || {
+      renderer.call_logged("__appsLoaded", &[], "apps:loaded")
+    }) {
+      if cx.is_none() {
+        return Err(error);
+      }
+      eprintln!("apps: page script: {error:#}");
     }
     if let Some(preload) = &preload {
       let ready = || preload.eval("dispatchEvent(new Event('DOMContentLoaded'))", "apps:ready");

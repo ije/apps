@@ -236,7 +236,7 @@ pub(super) unsafe extern "C" fn call(
         .read_into(&arg(1), out, arg(5).as_u64())?;
       return Ok(api.make_number(ctx, count as f64));
     }
-    let mut buffers = Vec::new();
+    let (mut buffers, mut roots) = (Vec::new(), Vec::new());
     let mut args = Vec::with_capacity(values.len() - 1);
     for &value in &values[1..] {
       args.push(match api.kind(ctx, value) {
@@ -244,12 +244,25 @@ pub(super) unsafe extern "C" fn call(
         3 => number_value(api.to_f64(ctx, value)),
         4 => Value::String(api.text(ctx, value)),
         5 if api.is_callable(ctx, value) => Value::Null,
-        5 => {
-          // These bytes are not static: they borrow the arguments, which live only until the call
-          // returns.
-          buffers.push(bytes::Bytes::from_static(payload::view(&api, ctx, value)?));
-          serde_json::json!({"$appsBytes": buffers.len() - 1})
-        }
+        // These bytes are not static: they borrow the arguments, which live only until the call returns.
+        5 => match payload::view(&api, ctx, value) {
+          Ok(bytes) => {
+            buffers.push(bytes::Bytes::from_static(bytes));
+            serde_json::json!({"$appsBytes": buffers.len() - 1})
+          }
+          // An array of buffers.
+          Err(_) => {
+            let (items, root) = payload::input(&api, ctx, value)?;
+            roots.push(root);
+            let first = buffers.len();
+            buffers.extend(items);
+            Value::Array(
+              (first..buffers.len())
+                .map(|index| serde_json::json!({"$appsBytes": index}))
+                .collect(),
+            )
+          }
+        },
         7 => bail!("Do not know how to serialize a BigInt"),
         _ => Value::Null,
       });
@@ -354,12 +367,17 @@ pub(super) fn dispatch(
     let Role::Preload(id) = role else {
       bail!("Only preload can expose APIs")
     };
+    // The value is its text and its buffers.
+    let items = values.as_array().map(Vec::as_slice).unwrap_or_default();
     let (name, value) = if op == "bridge.preload" {
-      ("__appsPreload", &values[0])
+      ("__appsPreload", items)
     } else {
       (
-        values[0].as_str().context("Expected exposed name")?,
-        &values[1],
+        items
+          .first()
+          .and_then(serde_json::Value::as_str)
+          .context("Expected exposed name")?,
+        items.get(1..).unwrap_or_default(),
       )
     };
     anyhow::ensure!(
@@ -373,7 +391,10 @@ pub(super) fn dispatch(
       op == "bridge.preload" || !exposed.contains_key(name),
       "Cannot bind an API on top of an existing property on the window object"
     );
-    exposed.insert(name.to_owned(), payload::Payload::snapshot(value.clone()));
+    exposed.insert(
+      name.to_owned(),
+      payload::Payload::snapshot(serde_json::Value::Array(value.to_vec())),
+    );
     return Ok(serde_json::Value::Null);
   }
   if op == "bridge.file" {
@@ -402,37 +423,34 @@ pub(super) fn dispatch(
         .collect(),
     ));
   }
+  // A message is its target, kind, call ID, extra word (channel, function or name), text and buffers. Its
+  // receiver gets the sender in place of the target.
   if op == "bridge.dispatch" {
-    let target = &values[0];
+    let target = values[0]
+      .as_str()
+      .and_then(|target| target.parse::<Role>().ok());
+    let kind = values[1].as_str().unwrap_or_default().to_owned();
     if let Role::Renderer(id) = role {
       anyhow::ensure!(
-        target["preload"] == id
-          && matches!(
-            values[1]["kind"].as_str(),
-            Some("call" | "reply" | "release")
-          ),
+        target == Some(Role::Preload(id)) && matches!(kind.as_str(), "call" | "reply" | "release"),
         "Page bridge calls must target their preload"
       );
     }
-    let target = serde_json::from_value::<Role>(target.clone()).ok();
     let (link, rust) = {
       let host = host.try_borrow().context("Host is busy")?;
       (host.link.clone(), host.app.rust_main)
     };
+    let mut message = args.take();
+    message[0] = role.to_string().into();
     if let Some(link) = link {
       use crate::host::link::{ToMain, ToPage};
       use payload::Payload;
       match (role, target) {
         (Role::Main, Some(Role::Preload(id))) => {
-          let mut message = args[1].take();
-          message["sender"] = serde_json::to_value(role)?;
           link.page(ToPage::Bridge(id, Payload::snapshot(message)));
           return Ok(serde_json::Value::Null);
         }
         (Role::Preload(_), Some(Role::Main)) => {
-          let mut message = args[1].take();
-          message["sender"] = serde_json::to_value(role)?;
-          let kind = message["kind"].as_str().unwrap_or_default().to_owned();
           anyhow::ensure!(rust == (kind == "rust"), "Bridge target is unavailable");
           let message = Payload::snapshot(message);
           return Ok(match kind.as_str() {
@@ -445,7 +463,7 @@ pub(super) fn dispatch(
             }
             _ => {
               link.main(ToMain::Bridge(message));
-              serde_json::json!({"pending":true})
+              serde_json::json!(["pending"])
             }
           });
         }
@@ -455,16 +473,15 @@ pub(super) fn dispatch(
     let destination = jsc::find::<Binding>(|binding| {
       Rc::ptr_eq(host, &binding.host) && target == Some(binding.role)
     });
-    if destination.is_none() && matches!(role, Role::Main) && values[1]["kind"] == "event" {
+    if destination.is_none() && matches!(role, Role::Main) && kind == "event" {
       return Ok(serde_json::Value::Null);
     }
     let (destination, target) = destination.context("Bridge target is unavailable")?;
-    let mut message = args[1].take();
-    message["sender"] = serde_json::to_value(role)?;
     return Ok(
       payload::receive(
         &target.api,
         destination,
+        target.hook(destination, "__appsBridgeReceive")?,
         payload::Payload::snapshot(message),
       )?
       .into_value(),
@@ -819,14 +836,17 @@ impl Host {
           "Window is closed"
         );
         let url = args[0].as_str().context("Expected navigation URL")?;
-        ensure!(
-          url.starts_with("apps:///") || url.starts_with("file:///"),
-          "Pages can only navigate to bundled or local files"
-        );
-        self.command(
-          Target::Window(id),
-          json!({"op":"window", "args":["loadFile",id,url,"page"]}),
-        );
+        let allowed = url.starts_with("apps:///") || url.starts_with("file:///");
+        // Main gets `will-navigate` first, but not for a reload, as in Electron.
+        let args = if args[2] != true && self.navigating.contains(&id) {
+          json!(["navigate", id, url, allowed])
+        } else if allowed {
+          json!(["loadFile", id, url, "page"])
+        } else {
+          eprintln!("apps: a page can't go to {url}");
+          return Ok(Value::Null);
+        };
+        self.command(Target::Window(id), json!({"op":"window", "args":args}));
         return Ok(Value::Null);
       }
       if op == "dom.fullscreen" {

@@ -658,7 +658,7 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       + 64,
   );
   if classic {
-    app.push_str("const $appsChunk=this.__appsChunk,$appsScripts=document.getElementsByTagName('script'),$appsClassic=(name,element)=>{__appsScript($appsScripts[element]);$appsChunk(name)};\n");
+    app.push_str("const $appsChunk=this.__appsChunk,$appsScript=this.__appsInternal.__appsScript,$appsScripts=document.getElementsByTagName('script'),$appsClassic=(name,element)=>{$appsScript($appsScripts[element]);$appsChunk(name)};\n");
   }
   for line in builder.lines.iter().flatten() {
     app.push_str(line);

@@ -96,7 +96,7 @@ pub(crate) struct Read {
 }
 
 pub(crate) struct Patch {
-  pub(crate) ancestors: Rc<[usize]>,
+  pub(crate) ancestors: super::Path,
   pub(crate) containing: [f32; 2],
   pub(crate) container: [f32; 2],
   pub(crate) slot: Option<([f32; 4], super::super::layout::grid::Grid)>,
@@ -116,7 +116,7 @@ pub(crate) struct Shared {
 pub(crate) struct Kept {
   pub(crate) call: Call,
   pub(crate) reads: Box<[Read]>,
-  pub(super) ancestors: Rc<[usize]>,
+  pub(super) ancestors: super::Path,
   pub(super) epoch: std::cell::Cell<u64>,
   // The call drops a height that the style doesn't read, but a build in place needs it: a stretched image
   // takes its width from it.
@@ -134,7 +134,7 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-  pub(crate) fn in_place(&self) -> Option<&Rc<[usize]>> {
+  pub(crate) fn in_place(&self) -> Option<&super::Path> {
     (!self.culled && (self.call.cell.is_none() || self.slot.is_some())).then_some(&self.ancestors)
   }
 

@@ -1,4 +1,6 @@
+'use strict';
 (() => {
+  const internal = globalThis.__appsInternal;
   const host = globalThis.__appsDOM, eventState = globalThis.__appsEventState, droppedFiles = globalThis.__appsFiles, drainMicrotasks = globalThis.__appsDrain, microtask = queueMicrotask, json = JSON.parse;
   delete globalThis.__appsDOM; delete globalThis.__appsEventState; delete globalThis.__appsFiles; delete globalThis.__appsDrain;
   // Flush dom.batch before any other host call that reads or changes the page. Replace shared noAttrs and noKids.
@@ -44,7 +46,7 @@
     if (!lists.length) return;
     version++;
     for (const rec of records) if (rec?.kids.length) rec.kids = [];
-    shape++;
+    shape++; slotEpoch++;
     ids.clear();
     for (const list of lists) {
       for (let i = 0; i < list.length;) {
@@ -63,9 +65,12 @@
   // Replace trailing lone high surrogates with U+FFFD before concatenation, or adjacent strings can pair them
   // and change UTF-16 lengths.
   const alone = value => { const last = value.charCodeAt(value.length - 1); return last >= 0xd800 && last < 0xdc00 ? value.slice(0, -1) + '\u{fffd}' : value; };
+  // A change of a shadow tree that can add or remove a slot drops the slot map of its root.
+  let slotEpoch = 0;
+  const dropSlots = rec => { while (rec.up) rec = rec.up; const root = rec.host && rec.ref?.deref(); if (root) root._slots = null; };
   const op = (code, a, b = 0, c = 0) => {
     if (size === codes.length) { const grown = new Int32Array(size * 2); grown.set(codes); codes = grown; }
-    changed = stale = true; staleAt = geometry[2]; version++; if (code === 2 || code === 3) { shape++; if (readers) { const kid = records[b]; if (code === 2 && kid.up) noteTree(kid, kid.up); noteTree(kid, records[a], code === 3); } } codes[size] = code; codes[size + 1] = a; codes[size + 2] = typeof b === 'string' ? (texts.push(alone(b)), b.length) : b; codes[size + 3] = typeof c === 'string' ? (texts.push(alone(c)), c.length) : c; size += 4;
+    changed = stale = true; staleAt = geometry[2]; version++; if (code === 2 || code === 3) { shape++; if (shadows) { const kid = records[b]; if (kid.tag === 'slot' || kid.kids.length) { dropSlots(records[a]); if (code === 2 && kid.up) dropSlots(kid.up); } } if (readers) { const kid = records[b]; if (code === 2 && kid.up) noteTree(kid, kid.up); noteTree(kid, records[a], code === 3); } } codes[size] = code; codes[size + 1] = a; codes[size + 2] = typeof b === 'string' ? (texts.push(alone(b)), b.length) : b; codes[size + 3] = typeof c === 'string' ? (texts.push(alone(c)), c.length) : c; size += 4;
     if (!scheduled) { scheduled = true; microtask(drain); } else if (size > 1 << 18) flush();
   };
   // Parsed `<webview>` records wait for a wrapper until the next layout. A wrapper registers its guest.
@@ -205,19 +210,21 @@
     (node._lists ??= [null, null])[i] = list[listRef] ??= new WeakRef(list);
     return list;
   };
+  // The page can write to these arrays. A list that is not as expected around the change is made again.
   const listInsert = (node, kid, at) => {
     const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1), kids = node._m.kids;
-    if (nodes) if (at === kids.length - 1) nodes.push(of(kid)); else nodes.splice(at, 0, of(kid));
-    if (elements) {
-      let next = at + 1;
-      while (next < kids.length && kids[next].tag[0] === '#') next++;
-      if (next === kids.length) elements.push(of(kid)); else elements.splice(elements.indexOf(of(kids[next])), 0, of(kid));
-    }
+    let next = at + 1;
+    if (elements) while (next < kids.length && kids[next].tag[0] === '#') next++;
+    const i = elements && next < kids.length ? elements.indexOf(of(kids[next])) : 0;
+    if (nodes && (nodes.length !== kids.length - 1 || at < nodes.length && nodes[at] !== of(kids[at + 1])) || i < 0) return relist(node._m);
+    if (nodes) if (at === nodes.length) nodes.push(of(kid)); else nodes.splice(at, 0, of(kid));
+    if (elements) if (next === kids.length) elements.push(of(kid)); else elements.splice(i, 0, of(kid));
   };
   const listRemove = (node, kid, at) => {
-    const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1);
+    const nodes = liveList(node, 0), elements = kid.tag[0] === '#' ? null : liveList(node, 1), i = elements ? elements.indexOf(of(kid)) : 0;
+    if (nodes && (nodes.length !== node._m.kids.length + 1 || nodes[at] !== of(kid)) || i < 0) return relist(node._m);
     if (nodes) nodes.splice(at, 1);
-    if (elements) elements.splice(elements.indexOf(of(kid)), 1);
+    if (elements) elements.splice(i, 1);
   };
   const relist = rec => {
     const node = rec.ref?.deref();
@@ -242,7 +249,7 @@
   const own = rec => rec.text ??= host('dom.source', rec.id);
   const text = root => { let value = ''; const stack = [root]; while (stack.length) { const rec = stack.pop(); if (rec !== root && (rec.tag === '#comment' || rec.tag === '#doctype')) continue; value += own(rec); for (let i = rec.kids.length; i--;) stack.push(rec.kids[i]); } return value; };
   const find = (root, test) => { const stack = []; for (let i = root.kids.length; i--;) stack.push(root.kids[i]); while (stack.length) { const rec = stack.pop(); if (test(rec)) return of(rec); if (rec.tag !== 'template') for (let i = rec.kids.length; i--;) stack.push(rec.kids[i]); } return null; };
-  const detach = rec => { version++; shape++; if (rec.kids.length) { if (readers) for (const kid of rec.kids) noteTree(kid, rec); for (const kid of rec.kids) kid.up = null; rec.kids = []; detached = true; relist(rec); } rec.text = ''; };
+  const detach = rec => { version++; shape++; if (rec.kids.length) { if (shadows) dropSlots(rec); if (readers) for (const kid of rec.kids) noteTree(kid, rec); for (const kid of rec.kids) kid.up = null; rec.kids = []; detached = true; relist(rec); } rec.text = ''; };
   const unhold = child => { const parent = child._parent; if (!parent) return; const last = parent._held.pop(); if (last !== child) { parent._held[child._slot] = last; last._slot = child._slot; } };
   const hold = (parent, child) => { unhold(child); child._parent = parent; child._slot = (parent._held ??= []).push(child) - 1; };
   const release = node => { if (node._held) for (const child of node._held) child._parent = null; node._held = null; };
@@ -262,10 +269,19 @@
   const XHTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg';
   const listOf = (Type, items) => Object.setPrototypeOf(items, Type.prototype);
   const quote = value => '"' + String(value).replace(/["\\]/g, '\\$&') + '"';
+  // The first slot of each name in a shadow tree. A change of its tree or of a slot name makes the map again.
+  const slotNamed = (root, name) => {
+    let slots = root._slots;
+    if (root._slotsAt !== slotEpoch || !slots) {
+      slots = root._slots = new Map(); root._slotsAt = slotEpoch;
+      find(root._m, rec => { if (rec.tag === 'slot') { const key = rec.attrs.get('name') ?? ''; if (!slots.has(key)) slots.set(key, rec); } return false; });
+    }
+    return of(slots.get(name));
+  };
   const assignedSlot = (node, parent = node.parentNode) => {
     if (!parent?._shadow) return null;
-    const rec = node._m, name = rec.attrs?.get('slot') ?? '';
-    return rec.tag[0] !== '#' || rec.tag === '#text' ? find(parent._shadow._m, slot => slot.tag === 'slot' && (slot.attrs.get('name') ?? '') === name) : null;
+    const rec = node._m;
+    return rec.tag[0] !== '#' || rec.tag === '#text' ? slotNamed(parent._shadow, rec.attrs?.get('slot') ?? '') : null;
   };
   const path = node => { const result = []; while (node) { result.push(node); const parent = node.parentNode; node = assignedSlot(node, parent) ?? parent ?? (node instanceof ShadowRoot ? node.host : null); } return result; };
   // Use WeakRefs for observer targets and global sets so forgotten observers cannot retain removed trees.
@@ -407,7 +423,7 @@
     if (name === 'type' && element.localName === 'input' && element._files && element.type !== 'file') element._files = null;
     if (name === 'type' && element.localName === 'input' && selectable(element)) { const old = (oldValue ?? '').toLowerCase(); if (!/^(text|search|tel|url|password)$/.test(inputTypes.has(old) ? old : 'text')) { element._start = element._end = 0; element._direction = 'none'; if (active === element) call('dom.selection', element._id, 0, 0); } }
     if (shadows && name === 'slot') { signal(element.parentNode, element, oldValue ?? ''); signal(element.parentNode, element); }
-    else if (shadows && name === 'name' && element.localName === 'slot') { const root = element.getRootNode(); if (root instanceof ShadowRoot && (slotted(root.host, oldValue ?? '') || slotted(root.host, value ?? ''))) queueSlot(element); }
+    else if (shadows && name === 'name' && element.localName === 'slot') { const root = element.getRootNode(); if (root instanceof ShadowRoot) root._slots = null; if (root instanceof ShadowRoot && (slotted(root.host, oldValue ?? '') || slotted(root.host, value ?? ''))) queueSlot(element); }
     else if (name === 'popover' && element._popover && popoverState(oldValue) !== popoverState(value)) hidePopover(element, true, true);
     else if (name === 'open' && element.localName === 'dialog' && value === null) closeDialog(element);
     else if (name === 'checked' && element.localName === 'input' && !element._dirty && (oldValue === null) !== (value === null)) setChecked(element, value !== null);
@@ -447,9 +463,12 @@
       else if ((type === 'submit' || type === 'image') && activator.form) activator.form.requestSubmit(activator);
       else if (type === 'file') pickFiles(activator);
       else if (tag === 'button' || tag === 'input') { if (type === 'reset' && activator.form) activator.form.reset(); invoke(activator, target); }
-      else if ((tag === 'a' || tag === 'area') && !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? '')) openWindow(activator.href, activator.getAttribute('target'));
-      // Pages can only go to app pages and local files, so links to other URLs do nothing.
-      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && /^(apps|file):$/.test(activator.protocol)) location.assign(activator.href);
+      // As in Chrome, a modifier click opens the link in a new window. On macOS Ctrl makes it a context menu click.
+      else if ((tag === 'a' || tag === 'area') && (event.metaKey || event.shiftKey || event.ctrlKey && !navigator.platform.includes('Mac') || !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? ''))) {
+        const tab = event.metaKey || event.ctrlKey, name = activator.getAttribute('target') ?? '';
+        openWindow(activator.href, /^_(self|top|parent)$/i.test(name) ? '' : name, '', tab ? event.shiftKey ? 'foreground-tab' : 'background-tab' : event.shiftKey ? 'new-window' : 'foreground-tab');
+      }
+      else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && activator.protocol !== 'javascript:') location.assign(activator.href);
     }
     return allowed;
   };
@@ -539,7 +558,7 @@
   const slotted = (host, name) => host._m.kids.some(kid => (kid.attrs?.get('slot') ?? '') === name && (kid.tag[0] !== '#' || kid.tag === '#text'));
   const signal = (host, child, name = child._m.attrs?.get('slot') ?? '') => {
     if (!host?._shadow || child._m.tag[0] === '#' && child._m.tag !== '#text') return;
-    const slot = find(host._shadow._m, slot => slot.tag === 'slot' && (slot.attrs.get('name') ?? '') === name);
+    const slot = slotNamed(host._shadow, name);
     if (slot) queueSlot(slot);
   };
   const slotsIn = (root, rec, self = false) => {
@@ -636,14 +655,14 @@
   const parseFragment = scoped((source, context) => {
     const fragment = document.createDocumentFragment(), tag = contextTag(context);
     if (tag === 'svg') fragment._svg = true;
-    if (load(json(call('dom.html', fragment._id, String(source), tag)))) __appsImages(fragment);
+    if (load(json(call('dom.html', fragment._id, String(source), tag)))) internal.__appsImages(fragment);
     if (definitions.size) reactions(fragment._m);
     return fragment;
   });
   const setHTML = (node, value, inert = false) => replaceAll(node, removed => {
     const list = json(node.nodeType === 1 ? call('dom.html', node._id, String(value), contextTag(node)) : call('dom.html', node._id, String(value)));
-    release(node); detach(node._m); const media = load(list); relist(node._m); removed();
-    if (!inert) { if (media) __appsImages(node); if (node._select && !node._network) node._select(); if (definitions.size) for (const kid of node._m.kids) reactions(kid); }
+    release(node); detach(node._m); const media = load(list); relist(node._m); if (shadows) dropSlots(node._m); removed();
+    if (!inert) { if (media) internal.__appsImages(node); if (node._select && !node._network) node._select(); if (definitions.size) for (const kid of node._m.kids) reactions(kid); }
   });
   class List extends Array { static get [Symbol.species]() { return Array; } item(index) { return this[index] ?? null; } toString() { return Object.prototype.toString.call(this); } }
   class NodeList extends List {}
@@ -1281,7 +1300,7 @@
       return this._style = declaration({ read: () => { const now = this.getAttribute('style') ?? ''; if (now !== text) { text = now; list = declare(now); keys = null; } return list; }, write });
     }
     set style(value) { this.style.cssText = value; }
-    get innerHTML() { return inXML(this) ? [...this.childNodes].map(kid => new XMLSerializer().serializeToString(kid)).join('') : serialize(this._m, true) || own(this._m); }
+    get innerHTML() { return inXML(this) ? this._m.kids.map(of).map(kid => new XMLSerializer().serializeToString(kid)).join('') : serialize(this._m, true) || own(this._m); }
     set innerHTML(value) { setHTML(this, value); }
     get outerHTML() { return inXML(this) ? new XMLSerializer().serializeToString(this) : serialize(this._m); }
     set outerHTML(value) { const parent = this.parentNode; if (!parent) return; if (parent.nodeType === 9) throw new DOMException('Cannot replace the document element', 'NoModificationAllowedError'); reactionDepth++; try { this.replaceWith(parseFragment(value, parent.nodeType === 1 ? parent : null)); } finally { leave(); } }
@@ -1974,11 +1993,11 @@
   };
   const decode = (node, data) => new Promise(resolve => decodes.set(call(typeof data === 'string' ? 'dom.imageURL' : 'dom.image', node._id, data), resolve));
   const decodes = new Map();
-  globalThis.__appsDecoded = () => {
+  internal.__appsDecoded = () => {
     if (decodes.size) for (const [request, result] of host('dom.decoded')) { decodes.get(request)?.(result); decodes.delete(request); }
     if (placeholders) for (const [node, width, height] of call('dom.frames')) { const canvas = wrap(node); if (canvas.width !== width) canvas.setAttribute('width', width); if (canvas.height !== height) canvas.setAttribute('height', height); }
   };
-  globalThis.__appsImages = root => { find(root._m, rec => { if (rec.tag === 'img' && rec.attrs.has('src')) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
+  internal.__appsImages = (root = document) => { find(root._m, rec => { if (rec.tag === 'img' && rec.attrs.has('src')) { const image = of(rec); if (!image._loading) image._loadImage?.(); } else if ((rec.tag === 'video' || rec.tag === 'audio') && !of(rec)._network) of(rec)._select(); return false; }); };
   // Retain playing media after page code drops it, as browsers do.
   const players = new Map(), playing = new Set(), mediaFeature = globalThis.__appsMedia;
   // Node ids can come back, so a collected element closes its player only when no live element has the id.
@@ -1988,7 +2007,7 @@
   const control = (el, op, value = 0) => { if (el._open) call('media.control', el._id, op, +value); };
   // Without the media feature, the built-in player plays only PCM WAV in <audio>.
   const mediaTypes = mediaFeature ? /^(video|audio)\/(mp4|webm|ogg|quicktime|x-matroska|mpeg|mp3|x-m4a|aac|flac|x-flac|wav|wave|x-wav)$/ : /^audio\/(wav|wave|x-wav)$/, mediaCodecs = mediaFeature ? /^(avc[13]|hvc1|hev1|vp8|vp9|vp09|av01|mp4a|mp3|opus|vorbis|flac|alac|1)(\.|$)/ : /^1$/;
-  globalThis.__appsMediaPoll = () => {
+  internal.__appsMediaPoll = () => {
     if (!players.size) return;
     for (const el of playing) if (el._connected && !el.isConnected) el.pause();
     for (const [id, kind, ...values] of call('media.poll')) { const el = players.get(id)?.deref(); if (el?._open) el._event(kind, values); else players.delete(id); }
@@ -2053,7 +2072,7 @@
       if (this.localName === 'video' && source && !(this._ready > 1)) resource(resolved(source), 'Poster').then(data => this._posterToken === token && decode(this, data)).catch(() => {});
     }
     _select(force = false) {
-      const element = this.getAttribute('src') === null ? [...this.children].find(child => child.localName === 'source' && child.hasAttribute('src') && (!child.type || this.canPlayType(child.type))) : this;
+      const element = this.getAttribute('src') === null ? this._m.kids.map(of).find(child => child.localName === 'source' && child.hasAttribute('src') && (!child.type || this.canPlayType(child.type))) : this;
       if (!element && !this._network) return;
       this._close();
       const token = this._token = {};
@@ -2639,11 +2658,11 @@
           else if (space !== ns && !attrs.has('xmlns')) out += ' xmlns="' + xmlText(space ?? '', true) + '"';
           for (const [key, space] of node._spaces ?? []) { const prefix = key.slice(0, key.indexOf(':')); if (attrs.has(key) && key.includes(':') && prefix !== 'xml' && prefix !== 'xmlns' && prefixes[prefix] !== space) { prefixes[prefix] = space; out += ' xmlns:' + prefix + '="' + xmlText(space, true) + '"'; } }
           for (const [key, value] of attrs) out += ' ' + key + '="' + xmlText(value, true) + '"';
-          const kids = (html && name === 'template' ? node.content : node).childNodes;
+          const kids = (html && name === 'template' ? node.content : node)._m.kids.map(of);
           if (!kids.length && (!html || voids.test(name))) { out += html ? ' />' : '/>'; continue; }
           out += '>'; stack.push('</' + name + '>');
           for (let i = kids.length; i--;) stack.push([kids[i], node.prefix ? attrs.get('xmlns') ?? ns : space, prefixes]);
-        } else { const kids = node.childNodes; for (let i = kids.length; i--;) stack.push([kids[i], ns, outer]); }
+        } else { const kids = node._m.kids; for (let i = kids.length; i--;) stack.push([of(kids[i]), ns, outer]); }
       }
       return out;
     }
@@ -2927,7 +2946,7 @@
       const range = this.ranges[0], caret = !!range?.collapsed && !!active?.isContentEditable && active.contains(range.startContainer);
       if (!range) return;
       const nodes = rangeNodes(range).map(({node,start,end}) => [node._id,start,end]);
-      if (caret && !nodes.length) { const { startContainer: parent, startOffset: offset } = range, child = parent.nodeType === 1 ? parent.childNodes[offset] ?? parent.lastChild : null; if (child?.localName === 'br') nodes.push([child._id, 0, 0]); }
+      if (caret && !nodes.length) { const { startContainer: parent, startOffset: offset } = range, child = parent.nodeType === 1 ? of(parent._m.kids[offset]) ?? parent.lastChild : null; if (child?.localName === 'br') nodes.push([child._id, 0, 0]); }
       call('dom.selection', 0, nodes, caret, sync);
     }
     addRange(range) { if (!this.rangeCount && range.startContainer.isConnected) this._setRange(range); }
@@ -3069,7 +3088,7 @@
     return node;
   };
   let sweepAt = 0, cursor = 0, canary = new WeakRef({});
-  globalThis.__appsDomSweep = (force = false) => {
+  internal.__appsDomSweep = (force = false) => {
     scheduled = false; flush();
     if (force && !size && codes.length > 1024) codes = new Int32Array(1024);
     // Release removed, unwrapped trees next turn so row churn cannot fill the arena between sweeps.
@@ -3688,7 +3707,7 @@
   class CanvasPaintEvent extends Event { constructor(type, options = {}) { super(type, options); this.changedElements = Object.freeze([...options.changedElements ?? []]); } }
   class ElementGeometryUpdateEvent extends Event { constructor(type, options = {}) { super(type, options); this.elements = Object.freeze([...options.elements ?? []]); } }
   // Runs after a frame with the drawable elements that draw otherwise than before. Canvases inside others paint first.
-  globalThis.__appsPaint = ids => {
+  internal.__appsPaint = ids => {
     if (transition?._phase === 'captured') runUpdate(transition);
     const changed = new Map();
     for (const canvas of paintRequests) changed.set(canvas, []);
@@ -3696,7 +3715,7 @@
     for (const id of ids) { const element = wrap(id), canvas = element?.isConnected ? canvasOf(element) : null; if (canvas) (changed.get(canvas) ?? changed.set(canvas, []).get(canvas)).push(element); }
     for (const [canvas, changedElements] of [...changed].sort(([a], [b]) => a.compareDocumentPosition(b) & 4 ? 1 : -1)) canvas.dispatchEvent(new CanvasPaintEvent('paint', { changedElements }));
   };
-  globalThis.__appsElementImage = source => {
+  internal.__appsElementImage = source => {
     if (source instanceof ElementImage) return source;
     const canvas = source instanceof Element ? canvasOf(source) : null;
     if (!canvas) throw new DOMException('The source is not a drawable element of a canvas', 'InvalidStateError');
@@ -3909,36 +3928,38 @@
   Object.defineProperty(HTMLLinkElement.prototype, 'sheet', { configurable: true, get() { return /(^|\s)stylesheet(\s|$)/i.test(this.getAttribute('rel') ?? '') && (this._linked ??= call('dom.css', this._id) !== null) ? ownSheet(this) : null; } });
   // `apps run` swaps the text of changed sheets: page `<style>` and `<link>` elements that the parser made, by node,
   // and CSS modules by file. The hook returns false when a sheet is gone, and the page reloads.
-  if (globalThis.__appsDev) {
+  if (internal.__appsDev) {
     const parsed = new Map(), modules = new Map();
     for (const rec of records) if (rec?.tag === 'style' || rec?.tag === 'link') parsed.set(rec.id, rec);
-    globalThis.__appsSheets = Object.assign(list => list.every(([key, text]) => {
+    internal.__appsSheets = list => list.every(([key, text]) => {
       const rec = typeof key === 'number' ? parsed.get(key) : modules.get(key)?._m;
       if (!rec || typeof key === 'number' && records[key] !== rec || !of(rec).isConnected) return false;
       if (rec.tag === 'style') of(rec).textContent = text;
       else { call('dom.sheet', rec.id, 'text', text); if (of(rec)._sheet) of(rec)._sheet._text = null; }
       return true;
-    }), { style: ([file, text]) => { const sheet = document.createElement('style'); sheet.textContent = text; document.head.append(sheet); modules.set(file, sheet); return text; } });
+    });
+    internal.__appsStyle = ([file, text]) => { const sheet = document.createElement('style'); sheet.textContent = text; document.head.append(sheet); modules.set(file, sheet); return text; };
   }
-  delete globalThis.__appsDev;
   Object.defineProperty(Node.prototype, 'baseURI', { configurable: true, get() { return document.baseURI; } });
   globalThis.Option = function Option(text = '', value, defaultSelected = false, selected = false) { const option = document.createElement('option'); if (text !== '') option.text = text; if (value !== undefined) option.value = value; option.defaultSelected = defaultSelected; option.selected = selected; return option; };
   const handlers = new WeakMap();
   const handler = (target, name) => Object.defineProperty(target, 'on' + name, { configurable: true, enumerable: true,
-    get() { return handlers.get(this)?.[name]?.value ?? null; },
+    // Like Chrome, a bare `onerror` in a script reads the handler of the window.
+    get() { return handlers.get(this ?? globalThis)?.[name]?.value ?? null; },
     set(value) {
-      let own = handlers.get(this); if (!own) handlers.set(this, own = { __proto__: null });
+      const target = this ?? globalThis;
+      let own = handlers.get(target); if (!own) handlers.set(target, own = { __proto__: null });
       value = typeof value === 'function' || value !== null && typeof value === 'object' ? value : null;
       const entry = own[name];
       if (entry && value) { entry.value = value; return; }
-      if (entry) { this.removeEventListener(name, entry.listener); delete own[name]; }
+      if (entry) { target.removeEventListener(name, entry.listener); delete own[name]; }
       if (!value) return;
       const created = own[name] = { value, listener(event) {
         const fn = created.value; if (typeof fn !== 'function') return;
         if (name === 'error' && this === globalThis && event instanceof ErrorEvent) { if (fn.call(this, event.message, event.filename, event.lineno, event.colno, event.error) === true) event.preventDefault(); }
         else if (fn.call(this, event) === false) event.preventDefault();
       } };
-      this.addEventListener(name, created.listener);
+      target.addEventListener(name, created.listener);
     } });
   const globalHandlers = 'abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contentvisibilityautostatechange contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend scrollsnapchange scrollsnapchanging securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel animationstart animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel gotpointercapture lostpointercapture pointerdown pointermove pointerrawupdate pointerup pointercancel pointerover pointerout pointerenter pointerleave'.split(' ');
   for (const name of globalHandlers) for (const target of [HTMLElement.prototype, SVGElement.prototype, Document.prototype]) handler(target, name);
@@ -3949,8 +3970,8 @@
   for (const name of [...globalHandlers, ...'afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload'.split(' ')]) if (!Object.hasOwn(globalThis, 'on' + name)) handler(globalThis, name);
   for (const [name, Type] of Object.entries(globalThis)) if (typeof Type === 'function' && Type.prototype && (Type.prototype instanceof Node || Type === Event || Type.prototype instanceof Event || /^(HTML|SVG|DOM|Node|Text|Comment|Attr|Range|Selection|Tree|Mutation|Resize|Intersection|Validity|Static|XML|CSS|ShadowRoot|Custom|Image|Canvas|Font|Media|Data|Clipboard|Drag|Composition|Input|Focus|Keyboard|Mouse|Pointer|Wheel|UI|Toggle|Command|Submit|Offscreen|Screen|ElementImage|FileList|Highlight)/.test(name)) && !Object.hasOwn(Type.prototype, Symbol.toStringTag)) Object.defineProperty(Type.prototype, Symbol.toStringTag, { configurable: true, value: name === 'HTMLDocument' ? 'Document' : name });
   Object.defineProperty(globalThis, Symbol.toStringTag, { configurable: true, value: 'Window' });
-  globalThis.__appsScript = node => { currentScript = node ?? null; };
-  globalThis.__appsLoaded = () => {
+  internal.__appsScript = node => { currentScript = node ?? null; };
+  internal.__appsLoaded = () => {
     readyState = 'interactive'; dispatch(document, trusted(new Event('readystatechange')));
     dispatch(document, trusted(new Event('DOMContentLoaded', { bubbles: true })));
     // Like Chrome, the first focusable `autofocus` element takes focus after the parse, unless a script moved the focus.
@@ -4025,7 +4046,7 @@
   Object.defineProperty(CSSStyleRule.prototype, 'styleMap', { get() { return cached(styleMaps, this, () => typed().map(this)); }, enumerable: true, configurable: true });
   Element.prototype.computedStyleMap = function computedStyleMap() { return cached(computedMaps, this, () => typed().computed(this)); };
   const animationFrames = new Map(); let animationFrameId = 0, animationTimer, frameRequested = false, framed = false;
-  globalThis.__appsAnimationFrame = () => {
+  internal.__appsAnimationFrame = () => {
     animationTimer = undefined; frameRequested = false;
     const now = performance.now(), callbacks = [...animationFrames];
     if (!framed) { framed = true; if (callbacks.length) host('dom.beforeFrame'); }
@@ -4041,7 +4062,7 @@
     microtask(() => { timelineTime = null; });
   };
   // One request covers every callback until the next frame runs.
-  const requestFrame = () => { if (!frameRequested) { frameRequested = true; if (!host('dom.requestFrame') && animationTimer === undefined) animationTimer = setTimeout(__appsAnimationFrame, 16); } };
+  const requestFrame = () => { if (!frameRequested) { frameRequested = true; if (!host('dom.requestFrame') && animationTimer === undefined) animationTimer = setTimeout(internal.__appsAnimationFrame, 16); } };
   globalThis.requestAnimationFrame = fn => {
     if (typeof fn !== 'function') throw new TypeError('Expected an animation callback');
     const id = ++animationFrameId; animationFrames.set(id, fn);
@@ -4811,9 +4832,9 @@
   }
   globalThis.HTMLTerminalElement = HTMLTerminalElement;
   htmlTypes.set('terminal', HTMLTerminalElement);
-  globalThis.__appsWebviewEvent = (id, name, detail) => attachedWebviews.get(id)?.dispatchEvent(Object.assign(new Event(name), detail));
-  globalThis.__appsWebviewReply = (id, value, error) => { const reply = webviewReplies.get(id); webviewReplies.delete(id); if (error === null) reply?.[0](value); else reply?.[1](new Error(error)); };
-  globalThis.__appsMediaChanged=()=>{
+  internal.__appsWebviewEvent = (id, name, detail) => attachedWebviews.get(id)?.dispatchEvent(Object.assign(new Event(name), detail));
+  internal.__appsWebviewReply = (id, value, error) => { const reply = webviewReplies.get(id); webviewReplies.delete(id); if (error === null) reply?.[0](value); else reply?.[1](new Error(error)); };
+  internal.__appsMediaChanged=()=>{
     if (!mediaQueries.size) return;
     const viewport = host('dom.viewport').slice(0, 4).join(':');
     if (viewport === mediaViewport) return;
@@ -4834,7 +4855,7 @@
     if (i >= limit || marks[id] & 128) return 'l' + geometry[2];
     return moves[1] + ':' + (j < limit ? geometry[j + 2] : '') + (marks[id] & 2 ? ':' + geometry[i + 6] + ':' + geometry[i + 7] : '');
   };
-  globalThis.__appsLayout = () => {
+  internal.__appsLayout = () => {
     if (active) { observing = true; const lost = !focusable(active); observing = false; if (lost) active.blur(); }
     if (parsedWebviews) { for (const rec of parsedWebviews) if (!rec.ref && records[rec.id] === rec) of(rec); parsedWebviews = null; }
     for (const ref of webviewRefs) {
@@ -4867,7 +4888,7 @@
       if (kind === 4) { node.dispatchEvent(new Event('scrollend', { bubbles: !id })); continue; }
       hoverVersion = -1; node.dispatchEvent(new Event('scroll', { bubbles: !id }));
     }
-    __appsMediaChanged();
+    internal.__appsMediaChanged();
     if (!(hoverCheck || !last || !hovered || hoverVersion === version && (press || hoverLayout === moves[0] && !geometry[0]) || press && !pointerCapture)) hoverCheck = setTimeout(checkHover, 100);
   };
   // As in the HTML rendering steps, resize observers run after the layout of a frame and before its paint. A callback
@@ -4875,7 +4896,7 @@
   // theirs in this frame. Intersection observers then take the last layout, and their callbacks run in a task.
   let observedDepth = 0, intersectionTask = false;
   const depthOf = node => { let depth = 0; for (let rec = node._m.up; rec; rec = rec.up) depth++; return depth; };
-  globalThis.__appsObserve = first => {
+  internal.__appsObserve = first => {
     if (!resizeObservers.size && !intersectionObservers.size) { host('dom.observe', false); return false; }
     if (first) observedDepth = 0;
     layout();
@@ -4953,7 +4974,7 @@
 
   // An input method composes `text` over `start..end`. It began at `at`, where it replaced `removed`.
   const marked = () => composition && [composition.start, composition.end];
-  globalThis.__appsEditing = () => terminalOf(active) ? { id: active._id, text: active._preedit, start: active._preedit.length, end: active._preedit.length, marked: marked() } : editable(active) ? { id: active._id, text: active.value, start: active._direction === 'backward' ? active._end ?? 0 : active._start ?? 0, end: active._direction === 'backward' ? active._start ?? 0 : active._end ?? 0, marked: marked() } : active?.isContentEditable ? { id: active._id, text: active.textContent, start: textOffset(active,selection.anchorNode,selection.anchorOffset), end: textOffset(active,selection.focusNode,selection.focusOffset), node: selection.focusNode?._id, offset: selection.focusOffset, marked: marked() } : null;
+  internal.__appsEditing = () => terminalOf(active) ? { id: active._id, text: active._preedit, start: active._preedit.length, end: active._preedit.length, marked: marked() } : editable(active) ? { id: active._id, text: active.value, start: active._direction === 'backward' ? active._end ?? 0 : active._start ?? 0, end: active._direction === 'backward' ? active._start ?? 0 : active._end ?? 0, marked: marked() } : active?.isContentEditable ? { id: active._id, text: active.textContent, start: textOffset(active,selection.anchorNode,selection.anchorOffset), end: textOffset(active,selection.focusNode,selection.focusOffset), node: selection.focusNode?._id, offset: selection.focusOffset, marked: marked() } : null;
   // The formatting that the next typed text gets, like Chrome's typing style: the inline elements around the
   // last deleted text, which typing copies. A selection change clears it.
   let typing = [];
@@ -5097,7 +5118,7 @@
     if (block === host) {
       let top = range.startContainer; while (top.parentNode !== host) top = top.parentNode;
       let next = top === host ? null : top.nextSibling; while (next && !/^(div|p|li|h[1-6]|blockquote|pre|ul|ol|table)$/.test(next.localName)) next = next.nextSibling;
-      if (next) tail.setEndBefore(next); else tail.setEnd(host, host.childNodes.length);
+      if (next) tail.setEndBefore(next); else tail.setEnd(host, host._m.kids.length);
       // Warning: the new line goes into the page before its content, so that undo records where the content went.
       const fragment = extract(), line = document.createElement('div'); host.insertBefore(line, next); line.append(fragment);
       if (!line.textContent && !line.querySelector('br')) line.replaceChildren(document.createElement('br'));
@@ -5113,7 +5134,7 @@
   const insertText = (range, text) => {
     const node = range.startContainer, at = range.startOffset;
     if (node.nodeType === 3) { node.insertData(at, text); return [node, at]; }
-    const before = node.childNodes[at - 1], after = node.childNodes[at], created = document.createTextNode(text);
+    const before = of(node._m.kids[at - 1]), after = of(node._m.kids[at]), created = document.createTextNode(text);
     if (before?.nodeType === 3) { const length = before.length; before.appendData(text); return [before, length]; }
     if (after?.nodeType === 3) { after.insertData(0, text); return [after, 0]; }
     const placeholder = [after, before].find(br => br?.localName === 'br' && !br.nextSibling && !br.previousSibling);
@@ -5138,13 +5159,13 @@
     if (editable(target)) remember(target, at, removed, text, !removed);
     dispatch(target, trusted(new CompositionEvent('compositionend', { bubbles: true, composed: true, data: text })));
   };
-  globalThis.__appsFinishComposition = finishComposition;
-  globalThis.__appsInput = (text, start, end, mark = false, selected = null, inputType, dataTransfer = null, explicit = null) => {
+  internal.__appsFinishComposition = finishComposition;
+  internal.__appsInput = (text, start, end, mark = false, selected = null, inputType, dataTransfer = null, explicit = null) => {
     const target = active;
     if (!target || disabled(target) || target.readOnly) return finishComposition();
     // Plain edits of editable content take the selection, since the text of the host walks all of it.
     const lazy = start == null && end == null && composition === null && !mark && target.isContentEditable && !editable(target) && !terminalOf(target) && selection.rangeCount > 0;
-    const state = lazy ? { text: '', start: 0, end: 0 } : __appsEditing(); if (!state) return finishComposition();
+    const state = lazy ? { text: '', start: 0, end: 0 } : internal.__appsEditing(); if (!state) return finishComposition();
     text = String(text);
     // A terminal shows the text that an input method composes at its cursor, and sends the result to its program.
     const session = terminalOf(target);
@@ -5209,9 +5230,9 @@
           if (last !== first && !last.contains(first) && last.isConnected && start.isConnected) {
             // Like Chrome, the <br> that ends the last block stays behind.
             if (last.lastChild?.localName === 'br') last.lastChild.remove();
-            const moved = [...last.childNodes]; let gone = last;
-            while (gone.parentNode !== target && !gone.parentNode.contains(first) && gone.parentNode.childNodes.every(node => node === gone || node.nodeType === 3 && !/[^ \t\n\r]/.test(node.data))) gone = gone.parentNode;
-            let after = start.nodeType === 3 ? start : start.childNodes[offset - 1];
+            const moved = last._m.kids.map(of); let gone = last;
+            while (gone.parentNode !== target && !gone.parentNode.contains(first) && gone.parentNode._m.kids.map(of).every(node => node === gone || node.nodeType === 3 && !/[^ \t\n\r]/.test(node.data))) gone = gone.parentNode;
+            let after = start.nodeType === 3 ? start : of(start._m.kids[offset - 1]);
             while (after && !after.nextSibling && after.parentNode !== first && after.parentNode !== target) after = after.parentNode;
             // Warning: move the nodes before the block goes, so that undo records the move.
             if (after) after.after(...moved); else start.prepend(...moved);
@@ -5224,10 +5245,10 @@
           // Text and inline elements that the delete emptied go, and the caret moves into the text beside them.
           let node = range.startContainer, at = range.startOffset;
           while (node !== target && (node.nodeType === 3 ? !node.length : emptyInline(node))) { at = index(node._m); const parent = node.parentNode; node.remove(); node = parent; }
-          for (let next = node.nodeType === 1 ? node.childNodes[at] : node.nextSibling; next && (emptyInline(next) || next.nodeType === 3 && !next.length);) { const gone = next; next = next.nextSibling; gone.remove(); }
+          for (let next = node.nodeType === 1 ? of(node._m.kids[at]) : node.nextSibling; next && (emptyInline(next) || next.nodeType === 3 && !next.length);) { const gone = next; next = next.nextSibling; gone.remove(); }
           // Like Chrome, a block that the delete emptied keeps a <br> for its line.
           if (node !== target && node.nodeType === 1 && blockTag.test(node.localName) && !node.firstChild) node.append(document.createElement('br'));
-          let before = node.nodeType === 1 && node.childNodes[at - 1], after = node.nodeType === 1 && node.childNodes[at];
+          let before = node.nodeType === 1 && of(node._m.kids[at - 1]), after = node.nodeType === 1 && of(node._m.kids[at]);
           while (before?.nodeType === 1 && !blockTag.test(before.localName) && before.lastChild) before = before.lastChild;
           while (after?.nodeType === 1 && !blockTag.test(after.localName) && after.firstChild) after = after.firstChild;
           if (before?.nodeType === 3) [node, at] = [before, before.length]; else if (after?.nodeType === 3) [node, at] = [after, 0];
@@ -5245,7 +5266,7 @@
           if (inside && lead) first.replaceData(0, lead === first.length ? 0 : lead, ' ');
           selection.collapse(first, inside ? 0 : lead);
         }
-        else if (inputType === 'insertLineBreak' && !plain) { const br = document.createElement('br'); range.insertNode(br); if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.data && !br.nextSibling.nextSibling) br.after(document.createElement('br')); selection.collapse(br.parentNode, br.parentNode.childNodes.indexOf(br) + 1); style = []; }
+        else if (inputType === 'insertLineBreak' && !plain) { const br = document.createElement('br'); range.insertNode(br); if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.data && !br.nextSibling.nextSibling) br.after(document.createElement('br')); selection.collapse(br.parentNode, index(br._m) + 1); style = []; }
         else {
           let [node, at] = text ? insertText(range, text) : [range.startContainer, range.startOffset];
           if (node.nodeType === 3 && !plain && !mark) {
@@ -5298,17 +5319,17 @@
       dispatch(host, trusted(new InputEvent('input', { bubbles: true, composed: true, inputType, data: null })));
       return true;
     }
-    const state = __appsEditing();
+    const state = internal.__appsEditing();
     if (!entry || !state) return false;
     const [from, to] = redo ? [entry.removed, entry.inserted] : [entry.inserted, entry.removed];
     if (state.text.slice(entry.at, entry.at + from.length) !== from) { history.undo.length = history.redo.length = 0; return false; }
-    const done = !!__appsInput(to, entry.at, entry.at + from.length, false, null, redo ? 'historyRedo' : 'historyUndo');
+    const done = !!internal.__appsInput(to, entry.at, entry.at + from.length, false, null, redo ? 'historyRedo' : 'historyUndo');
     entry.typed = false;
     history[done !== redo ? 'redo' : 'undo'].push(entry);
     return done;
   };
   // The editing state without the text of editable content, which costs a walk of the whole host.
-  const editingState = () => active?.isContentEditable && !editable(active) && !terminalOf(active) ? { text: '', start: 0, end: selection.rangeCount && !selection.isCollapsed ? 1 : 0, rich: true } : __appsEditing();
+  const editingState = () => active?.isContentEditable && !editable(active) && !terminalOf(active) ? { text: '', start: 0, end: selection.rangeCount && !selection.isCollapsed ? 1 : 0, rich: true } : internal.__appsEditing();
   const edit = (command, text = '') => {
     const target = active, state = editingState();
     if (command === 'undo' || command === 'redo') return undo(command === 'redo');
@@ -5322,8 +5343,8 @@
     if (command === 'unselect') { if (editable(target)) target.setSelectionRange(target._end ?? 0, target._end ?? 0, 'none', true); else selection.removeAllRanges(); return true; }
     if (!state) return false;
     const forward = command === 'forwardDelete', [start, end] = state.rich ? [] : [Math.min(state.start,state.end), Math.max(state.start,state.end)];
-    if (command === 'insertText' || command === 'replace') return !!__appsInput(text, start, end, false, null, command === 'replace' ? 'insertReplacementText' : 'insertText');
-    if (command === 'insertParagraph' || command === 'insertLineBreak') return active.localName !== 'input' && !!__appsInput('\n', start, end, false, null, command);
+    if (command === 'insertText' || command === 'replace') return !!internal.__appsInput(text, start, end, false, null, command === 'replace' ? 'insertReplacementText' : 'insertText');
+    if (command === 'insertParagraph' || command === 'insertLineBreak') return active.localName !== 'input' && !!internal.__appsInput('\n', start, end, false, null, command);
     return remove(state, forward, 'character');
   };
   // Deletes the selection, or else what the same move with Shift would select. In editable content that is a
@@ -5336,41 +5357,41 @@
       let range = selection.getRangeAt(0).cloneRange();
       const point = range.collapsed && selection._point('extend', forward ? 'forward' : 'backward', unit), caret = [selection.focusNode, selection.focusOffset];
       if (point) { range = document.createRange(); range.setStart(...forward ? caret : point.slice(0, 2)); range.setEnd(...forward ? point.slice(0, 2) : caret); }
-      return !!__appsInput('', null, null, false, null, type, null, range);
+      return !!internal.__appsInput('', null, null, false, null, type, null, range);
     }
     let from = start, to = end;
     if (start === end && forward) to = line ? (text.indexOf('\n', end) + 1 || text.length + 1) - 1 : textBoundary(text, end, true, unit === 'word');
     else if (start === end) from = line ? text.lastIndexOf('\n', start - 1) + 1 : textBoundary(text, start, false, unit === 'word');
-    return !!__appsInput('', from, to, false, null, type);
+    return !!internal.__appsInput('', from, to, false, null, type);
   };
 
-  globalThis.__appsEdit = (command, text = '') => command === 'copy' || command === 'cut' ? __appsClipboard(command) : void (command === 'paste' || command === 'pasteAndMatchStyle' ? __appsClipboard('paste', text) : edit(command, text));
+  internal.__appsEdit = (command, text = '') => command === 'copy' || command === 'cut' ? internal.__appsClipboard(command) : void (command === 'paste' || command === 'pasteAndMatchStyle' ? internal.__appsClipboard('paste', text) : edit(command, text));
   const editCommands = new Map(['copy', 'cut', 'paste', 'selectAll', 'insertText', 'insertParagraph', 'insertLineBreak', 'delete', 'forwardDelete', 'undo', 'redo'].map(name => [name.toLowerCase(), name]));
   // Like browsers, page scripts reach the clipboard only while they handle user input.
   const enabled = command => {
     const state = editingState(), ranged = state ? state.start !== state.end : !selection.isCollapsed, writable = !!state && !active.readOnly && !disabled(active);
     return (command === 'selectAll' || (command === 'undo' || command === 'redo' ? !!histories.get(active)?.[command].length : command === 'copy' ? ranged : writable && (command !== 'cut' || ranged))) && (!/^(copy|cut|paste)$/.test(command) || native > 0);
   };
-  const openWindow = globalThis.open = (url = '', target = '', features = '') => {
+  const openWindow = globalThis.open = (url = '', target = '', features = '', disposition = features ? 'new-window' : 'foreground-tab') => {
     [url, target, features] = [url, target, features].map(String);
     try { url = url && new URL(url, document.baseURI).href; } catch { throw new DOMException(`Invalid URL '${url}'`, 'SyntaxError'); }
     if (/^_(self|top|parent)$/i.test(target)) { if (url) location.assign(url); return globalThis; }
-    const id = call('dom.open', 'open', url, target, features, features ? 'new-window' : 'foreground-tab');
+    const id = call('dom.open', 'open', url, target, features, disposition);
     return id === null ? null : Object.freeze({ get closed() { return call('dom.open', 'closed', id); }, close() { call('dom.open', 'close', id); } });
   };
   Object.assign(Document.prototype, {
     execCommand(name, _ui, value) {
       const command = editCommands.get(String(name).toLowerCase());
       if (!command || !enabled(command)) return false;
-      if (command === 'paste') __appsClipboard('paste', call('dom.clipboard') ?? '');
-      else if (command === 'copy' || command === 'cut') { const text = __appsClipboard(command); if (text) call('dom.clipboard', text); }
+      if (command === 'paste') internal.__appsClipboard('paste', call('dom.clipboard') ?? '');
+      else if (command === 'copy' || command === 'cut') { const text = internal.__appsClipboard(command); if (text) call('dom.clipboard', text); }
       else edit(command, value === undefined ? '' : String(value));
       return true;
     },
     queryCommandSupported: name => editCommands.has(String(name).toLowerCase()),
     queryCommandEnabled(name) { const command = editCommands.get(String(name).toLowerCase()); return !!command && enabled(command); },
   });
-  globalThis.__appsNativeControl = (id, value, done) => {
+  internal.__appsNativeControl = (id, value, done) => {
     const target = wrap(id);
     if (!target || disabled(target)) return;
     if (value === null) return void fireClick(target, { detail: 1 }, true);
@@ -5378,18 +5399,18 @@
     if (value !== target.value) { edited(target); setValue(target, value); dispatch(target, trusted(new Event('input', { bubbles: true, composed: true }))); }
     if (done) commit(target);
   };
-  globalThis.__appsFrameEvent=(id,event)=>{const target=wrap(id);if(event.type==='did-finish-load')dispatch(target,new Event('load'));else if(event.type==='did-fail-load')dispatch(target,new Event('error'));else if(event.type==='message')dispatch(target,new MessageEvent('message',{data:event.data,origin:'null'}));};
-  globalThis.__appsClipboard = (type, text = '') => {
+  internal.__appsFrameEvent=(id,event)=>{const target=wrap(id);if(event.type==='did-finish-load')dispatch(target,new Event('load'));else if(event.type==='did-fail-load')dispatch(target,new Event('error'));else if(event.type==='message')dispatch(target,new MessageEvent('message',{data:event.data,origin:'null'}));};
+  internal.__appsClipboard = (type, text = '') => {
     const target = active ?? document.body, data = new DataTransfer();
     if (type !== 'paste' && target.localName === 'input' && target.type === 'password') return '';
     if (type === 'paste') data.setData('text/plain', text);
     if (dispatch(target, trusted(new ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true, clipboardData: data })))) {
-      const state = __appsEditing();
+      const state = internal.__appsEditing();
       if (terminalOf(target)) { if (type === 'paste') call('terminal.write', terminalOf(target), 1, text); else data.setData('text/plain', call('terminal.text', terminalOf(target), true) ?? ''); }
-      else if (type === 'paste') { if (state) __appsInput(text, undefined, undefined, false, null, 'insertFromPaste', data); }
+      else if (type === 'paste') { if (state) internal.__appsInput(text, undefined, undefined, false, null, 'insertFromPaste', data); }
       else {
         data.setData('text/plain', state ? state.text.slice(Math.min(state.start,state.end), Math.max(state.start,state.end)) : selection.toString());
-        if (type === 'cut' && state && state.start !== state.end) __appsInput('', undefined, undefined, false, null, 'deleteByCut');
+        if (type === 'cut' && state && state.start !== state.end) internal.__appsInput('', undefined, undefined, false, null, 'deleteByCut');
       }
     }
     return data.getData('text/plain');
@@ -5397,18 +5418,18 @@
   const fileType=name=>({'png':'image/png','jpg':'image/jpeg','jpeg':'image/jpeg','webp':'image/webp','gif':'image/gif','svg':'image/svg+xml','txt':'text/plain','md':'text/markdown','json':'application/json','pdf':'application/pdf','html':'text/html','htm':'text/html','css':'text/css','js':'text/javascript','csv':'text/csv','xml':'text/xml','zip':'application/zip','mp3':'audio/mpeg','wav':'audio/wav','mp4':'video/mp4','webm':'video/webm'})[name.split('.').at(-1).toLowerCase()]??'application/octet-stream';
   const picks=new Map();let nextPick=0;
   pickFiles=input=>{if(!native)return;const id=++nextPick;picks.set(id,input);call('dom.filePicker',{id,multiple:input.multiple,directory:input.hasAttribute('webkitdirectory'),accept:input.getAttribute('accept')??''});};
-  globalThis.__appsFilesPicked=(id,files)=>{const input=picks.get(id);picks.delete(id);if(!input)return;if(!files){dispatch(input,new Event('cancel',{bubbles:true}));return;}input._files=fileList(files.map(({name,lastModified,data})=>new File([Uint8Array.fromBase64(data)],name,{lastModified,type:fileType(name)})));showFiles(input);dispatch(input,new Event('input',{bubbles:true,composed:true}));dispatch(input,new Event('change',{bubbles:true}));};
+  internal.__appsFilesPicked=(id,files)=>{const input=picks.get(id);picks.delete(id);if(!input)return;if(!files){dispatch(input,new Event('cancel',{bubbles:true}));return;}input._files=fileList(files.map(({name,lastModified,data})=>new File([Uint8Array.fromBase64(data)],name,{lastModified,type:fileType(name)})));showFiles(input);dispatch(input,new Event('input',{bubbles:true,composed:true}));dispatch(input,new Event('change',{bubbles:true}));};
   const pickOption=(select,option)=>{if(option._current)return;for(const other of options(select))other._selected=other===option;select._none=null;selectedness(select);revalidate(select);dispatch(select,trusted(new Event('input',{bubbles:true,composed:true})));interacted(select);dispatch(select,trusted(new Event('change',{bubbles:true})));};
   openSelect=select=>{
     if(!native||select.multiple||select.size>1||disabled(select))return;
     const id=++nextPick,list=[],items=[],rect=select.getBoundingClientRect();let selected=-1;
     const add=(option,group)=>{if(option.hidden)return;if(option._current)selected=items.length;list[items.length]=option;items.push([(group?'  ':'')+option.label,+disabled(option)]);};
     selectedness(select);
-    for(const kid of select.children){if(kid.localName==='option')add(kid);else if(kid.localName==='hr')items.push(null);else if(kid.localName==='optgroup'&&!kid.hidden){items.push([kid.label,1]);for(const option of kid.children)if(option.localName==='option')add(option,true);}}
+    for(const kid of select._m.kids.map(of)){if(kid.localName==='option')add(kid);else if(kid.localName==='hr')items.push(null);else if(kid.localName==='optgroup'&&!kid.hidden){items.push([kid.label,1]);for(const option of kid._m.kids.map(of))if(option.localName==='option')add(option,true);}}
     picks.set(id,[select,list]);const scheme=getComputedStyle(select).colorScheme;call('dom.selectPopup',{id,x:rect.x,y:rect.y,width:rect.width,height:rect.height,selected,items,dark:scheme.includes('dark')&&(!scheme.includes('light')||matchMedia('(prefers-color-scheme: dark)').matches)});
   };
   // The menu takes the pointerup of the press that opened it.
-  globalThis.__appsSelectPicked=(id,index)=>{const [select,list]=picks.get(id)??[];picks.delete(id);if(press&&select?.contains(press.target)){press=null;call('dom.active',[]);}if(list?.[index]&&select.isConnected)pickOption(select,list[index]);};
+  internal.__appsSelectPicked=(id,index)=>{const [select,list]=picks.get(id)??[];picks.delete(id);if(press&&select?.contains(press.target)){press=null;call('dom.active',[]);}if(list?.[index]&&select.isConnected)pickOption(select,list[index]);};
   class ClipboardItem {
     constructor(items) { this._items = { ...items }; this.types = Object.keys(this._items); this.presentationStyle = 'unspecified'; }
     async getType(type) { if (!(type in this._items)) throw new DOMException('The type was not found', 'NotFoundError'); const value = await this._items[type]; return value instanceof Blob ? value : new Blob([value], { type }); }
@@ -5425,7 +5446,7 @@
   globalThis.ClipboardItem = ClipboardItem; globalThis.Clipboard = Clipboard;
   let dragTarget = null, dragData = null, dragAccepted = false;
   const dragEvent = (type, target, x, y, relatedTarget = null, dataTransfer = dragData) => { const event = trusted(new DragEvent(type, { bubbles: true, cancelable: type !== 'dragleave', composed: true, clientX: x, clientY: y, relatedTarget, dataTransfer })); dispatch(target, event); return event; };
-  globalThis.__appsDrag = (kind, x, y, names) => {
+  internal.__appsDrag = (kind, x, y, names) => {
     if (kind === 'leave') { if (dragTarget) dragEvent('dragleave', dragTarget, x, y); dragTarget = dragData = null; return; }
     if (kind === 'enter') { dragData = new DataTransfer(); for (const name of names) dragData.items.push({ kind: 'file', type: fileType(name), getAsFile: () => null, getAsString: () => {}, webkitGetAsEntry: () => null }); dragTarget = null; }
     if (!dragData) return;
@@ -5433,7 +5454,7 @@
     if (target !== dragTarget) { const previous = dragTarget; dragEvent('dragenter', target, x, y, previous); if (previous) dragEvent('dragleave', previous, x, y, target); dragTarget = target; }
     dragAccepted = dragEvent('dragover', dragTarget, x, y).defaultPrevented;
   };
-  globalThis.__appsDrop = (files, x, y) => {
+  internal.__appsDrop = (files, x, y) => {
     const target = hitAt(x, y) ?? document.body, previous = dragTarget, accepted = dragAccepted;
     dragTarget = dragData = null; dragAccepted = false;
     if (!accepted) { if (previous) dragEvent('dragleave', previous, x, y, null, new DataTransfer()); return; }
@@ -5517,7 +5538,7 @@
   const slide = (node, x) => { const rect = node.getBoundingClientRect(), thumb = Math.min(rect.height, 16), [min, max] = rangeBounds(node); setRange(node, min + Math.min(1, Math.max(0, (x - rect.left - thumb / 2) / (rect.width - thumb || 1))) * (max - min)); };
   const mouseInit = (data, extra) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: data.clientX, clientY: data.clientY, screenX: data.screenX ?? data.clientX, screenY: data.screenY ?? data.clientY, ctrlKey: !!data.ctrlKey, metaKey: !!data.metaKey, altKey: !!data.altKey, shiftKey: !!data.shiftKey, button: data.button ?? 0, buttons: data.buttons ?? 0, detail: data.detail ?? 0, movementX: last ? data.clientX - last[0] : 0, movementY: last ? data.clientY - last[1] : 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra });
   // Queue the end event after finished-promise reactions, as browsers do.
-  globalThis.__appsDispatch = (name, ids, data = {}) => { if (transition?._phase === 'animate' && /^(pointer|mouse|click|dblclick|auxclick|contextmenu|wheel|drag|drop)/.test(name)) ids = ids?.map(() => document.documentElement._id); else if (transitionNodes.size && ids?.some(id => transitionNodes.has(id))) { if (transitionNodes.has(ids[0]) && /^(animation|transition)/.test(name)) data = { ...data, pseudoElement: transitionNodes.get(ids[0]) }; ids = ids.map(id => transitionNodes.has(id) ? document.documentElement._id : id); } const run = () => { native++; try { return nativeEvent(name, ids, data); } finally { native--; } }; if (/^(animation|transition)(end|cancel)$/.test(name) && cssEvent(name, ids[0], data)) { microtask(run); return true; } return run(); };
+  internal.__appsDispatch = (name, ids, data = {}) => { if (transition?._phase === 'animate' && /^(pointer|mouse|click|dblclick|auxclick|contextmenu|wheel|drag|drop)/.test(name)) ids = ids?.map(() => document.documentElement._id); else if (transitionNodes.size && ids?.some(id => transitionNodes.has(id))) { if (transitionNodes.has(ids[0]) && /^(animation|transition)/.test(name)) data = { ...data, pseudoElement: transitionNodes.get(ids[0]) }; ids = ids.map(id => transitionNodes.has(id) ? document.documentElement._id : id); } const run = () => { native++; try { return nativeEvent(name, ids, data); } finally { native--; } }; if (/^(animation|transition)(end|cancel)$/.test(name) && cssEvent(name, ids[0], data)) { microtask(run); return true; } return run(); };
   const nativeEvent = (name, ids, data) => {
     if (name === 'pointerexit') { hover(null, data); last = null; return true; }
     if (name === 'fullscreen:exit') { if (fullscreens.length) exitFullscreen(true, true); return true; }
@@ -5566,7 +5587,7 @@
       if (session) {
         const mac = navigator.platform.includes('Mac'), lower = event.key.toLowerCase(), down = name === 'keydown';
         // Copy and paste are Cmd+C and Cmd+V on macOS, and Ctrl+Shift+C and Ctrl+Shift+V elsewhere, because Ctrl+C is for the program.
-        if (!mac && down && event.ctrlKey && event.shiftKey && (lower === 'c' || lower === 'v')) { if (lower === 'v') __appsClipboard('paste', call('dom.clipboard') ?? ''); else { const text = __appsClipboard('copy'); if (text) call('dom.clipboard', text); } return false; }
+        if (!mac && down && event.ctrlKey && event.shiftKey && (lower === 'c' || lower === 'v')) { if (lower === 'v') internal.__appsClipboard('paste', call('dom.clipboard') ?? ''); else { const text = internal.__appsClipboard('copy'); if (text) call('dom.clipboard', text); } return false; }
         if (mac && down && event.metaKey && !event.ctrlKey && !event.altKey && lower === 'a') { call('terminal.control', session, 4, 0); return false; }
         if (!(mac && event.metaKey) && call('terminal.key', session, down ? event.repeat ? 2 : 1 : 0, data.nativeKey, data.keyChar ?? '', terminalMods(event) | (target.hasAttribute('option-as-alt') ? 16 : 0))) return false;
         if (!down) return true;
@@ -5591,7 +5612,7 @@
           }
         }
         if (event.key === 'Enter' && plain && (tag === 'textarea' || target.isContentEditable)) {
-          __appsInput('\n', state.rich ? null : start, state.rich ? null : end, false, null, tag === 'textarea' || event.shiftKey ? 'insertLineBreak' : 'insertParagraph');
+          internal.__appsInput('\n', state.rich ? null : start, state.rich ? null : end, false, null, tag === 'textarea' || event.shiftKey ? 'insertLineBreak' : 'insertParagraph');
           return false;
         }
         if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)) {
@@ -5759,7 +5780,7 @@
       if (terminalOf(focus)) { terminalDrag = focus; terminalMouse(terminalOf(focus), 0, [1, 3, 2][button] ?? 0, data); }
       else if (button === 0 && focus?.localName === 'input' && focus.type === 'range') { sliding = [focus, focus.value]; slide(focus, data.clientX); }
       else if (button === 0 && editable(focus)) {
-        const anchor = data.shiftKey ? (__appsEditing()?.start ?? offset) : offset;
+        const anchor = data.shiftKey ? (internal.__appsEditing()?.start ?? offset) : offset;
         const granularity = data.shiftKey ? 1 : Math.min(3,data.detail ?? 1);
         const [start,end] = granularity > 1 ? selectionExtent(focus.value,offset,granularity) : [anchor,offset];
         focus.setSelectionRange(Math.min(start,end),Math.max(start,end),end < start ? 'backward' : navigator.platform.includes('Mac') ? 'none' : 'forward',true);
@@ -5809,7 +5830,7 @@
     if (ended) { pointerCapture = null; settleCapture(data); }
     if (name === 'pointerup' && press?.button === button) {
       const down = path(press.target), common = path(target).find(node => node.nodeType === 1 && down.includes(node)), detail = press.detail;
-      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))); }
+      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else if (dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))) && button === 1) { const link = path(common).find(node => /^(a|area)$/.test(node.localName) && node.hasAttribute('href')); if (link) openWindow(link.href, '', '', 'background-tab'); } }
     }
     if (ended) { selectionDrag = null; press = null; }
     // The press changes its own state, so only later changes check the hover.

@@ -462,12 +462,14 @@ impl Window {
     run_after(crate::platform::QUIET, move || events().release(calls));
   }
 
-  pub fn release(&self, _: &Scene) {
+  pub fn release(&self, scene: &Scene) {
     // Frames came since the timer started, so the quiet second starts again.
     if self.quiet.replace(Some(false)) == Some(true) {
       return self.wait();
     }
     self.quiet.set(None);
+    // wgpu orders the writes to freed tiles after the frames that read them.
+    self.atlas.release(scene.texels(), || {});
     self.native.release();
   }
 }

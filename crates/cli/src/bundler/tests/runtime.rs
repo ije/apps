@@ -409,6 +409,193 @@ fn package_preload_exports_cross_isolated_contexts() {
 }
 
 #[test]
+fn window_preload_runs_after_the_package_preload() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("package.json"),
+    r#"{"preload":"./shared.ts"}"#,
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("shared.ts"),
+    "globalThis.order = ['package'];",
+  )
+  .unwrap();
+  fs::write(dir.path().join("preload.ts"), "import {contextBridge} from 'electron';order.push('window');contextBridge.exposeInMainWorld('api',{order:()=>order.join(),node:process.versions.node});").unwrap();
+  fs::write(dir.path().join("index.html"), "<script type='module'>const want=new URLSearchParams(location.search).get('preload')==='1';if(want?window.api?.order()!=='package,window'||api.node!=='24.0.0':'api' in window)throw Error('window preload '+location.search);</script>").unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, r#"
+    import {app, BrowserWindow} from 'electron';
+    import path from 'node:path';
+    import {fileURLToPath} from 'node:url';
+    function early() { return new BrowserWindow({webPreferences: {preload: later}}); }
+    const preload = path.join(__dirname, 'preload.js');
+    const later = path.join(__dirname, 'preload.ts');
+    const preloadPath = fileURLToPath(new URL('./preload.ts', import.meta.url));
+    app.whenReady().then(async () => {
+      const options = {show: false, webPreferences: {sandbox: true, preload: path.join(__dirname, 'preload')}};
+      const windows = [
+        new BrowserWindow(options),
+        new BrowserWindow({webPreferences: {preload: import.meta.resolve('./preload.ts')}}),
+        new BrowserWindow({webPreferences: {preload: fileURLToPath(new URL('./preload.ts', import.meta.url))}}),
+        new BrowserWindow({webPreferences: {preload}}),
+        new BrowserWindow({webPreferences: {preload: preloadPath}}),
+        early(),
+      ];
+      for (const win of windows) await win.loadFile('./index.html', {query: {preload: '1'}});
+      await windows[0].loadURL('data:text/html,<script type="module">if("api" in window)throw Error("HTML string")</script>');
+      await new BrowserWindow().loadFile('./index.html');
+      app.exit(7);
+    });
+  "#).unwrap();
+  for production in [false, true] {
+    let files = compile(&entry, Realm::Main, None, Rc::default(), production, None).unwrap();
+    assert_eq!(
+      apps_runtime::desktop::Desktop::new(&files)
+        .unwrap()
+        .check()
+        .unwrap(),
+      7,
+      "production={production}"
+    );
+  }
+}
+
+#[test]
+fn missing_preloads_fail_only_app_windows() {
+  let dir = tempfile::tempdir().unwrap();
+  let module = dir.path().join("node_modules/pkg");
+  fs::create_dir_all(&module).unwrap();
+  fs::write(module.join("package.json"), r#"{"main":"index.js"}"#).unwrap();
+  fs::write(module.join("index.js"), "import path from 'node:path';export const options={webPreferences:{preload:path.join(__dirname,'missing.js')}};const workerPath=path.join(__dirname,'dist','worker.js');export const start=()=>new Worker(workerPath);").unwrap();
+  let entry = dir.path().join("main.ts");
+  for (code, fails) in [
+    (
+      "if (process.env.NEVER) new BrowserWindow({webPreferences: {preload: path.join(__dirname, 'missing.js')}});",
+      true,
+    ),
+    (
+      "new WebContentsView({webPreferences: {preload: path.join(__dirname, 'missing.js')}});",
+      false,
+    ),
+    ("import {options} from 'pkg'; console.log(options);", false),
+    (
+      "let file = process.argv[0]; new BrowserWindow({webPreferences: {preload: file}});",
+      false,
+    ),
+    (
+      "const file = path.join(__dirname, 'dist', 'worker.js'); new Worker(file);",
+      false,
+    ),
+    (
+      "new Worker(path.join(__dirname, 'dist', 'worker.js'));",
+      true,
+    ),
+    ("import {start} from 'pkg'; start();", false),
+  ] {
+    fs::write(&entry, format!("import {{BrowserWindow, WebContentsView}} from 'electron'; import path from 'node:path'; {code}")).unwrap();
+    let result = compile(&entry, Realm::Main, None, Rc::default(), false, None);
+    assert_eq!(result.is_err(), fails, "{code}");
+    if let Err(error) = result {
+      assert!(error.to_string().contains("Cannot find the"), "{error:#}");
+    }
+  }
+}
+
+#[test]
+fn window_open_and_modifier_clicks_ask_the_open_handler() {
+  apps_runtime::host::context::expose_hooks();
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("preload.ts"),
+    "import {contextBridge} from 'electron';contextBridge.exposeInMainWorld('api',{ok:1});",
+  )
+  .unwrap();
+  fs::write(dir.path().join("index.html"), "<a id='link' href='./child.html'>child</a><script type='module'>const link=document.getElementById('link');link.dispatchEvent(new MouseEvent('click',{metaKey:true,bubbles:true,cancelable:true}));link.dispatchEvent(new MouseEvent('click',{shiftKey:true,bubbles:true,cancelable:true}));link.dispatchEvent(new MouseEvent('click',{ctrlKey:true,bubbles:true,cancelable:true}));__appsDispatch('pointerdown',[link._id],{button:1,buttons:4});__appsDispatch('pointerup',[link._id],{button:1,buttons:0});open('./child.html');open(new URLSearchParams(location.search).get('file'));</script>").unwrap();
+  fs::write(
+    dir.path().join("child.html"),
+    "<script type='module'>if(window.api?.ok!==1)throw Error('child preload');</script>",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("plain.html"),
+    "<script type='module'>if('api' in window)throw Error('file child');</script>",
+  )
+  .unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, r#"
+    import {app, BrowserWindow} from 'electron';
+    import path from 'node:path';
+    import {pathToFileURL} from 'node:url';
+    const dispositions = [], seen = [], child = import.meta.resolve('./child.html');
+    let loads = 0;
+    app.whenReady().then(() => {
+      const win = new BrowserWindow({show: false});
+      win.webContents.on('will-navigate', (event, url) => { seen.push(url); event.preventDefault(); });
+      win.webContents.setWindowOpenHandler(({disposition}) => {
+        dispositions.push(disposition);
+        return {action: 'allow', overrideBrowserWindowOptions: {show: false, webPreferences: {preload: path.join(__dirname, 'preload.ts')}}};
+      });
+      app.on('web-contents-created', (_event, contents) => contents.on('did-finish-load', () => {
+        // On macOS Ctrl+click is a context menu click, so it navigates the window like a plain click.
+        const mac = process.platform === 'darwin', want = ['background-tab', 'new-window', ...mac ? [] : ['background-tab'], 'background-tab', 'foreground-tab', 'foreground-tab'];
+        if (++loads < want.length) return;
+        app.exit(dispositions.join() === want.join() && seen.join() === (mac ? child : '') ? 7 : 3);
+      }));
+      win.loadFile('./index.html', {query: {file: pathToFileURL(path.join(__dirname, 'plain.html')).href}});
+    });
+  "#).unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert_eq!(
+    apps_runtime::desktop::Desktop::new(&files)
+      .unwrap()
+      .check()
+      .unwrap(),
+    7
+  );
+}
+
+#[test]
+fn will_navigate_lets_main_open_other_urls() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(dir.path().join("index.html"), "<a id='out' href='https://example.com/'>out</a><a id='script' href='javascript:void 0'>script</a><a id='next' href='./next.html'>next</a><script type='module'>for(const id of ['out','script','next'])document.getElementById(id).click();</script>").unwrap();
+  fs::write(dir.path().join("next.html"), "<script type='module'>location.href='https://example.com/next';location.href='./last.html';</script>").unwrap();
+  fs::write(dir.path().join("last.html"), "<p>last</p>").unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, r#"
+    import {app, BrowserWindow} from 'electron';
+    const opened = [], seen = [], pages = [import.meta.resolve('./next.html'), import.meta.resolve('./last.html')];
+    // An app calls shell.openExternal(url) here. The test only records the URL.
+    const openExternal = url => opened.push(url);
+    app.whenReady().then(() => {
+      const win = new BrowserWindow({show: false});
+      win.webContents.on('will-navigate', (event, url) => {
+        seen.push(url);
+        if (event.url !== url || event.isSameDocument) app.exit(2);
+        if (!url.startsWith('apps:')) {
+          event.preventDefault();
+          openExternal(url);
+        }
+      });
+      win.webContents.on('did-navigate', (_event, url) => {
+        if (!url.endsWith('/last.html')) return;
+        const want = 'https://example.com/,apps:///next.html,https://example.com/next,apps:///last.html';
+        app.exit(seen.join() === want && opened.join() === 'https://example.com/,https://example.com/next' ? 7 : 3);
+      });
+      win.loadFile('./index.html');
+    });
+  "#).unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert_eq!(
+    apps_runtime::desktop::Desktop::new(&files)
+      .unwrap()
+      .check()
+      .unwrap(),
+    7
+  );
+}
+
+#[test]
 fn package_preload_validates_metadata_and_runs_without_imports() {
   let dir = tempfile::tempdir().unwrap();
   let entry = dir.path().join("main.ts");
@@ -514,6 +701,7 @@ fn package_preload_dynamic_imports_follow_watch_changes() {
 #[test]
 #[ignore = "Run npm ci in examples/react first"]
 fn react_counter() {
+  apps_runtime::host::context::expose_hooks();
   for production in [false, true] {
     use apps_runtime::{
       host::{Host, context::JsContext},

@@ -1,4 +1,6 @@
+'use strict';
 globalThis.__appsCrypto = (call, decodeBytes, base) => {
+  const internal = globalThis.__appsInternal;
   const keys = new WeakMap();
   // The first `.buffer` read of a new array makes JSC allocate an ArrayBuffer, so plain byte arrays go to native calls as they are.
   // Kept values stay plain views: they are read with array methods. Empty ones may be detached.
@@ -152,7 +154,7 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
     async wrapKey(format, key, wrappingKey, algorithm) { const data = await subtle.exportKey(format, key); return wrap(algorithm, wrappingKey, format === 'jwk' ? new TextEncoder().encode(JSON.stringify(data)) : data); },
     async unwrapKey(format, wrapped, unwrappingKey, algorithm, keyAlgorithm, extractable, usages) { const data = await unwrap(algorithm, unwrappingKey, wrapped); return subtle.importKey(format, format === 'jwk' ? JSON.parse(new TextDecoder().decode(data)) : data, keyAlgorithm, extractable, usages); },
   });
-  globalThis.__appsNodeCrypto = {
+  internal.__appsNodeCrypto = {
     webcrypto: null,
     randomUUID: base.randomUUID,
     randomBytes(size, callback) {
@@ -167,6 +169,6 @@ globalThis.__appsCrypto = (call, decodeBytes, base) => {
   // The codec output goes through JSON, so byte fields and an RSA publicExponent travel as strings.
   globalThis.__appsCryptoCodec = { encode: key => { const data = {...keys.get(key)}; for(const field of ['private','public'])if(data[field])data[field]=encode(data[field]);if(data.algorithm.publicExponent)data.algorithm={...data.algorithm,publicExponent:encode(data.algorithm.publicExponent)};return data; }, decode: value => { const data={...value};for(const field of ['private','public'])if(data[field])data[field]=typeof data[field]==='string'?decode(data[field]):new Uint8Array(data[field]);if(data.algorithm.publicExponent)data.algorithm={...data.algorithm,publicExponent:decode(data.algorithm.publicExponent)};return create(data); } };
   const result = Object.freeze(Object.setPrototypeOf({ ...base, subtle: Object.freeze(Object.setPrototypeOf(subtle, SubtleCrypto.prototype)) }, Crypto.prototype));
-  __appsNodeCrypto.webcrypto = result;
+  internal.__appsNodeCrypto.webcrypto = result;
   return result;
 };

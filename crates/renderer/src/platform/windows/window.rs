@@ -45,6 +45,8 @@ struct Shared {
   tracking: Cell<bool>,
   pointer: Cell<Point<Pixels>>,
   button_down: Cell<Option<u32>>,
+  // The buttons that the page got a press of and no release, by `Button` bit.
+  held: Cell<u8>,
   ime: Cell<bool>,
   press: Cell<(Button, Instant, POINT, usize)>,
   surrogate: Cell<Option<u16>>,
@@ -168,6 +170,7 @@ impl Window {
         tracking: Cell::new(false),
         pointer: Cell::default(),
         button_down: Cell::new(None),
+        held: Cell::new(0),
         ime: Cell::new(true),
         press: Cell::new((Button::Left, Instant::now(), POINT::default(), 0)),
         surrogate: Cell::new(None),
@@ -257,9 +260,9 @@ impl Window {
     }
   }
 
-  pub fn release(&self, _: &Scene) {
+  pub fn release(&self, scene: &Scene) {
     if let Ok(mut renderer) = self.shared.drawing.try_borrow_mut() {
-      renderer.release();
+      renderer.release(scene);
     }
   }
 
@@ -619,13 +622,26 @@ impl Shared {
           }
         }
         WindowChange::Show(true) => self.activate(),
+        // As on macOS, an inactive show also brings the window to the top.
         WindowChange::Show(false) => {
           let _ = ShowWindow(hwnd, SW_SHOWNA);
+          place(HWND_TOP);
         }
         WindowChange::Hide => {
           let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        WindowChange::Blur => place(HWND_BOTTOM),
+        // As in Electron, the next visible window below takes the focus.
+        WindowChange::Blur if IsWindowVisible(hwnd).as_bool() => {
+          let mut next = GetWindow(hwnd, GW_HWNDNEXT);
+          while let Ok(window) = next {
+            if IsWindowVisible(window).as_bool() {
+              let _ = SetForegroundWindow(window);
+              break;
+            }
+            next = GetWindow(window, GW_HWNDNEXT);
+          }
+        }
+        WindowChange::Blur => {}
         WindowChange::Restore => {
           let _ = ShowWindow(hwnd, SW_RESTORE);
         }
@@ -1196,6 +1212,7 @@ impl Shared {
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
           let button = button()?;
           SetCapture(hwnd);
+          self.held.set(self.held.get() | 1 << button as u8);
           let at = word(lparam.0);
           events().input(
             callbacks,
@@ -1211,7 +1228,10 @@ impl Shared {
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
           let button = button()?;
-          let _ = ReleaseCapture();
+          self.held.set(self.held.get() & !(1 << button as u8));
+          if self.held.get() == 0 {
+            let _ = ReleaseCapture();
+          }
           events().input(
             callbacks,
             Event::PointerUp {
@@ -1222,6 +1242,11 @@ impl Shared {
             },
           );
           Some(isize::from(msg == WM_XBUTTONUP))
+        }
+        // Another window or the system took the mouse. Like Chrome, the page gets no release for it.
+        WM_CAPTURECHANGED if lparam.0 != hwnd.0 as isize => {
+          self.held.set(0);
+          Some(0)
         }
         // The caption moves the window, as the drag areas of the page ask.
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN

@@ -362,7 +362,7 @@ fn pages_see_the_window_frame_and_levels_apply() {
 #[test]
 #[cfg(target_os = "macos")]
 #[ignore = "requires the macOS window server"]
-fn native_captures_repeat_and_fatal_errors_exit_with_failure() {
+fn native_captures_repeat_and_timer_errors_keep_the_app() {
   let capture = r#"
         const { app, BrowserWindow } = __apps;
         app.whenReady().then(async () => {
@@ -373,15 +373,14 @@ fn native_captures_repeat_and_fatal_errors_exit_with_failure() {
             console.log('CAPTURE_OK'); app.quit();
         });
     "#;
-  let fatal = "__apps.app.whenReady().then(() => { new __apps.BrowserWindow(); setTimeout(() => { throw Error('FATAL_IN_TIMER'); }, 50); });";
-  for (main, success, marker) in [
-    (capture, true, "CAPTURE_OK"),
-    (fatal, false, "FATAL_IN_TIMER"),
-  ] {
+  let timer = "__apps.app.whenReady().then(() => { new __apps.BrowserWindow({ show: false }); setTimeout(() => { throw Error('ERROR_IN_TIMER'); }, 50); setTimeout(() => { console.log('WENT_ON'); __apps.app.quit(); }, 200); });";
+  for (main, marker) in [(capture, "CAPTURE_OK"), (timer, "ERROR_IN_TIMER")] {
     let output = run_window_test(main, "<body style='background:red'>x</body>");
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     assert!(
-      output.status.success() == success && output.status.code().is_some() && text.contains(marker),
+      output.status.success()
+        && text.contains(marker)
+        && (main == capture || text.contains("WENT_ON")),
       "{:?} {text}",
       output.status
     );
@@ -1062,4 +1061,71 @@ fn bundle_updates_swap_sheets_and_reload_only_the_named_pages() {
   );
   child.kill().unwrap();
   let _ = child.wait();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn late_window_states_keep_the_size_of_set_size() {
+  let main = r#"
+        const { app, BrowserWindow } = __apps;
+        app.whenReady().then(async () => {
+            setTimeout(() => process.exit(3), 8000);
+            const win = new BrowserWindow({ width: 300, height: 200, show: false });
+            await win.loadFile('apps:///index.html');
+            for (let i = 1; i <= 40; i++) {
+                win.setSize(300 + i * 4, 200);
+                await new Promise(resolve => setImmediate(resolve));
+                const [width] = win.getSize();
+                if (width !== 300 + i * 4) throw Error(`getSize() gave ${width} after setSize(${300 + i * 4})`);
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (win.getSize()[0] !== 460) throw Error('Final size ' + win.getSize());
+            console.log('SIZE_OK'); app.quit();
+        });
+    "#;
+  let output = run_window_test(main, "<body></body>");
+  let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+  assert!(
+    output.status.success() && text.contains("SIZE_OK"),
+    "{text}"
+  );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the macOS window server"]
+fn session_data_works_without_a_web_view_and_stays_on_disk() {
+  let common = r#"
+        const { app, session, webContents } = __apps;
+        const cookies = session.defaultSession.cookies, url = 'https://apps-session-test.example/';
+        const names = async () => (await cookies.get({ url })).map(cookie => cookie.name).sort().join();
+        const check = (ok, what) => { if (!ok) { console.error('SESSION_FAIL ' + what); process.exit(2); } };
+        app.whenReady().then(async () => {
+            setTimeout(() => process.exit(3), 8000);
+    "#;
+  let first = r#"
+            await cookies.set({ url, name: 'kept', value: '1', expirationDate: Date.now() / 1000 + 600 });
+            await cookies.set({ url, name: 'gone', value: '2', expirationDate: Date.now() / 1000 + 600 });
+            await cookies.remove(url, 'gone');
+            check(await names() === 'kept', 'first run ' + await names());
+            check(webContents.getAllWebContents().length === 0, 'web contents');
+            console.log('SESSION_OK'); app.quit();
+        });
+    "#;
+  let second = r#"
+            check(await names() === 'kept', 'second run ' + await names());
+            await session.defaultSession.clearStorageData();
+            check(await names() === '', 'cleared ' + await names());
+            console.log('SESSION_OK'); app.quit();
+        });
+    "#;
+  for main in [first, second] {
+    let output = run_window_test(&format!("{common}{main}"), "<body></body>");
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(
+      output.status.success() && text.contains("SESSION_OK"),
+      "{text}"
+    );
+  }
 }

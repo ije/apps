@@ -26,6 +26,7 @@ pub(crate) struct Context {
   api: Rc<JavaScriptCore>,
   ctx: Ptr,
   scope: Ptr,
+  internal: Ptr,
 }
 
 impl Context {
@@ -42,6 +43,7 @@ impl Context {
       api,
       ctx,
       scope: ptr::null_mut(),
+      internal: ptr::null_mut(),
     })
   }
 
@@ -53,27 +55,49 @@ impl Context {
     self.ctx
   }
 
-  // Makes the scope object, with a `__appsDevtools` flag.
+  // Makes the scope object, with a `__appsDevtools` flag and the internal object.
   pub(crate) fn add_scope(&mut self, devtools: bool) {
     let api = &self.api;
     unsafe {
-      self.scope = (api.object_make)(self.ctx, ptr::null_mut(), ptr::null_mut());
+      self.scope = api.bare_object(self.ctx);
       (api.protect)(self.ctx, self.scope);
-      let flag = api.string("__appsDevtools");
-      (api.set)(
-        self.ctx,
-        self.scope,
-        flag,
-        (api.boolean)(self.ctx, devtools),
-        0,
-        ptr::null_mut(),
-      );
-      (api.string_release)(flag);
+      for (name, value) in [
+        ("__appsDevtools", (api.boolean)(self.ctx, devtools)),
+        ("__appsInternal", self.internal),
+      ] {
+        let name = api.string(name);
+        (api.set)(self.ctx, self.scope, name, value, 0, ptr::null_mut());
+        (api.string_release)(name);
+      }
     }
   }
 
   pub(crate) fn has_scope(&self) -> bool {
     !self.scope.is_null()
+  }
+
+  // Makes the object that holds the functions that Rust calls by name and the values that runtime scripts share.
+  // The scripts find it as `__appsInternal` of the global object, and module code as `this.__appsInternal`. A
+  // hidden object is not the global object, so page code can't see or replace these functions. Call it before
+  // `add_scope`.
+  pub(crate) fn add_internal(&mut self, hidden: bool) {
+    let api = &self.api;
+    unsafe {
+      let global = (api.global)(self.ctx);
+      self.internal = if hidden {
+        api.bare_object(self.ctx)
+      } else {
+        global
+      };
+      (api.protect)(self.ctx, self.internal);
+      let name = api.string("__appsInternal");
+      (api.set)(self.ctx, global, name, self.internal, 0, ptr::null_mut());
+      (api.string_release)(name);
+    }
+  }
+
+  pub(crate) fn internal(&self) -> Ptr {
+    self.internal
   }
 
   // Puts native functions on the scope object, or on the global object without a scope or with `global`.
@@ -196,8 +220,10 @@ impl Context {
 impl Drop for Context {
   fn drop(&mut self) {
     unsafe {
-      if !self.scope.is_null() {
-        (self.api.unprotect)(self.ctx, self.scope);
+      for value in [self.scope, self.internal] {
+        if !value.is_null() {
+          (self.api.unprotect)(self.ctx, value);
+        }
       }
       (self.api.release)(self.ctx);
     }
@@ -206,6 +232,15 @@ impl Drop for Context {
 
 // The engine operations for callbacks and contexts that are known only by their pointer.
 impl JavaScriptCore {
+  // An object without a prototype, so a getter that page code puts on `Object.prototype` never sees it.
+  pub(crate) fn bare_object(&self, ctx: Ptr) -> Ptr {
+    unsafe {
+      let object = (self.object_make)(ctx, ptr::null_mut(), ptr::null_mut());
+      (self.set_prototype)(ctx, object, (self.null)(ctx));
+      object
+    }
+  }
+
   // Stops the scripts of all contexts of the group when `callback` returns true, or after `seconds` asks it
   // again.
   pub(crate) fn limit(
@@ -274,22 +309,6 @@ impl JavaScriptCore {
     };
     unsafe { (self.string_release)(url) };
     result
-  }
-
-  // Runs a script and drops its result and error.
-  pub(crate) fn evaluate_quietly(&self, ctx: Ptr, source: &str) {
-    let script = self.string(source);
-    unsafe {
-      (self.evaluate)(
-        ctx,
-        script,
-        ptr::null_mut(),
-        ptr::null_mut(),
-        1,
-        ptr::null_mut(),
-      );
-      (self.string_release)(script);
-    }
   }
 
   // A `ShadowRealm`: a new global of this VM, with the module loader of its creator. Returns its `eval`, which
@@ -380,12 +399,9 @@ impl JavaScriptCore {
   }
 
   pub(crate) fn make_text(&self, ctx: Ptr, text: &str) -> Ptr {
-    let string = self.string(text);
-    unsafe {
-      let value = (self.make_string)(ctx, string);
-      (self.string_release)(string);
-      value
-    }
+    self
+      .utf8(ctx, text.as_bytes())
+      .unwrap_or_else(|_| self.make_null(ctx))
   }
 
   // An `ArrayBuffer` over memory that `release` frees with `owner`.

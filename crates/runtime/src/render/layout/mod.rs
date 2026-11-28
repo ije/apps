@@ -89,7 +89,7 @@ pub struct Layout {
   // and its top and bottom at its last change.
   #[allow(clippy::type_complexity)]
   pub(in crate::render) autos:
-    rustc_hash::FxHashMap<usize, (Rc<[usize]>, Rc<[usize]>, (u64, [f32; 2]))>,
+    rustc_hash::FxHashMap<usize, (crate::render::element::Path, Rc<[usize]>, (u64, [f32; 2]))>,
   // `contentvisibilityautostatechange` events: the box and whether it skips its contents now.
   pub(in crate::render) skip_events: Vec<(usize, bool)>,
 }
