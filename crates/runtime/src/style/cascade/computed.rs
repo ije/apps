@@ -295,6 +295,9 @@ pub(crate) struct ComputedStyles {
   pub(crate) containers: Chunked<Option<Rc<Container>>>,
   // What the next pass numbers lists and counters from, when this pass numbered them.
   pub(crate) counting: Option<super::counters::Counting>,
+  // The nodes whose counter texts a numbering changed in the passes after the first number, so their boxes build
+  // again.
+  pub(crate) numbered: Rc<(u64, Vec<usize>)>,
   pub(crate) anchors: Option<Rc<AnchorNodes>>,
   // What the anchors give the boxes.
   pub(crate) anchored: Rc<FxHashMap<usize, Rc<Used>>>,

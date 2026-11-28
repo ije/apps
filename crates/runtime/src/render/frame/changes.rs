@@ -33,6 +33,7 @@ pub(super) fn detect(
   if let Some((latest, focus, computed)) = cx.last.filter(|(.., computed)| {
     (!rewalked || touched.is_some() || styles.children.is_empty() && computed.children.is_empty())
       && dom.layout.cull.frame == cx.frame
+      && styles.numbered.0 <= computed.pass
       && info.len() <= cx.doc.nodes.len()
       && dom.layout.cull.parents.len() == cx.doc.nodes.len()
   }) {
@@ -83,6 +84,15 @@ pub(super) fn detect(
       .filter(|&&id| walk.contains(id))
     {
       mark(id);
+    }
+    // A new counter text changes no style value.
+    if !Rc::ptr_eq(&styles.numbered, &computed.numbered) {
+      for &id in &styles.numbered.1 {
+        if walk.contains(id) {
+          mark(id);
+          newer.push(id);
+        }
+      }
     }
     for id in styles.values.differing(&computed.values).flatten() {
       if id < cx.doc.nodes.len()

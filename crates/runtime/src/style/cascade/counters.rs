@@ -67,8 +67,13 @@ pub(crate) fn number_lists(
     extras,
     list_items,
     counting,
+    numbered,
+    pass,
     ..
   } = out;
+  if let Some(previous) = previous {
+    numbered.clone_from(&previous.numbered);
+  }
   let last = previous
     .filter(|_| fast)
     .and_then(|previous| Some((previous, previous.counting.as_ref()?)));
@@ -279,6 +284,7 @@ pub(crate) fn number_lists(
     // `counting`. A new style drops that entry.
     let pseudo = |names: &mut Names,
                   extras: &mut ExtrasMap,
+                  edited: &mut Vec<usize>,
                   counters: &mut Vec<Counter>,
                   id: usize,
                   side: usize| {
@@ -294,6 +300,9 @@ pub(crate) fn number_lists(
         .and_then(|value| content(names, counters, value))
       {
         let numbered = own[side].get(Prop::CONTENT) != Some(&text);
+        if numbered {
+          edited.push(id);
+        }
         if numbered || kept.counting[side] != declared {
           extras.edit(id, |kept| {
             kept.counting[side] = declared;
@@ -305,8 +314,8 @@ pub(crate) fn number_lists(
       }
       counters.retain(|counter| counter.2 != PSEUDO);
     };
-    // Numbers `root` and the nodes in it from the counters before it. Returns whether the counters after it stayed.
     // Numbers the nodes of `pending` from `counters`, and returns the counters after them.
+    let mut edited = Vec::new();
     let mut count = |scopes: &mut FxHashMap<usize, Rc<Scope>>,
                      mut pending: Vec<(usize, bool)>,
                      mut counters: Vec<Counter>| {
@@ -314,7 +323,7 @@ pub(crate) fn number_lists(
         let node = &doc.nodes[id];
         let parent = node.parent.unwrap_or(usize::MAX);
         if exit {
-          pseudo(names, extras, &mut counters, id, 1);
+          pseudo(names, extras, &mut edited, &mut counters, id, 1);
           counters.retain(|counter| counter.2 != id);
           if let Some(scope) = scopes.get_mut(&id).and_then(Rc::get_mut) {
             scope.exit.clone_from(&counters);
@@ -394,7 +403,7 @@ pub(crate) fn number_lists(
             list_items.insert(id, counter.1);
           }
         }
-        pseudo(names, extras, &mut counters, id, 0);
+        pseudo(names, extras, &mut edited, &mut counters, id, 0);
         pending.push((id, true));
         pending.extend(node.children.iter().rev().map(|&child| (child, false)));
       }
@@ -433,6 +442,16 @@ pub(crate) fn number_lists(
           tree = parent;
         }
         count(scopes, vec![(tree, false)], Vec::new());
+      }
+    }
+    if !edited.is_empty() {
+      let pass = *pass;
+      let since = previous.map_or(pass.saturating_sub(1), |previous| previous.pass);
+      let log = Rc::make_mut(numbered);
+      if previous.is_none() || log.1.len() + edited.len() > 1024 {
+        *log = (since, edited);
+      } else {
+        log.1.extend(edited);
       }
     }
   }
