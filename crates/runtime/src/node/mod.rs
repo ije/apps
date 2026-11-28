@@ -294,7 +294,13 @@ pub(crate) fn blocking(job: impl FnOnce() + Send + 'static) -> std::io::Result<(
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
   pool.jobs.push_back(Box::new(job));
-  if pool.idle < pool.jobs.len() && pool.threads < 4 {
+  static SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("UV_THREADPOOL_SIZE")
+      .ok()
+      .and_then(|size| size.parse().ok())
+      .map_or(4, |size: usize| size.clamp(1, 1024))
+  });
+  if pool.idle < pool.jobs.len() && pool.threads < *SIZE {
     let spawned = std::thread::Builder::new()
       .name("apps-pool".into())
       .spawn(|| {

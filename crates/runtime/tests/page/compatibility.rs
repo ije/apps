@@ -2177,6 +2177,51 @@ send({ready:process.argv.slice(2),type:process.type??null,fd:process.env.NODE_CH
   ));
 }
 
+#[cfg(unix)]
+#[test]
+fn uv_threadpool_size_sets_the_size_of_the_file_pool() {
+  let dir = tempfile::tempdir().unwrap();
+  let fifos: Vec<_> = (0..5)
+    .map(|index| dir.path().join(format!("fifo{index}")))
+    .collect();
+  for fifo in &fifos {
+    assert!(
+      std::process::Command::new("mkfifo")
+        .arg(fifo)
+        .status()
+        .unwrap()
+        .success()
+    );
+  }
+  // Each read of a FIFO holds a pool thread until a writer opens it.
+  let script = format!(
+    "const fs=require('fs'),fifos={};for(const fifo of fifos)fs.readFile(fifo,()=>{{}});
+    Promise.race([fs.promises.stat('/').then(()=>'free'),new Promise(resolve=>setTimeout(()=>resolve('full'),2000))]).then(state=>{{console.log(state);for(const fifo of fifos)fs.closeSync(fs.openSync(fifo,'w'));process.exit(0);}});",
+    serde_json::to_string(&fifos).unwrap()
+  );
+  let bundle = dir.path().join("bundle.json");
+  std::fs::write(
+    &bundle,
+    serde_json::json!({"files":[["pool.js",script]],"pages":[]}).to_string(),
+  )
+  .unwrap();
+  let state = |size: Option<&str>| {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
+    command
+      .arg("pool.js")
+      .env("ELECTRON_RUN_AS_NODE", "1")
+      .env("APPS_DEV_BUNDLE", &bundle)
+      .env_remove("UV_THREADPOOL_SIZE");
+    if let Some(size) = size {
+      command.env("UV_THREADPOOL_SIZE", size);
+    }
+    let output = command.output().unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+  };
+  assert_eq!(state(None), "full");
+  assert_eq!(state(Some("6")), "free");
+}
+
 #[test]
 fn node_unzip_waits_for_the_whole_header() {
   run(

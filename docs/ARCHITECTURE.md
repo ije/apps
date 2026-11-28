@@ -91,7 +91,7 @@ On macOS, the main thread owns AppKit and each `BrowserWindow` has a render thre
 | Main | Native windows, menus, system web views, and the main script or Rust setup callback |
 | Per-window render | Page and preload contexts, their JavaScriptCore VM, event loop, DOM, CSS, layout, and Metal frames |
 | Rust handler pool | `ipcRenderer.invoke()` handlers registered with `App::handle()`, on up to four threads |
-| Shared blocking pool | Async file, DNS lookup, crypto, zlib, and Node-API work, on up to four threads |
+| Shared blocking pool | Async file, DNS lookup, crypto, zlib, and Node-API work, on up to four threads, or as many as `UV_THREADPOOL_SIZE` says |
 | Network | A shared Tokio runtime for HTTP, WebSocket, TCP, and server I/O |
 | JavaScript workers | One thread and JavaScriptCore VM per worker. A shared worker is one thread for all pages that connect to it, and each connection has its own port |
 | Terminal programs | Three threads per program of a terminal session: one reads its output into the terminal, one writes its input, and one waits for its exit |
