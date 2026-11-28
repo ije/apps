@@ -221,22 +221,24 @@ fn measure(
   measured: &mut Measurements,
   key: (usize, Option<u32>, Option<u32>),
 ) -> [f32; 4] {
-  // Clear before this measure, so the lead that it records stays with its size.
-  if measured.boxes.len() > 32768 {
-    measured.boxes.clear();
-  }
   let node = &doc.nodes[id];
   let style = &styles.values[id];
   let units = &styles.lengths[id];
   let display = style.get(Prop::DISPLAY).unwrap_or("");
-  // Measuring recurses per DOM level, so deep pages must not overflow the stack.
-  if display == "none"
-    || std::iter::successors(node.parent, |&parent| doc.nodes[parent].parent)
-      .nth(256)
-      .is_some()
-  {
+  // Measuring recurses per DOM level, so deep pages must not overflow the stack. A measure inside another counts
+  // its depth from the box of that one.
+  let up = |from: Option<usize>| std::iter::successors(from, |&at| doc.nodes[at].parent);
+  let depth = (measured.depth)
+    .and_then(|(at, depth)| {
+      up(Some(id))
+        .position(|node| node == at)
+        .map(|steps| depth + steps)
+    })
+    .unwrap_or_else(|| up(node.parent).take(257).count());
+  if display == "none" || depth > 256 {
     return [0.; 4];
   }
+  let measuring = measured.depth.replace((id, depth));
   let base = width.unwrap_or(0.);
   let turn = match key.2 == Some(FRAME) {
     true => super::super::size::turned(doc, styles, id),
@@ -1535,6 +1537,7 @@ fn measure(
   }
   measured.set_size((key.0, key.1, key.2, false), result);
   measured.set_margins(key, sets);
+  measured.depth = measuring;
   result
 }
 
@@ -1976,5 +1979,34 @@ mod tests {
     assert_eq!(size(divs[0], 110.)[2..], [110., lines]);
     assert_eq!(size(divs[1], 150.)[3], lines);
     assert_eq!(size(divs[2], 110.)[3], line);
+  }
+
+  #[test]
+  fn measures_count_the_depth_of_the_boxes_in_them() {
+    let chain = |depth: usize| {
+      let text = renderer::TextSystem::new();
+      let mut doc = Document::parse(&format!(
+        "{}<div style='width:10px;height:5px'></div>{}",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth)
+      ));
+      let mut state = crate::render::PageState::default();
+      let styles = state.restyle(&mut doc, [800., 600.]);
+      let outer = (0..doc.nodes.len())
+        .find(|&id| doc.nodes[id].tag == "div")
+        .unwrap();
+      let mut measured = Measurements::default();
+      let size = intrinsic(&doc, outer, &styles, None, None, &text, &mut measured);
+      assert_eq!(measured.depth, None);
+      size[1]
+    };
+    // Boxes under 256 ancestors measure as nothing, so the stack stays bounded. Debug frames are big.
+    let thread = std::thread::Builder::new().stack_size(512 << 20);
+    let sizes = thread
+      .spawn(move || [chain(200), chain(300)])
+      .unwrap()
+      .join()
+      .unwrap();
+    assert_eq!(sizes, [10., 0.]);
   }
 }

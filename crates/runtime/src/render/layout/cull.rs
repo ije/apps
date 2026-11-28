@@ -774,7 +774,10 @@ mod tests {
       ("s", UNCULLABLE | PLAIN_BLOCK),
       ("t", PLAIN_BLOCK),
       ("g", UNCULLABLE | PINNED),
-      ("h", MOVES_CONTENT | UNCULLABLE | PLAIN_BLOCK | READS_HEIGHT | READS_VIEWPORT),
+      (
+        "h",
+        MOVES_CONTENT | UNCULLABLE | PLAIN_BLOCK | READS_HEIGHT | READS_VIEWPORT,
+      ),
       ("i", PLAIN_BLOCK),
       ("j", PLAIN_BLOCK),
       ("k", 0),

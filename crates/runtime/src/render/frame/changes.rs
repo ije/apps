@@ -570,6 +570,7 @@ pub(super) fn remeasure(
 ) {
   dom.layout.measurements.noted.clear();
   dom.layout.measurements.lines.clear();
+  dom.layout.measurements.evict();
   let last = dom.layout.cull.frame;
   if last[2] != cx.frame[2] {
     dom.layout.measurements.boxes.clear();
