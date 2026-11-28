@@ -31,7 +31,7 @@ pub(crate) fn mark_moves(
   }
   if let Some(old) = styled.filter(|old| !walk.walk.holds(&old.nodes)) {
     // The new parent of an element that joined numbers again when the element counts, which the numbering checks
-    // after the cascade. The old parents of the elements that left and counted, or moved, number again too. Text and
+    // after the cascade. An element that left goes with `usize::MAX`, so the numbering drops what it kept of it. The old parents of the elements that left and counted, or moved, number again too. Text and
     // comments need no new count. Slots are parents only in the composed walk, so all trees count then.
     if let Some(recount) = recount {
       let trees = walk.trees.iter().map(|tree| (usize::MAX, tree.0));
@@ -50,6 +50,7 @@ pub(crate) fn mark_moves(
               counted |=
                 out.flags[id as usize] & COUNTED != 0 || list_item(&out.values[id as usize]);
               left.push(id);
+              recount.push((id as usize, usize::MAX));
             } else if Rc::ptr_eq(&out.values[id as usize], unstyled) {
               recount.extend(node.parent.map(|parent| (id as usize, parent)));
             } else {

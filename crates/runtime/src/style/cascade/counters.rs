@@ -16,6 +16,8 @@ type Counter = (u32, i64, usize, usize);
 type Names = Rc<FxHashMap<Box<str>, u32>>;
 
 const LIST_ITEM: u32 = 0;
+// The number of the last marker of a list, which Chrome counts apart from `list-item`.
+const ORDINAL: u32 = u32::MAX;
 // The scope of a counter that a `::before` or `::after` makes for itself.
 const PSEUDO: usize = usize::MAX - 1;
 
@@ -81,9 +83,16 @@ pub(crate) fn number_lists(
     return;
   }
   let trees: Rc<[usize]> = walk.trees.iter().map(|tree| tree.0).collect();
+  let mut left = Vec::new();
   let mut dirty: Vec<usize> = dirty
     .into_iter()
-    .filter(|&(id, _)| id == usize::MAX || list_item(&styles[id]) || style_flags[id] & COUNTED != 0)
+    .filter(|&(id, at)| {
+      if at == usize::MAX {
+        left.push(id);
+      }
+      at != usize::MAX
+        && (id == usize::MAX || list_item(&styles[id]) || style_flags[id] & COUNTED != 0)
+    })
     .map(|(_, at)| at)
     .collect();
   let mut state = match last {
@@ -118,6 +127,17 @@ pub(crate) fn number_lists(
       }
     }
   };
+  for id in left {
+    if list_items.contains_key(&id) {
+      Rc::make_mut(list_items).remove(&id);
+    }
+    if state.scopes.contains_key(&id) {
+      Rc::make_mut(&mut state.scopes).remove(&id);
+    }
+    if state.values.contains_key(&id) {
+      Rc::make_mut(&mut state.values).remove(&id);
+    }
+  }
   // The nearest element around each change that a pass numbered from, or else its tree. Changes in hidden boxes
   // need no count.
   dirty.sort_unstable();
@@ -207,8 +227,14 @@ pub(crate) fn number_lists(
                  own: usize,
                  parent: usize,
                  implicit: Option<i64>| {
+      let mut implicit = implicit;
       for (name, value) in list(style.get(Prop::COUNTER_RESET), 0) {
-        make(counters, intern(names, name), value, own, parent);
+        let name = intern(names, name);
+        // Like Chrome, a list item that resets `list-item` doesn't increment it too.
+        if name == LIST_ITEM {
+          implicit = None;
+        }
+        make(counters, name, value, own, parent);
       }
       let mut increments: Vec<(u32, i64)> = list(style.get(Prop::COUNTER_INCREMENT), 1)
         .into_iter()
@@ -370,12 +396,7 @@ pub(crate) fn number_lists(
           if parent == stop {
             sibling = old;
           }
-          // Like Chrome, lists reset `list-item` unless their `counter-reset` names it.
-          if matches!(node.tag.as_str(), "ol" | "ul" | "menu")
-            && style
-              .get(Prop::COUNTER_RESET)
-              .is_none_or(|reset| !components(reset, ' ').contains(&"list-item"))
-          {
+          if matches!(node.tag.as_str(), "ol" | "ul" | "menu") {
             let first = match list {
               (start, true) => start
                 .unwrap_or(
@@ -388,7 +409,14 @@ pub(crate) fn number_lists(
                 .saturating_add(1),
               (start, false) => start.unwrap_or(1).saturating_sub(1),
             };
-            make(&mut counters, LIST_ITEM, first, id, parent);
+            counters.push((ORDINAL, first, id, parent));
+            // Like Chrome, lists reset `list-item` unless their `counter-reset` names it.
+            if style
+              .get(Prop::COUNTER_RESET)
+              .is_none_or(|reset| !components(reset, ' ').contains(&"list-item"))
+            {
+              make(&mut counters, LIST_ITEM, first, id, parent);
+            }
           }
         } else if !scopes.is_empty() {
           scopes.remove(&id);
@@ -417,8 +445,28 @@ pub(crate) fn number_lists(
           } else if !values.is_empty() {
             values.remove(&id);
           }
-          if let Some(counter) = counters.iter().rfind(|counter| counter.0 == LIST_ITEM) {
-            list_items.insert(id, counter.1);
+          // Like Chrome, a marker counts in its list by `value`, `counter-set` and `counter-increment` of
+          // `list-item`, and not by `counter-reset`.
+          let named = |prop, default| {
+            list(style.get(prop), default)
+              .into_iter()
+              .rfind(|item| item.0 == "list-item")
+              .map(|item| item.1)
+          };
+          let explicit = integer(node.attrs.get("value")).or_else(|| named(Prop::COUNTER_SET, 0));
+          let step = named(Prop::COUNTER_INCREMENT, 1).unwrap_or(if reversed { -1 } else { 1 });
+          let number = match counters.iter_mut().rfind(|counter| counter.0 == ORDINAL) {
+            Some(ordinal) => {
+              ordinal.1 = explicit.unwrap_or(ordinal.1.saturating_add(step));
+              Some(ordinal.1)
+            }
+            None => counters
+              .iter()
+              .rfind(|counter| counter.0 == LIST_ITEM)
+              .map(|counter| counter.1),
+          };
+          if let Some(number) = number {
+            list_items.insert(id, number);
           }
         }
         pseudo(names, extras, &mut edited, &mut counters, id, 0);

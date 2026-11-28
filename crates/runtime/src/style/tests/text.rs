@@ -1028,6 +1028,11 @@ fn list_numbers_count_again_only_around_changes() {
   assert!(Rc::ptr_eq(&scopes(&first)[&cr], &scopes(&out)[&cr]));
   assert!(!Rc::ptr_eq(&scopes(&first)[&o], &scopes(&out)[&o]));
   assert_eq!([out.list_items[&l2], out.list_items[&added]], [7, 8]);
+  doc.nodes[l2].parent = None;
+  doc.nodes[o].children.retain(|&child| child != l2);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(out.list_items.get(&l2), None);
+  assert_eq!(out.list_items[&added], 2);
   assert_eq!(
     out.generated(b).unwrap()[0].get(Prop::CONTENT),
     Some("\"2\"")
@@ -1152,4 +1157,45 @@ fn a_list_change_numbers_its_next_siblings_only_up_to_a_list_that_ends_the_same(
   assert!(!Rc::ptr_eq(&scope(&first, b), &scope(&out, b)));
   assert!(Rc::ptr_eq(&scope(&first, c), &scope(&out, c)));
   assert_eq!([out.list_items[&added], out.list_items[&x]], [2, 1]);
+}
+
+#[test]
+fn list_markers_count_like_chrome_beside_css_counters() {
+  let doc = Document::parse(
+    "<style>li::before{content:counter(list-item)}</style><ol><li id=a1 style='counter-reset:list-item 4'>a</li><li id=a2>b</li></ol><ol><li id=b1 style='counter-set:list-item 4'>a</li><li id=b2>b</li></ol><ol style='counter-reset:list-item 7'><li id=c1>a</li><li id=c2>b</li></ol><ol style='counter-set:list-item 7'><li id=d1>a</li><li id=d2>b</li></ol><ol><li id=e1>a</li><li id=e2 style='counter-increment:list-item 3'>b</li><li id=e3>c</li></ol><ol><li id=f1>a</li><li id=f2 style='counter-increment:none'>b</li><li id=f3>c</li></ol>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let item = |selector| {
+    computed
+      .list_items
+      .get(&element(&doc, selector))
+      .copied()
+      .unwrap_or(0)
+  };
+  let text = |selector| {
+    computed.generated(element(&doc, selector)).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+      .unwrap_or_default()
+  };
+  assert_eq!(
+    [
+      "#a1", "#a2", "#b1", "#b2", "#c1", "#c2", "#d1", "#d2", "#e1", "#e2", "#e3", "#f1", "#f2",
+      "#f3"
+    ]
+    .map(item),
+    [1, 2, 4, 5, 1, 2, 1, 2, 1, 4, 5, 1, 2, 3]
+  );
+  assert_eq!(
+    ["#a1", "#a2", "#b1", "#b2", "#c1", "#c2"].map(text),
+    ["\"4\"", "\"1\"", "\"4\"", "\"5\"", "\"8\"", "\"9\""]
+  );
 }
