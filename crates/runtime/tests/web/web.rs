@@ -440,7 +440,7 @@ fn storage_events_and_broadcast_channels_reach_other_windows() {
   assert_eq!(quiet.eval("messages.length", "quiet").unwrap(), "0");
   // A window that removed its last listener gets nothing, also when it listens again later.
   second
-    .eval("onstorage = null; seen.length = 0; ''", "unlisten")
+    .eval("onstorage = null; seen.length = 0; const stop = new AbortController(); addEventListener('storage', () => seen.push('signal'), { signal: stop.signal }); stop.abort(); ''", "unlisten")
     .unwrap();
   first
     .eval("localStorage.setItem('gone', '1'); ''", "write")

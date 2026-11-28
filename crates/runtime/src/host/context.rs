@@ -776,6 +776,33 @@ mod tests {
   }
 
   #[test]
+  fn images_ask_for_sizes_once_per_choice() {
+    let api = JavaScriptCore::load().unwrap();
+    let calls = |srcset: &str| {
+      let page = JsContext::new(
+        api.clone(),
+        page_host(1, "<body></body>"),
+        Role::Renderer(1),
+      )
+      .unwrap();
+      page.tick().unwrap();
+      let start = crate::host::ops::HOST_CALLS.with(std::cell::Cell::get);
+      page
+        .eval(&format!("const image = document.createElement('img'); image.sizes = 'calc(50vw - 10px)'; image.srcset = '{srcset}'; ''"), "test")
+        .unwrap();
+      // The image chooses in a microtask, before the eval returns. Its load comes later.
+      crate::host::ops::HOST_CALLS.with(std::cell::Cell::get) - start
+    };
+    // Both choose the same 400w source.
+    assert_eq!(
+      calls(
+        "data:image/png;base64,AA 100w, data:image/png;base64,AB 200w, data:image/png;base64,AC 300w, data:image/png;base64,AD 400w"
+      ),
+      calls("data:image/png;base64,AD 400w")
+    );
+  }
+
+  #[test]
   fn channel_messages_are_tasks_and_file_readers_finish() {
     let api = JavaScriptCore::load().unwrap();
     let host = page_host(1, "<body></body>");

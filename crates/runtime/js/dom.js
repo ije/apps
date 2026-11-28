@@ -1959,7 +1959,7 @@
       if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchMedia(media).matches || type && !imageTypes.test(type.split(';')[0].trim())) continue;
       set = source.getAttribute('srcset'); sizes = source.getAttribute('sizes'); fallback = null; break;
     }
-    const candidates = []; let widths = false;
+    const candidates = []; let widths = false, size;
     for (let at = 0, text = set ?? ''; at < text.length;) {
       while (at < text.length && /[\s,]/.test(text[at])) at++;
       let end = at; while (end < text.length && !/\s/.test(text[end])) end++;
@@ -1973,12 +1973,12 @@
       const value = parseFloat(parts.find((_, i) => kinds[i] !== 'h') ?? '1'), kind = kinds.filter(kind => kind !== 'h');
       if (kinds.includes('') || kind.length > 1 || kinds.includes('h') && kind[0] !== 'w' || !(value > 0)) continue;
       if (kind[0] === 'w') widths = true;
-      candidates.push([url, kind[0] === 'w' ? value / (sizes === null ? innerWidth : host('dom.sizes', sizes)) : value]);
+      candidates.push([url, kind[0] === 'w' ? value / (size ??= sizes === null ? innerWidth : host('dom.sizes', sizes)) : value]);
     }
     if (fallback && !widths && !candidates.some(candidate => candidate[1] === 1)) candidates.push([fallback, 1]);
     if (!candidates.length) return [fallback === null ? '' : resolved(fallback), 1];
     candidates.sort((a, b) => a[1] - b[1]);
-    const [url, density] = candidates.find(candidate => candidate[1] >= devicePixelRatio) ?? candidates.at(-1);
+    const ratio = devicePixelRatio, [url, density] = candidates.find(candidate => candidate[1] >= ratio) ?? candidates.at(-1);
     return [resolved(url), density];
   };
   class HTMLImageElement extends HTMLElement {
@@ -3951,7 +3951,7 @@
   const listen = globalThis.addEventListener, unlisten = globalThis.removeEventListener;
   let storing = false;
   const storage = () => { const on = (events.get(globalThis)?.get('storage')?.length ?? 0) > 0; if (on !== storing) host('web.storage.local.listen', storing = on); };
-  globalThis.addEventListener = function addEventListener(name, fn, options) { listen(name, fn, options); if (String(name) === 'storage') storage(); };
+  globalThis.addEventListener = function addEventListener(name, fn, options) { listen(name, fn, options); if (String(name) === 'storage') { storage(); options?.signal?.addEventListener?.('abort', storage, { once: true }); } };
   globalThis.removeEventListener = function removeEventListener(name, fn, options) { unlisten(name, fn, options); if (String(name) === 'storage') storage(); };
   Object.assign(globalThis, { CSSPositionTryRule, CSSPositionTryDescriptors, ContentVisibilityAutoStateChangeEvent, SnapEvent, ElementImage, CanvasPaintEvent, ElementGeometryUpdateEvent, ImageBitmap, ImageBitmapRenderingContext, OffscreenCanvas, OffscreenCanvasRenderingContext2D, Screen, ScreenOrientation, CanvasGradient, Path2D, CanvasPattern, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, TextMetrics, AudioContext, OfflineAudioContext, AudioNode, AudioParam, AudioScheduledSourceNode, GainNode, BiquadFilterNode, OscillatorNode, PeriodicWave, AudioBuffer, AudioBufferSourceNode, AudioDestinationNode, Node, CharacterData, Text, Comment, DocumentType, Attr, NamedNodeMap, NodeList, HTMLCollection, DOMTokenList, Element, HTMLElement, SVGElement, SVGSVGElement, SVGAnimatedString, HTMLSlotElement, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLOptionElement, HTMLOptGroupElement, HTMLOptionsCollection, HTMLButtonElement, HTMLFieldSetElement, HTMLOutputElement, HTMLFormElement, HTMLFormControlsCollection, HTMLDialogElement, HTMLDetailsElement, HTMLLabelElement, ValidityState, DOMRectList, WheelEvent, ToggleEvent, CommandEvent, SubmitEvent, HTMLDocument: Document, HTMLImageElement, HTMLCanvasElement, HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, Audio, MediaError, TimeRanges, HTMLTemplateElement, Document, DocumentFragment, TreeWalker, NodeIterator, XMLSerializer, Range, Selection, DOMRect, DOMRectReadOnly: DOMRect, MutationObserver, ResizeObserver, IntersectionObserver, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CompositionEvent, CanvasRenderingContext2D, ImageData, DataTransfer, FileList, ClipboardEvent, DragEvent, StaticRange, customElements, ShadowRoot, CSSStyleSheet, DOMParser, CSS, StyleSheet, StyleSheetList, MediaList, CSSRule, CSSRuleList, CSSGroupingRule, CSSStyleRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSPropertyRule, CSSImportRule, CSSStyleDeclaration, AnimationEvent, BeforeUnloadEvent, CustomStateSet, Highlight, HighlightRegistry, XMLDocument, CDATASection, ProcessingInstruction, ElementInternals, FormDataEvent, HashChangeEvent, PageTransitionEvent, PopStateEvent, RadioNodeList, StorageEvent, TransitionEvent });
   Object.defineProperty(ShadowRoot.prototype, 'adoptedStyleSheets', adoptedProperty);
