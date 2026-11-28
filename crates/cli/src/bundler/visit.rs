@@ -928,6 +928,7 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
     let result = (|| -> Result<()> {
       let span = expression.span();
       if self.builder.realm == Realm::Renderer
+        && !is_remote(self.path)
         && let Some(value) = match &*expression {
           Expression::StringLiteral(literal) => literal.value.as_str(),
           Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
@@ -938,19 +939,51 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
             .and_then(|v| v.as_str()),
           _ => None,
         }
-        && let Some(file) = value.strip_prefix('/')
-        && Path::new(file)
-          .extension()
-          .is_some_and(|extension| is_asset(extension) || extension == "css")
-        && !is_remote(self.path)
-        && let Ok(path) = self.builder.shared.root.join(file).canonicalize()
-        && path.starts_with(&self.builder.shared.root)
-        && let Some(url) = self.builder.url_of(&path)?
+        && value.starts_with('/')
       {
-        self.cacheable = false;
-        let value = self.allocator.alloc_str(&url);
-        *expression = Expression::new_string_literal(span, value, None, &self.ast);
-        return Ok(());
+        // A root-relative path of an app file names the bundled file, also in a `srcset` list of such paths.
+        let srcset = value.contains([' ', ',']);
+        let mut urls = String::new();
+        for candidate in value.split(',') {
+          let (file, descriptor) = candidate
+            .trim()
+            .split_once(' ')
+            .map_or((candidate.trim(), ""), |(file, descriptor)| {
+              (file, descriptor.trim())
+            });
+          let mut url = None;
+          if let Some(file) = file.strip_prefix('/')
+            && Path::new(file)
+              .extension()
+              .is_some_and(|extension| is_asset(extension) || !srcset && extension == "css")
+            && (descriptor.is_empty()
+              || descriptor
+                .strip_suffix(['x', 'w'])
+                .is_some_and(|number| number.parse::<f32>().is_ok()))
+            && let Ok(path) = self.builder.shared.root.join(file).canonicalize()
+            && path.starts_with(&self.builder.shared.root)
+          {
+            url = self.builder.url_of(&path)?;
+          }
+          let Some(url) = url else {
+            urls.clear();
+            break;
+          };
+          if !urls.is_empty() {
+            urls.push_str(", ");
+          }
+          urls.push_str(&url);
+          if !descriptor.is_empty() {
+            urls.push(' ');
+            urls.push_str(descriptor);
+          }
+        }
+        if !urls.is_empty() {
+          self.cacheable = false;
+          let value = self.allocator.alloc_str(&urls);
+          *expression = Expression::new_string_literal(span, value, None, &self.ast);
+          return Ok(());
+        }
       }
       let (scoping, aliases) = (self.scoping, &self.aliases);
       let name = |callee: &Expression<'a>| match callee.get_inner_expression() {

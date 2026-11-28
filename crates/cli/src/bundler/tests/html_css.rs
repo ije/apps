@@ -116,6 +116,40 @@ fn page_script_asset_paths_become_bundled_assets() {
 }
 
 #[test]
+fn page_script_srcset_strings_bundle_their_files() {
+  let dir = tempfile::tempdir().unwrap();
+  let app = dir.path().join("app");
+  fs::create_dir_all(app.join("img")).unwrap();
+  fs::write(app.join("img/a.png"), b"a").unwrap();
+  fs::write(app.join("img/b.png"), b"b").unwrap();
+  fs::write(
+    app.join("page.js"),
+    "document.createElement('img').srcset = '/img/a.png 1x, /img/b.png 2x'; console.log('/img/a.png 100w,/img/b.png 200w', '/img/a.png 1x, data:image/png;base64,AA 2x', '/img/a.png two');",
+  )
+  .unwrap();
+  fs::write(
+    app.join("index.html"),
+    "<script type='module' src='./page.js'></script>",
+  )
+  .unwrap();
+  let entry = app.join("main.js");
+  fs::write(&entry, "console.log(import.meta.resolve('./index.html'));").unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  let root = app.canonicalize().unwrap();
+  let [a, b] =
+    ["a", "b"].map(|name| asset_name(&root, &root.join(format!("img/{name}.png"))).unwrap());
+  let output = files.values().cloned().collect::<String>();
+  for wanted in [
+    format!("apps:///{a} 1x, apps:///{b} 2x"),
+    format!("apps:///{a} 100w, apps:///{b} 200w"),
+    "/img/a.png 1x, data:image/png;base64,AA 2x".into(),
+    "/img/a.png two".into(),
+  ] {
+    assert!(output.contains(&wanted), "{wanted}: {output}");
+  }
+}
+
+#[test]
 fn page_script_stylesheets_become_bundled_sheets() {
   let dir = tempfile::tempdir().unwrap();
   let app = dir.path().join("app");
