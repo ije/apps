@@ -45,6 +45,8 @@ struct Shared {
   tracking: Cell<bool>,
   pointer: Cell<Point<Pixels>>,
   button_down: Cell<Option<u32>>,
+  // The buttons that the page got a press of and no release, by `Button` bit.
+  held: Cell<u8>,
   ime: Cell<bool>,
   press: Cell<(Button, Instant, POINT, usize)>,
   surrogate: Cell<Option<u16>>,
@@ -168,6 +170,7 @@ impl Window {
         tracking: Cell::new(false),
         pointer: Cell::default(),
         button_down: Cell::new(None),
+        held: Cell::new(0),
         ime: Cell::new(true),
         press: Cell::new((Button::Left, Instant::now(), POINT::default(), 0)),
         surrogate: Cell::new(None),
@@ -1196,6 +1199,7 @@ impl Shared {
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
           let button = button()?;
           SetCapture(hwnd);
+          self.held.set(self.held.get() | 1 << button as u8);
           let at = word(lparam.0);
           events().input(
             callbacks,
@@ -1211,7 +1215,10 @@ impl Shared {
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
           let button = button()?;
-          let _ = ReleaseCapture();
+          self.held.set(self.held.get() & !(1 << button as u8));
+          if self.held.get() == 0 {
+            let _ = ReleaseCapture();
+          }
           events().input(
             callbacks,
             Event::PointerUp {
@@ -1222,6 +1229,30 @@ impl Shared {
             },
           );
           Some(isize::from(msg == WM_XBUTTONUP))
+        }
+        // Another window or the system took the mouse, so the page gets no release of the held buttons.
+        WM_CAPTURECHANGED if lparam.0 != hwnd.0 as isize => {
+          let held = self.held.replace(0);
+          for button in [
+            Button::Left,
+            Button::Middle,
+            Button::Right,
+            Button::Back,
+            Button::Forward,
+          ] {
+            if held & 1 << button as u8 != 0 {
+              events().input(
+                callbacks,
+                Event::PointerUp {
+                  at: self.pointer.get(),
+                  button,
+                  modifiers: keys::held(),
+                  clicks: self.press.get().3,
+                },
+              );
+            }
+          }
+          Some(0)
         }
         // The caption moves the window, as the drag areas of the page ask.
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN
