@@ -533,7 +533,6 @@ impl Renderer {
   pub fn release(&mut self, scene: &Scene) {
     self.atlas.release(scene.texels(), || {});
     self.frame.clear_pool(&mut self.pool);
-    self.gpu.instances.take();
   }
 
   pub fn draw(&mut self, scene: &Scene, capture: bool) -> Option<Result<([u32; 2], Vec<u8>)>> {
@@ -560,12 +559,17 @@ impl Renderer {
       // The old composition target must go before the window takes a new one.
       self.surface = None;
       self.frame.clear_pool(&mut self.pool);
-      if !Rc::ptr_eq(&gpu, &self.gpu) {
-        self.atlas.clear(Pages::new(&gpu));
-      }
+      let lost = !Rc::ptr_eq(&gpu, &self.gpu);
       self.gpu = gpu;
       self.surface = Some(Surface::new(&self.gpu, self.hwnd, self.size, self.opaque)?);
       self.shown = false;
+      // The scene reads tiles of the lost atlas, so the windows build again on the empty one.
+      if lost {
+        self.atlas.clear(Pages::new(&self.gpu));
+        super::run_after(Duration::ZERO, || crate::platform::events().device_lost());
+        ensure!(!capture, "The GPU was lost");
+        return Ok(None);
+      }
     }
     // Nothing changed, so the window keeps its last frame.
     if self.shown
@@ -867,7 +871,9 @@ impl PageStore for Pages {
   }
 
   fn trim(&mut self) {
-    self.pages.iter_mut().for_each(PageList::trim);
+    for list in &mut self.pages {
+      list.trim();
+    }
   }
 
   fn max_side(&self) -> i32 {
