@@ -720,6 +720,18 @@ impl State {
         let signal = args[1].as_str().context("Expected signal")?;
         Ok(json!(process.kill(signal)?))
       }
+      "input" => {
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut process = Process::new(None, receiver, false);
+        process.pipe_out(
+          &sender,
+          &Waker::current(),
+          #[cfg(unix)]
+          Vec::new(),
+          vec![("fd0", Box::new(io::stdin()))],
+        )?;
+        Ok(json!(self.add(process)))
+      }
       "channel" => {
         #[cfg(unix)]
         {

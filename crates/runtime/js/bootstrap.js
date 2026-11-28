@@ -530,13 +530,8 @@
   const outputs = [];
   for (const [fd, name] of [[1, 'stdout'], [2, 'stderr']]) Object.defineProperty(process, name, { enumerable: true, configurable: true, get: () => outputs[fd] ??= output(fd), set: value => { outputs[fd] = value; } });
   const fs = node.fs;
-  // Reading it holds a thread of the file pool until input comes, so it opens on first use.
   let stdin;
-  Object.defineProperty(process, 'stdin', { enumerable: true, configurable: true, get() {
-    if (stdin) return stdin;
-    stdin = fs.createReadStream('', { fd: 0, autoClose: false });
-    return Object.assign(stdin, { isTTY: node.tty.isatty(0) || undefined, setRawMode() { return this; }, ref() { return this; }, unref() { return this; } });
-  } });
+  Object.defineProperty(process, 'stdin', { enumerable: true, configurable: true, get() { return stdin ??= Object.assign(childProcess().stdin(), { isTTY: node.tty.isatty(0) || undefined, setRawMode() { return this; } }); } });
   const fileStream = (self, file, o, flags) => {
     const handle = typeof o.fd === 'object' && o.fd !== null ? o.fd : null;
     if (o.start !== undefined && o.end !== undefined && o.start > o.end) throw Object.assign(new RangeError(`The value of "start" is out of range. It must be <= "end" (here: ${o.end}). Received ${o.start}`), { code: 'ERR_OUT_OF_RANGE' });

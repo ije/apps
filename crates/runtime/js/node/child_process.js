@@ -270,6 +270,18 @@ globalThis.__appsChildProcess = (call, EventEmitter, stream, fail, view) => {
     const { stdio = 'inherit', env = process.env, ...rest } = options ?? {}, [, stdout = 'inherit', stderr = 'inherit'] = typeof stdio === 'string' ? [, stdio, stdio] : stdio;
     return new UtilityProcess(fork(modulePath, args, { ...rest, env: { ...env, APPS_PARENT_PORT: '1' }, stdio: ['ignore', stdout, stderr, 'ipc'] }));
   } });
+  // A thread of its own reads stdin from the first read on, so no thread of the shared pool waits for input.
+  const stdin = () => {
+    let id = null, referenced = true;
+    const readable = new stream.Readable({
+      read() {
+        if (id === null) { id = call('child.input'); children.set(id, { child: { fd0: readable, stdio: [], emit() {}, get _unreferenced() { return !referenced || readable.destroyed || !readable.readableFlowing && !readable.listenerCount('readable'); } } }); }
+        else if (this._paused) { this._paused = false; call('child.pause', id, 'fd0', false); }
+      },
+      destroy(error, callback) { if (id !== null) call('child.destroy', id, 'fd0'); callback(error); },
+    });
+    return Object.assign(readable, { fd: 0, ref() { referenced = true; return this; }, unref() { referenced = false; return this; } });
+  };
   let flush;
   const connect = (fd, port) => {
     const id = call('child.channel', fd);
@@ -279,5 +291,5 @@ globalThis.__appsChildProcess = (call, EventEmitter, stream, fail, view) => {
     children.set(id, { child: { ipc, stdio: [], emit() {}, get _unreferenced() { return !ipc.sent.length && !(process.connected && !ipc.unreferenced && (live('message') || live('disconnect'))); } } });
     flush = () => { if (ipc.sent.length) call('child.flush', id, 'ipc'); };
   };
-  return { api: { spawn, fork, ChildProcess, spawnSync, execFileSync, execFile, exec, execSync }, utilityProcess, connect, flush: () => flush?.(), poll, pending: () => { for (const { child } of children.values()) if (!child._unreferenced) return true; return false; } };
+  return { api: { spawn, fork, ChildProcess, spawnSync, execFileSync, execFile, exec, execSync }, utilityProcess, connect, stdin, flush: () => flush?.(), poll, pending: () => { for (const { child } of children.values()) if (!child._unreferenced) return true; return false; } };
 };

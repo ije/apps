@@ -35,4 +35,4 @@ The main process, preload scripts and their workers can import these built-in mo
 | `assert` | A failed comparison shows both values, not a diff. `ifError()` throws the error that it gets, not an `AssertionError` |
 | `util.types` | `isExternal()` always returns `false`, and `isProxy()` returns `false` for a revoked Proxy |
 | `buffer` | `kMaxLength` is 2^32 - 1, the JavaScriptCore limit. `transcode()` converts between `ascii`, `latin1`, `utf16le` and `utf8` |
-| `tty` | `process.stdin` reads descriptor 0 as a file stream, and its `setRawMode()` does nothing, so a terminal gives whole lines. `tty.ReadStream` throws. `tty.WriteStream` works for descriptors 1 and 2 when they are terminals. On Windows, `columns` and `rows` are always 80 and 24, and `resize` is not emitted |
+| `tty` | `process.stdin` is a readable stream of descriptor 0, not a socket or `tty.ReadStream`, and its `setRawMode()` does nothing, so a terminal gives whole lines. `tty.ReadStream` throws. `tty.WriteStream` works for descriptors 1 and 2 when they are terminals. On Windows, `columns` and `rows` are always 80 and 24, and `resize` is not emitted |

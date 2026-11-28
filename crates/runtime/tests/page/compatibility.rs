@@ -2222,6 +2222,37 @@ fn uv_threadpool_size_sets_the_size_of_the_file_pool() {
   assert_eq!(state(Some("6")), "free");
 }
 
+#[cfg(unix)]
+#[test]
+fn stdin_reads_without_a_pool_thread() {
+  use std::io::{BufRead, Write};
+  let dir = tempfile::tempdir().unwrap();
+  let script = "const fs=require('fs'),parts=[];process.stdin.on('data',part=>parts.push(part)).on('end',()=>{console.log('read '+Buffer.concat(parts));process.exit(0);});
+    setTimeout(()=>Promise.race([fs.promises.stat('/').then(()=>'free'),new Promise(resolve=>setTimeout(()=>resolve('full'),2000))]).then(state=>console.log(state)),100);";
+  let bundle = dir.path().join("bundle.json");
+  std::fs::write(
+    &bundle,
+    serde_json::json!({"files":[["stdin.js",script]],"pages":[]}).to_string(),
+  )
+  .unwrap();
+  let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .arg("stdin.js")
+    .env("ELECTRON_RUN_AS_NODE", "1")
+    .env("APPS_DEV_BUNDLE", &bundle)
+    .env("UV_THREADPOOL_SIZE", "1")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+  assert_eq!(lines.next().unwrap().unwrap(), "free");
+  let mut input = child.stdin.take().unwrap();
+  input.write_all(b"typed").unwrap();
+  drop(input);
+  assert_eq!(lines.next().unwrap().unwrap(), "read typed");
+  assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn node_unzip_waits_for_the_whole_header() {
   run(
