@@ -314,7 +314,7 @@ fn child_lists_inline_shorthands_and_serialization_stay_current() {
         check('background reads back', () => d.style.background === 'red' && css() === 'background: red;' && d.style.backgroundColor === 'red');
         d.style.background = ''; check('an empty shorthand removes its longhands', () => !d.hasAttribute('style') || css() === '');
         d.style.font = 'bold 12px / 1.5 serif'; check('font reads back', () => d.style.font === 'bold 12px / 1.5 serif' && d.style.removeProperty('font') === 'bold 12px / 1.5 serif' && d.style.length === 0);
-        d.style.border = 'solid'; check('border omits default parts', () => d.style.border === 'solid');
+        d.style.border = 'solid'; check('border omits default parts', () => d.style.border === 'solid'); d.removeAttribute('style'); d.style.columnRule = 'medium solid'; check('column rule omits default parts', () => d.style.columnRule === 'solid' && d.style.columnRuleWidth === 'medium' && d.style.columnRuleStyle === 'solid'); const ruled = document.body.appendChild(document.createElement('div')); ruled.style.columnRule = 'thick none'; check('a column rule without style keeps its width', () => getComputedStyle(ruled).columnRuleWidth === '5px'); ruled.remove();
         d.removeAttribute('style'); d.style.marginBlock = '1px';
         check('logical shorthands read back without folding physical sides', () => d.style.marginBlock === '1px' && css() === 'margin-block: 1px;');
         d.removeAttribute('style'); d.style.borderInline = '1px solid red'; d.style.inlineSize = '5px';

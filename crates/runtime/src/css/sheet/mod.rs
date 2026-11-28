@@ -79,7 +79,6 @@ pub(crate) fn declare(source: &str) -> Vec<[String; 3]> {
       || matches!(
         name.as_str(),
         "columns"
-          | "column-rule"
           | "grid-row"
           | "grid-column"
           | "grid-area"
