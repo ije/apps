@@ -943,3 +943,93 @@ fn text_emphasis_expands_inherits_and_makes_marks_like_chrome() {
   assert_eq!(mark("#u").map(|mark| mark.0), Some("ab".into()));
   assert_eq!(mark("#s"), None);
 }
+
+#[test]
+fn counters_follow_chrome_scopes_and_order() {
+  let doc = Document::parse(
+    "<style>.c{counter-reset:s}.c p{counter-increment:s}.c p::before{content:counter(s) '/' counters(s, '.')}.r{counter-reset:s 100}.set p:nth-child(2){counter-set:s 10}.both p:nth-child(2){counter-increment:s 3;counter-set:s 20}.st::before{content:counter(list-item)}</style><div class=c><p id=a1>a</p><div class=r><p id=a2>b</p></div><p id=a3>c</p></div><div class=c><p>a</p><p class=r id=b2>b</p><p id=b3>c</p></div><div class='c set'><p>a</p><p id=c2>b</p><p id=c3>c</p></div><div class='c both'><p>a</p><p id=d2>b</p></div><div><ol><li>a</li><li>b</li></ol><p class=st id=x>x</p></div><div><ul start=5><li id=u1>a</li></ul></div><div><ul reversed><li id=u2>a</li><li id=u3>b</li></ul></div><div reversed><li id=v1>a</li><li id=v2>b</li></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let before = |selector| {
+    computed.generated(element(&doc, selector)).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+  };
+  for (selector, text) in [
+    ("#a1", "\"1\" '/' \"1\""),
+    ("#a2", "\"101\" '/' \"1.101\""),
+    ("#a3", "\"2\" '/' \"2\""),
+    ("#b2", "\"101\" '/' \"1.101\""),
+    ("#b3", "\"2\" '/' \"2\""),
+    ("#c2", "\"10\" '/' \"10\""),
+    ("#c3", "\"11\" '/' \"11\""),
+    ("#d2", "\"20\" '/' \"20\""),
+    ("#x", "\"2\""),
+  ] {
+    assert_eq!(before(selector).as_deref(), Some(text), "{selector}");
+  }
+  let item = |selector| computed.list_items.get(&element(&doc, selector)).copied();
+  assert_eq!(
+    ["#u1", "#u2", "#u3", "#v1", "#v2"].map(item),
+    [Some(1), Some(1), Some(2), Some(1), Some(2)]
+  );
+}
+
+#[test]
+fn list_numbers_count_again_only_around_changes() {
+  // A patched tree walk, which a small change of a big page gets, tells which nodes moved.
+  let mut doc = Document::parse(&format!(
+    "<style>.cr{{counter-reset:n}}.cr p{{counter-increment:n}}.cr p::before{{content:counter(n)}}li:hover{{color:red}}.hot{{color:blue}}</style><div class=cr id=cr><p>a</p><p id=b>b</p></div><nav><ul><li id=i1>x</li><li id=i2>y</li></ul></nav><ol id=o><li>a</li><li id=l2>b</li></ol><p id=after>z</p>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let [cr, b, i1, i2, o, l2] =
+    ["#cr", "#b", "#i1", "#i2", "#o", "#l2"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let scopes = |out: &ComputedStyles| out.counting.as_ref().unwrap().scopes.clone();
+  let mut at = Some(i1);
+  while let Some(id) = at {
+    doc.nodes.edit(id).unwrap().state = crate::css::selector::HOVER;
+    at = doc.nodes[id].parent;
+  }
+  let hovered = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert!(Rc::ptr_eq(&scopes(&first), &scopes(&hovered)));
+  doc
+    .nodes
+    .edit(i2)
+    .unwrap()
+    .attrs
+    .insert("class".into(), "hot".into());
+  let hot = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert!(Rc::ptr_eq(&scopes(&first), &scopes(&hot)));
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "li".into(),
+    parent: Some(o),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(o).unwrap().children.push(added);
+  doc
+    .nodes
+    .edit(l2)
+    .unwrap()
+    .attrs
+    .insert("value".into(), "7".into());
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert!(Rc::ptr_eq(&scopes(&first)[&cr], &scopes(&out)[&cr]));
+  assert!(!Rc::ptr_eq(&scopes(&first)[&o], &scopes(&out)[&o]));
+  assert_eq!([out.list_items[&l2], out.list_items[&added]], [7, 8]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"2\"")
+  );
+}

@@ -14,7 +14,7 @@ pub(crate) fn mark_moves(
   matches: &mut SelectorCache,
   out: &mut ComputedStyles,
   changed: &mut Vec<u64>,
-  recount: &mut bool,
+  recount: &mut Vec<usize>,
   (unstyled, empty): (&Rc<Style>, &Vars),
 ) {
   let order = walk.walk.order();
@@ -22,16 +22,40 @@ pub(crate) fn mark_moves(
     changed.resize(doc.nodes.len(), 0);
   }
   if let Some(old) = styled.filter(|old| !walk.walk.holds(&old.nodes)) {
-    // Text and comments that move need no new count.
-    let changed = walk.walk.changed_since(old.serial).map_or(0, <[u32]>::len);
-    *recount = walk.walk.since(old.serial).is_none_or(|touched| {
-      touched[..touched.len() - changed].iter().any(|&id| {
-        doc
-          .nodes
-          .get(id as usize)
-          .is_none_or(|node| !node.tag.starts_with('#'))
-      })
-    });
+    // The new parents of the elements that joined, left or moved, and the old parents of those that had a style,
+    // number their lists again. Text and comments need no new count. Slots are parents only in the composed walk,
+    // so all trees count then.
+    match walk.walk.moved_since(old.serial) {
+      Some(moved) => {
+        let mut placed = Vec::new();
+        for &id in moved {
+          let Some(node) = doc
+            .nodes
+            .get(id as usize)
+            .filter(|node| !node.tag.starts_with('#'))
+          else {
+            continue;
+          };
+          recount.extend(node.parent);
+          if !Rc::ptr_eq(&out.values[id as usize], unstyled) {
+            placed.push(id);
+          }
+        }
+        if placed.len() > 64 {
+          recount.extend(walk.trees.iter().map(|tree| tree.0));
+        } else if !placed.is_empty() {
+          for &(id, parent) in old.nodes.iter() {
+            if parent != u32::MAX && placed.contains(&id) {
+              if doc.nodes[parent as usize].tag == "slot" {
+                recount.extend(walk.trees.iter().map(|tree| tree.0));
+              }
+              recount.push(parent as usize);
+            }
+          }
+        }
+      }
+      None => recount.extend(walk.trees.iter().map(|tree| tree.0)),
+    }
     const GONE: u32 = u32::MAX - 1;
     const KEPT: u32 = u32::MAX - 2;
     let root = |tree: &[u32], trees: &[(usize, usize)], id: usize| {

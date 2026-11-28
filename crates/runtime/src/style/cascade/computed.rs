@@ -287,13 +287,14 @@ pub(crate) struct ComputedStyles {
   frame_pseudos: FxHashMap<usize, Rc<[Style; 2]>>,
   pub user_select: Chunked<(UserSelect, usize)>,
   pub children: FxHashMap<usize, Vec<usize>>,
-  pub list_items: FxHashMap<usize, i64>,
+  pub list_items: Rc<FxHashMap<usize, i64>>,
   pub registry: Rc<Registry>,
   pub authored: FxHashMap<usize, Rc<Style>>,
   // The own flags of the nodes that an anonymous table changed. Their own styles are in `authored`.
   pub(crate) anonymous: FxHashMap<usize, u16>,
   pub(crate) containers: Chunked<Option<Rc<Container>>>,
-  pub(crate) counted: bool,
+  // What the next pass numbers lists and counters from, when this pass numbered them.
+  pub(crate) counting: Option<super::counters::Counting>,
   pub(crate) anchors: Option<Rc<AnchorNodes>>,
   // What the anchors give the boxes.
   pub(crate) anchored: Rc<FxHashMap<usize, Rc<Used>>>,

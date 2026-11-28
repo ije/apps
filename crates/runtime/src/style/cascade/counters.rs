@@ -4,25 +4,61 @@ use crate::css::{
 use crate::dom::Document;
 use crate::style::cascade::TreeWalk;
 use crate::style::cascade::computed::{ComputedStyles, DISPLAY_NONE, ExtrasMap};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 pub(crate) fn list_item(style: &Style) -> bool {
   style.get(Prop::DISPLAY) == Some("list-item")
 }
 
-pub(crate) fn listed(doc: &Document, id: usize) -> bool {
-  matches!(doc.nodes[id].tag.as_str(), "ol" | "ul" | "menu" | "li")
+// A counter: its interned name, its value, the node whose end drops it, and the parent of the node that made it.
+type Counter = (u32, i64, usize, usize);
+type Names = Rc<FxHashMap<Box<str>, u32>>;
+
+const LIST_ITEM: u32 = 0;
+// The scope of a counter that a `::before` or `::after` makes for itself.
+const PSEUDO: usize = usize::MAX - 1;
+
+// What a pass numbered, so that the next pass can number again only around the nodes that changed.
+#[derive(Clone, Default)]
+pub(crate) struct Counting {
+  names: Names,
+  // The counters before and after each list and `counter-reset` element, with `start` and `reversed` of an `<ol>`.
+  pub(crate) scopes: Rc<FxHashMap<usize, Rc<Scope>>>,
+  // The `value` of each list item that has one.
+  values: Rc<FxHashMap<usize, i64>>,
+  trees: Rc<[usize]>,
 }
 
-// Numbers the list items and counters, or keeps the numbers of the last pass when none of their inputs changed.
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct Scope {
+  entry: Vec<Counter>,
+  exit: Vec<Counter>,
+  list: (Option<i64>, bool),
+}
+
+fn intern(names: &mut Names, name: &str) -> u32 {
+  if let Some(&id) = names.get(name) {
+    return id;
+  }
+  let id = names.len() as u32;
+  Rc::make_mut(names).insert(name.into(), id);
+  id
+}
+
+fn integer(value: Option<&String>) -> Option<i64> {
+  value.and_then(|value| value.parse().ok())
+}
+
+// Numbers the list items and counters. After a small change, a pass numbers again only from the nearest list or
+// `counter-reset` element around each change, and numbers the whole tree only when the counters after that
+// element changed.
 pub(crate) fn number_lists(
   doc: &Document,
   walk: &TreeWalk,
   out: &mut ComputedStyles,
   previous: Option<&ComputedStyles>,
   fast: bool,
-  recount: bool,
+  mut dirty: Vec<usize>,
   counters: bool,
 ) {
   let ComputedStyles {
@@ -30,77 +66,162 @@ pub(crate) fn number_lists(
     flags: style_flags,
     extras,
     list_items,
-    counted,
+    counting,
     ..
   } = out;
-  let reused = previous
-    .filter(|previous| fast && previous.counted)
-    .filter(|previous| {
+  let last = previous
+    .filter(|_| fast)
+    .and_then(|previous| Some((previous, previous.counting.as_ref()?)));
+  if !counters && last.is_none() {
+    return;
+  }
+  let trees: Rc<[usize]> = walk.trees.iter().map(|tree| tree.0).collect();
+  let mut state = match last {
+    Some((previous, last)) if *last.trees == *trees => {
+      list_items.clone_from(&previous.list_items);
       // Attributes like `start`, `reversed` and `value` can change without a new style.
-      !recount
-        && !doc.nodes.changed_since(previous.revision).any(|id| {
-          listed(doc, id)
-            || list_item(&styles[id])
-            || previous.values.get(id).is_some_and(|old| list_item(old))
-            || doc.nodes[id]
-              .children
-              .iter()
-              .any(|&child| list_item(&styles[child]))
-        })
-    });
-  if let Some(previous) = reused {
-    *counted = true;
-    list_items.clone_from(&previous.list_items);
-  } else if counters || previous.is_some_and(|previous| fast && previous.counted) {
-    *counted = true;
-    let list = |value: Option<&str>, default: i64| -> Vec<(String, i64)> {
+      for id in doc.nodes.changed_since(previous.revision) {
+        let node = &doc.nodes[id];
+        let list = node.tag == "ol"
+          && last.scopes.get(&id).is_some_and(|scope| {
+            scope.list
+              != (
+                integer(node.attrs.get("start")),
+                node.attrs.contains_key("reversed"),
+              )
+          });
+        if list
+          || list_item(&styles[id])
+            && integer(node.attrs.get("value")) != last.values.get(&id).copied()
+        {
+          dirty.push(id);
+        }
+      }
+      last.clone()
+    }
+    _ => {
+      dirty = trees.to_vec();
+      Counting {
+        names: Rc::new(FxHashMap::from_iter([("list-item".into(), LIST_ITEM)])),
+        trees: trees.clone(),
+        ..Default::default()
+      }
+    }
+  };
+  // The nearest element around each change that a pass numbered from, or else its tree. Changes in hidden boxes
+  // need no count.
+  dirty.sort_unstable();
+  dirty.dedup();
+  let mut roots: Vec<usize> = dirty
+    .into_iter()
+    .filter_map(|id| {
+      let (mut at, mut root) = (id, None);
+      loop {
+        if style_flags[at] & DISPLAY_NONE != 0 {
+          return None;
+        }
+        if root.is_none() && state.scopes.contains_key(&at) {
+          root = Some(at);
+        }
+        match doc.nodes[at].parent {
+          Some(parent) => at = parent,
+          None => return trees.contains(&at).then_some(root.unwrap_or(at)),
+        }
+      }
+    })
+    .collect();
+  roots.sort_unstable();
+  roots.dedup();
+  let set: FxHashSet<usize> = roots.iter().copied().collect();
+  roots.retain(|&root| {
+    let mut at = doc.nodes[root].parent;
+    while let Some(id) = at {
+      if set.contains(&id) {
+        return false;
+      }
+      at = doc.nodes[id].parent;
+    }
+    true
+  });
+  if roots.len() == trees.len() && roots.iter().all(|root| trees.contains(root)) {
+    *list_items = Rc::default();
+    state.scopes = Rc::default();
+    state.values = Rc::default();
+  }
+  if !roots.is_empty() {
+    let Counting {
+      names,
+      scopes,
+      values,
+      ..
+    } = &mut state;
+    let (scopes, values, list_items) = (
+      Rc::make_mut(scopes),
+      Rc::make_mut(values),
+      Rc::make_mut(list_items),
+    );
+    fn list(value: Option<&str>, default: i64) -> Vec<(&str, i64)> {
       let parts = value.map_or_else(Vec::new, |value| components(value, ' '));
-      let mut list: Vec<(String, i64)> = Vec::new();
+      let mut list: Vec<(&str, i64)> = Vec::new();
       for part in parts {
         match (part.parse::<i64>(), list.last_mut()) {
           (Ok(number), Some(last)) => last.1 = number,
           (Ok(_), None) => {}
           (Err(_), _) if part == "none" => {}
-          (Err(_), _) => list.push((part.to_owned(), default)),
+          (Err(_), _) => list.push((part, default)),
         }
       }
       list
-    };
-    let mut counters: Vec<(String, i64, usize)> = Vec::new();
-    let apply = |counters: &mut Vec<(String, i64, usize)>,
-                 style: &Style,
-                 parent: usize,
-                 implicit: Option<i64>| {
-      for (name, value) in list(style.get(Prop::COUNTER_RESET), 0) {
-        // A reset replaces the counter of a preceding sibling.
+    }
+    // Like Chrome, the next siblings see a new counter only when the parent has no counter of that name.
+    let make = |counters: &mut Vec<Counter>, name: u32, value: i64, own: usize, parent: usize| {
+      if counters
+        .iter()
+        .any(|counter| counter.0 == name && counter.3 != parent)
+      {
+        counters.push((name, value, own, parent));
+      } else {
         if let Some(at) = counters
           .iter()
-          .rposition(|counter| counter.0 == name && counter.2 == parent)
+          .rposition(|counter| counter.0 == name && counter.3 == parent)
         {
           counters.remove(at);
         }
-        counters.push((name, value, parent));
+        counters.push((name, value, parent, parent));
       }
-      for (name, value) in list(style.get(Prop::COUNTER_SET), 0) {
-        match counters.iter_mut().rfind(|counter| counter.0 == name) {
-          Some(counter) => counter.1 = value,
-          None => counters.push((name, value, parent)),
-        }
+    };
+    // Like Chrome, a node resets, then increments, then sets its counters.
+    let apply = |names: &mut Names,
+                 counters: &mut Vec<Counter>,
+                 style: &Style,
+                 own: usize,
+                 parent: usize,
+                 implicit: Option<i64>| {
+      for (name, value) in list(style.get(Prop::COUNTER_RESET), 0) {
+        make(counters, intern(names, name), value, own, parent);
       }
-      let mut increments = list(style.get(Prop::COUNTER_INCREMENT), 1);
-      if let Some(step) =
-        implicit.filter(|_| !increments.iter().any(|(name, _)| name == "list-item"))
-      {
-        increments.push(("list-item".into(), step));
+      let mut increments: Vec<(u32, i64)> = list(style.get(Prop::COUNTER_INCREMENT), 1)
+        .into_iter()
+        .map(|(name, step)| (intern(names, name), step))
+        .collect();
+      if let Some(step) = implicit.filter(|_| !increments.iter().any(|item| item.0 == LIST_ITEM)) {
+        increments.push((LIST_ITEM, step));
       }
       for (name, step) in increments {
         match counters.iter_mut().rfind(|counter| counter.0 == name) {
           Some(counter) => counter.1 = counter.1.saturating_add(step),
-          None => counters.push((name, step, parent)),
+          None => make(counters, name, step, own, parent),
+        }
+      }
+      for (name, value) in list(style.get(Prop::COUNTER_SET), 0) {
+        let name = intern(names, name);
+        match counters.iter_mut().rfind(|counter| counter.0 == name) {
+          Some(counter) => counter.1 = value,
+          None => make(counters, name, value, own, parent),
         }
       }
     };
-    let content = |counters: &[(String, i64, usize)], content: &str| -> Option<String> {
+    let content = |names: &Names, counters: &[Counter], content: &str| -> Option<String> {
       if !content.contains("counter") {
         return None;
       }
@@ -118,7 +239,7 @@ pub(crate) fn number_lists(
             .into_iter()
             .map(str::trim)
             .collect();
-          let name = arguments.first().copied().unwrap_or_default();
+          let name = names.get(arguments.first().copied().unwrap_or_default());
           let (separator, kind) = if function == "counters" {
             (
               arguments
@@ -133,7 +254,7 @@ pub(crate) fn number_lists(
           let kind = kind.copied().unwrap_or("decimal");
           let values: Vec<i64> = counters
             .iter()
-            .filter(|counter| counter.0 == name)
+            .filter(|counter| Some(&counter.0) == name)
             .map(|counter| counter.1)
             .collect();
           let values = match (function, values.last()) {
@@ -156,104 +277,164 @@ pub(crate) fn number_lists(
     };
     // A node that got no new style in a fast pass still holds the text, so its declared value is in
     // `counting`. A new style drops that entry.
-    let number =
-      |extras: &mut ExtrasMap, counters: &[(String, i64, usize)], id: usize, side: usize| {
-        let kept = extras.get(id).unwrap();
-        let own = &kept.generated.as_ref().unwrap()[side];
-        let declared = kept.counting[side].clone();
-        let declared = declared.or_else(|| own.value(Prop::CONTENT).cloned());
-        if let Some(text) = declared
-          .as_deref()
-          .and_then(|value| content(counters, value))
-        {
-          let numbered = own.get(Prop::CONTENT) != Some(&text);
-          if numbered || kept.counting[side] != declared {
-            extras.edit(id, |kept| {
-              kept.counting[side] = declared;
-              if numbered {
-                Rc::make_mut(kept.generated.as_mut().unwrap())[side].insert(Prop::CONTENT, text);
-              }
-            });
-          }
-        }
+    let pseudo = |names: &mut Names,
+                  extras: &mut ExtrasMap,
+                  counters: &mut Vec<Counter>,
+                  id: usize,
+                  side: usize| {
+      let Some(own) = extras.get(id).and_then(|kept| kept.generated.clone()) else {
+        return;
       };
-    for &(root, _) in walk.trees.iter() {
-      counters.clear();
-      let mut pending = vec![(root, false)];
+      apply(names, counters, &own[side], PSEUDO, id, None);
+      let kept = extras.get(id).unwrap();
+      let declared = kept.counting[side].clone();
+      let declared = declared.or_else(|| own[side].value(Prop::CONTENT).cloned());
+      if let Some(text) = declared
+        .as_deref()
+        .and_then(|value| content(names, counters, value))
+      {
+        let numbered = own[side].get(Prop::CONTENT) != Some(&text);
+        if numbered || kept.counting[side] != declared {
+          extras.edit(id, |kept| {
+            kept.counting[side] = declared;
+            if numbered {
+              Rc::make_mut(kept.generated.as_mut().unwrap())[side].insert(Prop::CONTENT, text);
+            }
+          });
+        }
+      }
+      counters.retain(|counter| counter.2 != PSEUDO);
+    };
+    // Numbers `root` and the nodes in it from the counters before it. Returns whether the counters after it stayed.
+    // Numbers the nodes of `pending` from `counters`, and returns the counters after them.
+    let mut count = |scopes: &mut FxHashMap<usize, Rc<Scope>>,
+                     mut pending: Vec<(usize, bool)>,
+                     mut counters: Vec<Counter>| {
       while let Some((id, exit)) = pending.pop() {
         let node = &doc.nodes[id];
         let parent = node.parent.unwrap_or(usize::MAX);
         if exit {
-          if let Some(own) = extras.get(id).and_then(|kept| kept.generated.clone()) {
-            apply(&mut counters, &own[1], id, None);
-            number(extras, &counters, id, 1);
-          }
+          pseudo(names, extras, &mut counters, id, 1);
           counters.retain(|counter| counter.2 != id);
+          if let Some(scope) = scopes.get_mut(&id).and_then(Rc::get_mut) {
+            scope.exit.clone_from(&counters);
+          }
           continue;
         }
-        if style_flags[id] & DISPLAY_NONE != 0 || node.tag.starts_with('#') && id != root {
-          continue;
-        }
-        let style = styles[id].clone();
-        // Like Chrome, lists reset `list-item` unless their `counter-reset` names it.
-        if matches!(node.tag.as_str(), "ol" | "ul" | "menu")
-          && style
-            .get(Prop::COUNTER_RESET)
-            .is_none_or(|reset| !components(reset, ' ').contains(&"list-item"))
+        if style_flags[id] & DISPLAY_NONE != 0 || node.tag.starts_with('#') && node.parent.is_some()
         {
-          let items = node
-            .children
-            .iter()
-            .filter(|&&child| styles[child].get(Prop::DISPLAY) == Some("list-item"))
-            .count() as i64;
-          let reversed = node.attrs.contains_key("reversed");
-          let start = node
-            .attrs
-            .get("start")
-            .and_then(|value| value.parse::<i64>().ok());
-          let first = if reversed {
-            start.unwrap_or(items).saturating_add(1)
-          } else {
-            start.unwrap_or(1).saturating_sub(1)
-          };
-          counters.push(("list-item".into(), first, parent));
+          continue;
         }
-        let item = style.get(Prop::DISPLAY) == Some("list-item");
+        let style = &styles[id];
+        let ol = node.tag == "ol";
+        if ol || matches!(node.tag.as_str(), "ul" | "menu") || style.contains(Prop::COUNTER_RESET) {
+          // Like Chrome, only an `<ol>` takes `start` and `reversed`.
+          let list = if ol {
+            (
+              integer(node.attrs.get("start")),
+              node.attrs.contains_key("reversed"),
+            )
+          } else {
+            (None, false)
+          };
+          let scope = Scope {
+            entry: counters.clone(),
+            exit: Vec::new(),
+            list,
+          };
+          scopes.insert(id, Rc::new(scope));
+          // Like Chrome, lists reset `list-item` unless their `counter-reset` names it.
+          if matches!(node.tag.as_str(), "ol" | "ul" | "menu")
+            && style
+              .get(Prop::COUNTER_RESET)
+              .is_none_or(|reset| !components(reset, ' ').contains(&"list-item"))
+          {
+            let first = match list {
+              (start, true) => start
+                .unwrap_or(
+                  node
+                    .children
+                    .iter()
+                    .filter(|&&child| list_item(&styles[child]))
+                    .count() as i64,
+                )
+                .saturating_add(1),
+              (start, false) => start.unwrap_or(1).saturating_sub(1),
+            };
+            make(&mut counters, LIST_ITEM, first, id, parent);
+          }
+        } else if !scopes.is_empty() {
+          scopes.remove(&id);
+        }
+        let item = list_item(style);
         let reversed = item
-          && node
-            .parent
-            .is_some_and(|parent| doc.nodes[parent].attrs.contains_key("reversed"));
+          && node.parent.is_some_and(|parent| {
+            let list = &doc.nodes[parent];
+            list.tag == "ol" && list.attrs.contains_key("reversed")
+          });
         apply(
+          names,
           &mut counters,
-          &style,
+          style,
+          id,
           parent,
           item.then_some(if reversed { -1 } else { 1 }),
         );
         if item {
-          if let Some(value) = node
-            .attrs
-            .get("value")
-            .and_then(|value| value.parse::<i64>().ok())
-          {
-            match counters
-              .iter_mut()
-              .rfind(|counter| counter.0 == "list-item")
-            {
+          if let Some(value) = integer(node.attrs.get("value")) {
+            values.insert(id, value);
+            match counters.iter_mut().rfind(|counter| counter.0 == LIST_ITEM) {
               Some(counter) => counter.1 = value,
-              None => counters.push(("list-item".into(), value, parent)),
+              None => make(&mut counters, LIST_ITEM, value, id, parent),
             }
+          } else if !values.is_empty() {
+            values.remove(&id);
           }
-          if let Some(counter) = counters.iter().rfind(|counter| counter.0 == "list-item") {
+          if let Some(counter) = counters.iter().rfind(|counter| counter.0 == LIST_ITEM) {
             list_items.insert(id, counter.1);
           }
         }
-        if let Some(own) = extras.get(id).and_then(|kept| kept.generated.clone()) {
-          apply(&mut counters, &own[0], id, None);
-          number(extras, &counters, id, 0);
-        }
+        pseudo(names, extras, &mut counters, id, 0);
         pending.push((id, true));
         pending.extend(node.children.iter().rev().map(|&child| (child, false)));
       }
+      counters
+    };
+    for root in roots {
+      let old = scopes.get(&root).cloned();
+      let entry = old.as_ref().map_or_else(Vec::new, |old| old.entry.clone());
+      let counters = count(scopes, vec![(root, false)], entry);
+      let Some(old) = old.filter(|old| old.exit != counters) else {
+        continue;
+      };
+      // The counters that only the next siblings see change, so they number again too.
+      let parent = doc.nodes[root].parent;
+      let outer = |list: &[Counter]| {
+        list
+          .iter()
+          .filter(|counter| Some(counter.2) != parent)
+          .copied()
+          .collect::<Vec<_>>()
+      };
+      if let Some(parent) = parent
+        && outer(&old.exit) == outer(&counters)
+      {
+        let siblings = &doc.nodes[parent].children;
+        let after = siblings
+          .iter()
+          .position(|&id| id == root)
+          .map_or(0, |at| at + 1);
+        let mut pending = vec![(parent, true)];
+        pending.extend(siblings[after..].iter().rev().map(|&id| (id, false)));
+        count(scopes, pending, counters);
+      } else {
+        let mut tree = root;
+        while let Some(parent) = doc.nodes[tree].parent {
+          tree = parent;
+        }
+        count(scopes, vec![(tree, false)], Vec::new());
+      }
     }
   }
+  *counting = Some(state);
 }

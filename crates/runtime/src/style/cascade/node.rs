@@ -9,7 +9,7 @@ use crate::style::cascade::computed::{
   table_box,
 };
 use crate::style::cascade::container::{ContainerQuery, query_containers};
-use crate::style::cascade::counters::{list_item, listed};
+use crate::style::cascade::counters::list_item;
 use crate::style::cascade::memo::{CachedNode, CachedStyle, Inputs, Share, StyleKey, StyleRef};
 use crate::style::cascade::moves::mark_moves;
 use crate::style::cascade::rank::{AGENT, CascadeRank, physical, put};
@@ -47,14 +47,14 @@ pub(crate) struct NodePass<'a> {
 }
 
 impl NodePass<'_> {
-  // Styles the dirty nodes and the nodes below them, or all nodes. Returns whether list numbers must be counted
-  // again, and whether any node uses counters.
+  // Styles the dirty nodes and the nodes below them, or all nodes. Returns the nodes whose list numbers must be
+  // counted again, and whether any node uses counters.
   pub(crate) fn run(
     &self,
     style_cache: &mut StyleCache,
     out: &mut ComputedStyles,
     orphans: &mut Vec<usize>,
-  ) -> (bool, bool) {
+  ) -> (Vec<usize>, bool) {
     let (doc, context, walk, scopes, shadows, previous, registry, theme) = (
       self.doc,
       self.context,
@@ -113,7 +113,7 @@ impl NodePass<'_> {
     style_cache.stamp += 1;
     let stamp = style_cache.stamp << 8;
     // A fast pass numbers the counters again only when one of their inputs changed.
-    let mut recount = false;
+    let mut recount = Vec::new();
     if fast {
       mark_moves(
         doc,
@@ -208,15 +208,20 @@ impl NodePass<'_> {
                         | u8::from(pointer(old.exported.as_ref()) != pointer(new.exported.as_ref()))
                             * DEEP);
                     all |= (id == 0 || html.contains(&id)) && font != Some(root);
-                    if !recount {
-                        let old = previous.anonymous.get(&id).or(previous.flags.get(id));
-                        let old = old.copied().unwrap_or(0);
-                        let before = previous.authored.get(&id).or(previous.values.get(id));
-                        recount = (old | style_flags[id]) & COUNTED != 0
-                            || (old ^ style_flags[id]) & DISPLAY_NONE != 0
-                            || listed(doc, id)
-                            || list_item(&styles[id])
-                            || before.is_some_and(|before| list_item(before));
+                    let pseudos = old.generated.as_ref().map(Rc::as_ptr) != new.generated.as_ref().map(Rc::as_ptr);
+                    let old = previous.anonymous.get(&id).or(previous.flags.get(id));
+                    let old = old.copied().unwrap_or(0);
+                    let before = previous.authored.get(&id).or(previous.values.get(id));
+                    if (old ^ style_flags[id]) & (COUNTED | DISPLAY_NONE) != 0
+                        || style_flags[id] & COUNTED != 0
+                            && (pseudos || before.is_none_or(|before| {
+                                [Prop::COUNTER_RESET, Prop::COUNTER_INCREMENT, Prop::COUNTER_SET]
+                                    .into_iter()
+                                    .any(|prop| before.get(prop) != styles[id].get(prop))
+                            }))
+                        || before.is_some_and(|before| list_item(before) != list_item(&styles[id]))
+                    {
+                        recount.push(doc.nodes[id].parent.unwrap_or(id));
                     }
                 }
                 counters |= style_flags[id] & COUNTED != 0;
