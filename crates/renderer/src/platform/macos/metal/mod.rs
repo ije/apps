@@ -508,18 +508,14 @@ impl Renderer {
   }
 
   pub fn release(&mut self, scene: &crate::Scene) {
-    self.atlas.release_images(scene.texels());
     self.shot_copies.clear();
     // An empty command buffer waits for earlier frames on the same queue.
-    self.atlas.free_retired(|| {
+    self.atlas.release(scene.texels(), || {
       if let Some(commands) = self.queue.commandBuffer() {
         commands.commit();
         commands.waitUntilCompleted();
       }
     });
-    for list in &mut self.atlas.pages.borrow_mut().pages {
-      list.trim();
-    }
     self.frame.clear_pool(&mut self.pool);
     self.forget_frames();
     BUFFERS.with(|buffers| buffers.borrow_mut().reset(MIN_INSTANCE_BUFFER));
@@ -1417,6 +1413,12 @@ impl PageStore for Pages {
 
   fn remove(&mut self, tile: Tile) {
     self.pages[tile.kind as usize].free(tile.page as usize, tile.id);
+  }
+
+  fn trim(&mut self) {
+    for list in &mut self.pages {
+      list.trim();
+    }
   }
 }
 

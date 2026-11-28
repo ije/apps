@@ -61,6 +61,8 @@ pub(crate) trait PageStore {
   ) -> Result<(usize, Rect<i32>, u32)>;
   fn remove(&mut self, tile: Tile);
   fn max_side(&self) -> i32;
+  // Drops the spare empty pages.
+  fn trim(&mut self);
 }
 
 struct Entry {
@@ -317,7 +319,6 @@ impl<B: PageStore> Atlas<B> {
     self.glyph_pixels.set(glyph_pixels);
   }
 
-  #[cfg(target_os = "macos")]
   pub fn free_retired(&self, wait: impl FnOnce()) {
     let mut retired = self.retired.borrow_mut();
     if retired.is_empty() {
@@ -330,9 +331,20 @@ impl<B: PageStore> Atlas<B> {
     }
   }
 
+  // Gives back the images that the last frames didn't draw, the retired tiles and the spare pages, for an
+  // idle window. `wait` returns when the GPU no longer reads retired tiles.
+  pub fn release(
+    &self,
+    read: impl IntoIterator<Item = (bool, u32, Rect<f32>)>,
+    wait: impl FnOnce(),
+  ) {
+    self.release_images(read);
+    self.free_retired(wait);
+    self.pages.borrow_mut().trim();
+  }
+
   // The tiles of the last frame and of `scene`, whose spans the next paint can copy, must stay.
-  #[cfg(target_os = "macos")]
-  pub fn release_images(&self, read: impl IntoIterator<Item = (bool, u32, Rect<f32>)>) {
+  fn release_images(&self, read: impl IntoIterator<Item = (bool, u32, Rect<f32>)>) {
     let frame = self.frame.get();
     let mut tiles = self.tiles.borrow_mut();
     let old = |key: &TileKey, entry: &Entry| {
@@ -425,14 +437,14 @@ impl<T> PageList<T> {
     true
   }
 
-  #[cfg(target_os = "macos")]
-  pub fn trim(&mut self) {
-    if let Some(index) = self.spare.take()
-      && self.is_empty(index)
-    {
+  // True when it dropped a page.
+  pub fn trim(&mut self) -> bool {
+    let index = self.spare.take().filter(|&index| self.is_empty(index));
+    if let Some(index) = index {
       self.pages[index] = None;
       self.free.push(index);
     }
+    index.is_some()
   }
 
   pub fn allocate(
@@ -567,6 +579,10 @@ mod tests {
       self.freed.push(tile);
       self.list.free(tile.page as usize, tile.id);
     }
+
+    fn trim(&mut self) {
+      self.list.trim();
+    }
   }
 
   #[test]
@@ -597,7 +613,6 @@ mod tests {
     assert!(backend.list.is_empty(big.page as usize));
   }
 
-  #[cfg(target_os = "macos")]
   #[test]
   fn quiet_release_keeps_the_tiles_of_the_last_frame() {
     let atlas = Atlas::new(Fake::default());
@@ -612,12 +627,20 @@ mod tests {
     atlas.finish_frame([]);
     let shown = insert(2);
     atlas.finish_frame([]);
-    atlas.release_images([]);
-    atlas.free_retired(|| {});
-    let freed = &atlas.pages.borrow().freed;
-    assert_eq!(freed.len(), 1);
-    assert_ne!(freed[0].id, shown.id);
+    atlas.release([], || {});
+    {
+      let freed = &atlas.pages.borrow().freed;
+      assert_eq!(freed.len(), 1);
+      assert_ne!(freed[0].id, shown.id);
+    }
     assert!(atlas.tiles.borrow().get(&TileKey::Image(1)).is_none());
+    let page = shown.page as usize;
+    atlas.remove(&TileKey::Image(2));
+    atlas.release([], || {});
+    assert!(
+      atlas.pages.borrow().list.pages[page].is_none(),
+      "the spare empty page goes"
+    );
   }
 
   #[test]
@@ -721,10 +744,8 @@ mod tests {
     assert!(retired_at.is_some());
     assert!(atlas.tiles.borrow().get(&glyph(1)).is_some());
     assert!(!atlas.evicted(), "copies never read the swept glyph");
-    #[cfg(target_os = "macos")]
     {
-      atlas.release_images(scene.texels());
-      atlas.free_retired(|| {});
+      atlas.release(scene.texels(), || {});
       let tiles = atlas.tiles.borrow();
       assert!(tiles.get(&TileKey::Image(1)).is_some());
       assert!(tiles.get(&TileKey::Image(2)).is_none());

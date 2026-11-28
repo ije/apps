@@ -1,4 +1,7 @@
-// A hand port of src/shaders.wgsl. Keep the math, the layouts and the entry points in step with it.
+// A hand port of gpu/shaders.wgsl. Keep the math, the layouts and the entry points in step with it. naga writes
+// HLSL only for shader model 5.1 and later, with register spaces and a sampler heap, and Direct3D 11 at feature
+// level 10 runs shader model 4. A test of gpu/mod.rs fails when the WGSL changes and this line keeps the old hash.
+// WGSL 1222b8c520bfb288
 //
 // Registers, by the WGSL binding they stand for:
 //   b0  globals      group 0 binding 0
@@ -31,10 +34,20 @@ static const uint COMPOSITE_BLEND = 32u;
 
 static const float PI = 3.14159265;
 static const float3 REC709 = float3(0.2126, 0.7152, 0.0722);
+// Rows are the columns of the WGSL matrices, so `mul(c, M)` is the WGSL `M * c`.
+static const float3x3 SRGB_TO_P3 = float3x3(
+    float3(0.8224619687, 0.0331941989, 0.0170826307),
+    float3(0.1775380313, 0.9668058011, 0.0723974407),
+    float3(0.0, 0.0, 0.9105199293));
+static const float3x3 P3_TO_SRGB = float3x3(
+    float3(1.2249401763, -0.0420569547, -0.0196375546),
+    float3(-0.2249401763, 1.0420569547, -0.0786360456),
+    float3(0.0, 0.0, 1.0982736001));
 
 struct Globals {
     float4 viewport;
     float text_contrast;
+    float wide;
 };
 
 struct Composite {
@@ -125,6 +138,26 @@ float4 to_clip_space(float2 at) {
 
 float4 premultiply(float4 color) {
     return float4(color.rgb * color.a, color.a);
+}
+
+// Between sRGB and Display P3, which have the same transfer curve. Channels keep their sign.
+float3 gamut(float3 c, float3x3 to) {
+    float3 a = abs(c);
+    float3 linear_rgb = mul(sign(c) * (a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, (float3)2.4)), to);
+    float3 b = abs(linear_rgb);
+    float3 curve = 1.055 * pow(max(b, (float3)1e-6), (float3)(1.0 / 2.4)) - 0.055;
+    return saturate(sign(linear_rgb) * (b <= 0.0031308 ? b * 12.92 : curve));
+}
+
+float3 to_p3(float3 c) {
+    return gamut(c, SRGB_TO_P3);
+}
+
+float4 target_color(float4 color) {
+    if (globals.wide != 0.0) {
+        return float4(to_p3(color.rgb), saturate(color.a));
+    }
+    return saturate(color);
 }
 
 float2 texture_size(Texture2D source) {
@@ -531,9 +564,9 @@ Varyings draw_vertex(uint index : SV_VertexID, Instance instance) {
     o.rect = instance.rect;
     o.rx = instance.rx;
     o.ry = instance.ry;
-    // Colors outside the sRGB gamut clip to it. A gradient keeps its shape and ramp in the color slots.
-    o.color = kind == GRADIENT ? instance.color : saturate(instance.color);
-    o.border_color = kind == GRADIENT ? instance.border_color : saturate(instance.border_color);
+    // A gradient keeps its shape and ramp in the color slots.
+    o.color = kind == GRADIENT ? instance.color : target_color(instance.color);
+    o.border_color = kind == GRADIENT ? instance.border_color : target_color(instance.border_color);
     o.aux = instance.aux;
     o.aux_rx = instance.aux_rx;
     o.aux_ry = instance.aux_ry;
@@ -626,6 +659,11 @@ float4 draw_fragment(Varyings v) : SV_Target {
         float4 pa = t1.Load(int3(ta, 0)) * 256.0 + t1.Load(int3(ta + below, 0));
         float4 pb = t1.Load(int3(tb, 0)) * 256.0 + t1.Load(int3(tb + below, 0));
         float4 pixel = lerp(pa, pb, at - low) / 257.0;
+        bool wide = globals.wide != 0.0;
+        if (wide != ((flags & 8u) != 0u) && pixel.a > 0.0) {
+            float3 c = pixel.rgb / pixel.a;
+            pixel.rgb = (wide ? to_p3(c) : gamut(c, P3_TO_SRGB)) * pixel.a;
+        }
         float alpha = v.info.z;
         if (any(v.rx != 0.0)) {
             alpha *= saturate(0.5 - box_distance(p, v.rect, v.rx, v.ry, v.shape.xy));
@@ -645,6 +683,12 @@ float4 draw_fragment(Varyings v) : SV_Target {
         if ((flags & 2u) != 0u && pixel.a > 0.0) {
             pixel = float4(pixel.rgb / pixel.a, pixel.a);
         }
+        bool p3 = (flags & 8u) != 0u;
+        if (globals.wide != 0.0 && !p3) {
+            pixel = float4(to_p3(pixel.rgb), pixel.a);
+        } else if (globals.wide == 0.0 && p3) {
+            pixel = float4(gamut(pixel.rgb, P3_TO_SRGB), pixel.a);
+        }
         float alpha = pixel.a * v.info.z;
         if (any(v.rx != 0.0)) {
             alpha *= saturate(0.5 - box_distance(p, v.rect, v.rx, v.ry, v.shape.xy));
@@ -657,6 +701,8 @@ float4 draw_fragment(Varyings v) : SV_Target {
 struct Placed {
     float4 position : SV_Position;
     float2 local : TEXCOORD0;
+    // The premultiplied shadow color of the target.
+    nointerpolation float4 shadow : TEXCOORD1;
 };
 
 Placed composite_vertex(uint index : SV_VertexID) {
@@ -666,6 +712,11 @@ Placed composite_vertex(uint index : SV_VertexID) {
     Placed o;
     o.position = float4(at.x / globals.viewport.z * 2.0 - q.w, q.w - at.y / globals.viewport.w * 2.0, 0.0, q.w);
     o.local = local;
+    float4 shadow = composite.shadow_color;
+    o.shadow = shadow;
+    if (globals.wide != 0.0 && shadow.a > 0.0) {
+        o.shadow = premultiply(float4(to_p3(shadow.rgb / shadow.a), shadow.a));
+    }
     return o;
 }
 
@@ -778,7 +829,7 @@ float4 composite_fragment(Placed v) : SV_Target {
     if ((c.flags & COMPOSITE_BACKDROP) != 0u) {
         color = gaussian(t0, p, float2(0.0, 1.0), c.blur, 1.0, c.source_rect, c.shadow);
     } else if ((c.flags & COMPOSITE_SHADOW) != 0u) {
-        color = c.shadow_color * gaussian(t0, v.local - c.shadow.xy, float2(0.0, 1.0), c.blur, 1.0, c.source_rect, (float4)0.0).a;
+        color = v.shadow * gaussian(t0, v.local - c.shadow.xy, float2(0.0, 1.0), c.blur, 1.0, c.source_rect, (float4)0.0).a;
     } else {
         color = gaussian(t0, v.local, float2(0.0, 1.0), c.blur, 1.0, c.source_rect, (float4)0.0);
     }
