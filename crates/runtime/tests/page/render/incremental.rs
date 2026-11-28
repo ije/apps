@@ -190,6 +190,29 @@ fn random_tree_changes_draw_like_full_frames() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn margins_collapse_through_a_box_whose_parent_turns_into_contents() {
+  // #a stays kept while #w turns into `display: contents`, and the margin of the paragraph in it still collapses
+  // through #a. Debug builds check each kept box against a fresh build.
+  run_hidden(
+    r#"
+        await load('page.html');
+        for (let step = 0; step < 6; step++) {
+            await run("w.style.display = w.style.display ? '' : 'contents'");
+            await win.webContents.capturePage();
+            const top = await run("document.querySelector('p').getBoundingClientRect().top");
+            if (top !== 16) fail('step ' + step + ': paragraph at ' + top);
+        }
+        "#,
+    &[(
+      "page.html",
+      "<body style='margin:0'><div><div id=w><div id=a><div><p style='margin:16px 0'>text</p></div></div></div>\
+             <p>after</p></div><script>globalThis.w = document.getElementById('w');</script></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn kept_boxes_follow_what_their_build_read_outside_them() {
   run_hidden(
     r#"
