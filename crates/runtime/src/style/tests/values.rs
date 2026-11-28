@@ -1457,3 +1457,33 @@ fn animation_math_times_stay_times() {
     "1s ease calc(2s) 1 normal none running spin"
   );
 }
+
+#[test]
+fn width_keywords_compute_to_pixels_in_longhands() {
+  let doc = Document::parse(
+    "<style>div{border-style:solid;outline-style:solid;columns:2;column-rule-style:solid}#a{border-width:thin;outline-width:thick;column-rule-width:thin}#b{border-top-width:thick;outline-width:medium}#c{border:thin solid;border-right-width:thick}#d{zoom:2;border-top-width:thin}</style><div id=a></div><div id=b></div><div id=c></div><div id=d></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let get = |selector: &str, prop: Prop| computed.values[element(&doc, selector)].get(prop);
+  for (selector, prop, value) in [
+    ("#a", Prop::BORDER_TOP_WIDTH, "1px"),
+    ("#a", Prop::BORDER_LEFT_WIDTH, "1px"),
+    ("#a", Prop::OUTLINE_WIDTH, "5px"),
+    ("#a", Prop::COLUMN_RULE_WIDTH, "1px"),
+    ("#b", Prop::BORDER_TOP_WIDTH, "5px"),
+    ("#b", Prop::OUTLINE_WIDTH, "3px"),
+    ("#c", Prop::BORDER_TOP_WIDTH, "1px"),
+    ("#c", Prop::BORDER_RIGHT_WIDTH, "5px"),
+    ("#d", Prop::BORDER_TOP_WIDTH, "1px"),
+  ] {
+    assert_eq!(get(selector, prop), Some(value), "{selector} {prop:?}");
+  }
+}
