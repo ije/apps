@@ -1,6 +1,6 @@
 use crate::{bundle::Bundle, host::Host, host::context::JsContext, jsc::JavaScriptCore, jsc::Role};
 use anyhow::{Context, Result};
-use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
 pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
   let script = argv
@@ -44,14 +44,7 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
       continue;
     }
     crate::jsc::idle(true);
-    let shrink = api
-      .shrink_at()
-      .map(|at| at.saturating_duration_since(std::time::Instant::now()));
-    let wait = (delay >= 0)
-      .then(|| Duration::from_millis(delay as u64))
-      .into_iter()
-      .chain(shrink)
-      .min();
+    let wait = api.wait(delay);
     let _ = match wait {
       Some(wait) => wakes.recv_timeout(wait),
       None => wakes

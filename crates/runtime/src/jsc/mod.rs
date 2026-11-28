@@ -663,6 +663,18 @@ impl JavaScriptCore {
     Some(next.max(late.min(self.quiet_deadline())))
   }
 
+  // How long a loop without frames waits for its next timer, `delay` ms away or -1, and for a shrink sample.
+  pub(crate) fn wait(&self, delay: i64) -> Option<std::time::Duration> {
+    let shrink = self
+      .shrink_at()
+      .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+    (delay >= 0)
+      .then(|| std::time::Duration::from_millis(delay as u64))
+      .into_iter()
+      .chain(shrink)
+      .min()
+  }
+
   // JSC's GC timers never fire here. Ignore idle polls and timers when scheduling costly collections that
   // discard compiled code.
   pub(crate) fn shrink_due(&self) -> bool {
@@ -828,19 +840,29 @@ pub fn bytecode<'a>(
 }
 
 // `apps run` keeps the bytecode of the runtime scripts in a file: a magic, the hash of these scripts, a CRC of the
-// rest, then an index and blocks at 8-byte aligned offsets. JSC doesn't check bytecode, so a bad file would crash.
+// rest, then for each script in list order its size as 8 bytes and its bytecode, padded to 8 bytes. JSC doesn't
+// check bytecode, so a bad file would crash.
 const CACHE_MAGIC: &[u8; 8] = b"APPSBC1\0";
+
+fn script_urls() -> impl Iterator<Item = &'static str> {
+  NODE_SCRIPTS
+    .iter()
+    .chain(&WEB_SCRIPTS)
+    .chain(&PAGE_SCRIPTS)
+    .map(|(url, _)| *url)
+}
 
 pub fn bytecode_cache_file() -> Result<Vec<u8>> {
   let bytecode = bytecode(true, &[])?;
-  let index: Vec<(&str, usize)> = bytecode
-    .iter()
-    .map(|(name, data)| (*name, data.len()))
-    .collect();
-  let mut body = postcard::to_allocvec(&index)?;
-  for (_, data) in &bytecode {
-    body.resize((body.len() + 32).next_multiple_of(8) - 32, 0);
-    body.extend_from_slice(data);
+  let mut body = Vec::new();
+  for url in script_urls() {
+    let data = bytecode
+      .iter()
+      .find(|(name, _)| *name == url)
+      .map_or(&[][..], |(_, data)| *data);
+    body.extend((data.len() as u64).to_le_bytes());
+    body.extend(data);
+    body.resize(body.len().next_multiple_of(8), 0);
   }
   let mut file = [CACHE_MAGIC, RUNTIME_SCRIPTS.as_bytes()].concat();
   file.extend(crc32fast::hash(&body).to_le_bytes());
@@ -849,7 +871,7 @@ pub fn bytecode_cache_file() -> Result<Vec<u8>> {
   Ok(file)
 }
 
-pub fn cached_bytecode(file: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+pub fn cached_bytecode(file: &[u8]) -> Option<Vec<(&'static str, &[u8])>> {
   let (header, body) = file.split_at_checked(32)?;
   if header[..8] != *CACHE_MAGIC
     || header[8..24] != *RUNTIME_SCRIPTS.as_bytes()
@@ -857,15 +879,15 @@ pub fn cached_bytecode(file: &[u8]) -> Option<Vec<(&str, &[u8])>> {
   {
     return None;
   }
-  let (index, rest): (Vec<(&str, usize)>, _) = postcard::take_from_bytes(body).ok()?;
-  let mut at = file.len() - rest.len();
+  let mut at = 0;
   let mut bytecode = Vec::new();
-  for (name, size) in index {
-    at = at.next_multiple_of(8);
-    bytecode.push((name, file.get(at..at.checked_add(size)?)?));
-    at += size;
+  for url in script_urls() {
+    // The CRC holds, so the sizes are the ones that `bytecode_cache_file` wrote.
+    let size = u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?) as usize;
+    bytecode.push((url, body.get(at + 8..at + 8 + size)?));
+    at = (at + 8 + size).next_multiple_of(8);
   }
-  Some(bytecode)
+  (at == body.len()).then_some(bytecode)
 }
 
 pub fn load_cached_bytecode(path: &Path) {
@@ -877,9 +899,17 @@ pub fn load_cached_bytecode(path: &Path) {
   };
   // JSC reads the bytecode in place, so the mapping stays for the rest of the process.
   let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
-  for (name, data) in cached_bytecode(map).unwrap_or_default() {
-    add_bytecode(name, "", data);
-  }
+  let bytecode = cached_bytecode(map).unwrap_or_default().into_iter();
+  let bytecode = bytecode.filter(|(_, data)| !data.is_empty());
+  SCRIPTS
+    .lock()
+    .unwrap()
+    .list
+    .extend(bytecode.map(|(url, data)| Script {
+      url,
+      source: "",
+      bytecode: Some(data),
+    }));
 }
 
 pub(crate) fn add_bytecode(url: &'static str, source: &'static str, bytecode: &'static [u8]) {

@@ -13,7 +13,6 @@ use std::{
   cell::RefCell,
   rc::Rc,
   sync::{atomic::Ordering, mpsc},
-  time::Duration,
 };
 
 // Runs the script of a worker in a new JavaScript context, on the worker thread.
@@ -66,14 +65,7 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
       break;
     }
     crate::jsc::idle(true);
-    let shrink = api
-      .shrink_at()
-      .map(|at| at.saturating_duration_since(std::time::Instant::now()));
-    let wait = (delay >= 0)
-      .then(|| Duration::from_millis(delay as u64))
-      .into_iter()
-      .chain(shrink)
-      .min();
+    let wait = api.wait(delay);
     let message = match wait {
       Some(wait) => job.inbox.recv_timeout(wait),
       None => job

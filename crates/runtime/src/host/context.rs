@@ -194,9 +194,6 @@ unsafe extern "C" fn page_limit(ctx: Ptr, _: Ptr) -> bool {
   again()
 }
 
-// The most time that one tick runs due tasks, so frames and input come between the tasks of a long queue.
-const SLICE: std::time::Duration = std::time::Duration::from_millis(8);
-
 static STOPPING: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 static STOP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -522,9 +519,8 @@ impl JsContext {
       napi.sweep();
       napi.drain();
     }
-    let start = std::time::Instant::now();
-    loop {
-      // `__appsTick` runs tasks for about 1 ms and returns -2 when tasks are left.
+    // `__appsTick` runs tasks for about 1 ms and returns -2 when tasks are left. Eight of these make the slice.
+    for _ in 0..8 {
       let delay = self
         .engine
         .api()
@@ -540,10 +536,11 @@ impl JsContext {
           -1
         }));
       }
-      if renderer::work_waiting() || start.elapsed() >= SLICE {
-        return Ok(None);
+      if renderer::work_waiting() {
+        break;
       }
     }
+    Ok(None)
   }
 
   pub fn validate_bundle(&self, files: &BBTreeMap<String, String>) -> Result<()> {
