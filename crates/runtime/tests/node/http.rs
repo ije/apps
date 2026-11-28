@@ -484,3 +484,17 @@ fn brotli_bodies_decode() {
     "#,
   );
 }
+
+#[test]
+fn synchronous_lookup_errors_reach_the_request() {
+  run(
+    r#"
+        const {assert,http}=__apps;
+        for(const agent of [false,undefined]){
+            const events=[];
+            await new Promise(resolve=>{const req=http.get({host:'my.test',port:80,agent,lookup:(host,options,callback)=>callback(Object.assign(new Error('getaddrinfo ENOTFOUND my.test'),{code:'ENOTFOUND'}))});req.on('error',error=>events.push(error.code));req.on('close',()=>{events.push('close');resolve();});});
+            assert.deepStrictEqual(events,['ENOTFOUND','close']);
+        }
+    "#,
+  );
+}

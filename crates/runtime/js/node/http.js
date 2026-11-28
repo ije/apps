@@ -183,6 +183,7 @@ globalThis.__appsHTTP = (serve, stream, EventEmitter, net) => {
     onSocket(socket,error){queueMicrotask(()=>{
       if(error)return this.destroy(error);
       if(this.destroyed){if(this.agent)socket.emit('free');else socket.destroy();return;}
+      if(socket.destroyed)return this.destroy(socket.errored??fail(Error,'ECONNRESET','socket hang up'));
       this.socket=socket;socket._httpMessage=this;
       this._listeners={data:data=>this._parse(data),close:()=>this._closed(),error:error=>this.destroy(error),timeout:()=>this.emit('timeout')};
       for(const name in this._listeners)socket.on(name,this._listeners[name]);
