@@ -361,10 +361,32 @@ pub(crate) fn local_path(
   }
 }
 
-// True when `path` is in `folder` after links resolve.
-pub(crate) fn inside(path: &Path, folder: &Path) -> bool {
-  std::fs::canonicalize(path)
-    .is_ok_and(|path| std::fs::canonicalize(folder).is_ok_and(|folder| path.starts_with(folder)))
+// The path of `path` with its links resolved, when it is in `folder`. Read this path, not the one checked.
+pub(crate) fn inside(path: &Path, folder: &Path) -> Option<std::path::PathBuf> {
+  let path = std::fs::canonicalize(path).ok()?;
+  path
+    .starts_with(std::fs::canonicalize(folder).ok()?)
+    .then_some(path)
+}
+
+// Reads a regular file of at most `limit` bytes. The checks are on the open file, so a file that became a link, a
+// pipe or a device after an earlier check is not read.
+pub(crate) fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(unix)]
+  std::os::unix::fs::OpenOptionsExt::custom_flags(
+    &mut options,
+    libc::O_NOFOLLOW | libc::O_NONBLOCK,
+  );
+  let mut file = options.open(path).ok()?;
+  let metadata = file.metadata().ok()?;
+  if !metadata.is_file() || metadata.len() > limit {
+    return None;
+  }
+  let mut bytes = Vec::with_capacity(metadata.len() as usize);
+  std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, limit + 1), &mut bytes).ok()?;
+  (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 pub(crate) fn local_file(
@@ -710,6 +732,31 @@ pub(crate) mod map {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn file_reads_take_only_regular_files_and_no_last_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let [file, link, pipe] = ["a.css", "b.css", "c.css"].map(|name| directory.path().join(name));
+    fs::write(&file, "a").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(
+      std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert_eq!(read_file(&file, 1).as_deref(), Some(&b"a"[..]));
+    assert_eq!(read_file(&file, 0), None);
+    assert_eq!(read_file(&link, 1), None);
+    assert_eq!(read_file(&pipe, 1), None);
+    assert_eq!(read_file(directory.path(), 1), None);
+    assert_eq!(
+      inside(&link, directory.path()),
+      Some(fs::canonicalize(&file).unwrap())
+    );
+    assert_eq!(inside(&file, &directory.path().join("missing")), None);
+  }
+
   use super::*;
   use crate::{host::Host, jsc::Role, render::Page, style};
   use serde_json::json;

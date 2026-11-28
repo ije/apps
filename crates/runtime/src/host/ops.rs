@@ -1014,11 +1014,12 @@ impl Host {
               // A local page links only the files in its own folder.
               let folder = base.to_file_path().ok();
               let folder = folder.as_deref().and_then(std::path::Path::parent);
-              match crate::bundle::local_path(&self.app.assets, base, &url) {
-                Some(path) if folder.is_some_and(|folder| crate::bundle::inside(&path, folder)) => {
-                  return Ok(state.media.load_sheet(node, path));
-                }
-                _ => None,
+              match crate::bundle::local_path(&self.app.assets, base, &url)
+                .zip(folder)
+                .and_then(|(path, folder)| crate::bundle::inside(&path, folder))
+              {
+                Some(path) => return Ok(state.media.load_sheet(node, path)),
+                None => None,
               }
             }
           }

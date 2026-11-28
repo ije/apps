@@ -168,10 +168,8 @@ impl Media {
     self.decoding.insert(id, request);
     let (sheets, wake) = (self.sheets.clone(), crate::jsc::Waker::current());
     crate::render::raster::image::decode_later(Box::new(move || {
-      let text = std::fs::metadata(&path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 64 << 20)
-        .then(|| std::fs::read_to_string(&path).ok())
-        .flatten();
+      let text =
+        crate::bundle::read_file(&path, 64 << 20).and_then(|bytes| String::from_utf8(bytes).ok());
       sheets
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
