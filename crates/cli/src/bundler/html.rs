@@ -2,7 +2,7 @@ use super::{
   Entry, Realm, Shared,
   css::{css, urls},
   report,
-  resolve::remote,
+  resolve::{in_packages, remote},
 };
 use anyhow::{Context, Result};
 use apps_runtime::dom::Document;
@@ -25,6 +25,14 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
   let http = shared.enabled(apps_runtime::bundle::Feature::HttpImport);
   let mut blocking = Vec::new();
   let mut scripts: [Vec<(usize, Entry)>; 2] = Default::default();
+  if !in_packages(path)
+    && doc
+      .nodes
+      .iter()
+      .any(|node| matches!(node.tag.as_str(), "iframe" | "webview"))
+  {
+    shared.webview.set(true);
+  }
   for index in 0..doc.nodes.len() {
     let text = matches!(doc.nodes[index].tag.as_str(), "style" | "script")
       .then(|| doc.text(index))

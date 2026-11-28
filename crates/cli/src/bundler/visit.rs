@@ -7,6 +7,7 @@ use super::{
   resolve::{
     ELECTRON, EMPTY, PACKAGES, entry_fields, in_packages, is_remote, native_specifier, resolve_file,
   },
+  web_view_tag,
 };
 use anyhow::{Context, Result, bail, ensure};
 use oxc_allocator::{Allocator, ArenaVec};
@@ -95,8 +96,9 @@ impl Builder {
       .modules
       .get(&id)
       .filter(|cached| Some(cached.stamp) == stamp && cached.transform == transform)
-      .map(|cached| (cached.line.clone(), cached.requests.clone()));
-    if let Some((line, requests)) = cached {
+      .map(|cached| (cached.line.clone(), cached.requests.clone(), cached.webview));
+    if let Some((line, requests, webview)) = cached {
+      self.shared.webview.set(self.shared.webview.get() | webview);
       self.shared.files.borrow_mut().insert(path.clone());
       let mut valid = true;
       for (base, specifier, require, dep) in &requests {
@@ -354,17 +356,20 @@ impl Builder {
       aliases: Vec::new(),
       resolved: serde_json::Map::new(),
       error: None,
+      webview: (!in_packages(&path)).then_some(false),
     };
     linker.visit_program(&mut program);
     if let Some(error) = linker.error {
       return Err(error);
     }
-    let (cacheable, imported, mut required, resolved) = (
+    let (cacheable, imported, mut required, resolved, webview) = (
       linker.cacheable,
       linker.imported,
       linker.required,
       linker.resolved,
+      linker.webview == Some(true),
     );
+    self.shared.webview.set(self.shared.webview.get() | webview);
     let ast = AstBuilder::new(&allocator);
     let mut imports = Vec::new();
     let mut exports = Vec::new();
@@ -731,6 +736,7 @@ impl Builder {
           Cached {
             stamp,
             transform,
+            webview,
             line: line.clone(),
             requests,
           },
@@ -757,6 +763,9 @@ struct Linker<'a, 'b> {
   requires: Vec<oxc_semantic::SymbolId>,
   aliases: Vec<(oxc_semantic::SymbolId, &'static str)>,
   error: Option<anyhow::Error>,
+  // Whether app code names a system web view. Packages are left out, because React DOM and others name all
+  // HTML tags.
+  webview: Option<bool>,
 }
 
 impl<'a> Linker<'a, '_> {
@@ -918,12 +927,45 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
 
   fn visit_import_specifier(&mut self, specifier: &mut ImportSpecifier<'a>) {
     let imported = specifier.imported.name();
+    if imported == "WebContentsView"
+      && let Some(webview) = &mut self.webview
+    {
+      *webview = true;
+    }
     if specifier.local.name != imported
       && let Some(name) = ["Worker", "fork"]
         .into_iter()
         .find(|name| imported == *name)
     {
       self.aliases.push((specifier.local.symbol_id(), name));
+    }
+  }
+
+  fn visit_identifier_name(&mut self, name: &mut IdentifierName<'a>) {
+    if name.name == "WebContentsView"
+      && let Some(webview) = &mut self.webview
+    {
+      *webview = true;
+    }
+  }
+
+  fn visit_identifier_reference(&mut self, name: &mut IdentifierReference<'a>) {
+    if name.name == "WebContentsView"
+      && let Some(webview) = &mut self.webview
+    {
+      *webview = true;
+    }
+  }
+
+  fn visit_string_literal(&mut self, literal: &mut StringLiteral<'a>) {
+    if let Some(webview) = &mut self.webview {
+      *webview |= literal.value.as_str().is_some_and(web_view_tag);
+    }
+  }
+
+  fn visit_template_element(&mut self, element: &mut TemplateElement<'a>) {
+    if let Some(webview) = &mut self.webview {
+      *webview |= web_view_tag(&element.value.raw);
     }
   }
 

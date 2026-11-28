@@ -850,9 +850,18 @@ fn fallback_page_names_do_not_collide() {
 
 #[test]
 fn package_marks_system_web_views_of_app_code() {
-  for (page, webview) in [
-    ("document.createElement('iframe')", true),
-    ("import 'lib'", false),
+  for (page, html, main, webview) in [
+    ("document.createElement('iframe')", "", "", true),
+    ("el.innerHTML = `<webview src=${url}>`", "", "", true),
+    (
+      "",
+      "",
+      "import {WebContentsView as View} from '@pierre/apps'; View;",
+      true,
+    ),
+    ("import 'lib'", "", "", false),
+    ("const text = 'an iframe'", "", "", false),
+    ("", "<iframe src=https://example.com></iframe>", "", true),
   ] {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("node_modules/lib");
@@ -862,14 +871,29 @@ fn package_marks_system_web_views_of_app_code() {
     fs::write(dir.path().join("page.ts"), page).unwrap();
     fs::write(
       dir.path().join("index.html"),
-      "<script type=module src=page.ts></script>",
+      format!("{html}<script type=module src=page.ts></script>"),
     )
     .unwrap();
     let entry = dir.path().join("app.ts");
-    fs::write(&entry, "import.meta.resolve('./index.html')").unwrap();
-    let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
-    let package = files["package.json"].as_str();
-    assert_eq!(package.contains(r#""webview":true"#), webview, "{page}");
+    fs::write(&entry, format!("{main}import.meta.resolve('./index.html')")).unwrap();
+    let cache = Rc::new(Cache::default());
+    for _ in 0..2 {
+      let files = compile(
+        &entry,
+        Realm::Main,
+        None,
+        Rc::default(),
+        false,
+        Some(cache.clone()),
+      )
+      .unwrap();
+      let package = files["package.json"].as_str();
+      assert_eq!(
+        package.contains(r#""webview":true"#),
+        webview,
+        "{page}{html}{main}"
+      );
+    }
   }
 }
 

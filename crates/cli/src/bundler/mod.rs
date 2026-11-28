@@ -61,6 +61,7 @@ struct Shared {
   names: RefCell<HashMap<String, PathBuf>>,
   tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsConfig>>>>,
   browsers: RefCell<HashMap<PathBuf, Option<Rc<resolve::BrowserMap>>>>,
+  webview: Cell<bool>,
 }
 
 struct TsConfig {
@@ -422,7 +423,7 @@ impl Shared {
       if let Some(features) = package.get("features") {
         metadata["features"] = features.clone();
       }
-      if sources.iter().any(|path| embeds_web_view(path)) {
+      if self.webview.get() {
         metadata["webview"] = true.into();
       }
       files.insert("package.json".into(), metadata.to_string());
@@ -543,6 +544,7 @@ struct Graph {
 struct Cached {
   stamp: (std::time::SystemTime, u64),
   transform: Transform,
+  webview: bool,
   line: Rc<str>,
   requests: Vec<(PathBuf, String, bool, usize)>,
 }
@@ -648,40 +650,9 @@ impl Builder {
   }
 }
 
-// Packages are left out, because React DOM and others name all HTML tags.
-fn embeds_web_view(path: &Path) -> bool {
-  const MARKS: [&str; 9] = [
-    "WebContentsView",
-    "<iframe",
-    "<webview",
-    "'iframe'",
-    "'webview'",
-    "\"iframe\"",
-    "\"webview\"",
-    "`iframe`",
-    "`webview`",
-  ];
-  !resolve::in_packages(path)
-    && path.extension().is_some_and(|extension| {
-      matches!(
-        extension.to_str(),
-        Some(
-          "ts"
-            | "tsx"
-            | "mts"
-            | "cts"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "html"
-            | "htm"
-            | "vue"
-            | "svelte"
-        )
-      )
-    })
-    && fs::read_to_string(path).is_ok_and(|source| MARKS.iter().any(|mark| source.contains(mark)))
+// Text that makes a system web view: a tag name or HTML with such a tag.
+fn web_view_tag(text: &str) -> bool {
+  matches!(text, "iframe" | "webview") || text.contains("<iframe") || text.contains("<webview")
 }
 
 fn app_relative(root: &Path, path: &Path) -> PathBuf {
