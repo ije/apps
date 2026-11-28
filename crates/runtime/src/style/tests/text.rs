@@ -1339,3 +1339,23 @@ fn list_markers_follow_chrome_rules_for_list_item_directives() {
   );
   assert_eq!(["#c1", "#c2", "#d1"].map(text), ["\"1\"", "\"2\"", "\"0\""]);
 }
+
+#[test]
+fn counter_contents_without_spaces_between_parts_number() {
+  let doc = Document::parse(
+    "<style>.c{counter-reset:s}.c p{counter-increment:s}.c p::after{content:\" [\"counter(s)\"]\"}</style><div class=c><p id=a>a</p></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  assert_eq!(
+    computed.generated(element(&doc, "#a")).unwrap()[1].get(Prop::CONTENT),
+    Some("\" [\" \"1\" \"]\"")
+  );
+}
