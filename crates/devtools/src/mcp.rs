@@ -509,9 +509,35 @@ fn call(tool: &str, mut args: Value) -> Result<Answer> {
     "console" => return Ok(console(&args).into()),
     "windows" => return windows(&args),
     "profile" => return profile(&args),
+    "wait" if args["once"] != true => {
+      let timeout = Duration::from_millis(args["timeout"].as_u64().unwrap_or(5000).min(60_000));
+      let started = Instant::now();
+      args["once"] = true.into();
+      while call("wait", args.clone())?.value != "true" {
+        ensure!(
+          started.elapsed() < timeout,
+          "The condition is still false after {} ms",
+          timeout.as_millis()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+      }
+      return Ok(Value::from("Done").into());
+    }
+    "navigate" => {
+      let window = args["window"].as_u64().context("Expected a window id")?;
+      let load = match args["url"].as_str() {
+        Some(url) => format!("c.loadURL({})", json!(url)),
+        None => "new Promise((ok,no)=>{c.once('did-finish-load',ok);c.once('did-fail-load',(e,code,text)=>no(Error(text)));c.reload()})".into(),
+      };
+      let expression = format!(
+        "(async()=>{{const w=__apps.BrowserWindow.fromId({window});if(!w)throw Error('No window {window}');const c=w.webContents;await {load};return c.getURL()}})()"
+      );
+      return dispatch("evaluate", json!({"expression": expression}), None);
+    }
     _ => {}
   }
-  if (tool == "evaluate" || tool == "debugger") && args["window"].is_null() {
+  let main_wait = tool == "wait" && args["selector"].is_null();
+  if (tool == "evaluate" || tool == "debugger" || main_wait) && args["window"].is_null() {
     // While only pages are paused, evaluate and the stepping actions follow the paused context.
     let follow = tool == "evaluate"
       || matches!(
@@ -657,8 +683,20 @@ const TOOLS: &str = r#"[
     "window": {"type": "integer", "description": "Window id from `windows`. Defaults to the first window."},
     "selector": {"type": "string"},
     "styles": {"description": "true for all computed styles, or a list of property names.", "anyOf": [{"type": "boolean"}, {"type": "array", "items": {"type": "string"}}]},
-    "max_length": {"type": "integer", "description": "Maximum HTML length. Default 20000."}
+    "max_length": {"type": "integer", "description": "Maximum HTML length. Default 20000."},
+    "rules": {"type": "boolean", "description": "Also list the CSS rules that match the element, in sheet order, with the at-rules around them, and its style attribute."}
   }}},
+  {"name": "wait", "description": "Waits until an element matches a selector in a page, or a JavaScript condition is true. Promises are awaited.", "inputSchema": {"type": "object", "properties": {
+    "window": {"type": "integer", "description": "Window id from `windows`. A selector defaults to the first window, an expression to the main process."},
+    "preload": {"type": "boolean", "description": "Use the preload context of the window."},
+    "selector": {"type": "string"},
+    "expression": {"type": "string"},
+    "timeout": {"type": "integer", "description": "Milliseconds, at most 60000. Default 5000."}
+  }}},
+  {"name": "navigate", "description": "Loads a URL in a window, or reloads its page, and answers the URL when the page has loaded. Uses the main process JavaScript.", "inputSchema": {"type": "object", "properties": {
+    "window": {"type": "integer", "description": "Window id from `windows`."},
+    "url": {"type": "string", "description": "An apps:, file: or data:text/html URL. Omit to reload."}
+  }, "required": ["window"]}},
   {"name": "input", "description": "Sends real mouse and keyboard input to a window: click, move, press, pressed_move and release for a paced drag, drag (from x, y to to_x, to_y), drop (paths dragged from another app, from x, y to to_x, to_y, canceled with leave), scroll, key (for example `enter`, `cmd-a`, `shift-tab`) or type (text into the focused element).", "inputSchema": {"type": "object", "properties": {
     "window": {"type": "integer", "description": "Window id from `windows`. Defaults to the first window."},
     "action": {"type": "string", "enum": ["click", "move", "press", "pressed_move", "release", "drag", "drop", "scroll", "key", "type"]},
@@ -888,6 +926,19 @@ fn run(Call { tool, args, reply }: Call, app: *mut c_void) {
       Ok(None)
     }
     "evaluate" => evaluate(&args, &reply),
+    "wait" => (|| {
+      let mut args = args.clone();
+      let check = match (args["selector"].as_str(), args["expression"].as_str()) {
+        (Some(selector), None) => format!("!!document.querySelector({})", json!(selector)),
+        (None, Some(expression)) => format!("Promise.resolve({expression}).then(Boolean)"),
+        _ => bail!("Pass a selector or an expression"),
+      };
+      if args["selector"].is_string() {
+        args["window"] = window(&args)?.into();
+      }
+      args["expression"] = check.into();
+      evaluate(&args, &reply)
+    })(),
     "screenshot" => screenshot(&args, app, &reply),
     "dom" => dom(&args).map(Some),
     "input" => input(&args, app, &reply),
@@ -1281,11 +1332,13 @@ fn dom(args: &Value) -> Result<Value> {
     Value::Array(names) => json!(names),
     _ => json!([]),
   };
+  // Nested rules match with their parent selector in place of `&`.
   let mut value = page_value(
     window,
     &format!(
-      "((s,p)=>{{const e=s?document.querySelector(s):document.documentElement;if(!e)return null;const r=e.getBoundingClientRect(),c=getComputedStyle(e);return{{html:e.outerHTML,rect:[r.x,r.y,r.width,r.height],style:p===true?Object.fromEntries(Array.from(c,k=>[k,c.getPropertyValue(k)])):Object.fromEntries(p.map(k=>[k,c.getPropertyValue(k)]))}}}})({},{styles})",
+      "((s,p,m)=>{{const e=s?document.querySelector(s):document.documentElement;if(!e)return null;const r=e.getBoundingClientRect(),c=getComputedStyle(e),rules=[],walk=(list,at,up)=>{{for(const x of list){{let t=x.selectorText;if(t!==undefined){{if(up)t=t.includes('&')?t.replaceAll('&',`:is(${{up}})`):`:is(${{up}}) ${{t}}`;try{{if(e.matches(t))rules.push(at?{{selector:t,style:x.style.cssText,at}}:{{selector:t,style:x.style.cssText}})}}catch{{}}if(x.cssRules.length)walk(x.cssRules,at,t)}}else if(x.cssRules&&!(x.media&&!matchMedia(x.conditionText).matches))walk(x.cssRules,(at?at+' ':'')+x.cssText.split('{{')[0].trim(),up)}}}};if(m){{for(const sheet of document.styleSheets)walk(sheet.cssRules,'','');if(e.getAttribute('style'))rules.push({{selector:'style attribute',style:e.getAttribute('style')}})}}return{{html:e.outerHTML,rect:[r.x,r.y,r.width,r.height],style:p===true?Object.fromEntries(Array.from(c,k=>[k,c.getPropertyValue(k)])):Object.fromEntries(p.map(k=>[k,c.getPropertyValue(k)])),rules:m?rules:undefined}}}})({},{styles},{})",
       json!(args["selector"].as_str()),
+      args["rules"] == true,
     ),
   )?;
   ensure!(
