@@ -558,7 +558,7 @@ fn bridge_capabilities_failures_and_closed_contexts() {
       "test",
     )
     .unwrap();
-  let request = main.eval("lastMessage[2]", "test").unwrap();
+  let request = main.eval("JSON.stringify(lastMessage[2])", "test").unwrap();
   preload
     .eval(
       &format!("__appsBridgeReceive('renderer:1','reply',{request},null,'{{\"p\":\"forged\"}}')"),
