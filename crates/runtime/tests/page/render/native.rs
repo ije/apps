@@ -45,6 +45,35 @@ fn pages_reach_no_local_files_through_webviews_and_no_devtools() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn frames_with_iframes_do_not_wait_for_a_busy_main_script() {
+  let text = run_hidden(
+    r#"
+        await load('page.html');
+        // The next frame hides the iframe and loads another source, then the page notes the time.
+        await run(`document.querySelector('iframe').style.opacity = '0';
+            document.querySelector('iframe').src = 'data:text/html,<p>b</p>';
+            requestAnimationFrame(() => setTimeout(() => window.drawn = Date.now()))`);
+        const shot = win.webContents.capturePage();
+        const start = Date.now();
+        while (Date.now() - start < 500) {}
+        await shot;
+        console.log('LATE ' + (await run('window.drawn') - start));
+        "#,
+    &[(
+      "page.html",
+      "<body style='margin:0'><iframe src='data:text/html,<p>a</p>'></iframe></body>",
+    )],
+  );
+  let late: i64 = text
+    .lines()
+    .find_map(|line| line.strip_prefix("LATE "))
+    .and_then(|late| late.parse().ok())
+    .unwrap_or_else(|| panic!("{text}"));
+  assert!(late < 400, "the frame waited {late} ms for main");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn webviews_report_one_event_for_a_navigation_inside_a_page() {
   run_hidden(
     r#"
