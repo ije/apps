@@ -262,7 +262,7 @@ The allocator belongs to `apps-runtime`, so a Rust app cannot define another glo
 
 ## Development and distribution
 
-`apps run` compiles a development bundle and sends it to the app as a JSON line on its own pipe: descriptor 3 on macOS and Linux, an inherited handle on Windows. The app gets the terminal on stdin, as a built app does.
+`apps run` compiles a development bundle and sends it to the app as a JSON line on its own pipe, an inherited descriptor or Windows handle that `--bundle-fd` names. The runtime closes it for the app's children. The app gets the terminal on stdin, as a built app does.
 
 With `--watch`, changes to main code, shared chunks, and other bundle files restart the app. Rust source, Cargo manifest, or lockfile changes also rebuild the executable. A change of page code sends one more line with only the changed parts. For each changed file it holds the length of the text that stays at the start and at the end, and the new text between them, so a change of one module in a page chunk of many megabytes sends that module. The line also names the pages whose files changed: the page HTML and the script chunks that it loads. Only windows that show such a page update. When the only differences are the text of `<style>` elements, the sheets of `<link>` elements and CSS modules, the page swaps the text of these sheets and keeps its DOM and JavaScript state. Development builds give each CSS module the code `__appsStyle([file, text])`, so the CLI finds the changed sheets by line in the chunk. Other changes reload the page. A rebuild for a page change checks main code in JavaScriptCore only when main changed.
 

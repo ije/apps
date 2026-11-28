@@ -242,6 +242,7 @@ dependencies = [
  "tower-service",
  "url",
  "usvg",
+ "windows",
  "wuff",
  "zopfli",
  "zune-jpeg",

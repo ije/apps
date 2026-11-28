@@ -247,14 +247,24 @@ fn a_busy_window_keeps_timers_captures_and_the_exit_code() {
     ]),
     ..Default::default()
   };
+  let (reader, mut sender) = std::io::pipe().unwrap();
+  let handle = {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let handle = reader.as_raw_handle();
+    unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+      .unwrap();
+    handle as usize
+  };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-fd=0")
-    .stdin(Stdio::piped())
+    .arg(format!("--bundle-fd={handle}"))
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-  serde_json::to_writer(child.stdin.take().unwrap(), &bundle).unwrap();
+  drop(reader);
+  serde_json::to_writer(&mut sender, &bundle).unwrap();
+  drop(sender);
   let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
   while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -288,14 +298,15 @@ fn a_bundle_on_its_own_descriptor_leaves_stdin_to_the_app() {
   let mut command = Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
   unsafe {
     command.pre_exec(move || {
-      if libc::dup2(fd, 3) < 0 {
+      if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
         return Err(std::io::Error::last_os_error());
       }
       Ok(())
     });
   }
   let mut child = command
-    .args(["--bundle-fd=3", "--check"])
+    .arg(format!("--bundle-fd={fd}"))
+    .arg("--check")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())

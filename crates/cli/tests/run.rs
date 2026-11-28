@@ -70,7 +70,7 @@ mod process {
       let root = directory.path().canonicalize().unwrap().join("project");
       fs::create_dir(&root).unwrap();
       let runtime = directory.path().join("runtime");
-      fs::write(&runtime, "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexit \"${APPS_RUN_EXIT:-0}\"\n").unwrap();
+      fs::write(&runtime, "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexit \"${APPS_RUN_EXIT:-0}\"\n").unwrap();
       fs::set_permissions(runtime, fs::Permissions::from_mode(0o755)).unwrap();
       Self {
         directory,
@@ -189,7 +189,7 @@ mod process {
     assert_eq!(
       app.launches(),
       format!(
-        "--bundle-fd=3 -- {ts}\n--bundle-fd=3 --devtools -- {js}\n--bundle-fd=3 --devtools -- {js}\n--bundle-fd=3 --devtools -- {js}\n--bundle-fd=3 -- {js} a --flag -W\n"
+        "-- {ts}\n--devtools -- {js}\n--devtools -- {js}\n--devtools -- {js}\n-- {js} a --flag -W\n"
       )
     );
   }
@@ -285,7 +285,7 @@ mod process {
       app
         .launches()
         .lines()
-        .all(|line| line.starts_with("--bundle-fd=3 --devtools -- "))
+        .all(|line| line.starts_with("--devtools -- "))
     );
     assert!(!app.root.join(".apps").exists());
   }
@@ -296,7 +296,7 @@ mod process {
     let reloads = app.directory.path().join("reloads");
     fs::write(
             app.directory.path().join("runtime"),
-            "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexec cat <&3 > \"$APPS_RUN_RELOADS\"\n",
+            "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$*\" >> \"$APPS_RUN_LOG\"\nexec cat <&$fd > \"$APPS_RUN_RELOADS\"\n",
         )
         .unwrap();
     let entry = app.root.join("index.js");
@@ -390,11 +390,43 @@ mod process {
   }
 
   #[test]
+  fn the_bundle_pipe_keeps_descriptors_that_the_cli_inherited() {
+    let app = App::new();
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\ncat <&3 >> \"$APPS_RUN_LOG\"\n",
+    )
+    .unwrap();
+    fs::write(app.root.join("index.js"), "console.log(1);").unwrap();
+    let inherited = app.directory.path().join("inherited");
+    fs::write(&inherited, "inherited\n").unwrap();
+    let command = app.command();
+    let status = Command::new("sh")
+      .args(["-c", "exec 3<\"$0\"; exec \"$@\""])
+      .arg(&inherited)
+      .arg(command.get_program())
+      .args(command.get_args())
+      .envs(
+        command
+          .get_envs()
+          .filter_map(|(key, value)| Some((key, value?))),
+      )
+      .current_dir(&app.root)
+      .status()
+      .unwrap();
+    assert!(status.success());
+    assert_eq!(app.launches(), "inherited\n");
+    let bundle: apps_runtime::bundle::Bundle =
+      serde_json::from_slice(&fs::read(app.directory.path().join("bundle.json")).unwrap()).unwrap();
+    assert!(bundle.files["app.js"].contains("console.log(1)"));
+  }
+
+  #[test]
   fn dev_apps_read_the_terminal_on_stdin() {
     let app = App::new();
     fs::write(
       app.directory.path().join("runtime"),
-      "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nread line\nprintf '%s\\n' \"$line\" >> \"$APPS_RUN_LOG\"\n",
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nread line\nprintf '%s\\n' \"$line\" >> \"$APPS_RUN_LOG\"\n",
     )
     .unwrap();
     fs::write(app.root.join("index.js"), "console.log(1);").unwrap();
@@ -444,7 +476,7 @@ mod process {
     app.wait(1);
     fs::write(&entry, "console.log(2);").unwrap();
     app.wait(2);
-    let line = format!("--bundle-fd=3 -- {}\n", entry.display());
+    let line = format!("-- {}\n", entry.display());
     assert_eq!(app.launches(), line.repeat(2));
   }
 
@@ -472,7 +504,7 @@ mod process {
       let mut app = App::new();
       fs::write(
                 app.directory.path().join("runtime"),
-                "#!/bin/sh\nhead -n 1 <&3 > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$$\" >> \"$APPS_RUN_LOG\"\nexec sleep 30\n",
+                "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nprintf '%s\\n' \"$$\" >> \"$APPS_RUN_LOG\"\nexec sleep 30\n",
             )
             .unwrap();
       let entry = app.root.join("index.js");

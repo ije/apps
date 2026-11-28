@@ -472,30 +472,27 @@ pub fn write(
   Ok(bytes.len())
 }
 
-// `apps run` sends the bundle and its updates on this descriptor, a Windows handle on Windows. Replace it
-// with /dev/null so child processes cannot read bundles or keep the bundle pipe open.
+// `apps run` sends the bundle and its updates on this descriptor, a Windows handle on Windows. Children of the
+// app must not get it: they could read bundles or keep the pipe open.
 pub fn from_descriptor(fd: usize) -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
   #[cfg(unix)]
   let input = unsafe {
     use std::os::fd::FromRawFd;
     let fd = i32::try_from(fd)?;
-    let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 64);
-    ensure!(copy >= 0, "Cannot read descriptor {fd}");
-    let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-    if null >= 0 {
-      libc::dup2(null, fd);
-      libc::close(null);
-    }
-    fs::File::from_raw_fd(copy)
+    ensure!(
+      libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0,
+      "Cannot read descriptor {fd}"
+    );
+    fs::File::from_raw_fd(fd)
   };
-  // A handle is never 0, so 0 is stdin as on Unix.
   #[cfg(windows)]
   let input = unsafe {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    fs::File::from_raw_handle(match fd {
-      0 => std::io::stdin().as_raw_handle(),
-      fd => fd as _,
-    })
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{
+      HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    SetHandleInformation(HANDLE(fd as _), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+    fs::File::from_raw_handle(fd as _)
   };
   let mut input = std::io::BufReader::new(input);
   let mut line = Vec::new();

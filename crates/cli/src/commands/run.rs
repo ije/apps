@@ -149,24 +149,20 @@ pub fn run(
         let mut cmd = Command::new(binary.as_ref().unwrap());
         // The bundle and its updates go on their own pipe, so the app reads the terminal on stdin.
         let (reader, sender) = std::io::pipe()?;
+        // Keep the number of the pipe: a descriptor that the CLI inherited, like a Node IPC channel, stays.
         #[cfg(unix)]
         let fd = {
           use std::os::{fd::AsRawFd, unix::process::CommandExt};
           let fd = reader.as_raw_fd();
           unsafe {
             cmd.pre_exec(move || {
-              let done = if fd == 3 {
-                libc::fcntl(3, libc::F_SETFD, 0)
-              } else {
-                libc::dup2(fd, 3)
-              };
-              if done < 0 {
+              if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
               }
               Ok(())
             });
           }
-          3
+          fd
         };
         #[cfg(windows)]
         let fd = {
