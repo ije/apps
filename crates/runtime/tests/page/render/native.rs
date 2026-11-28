@@ -2,6 +2,58 @@ use super::*;
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn devtools_tools_wait_navigate_list_rules_and_keep_console_cursors() {
+  run_hidden(
+    r#"
+        await load('page.html');
+        const tool = (name, body) => fetch(MCP + '/' + name, { method: 'POST', body: JSON.stringify(body) }).then(async response => [response.status, await response.text()]);
+        const check = async (step, name, body, test) => { const [status, text] = await tool(name, body); if (status !== 200 || !test(text)) fail(step + ': ' + status + ' ' + text); return text; };
+        await check('wait for a later element', 'wait', { window: win.id, selector: '#late' }, text => text === 'Done');
+        const [status, text] = await tool('wait', { window: win.id, selector: '#never', timeout: 200 });
+        if (status !== 400 || !text.includes('still false')) fail('wait timeout: ' + status + ' ' + text);
+        await check('wait for an async condition', 'wait', { window: win.id, expression: 'new Promise(ok => setTimeout(() => ok(1), 30)) // soon' }, text => text === 'Done');
+        const [hidden, once] = await tool('wait', { window: win.id, expression: 'false', once: true, timeout: 100 });
+        if (hidden !== 400 || !once.includes('still false')) fail('wait has no hidden argument: ' + hidden + ' ' + once);
+        const dom = JSON.parse(await check('rules', 'dom', { window: win.id, selector: '#box', rules: true }, () => true));
+        const rules = dom.rules.map(rule => rule.selector + (rule.at ? ' ' + rule.at : '') + (rule.checked === false ? ' unchecked' : '')).join('|');
+        if (rules !== '#box|.a @media (min-width: 1px)|.a|#box @supports (display: grid)|#box @container (min-width: 99999px) unchecked|#box|style attribute') fail('rules: ' + rules);
+        await run("const sheet = new CSSStyleSheet(); sheet.replaceSync('.a{order:1}'); document.adoptedStyleSheets = [sheet];");
+        const adopted = JSON.parse(await check('adopted rules', 'dom', { window: win.id, selector: '#box', rules: true }, () => true));
+        if (!adopted.rules.some(rule => rule.style.includes('order: 1'))) fail('adopted rules: ' + JSON.stringify(adopted.rules));
+        await run("console.log('first')");
+        const first = await check('console', 'console', {}, text => /^\d+ \[log\] .*first$/m.test(text));
+        const number = parseInt(first.trim().split('\n').at(-1));
+        await run("console.log('second')");
+        await check('console since', 'console', { since: number }, text => !text.includes('first') && text.includes('second'));
+        await check('console since keeps the shared cursor', 'console', {}, text => !text.includes('first') && text.includes('second'));
+        await check('console read', 'console', {}, text => text === 'No console messages.');
+        await run("document.body.dataset.old = '1'");
+        const listeners = "String(__apps.BrowserWindow.fromId(" + win.id + ").webContents.listenerCount('did-fail-load'))";
+        const before = await check('listeners', 'evaluate', { expression: listeners }, () => true);
+        await check('reload', 'navigate', { window: win.id }, text => text.endsWith('page.html'));
+        await check('reload again', 'navigate', { window: win.id }, text => text.endsWith('page.html'));
+        await check('reload leaves no listeners', 'evaluate', { expression: listeners }, text => text === before);
+        const [missing, error] = await tool('navigate', { window: 999 });
+        if (missing !== 400 || error !== 'Uncaught No window 999') fail('navigate error: ' + error);
+        await check('reloaded', 'evaluate', { window: win.id, expression: 'document.body.dataset.old ?? "fresh"' }, text => text === 'fresh');
+        await check('navigate', 'navigate', { window: win.id, url: 'apps:///other.html' }, text => text.endsWith('other.html'));
+        await check('navigated', 'evaluate', { window: win.id, expression: 'document.title' }, text => text === 'other');
+        "#,
+    &[
+      (
+        "page.html",
+        "<style>#box{color:red} @media (min-width: 1px){.a{color:blue}} @media (max-width: 1px){.a{color:green}} .a{& span{color:gray}} @supports (display: grid){#box{order:3}} @supports (display: nonsense){#box{order:4}} @container (min-width: 99999px){#box{order:5}} #box{order:6}</style><body><div id='box' class='a' style='margin:1px'></div><script>setTimeout(() => document.body.append(Object.assign(document.createElement('p'), { id: 'late' })), 100)</script></body>",
+      ),
+      (
+        "other.html",
+        "<head><title>other</title></head><body>other</body>",
+      ),
+    ],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn pages_reach_no_local_files_through_webviews_and_no_devtools() {
   run_hidden(
     r#"
@@ -28,9 +80,10 @@ fn pages_reach_no_local_files_through_webviews_and_no_devtools() {
         })`));
         if (later !== 'refused') fail('loadURL with a local file: ' + later);
         // A page in a browser always names its origin when it posts. Tool clients don't.
-        const post = headers => fetch(MCP + '/input', { method: 'POST', headers, body: JSON.stringify({ window: win.id, action: 'move', x: 1, y: 1 }) }).then(response => response.status);
-        const statuses = [await post({}), await post({ Origin: 'http://localhost:3000' }), await post({ Origin: 'null' })].join();
-        if (statuses !== '200,403,403') fail('devtools answered ' + statuses);
+        // A page can post without an origin too, but it doesn't know the token.
+        const post = (headers, url = MCP) => fetch(url + '/input', { method: 'POST', headers, body: JSON.stringify({ window: win.id, action: 'move', x: 1, y: 1 }) }).then(response => response.status);
+        const statuses = [await post({}), await post({ Origin: 'http://localhost:3000' }), await post({ Origin: 'null' }), await post({}, BARE), await post({}, BARE + '/wrong-token'), await post({}, MCP + 'x')].join();
+        if (statuses !== '200,403,403,403,403,403') fail('devtools answered ' + statuses);
         "#,
     &[(
       "page.html",
