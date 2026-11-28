@@ -291,6 +291,12 @@ pub(crate) fn app_thread() -> AppThread {
     .expect("Not a render thread")
 }
 
+pub(crate) fn waiting() -> bool {
+  LOCAL
+    .with(|local| local.queue.get())
+    .is_some_and(|queue| !lock(&queue.inbox).tasks.is_empty())
+}
+
 pub(crate) fn end_thread() {
   LOCAL.with(|local| local.ending.set(true));
 }

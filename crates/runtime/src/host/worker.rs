@@ -13,7 +13,6 @@ use std::{
   cell::RefCell,
   rc::Rc,
   sync::{atomic::Ordering, mpsc},
-  time::Duration,
 };
 
 // Runs the script of a worker in a new JavaScript context, on the worker thread.
@@ -61,23 +60,25 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
   engine.eval_page(std::str::from_utf8(&job.source)?, &job.url)?;
   while engine.eval_page(NEXT, &job.url)? == "true" {}
   while !job.stop.load(Ordering::Acquire) {
-    let delay = engine.tick()?;
-    if job.ends && delay != 0 && !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
-      break;
+    let mut delay = engine.tick()?;
+    if job.ends && delay != 0 {
+      if !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
+        break;
+      }
+      // The deferred work above can queue timers.
+      delay = engine
+        .call("__appsDelay", &[])?
+        .parse::<f64>()
+        .map_or(-1, |next| next.ceil() as i64);
     }
     crate::jsc::idle(true);
-    let wait = if api.shrink_pending() && !(0..1000).contains(&delay) {
-      1000
-    } else {
-      delay
-    };
-    let message = if wait < 0 {
-      job
+    let wait = api.wait(delay);
+    let message = match wait {
+      Some(wait) => job.inbox.recv_timeout(wait),
+      None => job
         .inbox
         .recv()
-        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-    } else {
-      job.inbox.recv_timeout(Duration::from_millis(wait as u64))
+        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     };
     if api.shrink_due() {
       api.shrink();

@@ -359,3 +359,94 @@ fn a_bundle_update_on_another_base_stops_the_app_for_a_restart() {
     String::from_utf8_lossy(&output.stderr)
   );
 }
+
+#[test]
+fn checks_run_every_timer_that_is_due_at_startup() {
+  let code = r#"
+        let ran = 0;
+        for (let i = 0; i < 16; i++) setTimeout(() => { const end = performance.now() + 1.5; while (performance.now() < end); ran++; });
+        setTimeout(() => console.log(`LAST AFTER ${ran}`));
+        const wait = performance.now() + 5; while (performance.now() < wait);
+    "#;
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([
+      ("app.js".into(), format!("$appsDefine({definition});")),
+      ("package.json".into(), "{}".into()),
+    ]),
+    ..Default::default()
+  };
+  let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .args(["--bundle-fd=0", "--check"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  serde_json::to_writer(child.stdin.take().unwrap(), &bundle).unwrap();
+  let output = child.wait_with_output().unwrap();
+  let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+  assert!(output.status.success(), "{text}");
+  assert!(text.contains("LAST AFTER 16"), "{text}");
+}
+
+#[test]
+fn a_damaged_bytecode_cache_is_not_used() {
+  let directory = tempfile::tempdir().unwrap();
+  let library = apps_runtime::jsc::library_path(
+    std::path::Path::new(env!("CARGO_BIN_EXE_apps-runtime")),
+    std::env::consts::OS,
+  )
+  .unwrap();
+  let identity = apps_runtime::jsc::library_identity(&library).unwrap();
+  let good = apps_runtime::jsc::bytecode_cache_file(&identity).unwrap();
+  let other = apps_runtime::jsc::bytecode_cache_file(&[0; 16]).unwrap();
+  let mut bad = good.clone();
+  let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+  for _ in 0..256 {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    let at = 64 + seed as usize % (bad.len() - 64);
+    bad[at] ^= 0x5a;
+  }
+  let code = "console.log('MAIN RAN ' + typeof structuredClone); __apps.app.whenReady().then(() => new __apps.BrowserWindow().loadFile('apps:///page.html'))";
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([
+      ("app.js".into(), format!("$appsDefine({definition});")),
+      ("package.json".into(), "{}".into()),
+      (
+        "page.html".into(),
+        "<p>page</p><script type='module'>new URL('a:b'); structuredClone({a: [1]})</script>"
+          .into(),
+      ),
+    ]),
+    ..Default::default()
+  };
+  for (name, file) in [
+    ("good.bin", &good),
+    ("bad.bin", &bad),
+    ("other.bin", &other),
+  ] {
+    let path = directory.path().join(name);
+    fs::write(&path, file).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+      .args(["--bundle-fd=0", "--check"])
+      .env("APPS_BYTECODE", &path)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &bundle).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{name}: {}: {text}", output.status);
+    assert!(text.contains("MAIN RAN function"), "{name}: {text}");
+  }
+}

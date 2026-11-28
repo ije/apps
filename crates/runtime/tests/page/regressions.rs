@@ -137,6 +137,25 @@ fn timers_scale_with_many_pending_and_count_only_referenced() {
 }
 
 #[test]
+fn many_due_timers_return_to_the_event_loop_between_frames() {
+  let (engine, _) = page();
+  engine.eval("globalThis.ran=0;for(let i=0;i<100000;i++)setTimeout(()=>{ran++;const end=performance.now()+0.01;while(performance.now()<end);})", "test").unwrap();
+  std::thread::sleep(Duration::from_millis(2));
+  let (mut ticks, mut longest) = (0, Duration::ZERO);
+  while engine.eval("ran", "test").unwrap() != "100000" {
+    let start = Instant::now();
+    engine.tick().unwrap();
+    longest = longest.max(start.elapsed());
+    ticks += 1;
+  }
+  assert!(ticks > 1, "One tick ran all due timers");
+  assert!(
+    longest < Duration::from_millis(100),
+    "A tick ran for {longest:?}"
+  );
+}
+
+#[test]
 fn weak_sweeps_free_detached_nodes_and_preserve_live_subtrees() {
   apps_runtime::host::context::expose_hooks();
   let (engine, host) = page();

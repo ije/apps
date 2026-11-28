@@ -585,7 +585,21 @@ impl JsContext {
     self.engine.collect_garbage();
   }
 
+  // Runs due tasks for one slice, or less when a frame or input waits. 0 means that tasks are left.
   pub fn tick(&self) -> Result<i64> {
+    Ok(self.slice()?.unwrap_or(0))
+  }
+
+  // Runs all due tasks, for loops that wait for no frames.
+  pub fn tick_all(&self) -> Result<i64> {
+    loop {
+      if let Some(delay) = self.slice()? {
+        return Ok(delay);
+      }
+    }
+  }
+
+  fn slice(&self) -> Result<Option<i64>> {
     if let Some(napi) = &self.napi {
       napi.sweep();
       napi.drain();
@@ -598,8 +612,8 @@ impl JsContext {
       .try_borrow()
       .is_ok_and(|web| web.events.swap(false, std::sync::atomic::Ordering::AcqRel));
     let mut arguments: &[&str] = if events { &["true"] } else { &[] };
-    // `__appsTick` runs tasks for about 1 s at most and returns -2 when tasks are left.
-    loop {
+    // `__appsTick` runs tasks for about 1 ms and returns -2 when tasks are left. Eight of these make the slice.
+    for _ in 0..8 {
       let delay = self
         .call_read("__appsTick", std::mem::take(&mut arguments), |value| {
           self.engine.api().to_f64(self.engine.ptr(), value)
@@ -607,13 +621,17 @@ impl JsContext {
         .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
       if delay != -2. {
         // Delays can be fractional, so round up or the loop wakes before the timer is due.
-        return Ok(if delay.is_finite() {
+        return Ok(Some(if delay.is_finite() {
           delay.ceil() as i64
         } else {
           -1
-        });
+        }));
+      }
+      if renderer::work_waiting() {
+        break;
       }
     }
+    Ok(None)
   }
 
   pub fn validate_bundle(&self, files: &BBTreeMap<String, String>) -> Result<()> {

@@ -44,6 +44,22 @@ fn scroll_events_coalesce_and_synchronize_native_and_script_scrolling() {
 }
 
 #[test]
+fn event_time_stamps_use_the_clock_of_performance_now() {
+  let (_host, engine) = css_page("<html><body></body></html>");
+  engine
+    .eval(
+      r#"
+        for (let i = 0; i < 20; i++) {
+          const before = performance.now(), event = new Event('x'), after = performance.now();
+          if (!(event.timeStamp >= before && event.timeStamp <= after)) throw Error(`${before} ${event.timeStamp} ${after}`);
+        }
+    "#,
+      "test",
+    )
+    .unwrap();
+}
+
+#[test]
 fn mutations_preserve_tree_and_event_order() {
   let (host, engine) = css_page("<html><body><main id='root'><p>old</p></main></body></html>");
   engine.eval(r#"

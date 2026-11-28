@@ -85,8 +85,8 @@ pub struct Desktop {
   quit: bool,
   wake: Option<(Instant, renderer::Timer)>,
   scheduled: bool,
-  // A shrink of the engine waits for a quiet second.
-  shrinking: Rc<std::cell::Cell<bool>>,
+  // The deadline of the armed shrink timer of the engine.
+  shrinking: Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 thread_local! {
@@ -1023,8 +1023,10 @@ impl Desktop {
       let app = runtime.borrow();
       (app.api.clone(), app.shrinking.clone())
     };
-    if api.shrink_pending() && !shrinking.replace(true) {
-      shrink_when_quiet(runtime.clone(), cx);
+    if let Some(at) = api.shrink_at()
+      && shrinking.get().is_none_or(|armed| at < armed)
+    {
+      shrink_when_quiet(runtime.clone(), cx, at, None);
     }
     match result {
       Ok(Some(delay)) => {
@@ -1067,7 +1069,7 @@ impl Desktop {
     loop {
       main.tick()?;
       for engine in self.views.values().flat_map(View::engines) {
-        engine.tick()?;
+        engine.tick_all()?;
       }
       self.pump(None, None)?;
       let mut pending = main.pending()?;
@@ -1302,7 +1304,13 @@ fn scripted<R>(cx: Option<&mut App>, f: impl FnOnce() -> R) -> R {
   }
 }
 
-fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App) {
+// `before` is the frame count 1 s before the deadline.
+fn shrink_when_quiet(
+  runtime: Rc<RefCell<Desktop>>,
+  cx: &mut App,
+  at: Instant,
+  before: Option<u64>,
+) {
   let (api, shrinking) = {
     let app = runtime.borrow();
     (app.api.clone(), app.shrinking.clone())
@@ -1318,15 +1326,32 @@ fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App) {
       .filter_map(|handle| cx.update_window(handle, |window, _| window.frames_drawn()))
       .sum()
   };
-  let before = frames(&runtime, cx);
-  cx.timer(Duration::from_secs(1), move |cx| {
+  shrinking.set(Some(at));
+  let delay = match before {
+    Some(_) => Duration::from_secs(1),
+    None => (at.checked_sub(Duration::from_secs(1)).unwrap_or(at))
+      .saturating_duration_since(Instant::now()),
+  };
+  cx.timer(delay, move |cx| {
+    if shrinking.get() != Some(at) {
+      return;
+    }
+    let Some(before) = before else {
+      let before = frames(&runtime, cx);
+      return shrink_when_quiet(runtime, cx, at, Some(before));
+    };
+    shrinking.set(None);
     // Defer GC during animation: it blocks rendering. Allow caret-only frames so focused fields cannot
     // prevent GC.
-    let drawing = frames(&runtime, cx).saturating_sub(before) > 4;
-    if drawing || !api.shrink_due() {
-      return shrink_when_quiet(runtime, cx);
+    if frames(&runtime, cx).saturating_sub(before) > 4 {
+      return shrink_when_quiet(runtime, cx, Instant::now(), None);
     }
-    shrinking.set(false);
+    if !api.shrink_due() {
+      if let Some(next) = api.shrink_at() {
+        shrink_when_quiet(runtime, cx, next, None);
+      }
+      return;
+    }
     api.shrink();
     if let Ok(app) = runtime.try_borrow() {
       for view in app.views.values() {

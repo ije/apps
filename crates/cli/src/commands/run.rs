@@ -36,6 +36,37 @@ pub fn run(
     .canonicalize()
     .context("Cannot find the runtime. Build the workspace or set APPS_RUNTIME to an executable")?;
   let library = apps_runtime::jsc::library_path(&runtime, std::env::consts::OS)?;
+  // Bytecode comes from the JavaScriptCore of this process, so make it only when the runtime uses the same.
+  let bytecode = std::env::current_exe()
+    .and_then(|exe| exe.canonicalize())
+    .ok()
+    .filter(|exe| {
+      rust.is_none()
+        && apps_runtime::jsc::library_path(exe, std::env::consts::OS)
+          .ok()
+          .as_ref()
+          == Some(&library)
+    })
+    .and_then(|_| apps_runtime::jsc::library_identity(&library))
+    .map(|identity| {
+      let name: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
+      let path = apps_runtime::bundle::cache_folder().join(format!(
+        "apps/bytecode-{}-{name}.bin",
+        apps_runtime::jsc::RUNTIME_SCRIPTS
+      ));
+      (path, identity)
+    });
+  let mut cached = bytecode.as_ref().is_some_and(|(path, identity)| {
+    let valid = std::fs::read(path)
+      .is_ok_and(|file| apps_runtime::jsc::cached_bytecode(&file, identity).is_some());
+    // The time of the file is its last use, which keeps it in the cache.
+    valid
+      && std::fs::File::options()
+        .append(true)
+        .open(path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        .is_ok()
+  });
   let mut files = Rc::new(RefCell::new(BTreeSet::new()));
   let cache = watch.then(Rc::<bundler::Cache>::default);
   let started = Instant::now();
@@ -207,6 +238,9 @@ pub fn run(
             .arg("--")
             .arg(entry);
         }
+        if let Some((path, _)) = bytecode.as_ref().filter(|_| cached) {
+          cmd.env("APPS_BYTECODE", path);
+        }
         // The runtime keeps the port and the token of the devtools server here, for the next start.
         if let Some(folder) = dev_folder.as_ref().filter(|_| mcp.is_some()) {
           cmd.env("APPS_DEVTOOLS_MCP_FILE", folder.path().join("devtools"));
@@ -254,6 +288,10 @@ pub fn run(
         );
         if watch {
           println!("apps: watching {} and its imports", entry.display());
+        }
+        // The first run compiles the runtime scripts itself, and the next runs read this cache.
+        if let Some((path, identity)) = bytecode.as_ref().filter(|_| !cached) {
+          cached = write_bytecode(path, identity).is_ok();
         }
       }
       if writer
@@ -493,6 +531,42 @@ fn write_dev_bundle(path: &Path, files: &BBTreeMap<String, String>) -> Result<()
   drop(file);
   std::fs::rename(temp, path)?;
   Ok(())
+}
+
+// Writes the file by rename. Each runtime build and library has its own file, so files not used for 30 days go,
+// and the oldest go while all take more than 256 MB.
+fn write_bytecode(path: &Path, identity: &[u8; 16]) -> Result<()> {
+  let folder = path.parent().context("Missing cache folder")?;
+  let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+  std::fs::create_dir_all(folder)?;
+  let written = apps_runtime::jsc::bytecode_cache_file(identity)
+    .and_then(|file| Ok(std::fs::write(&temporary, file)?))
+    .and_then(|()| Ok(std::fs::rename(&temporary, path)?));
+  if written.is_err() {
+    let _ = std::fs::remove_file(&temporary);
+  }
+  let mut kept: Vec<_> = std::fs::read_dir(folder)?
+    .flatten()
+    .filter(|entry| entry.file_name().to_string_lossy().starts_with("bytecode-"))
+    .filter_map(|entry| {
+      let path = entry.path();
+      if path.extension().is_some_and(|extension| extension == "tmp") {
+        let _ = std::fs::remove_file(&path);
+        return None;
+      }
+      let data = entry.metadata().ok()?;
+      Some((data.modified().ok()?, data.len(), path))
+    })
+    .collect();
+  kept.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+  let (mut total, month) = (0, std::time::Duration::from_secs(30 * 24 * 3600));
+  for (modified, size, old) in kept {
+    total += size;
+    if total > 256 << 20 || modified.elapsed().is_ok_and(|age| age > month) {
+      let _ = std::fs::remove_file(old);
+    }
+  }
+  written
 }
 
 // The script chunks that a file loads, also through other chunks.

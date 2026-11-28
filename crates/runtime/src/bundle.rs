@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bbtree::unsync::BBTreeMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fs, path::Path, path::PathBuf};
 
 const HEADER: &[u8; 8] = b"APP\0\x04\0\0\0";
 
@@ -347,6 +347,19 @@ impl AppInfo {
 
 // The files a page may name: its bundled assets, and local files only for a page that is a local file itself. A
 // file URL with a host is a network share, which is never read.
+pub fn cache_folder() -> PathBuf {
+  let home = PathBuf::from(
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
+  );
+  if cfg!(target_os = "macos") {
+    home.join("Library/Caches")
+  } else if cfg!(windows) {
+    std::env::var_os("LOCALAPPDATA").map_or(home, Into::into)
+  } else {
+    std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), Into::into)
+  }
+}
+
 pub(crate) fn local_path(
   assets: &HashMap<String, std::path::PathBuf>,
   base: &url::Url,

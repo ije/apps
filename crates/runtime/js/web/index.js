@@ -21,7 +21,7 @@ globalThis.__appsWeb = (call, codec, node) => {
     constructor(type, options = {}) {
       if (!arguments.length) throw new TypeError('Event type is required');
       eventStates.set(this, { type: String(type), bubbles: !!options.bubbles, cancelable: !!options.cancelable, composed: !!options.composed,
-        defaultPrevented: false, target: null, currentTarget: null, eventPhase: 0, timeStamp: Date.now() - (globalThis.performance?.timeOrigin ?? Date.now()), dispatching: false, stopped: false, immediate: false, passive: false });
+        defaultPrevented: false, target: null, currentTarget: null, eventPhase: 0, timeStamp: globalThis.performance?.now() ?? 0, dispatching: false, stopped: false, immediate: false, passive: false });
     }
     preventDefault() { const state = eventStates.get(this); if (state.cancelable && !state.passive) state.defaultPrevented = true; }
     stopPropagation() { eventStates.get(this).stopped = true; }
