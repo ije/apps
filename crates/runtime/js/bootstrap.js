@@ -511,6 +511,7 @@
     if (!event.defaultPrevented) hooks.report(error);
   };
   addEventListener('unhandledrejection', event => { if (!process.listenerCount('unhandledRejection')) return; event.preventDefault(); process.emit('unhandledRejection', event.reason, event.promise); });
+  addEventListener('rejectionhandled', event => process.emit('rejectionHandled', event.promise));
   const output = fd => {
     const tty = node.tty.isatty(fd), writable = new (stream().Writable)({ write(data, _encoding, done) { call('process.write', fd, data); done(); } });
     // Writes stay synchronous so they keep their order with console output.

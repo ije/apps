@@ -17,10 +17,10 @@ index 2eec0af71a6..fa882521192 100644
          throwException(globalObject, scope, toJS(globalObject, exception));
          return JSValue::encode(jsUndefined());
 diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
-index 81101c17f7a..b5e730482e7 100644
+index 81101c17f7a..479841aff65 100644
 --- a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
 +++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
-@@ -27,11 +27,33 @@
+@@ -27,11 +27,34 @@
  #include "JSAPIGlobalObject.h"
  
  #include "GlobalObjectMethodTable.h"
@@ -38,6 +38,7 @@ index 81101c17f7a..b5e730482e7 100644
 +#include "JSObjectInlines.h"
 +#include "JSPromise.h"
 +#include "JSSourceCode.h"
++#include "MicrotaskQueue.h"
 +#include "ObjectConstructor.h"
 +#include "SourceOrigin.h"
 +#include <wtf/URL.h>
@@ -54,7 +55,7 @@ index 81101c17f7a..b5e730482e7 100644
  const ClassInfo JSAPIGlobalObject::s_info = { "GlobalObject"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSAPIGlobalObject) };
  
  #if !JSC_OBJC_API_ENABLED
-@@ -44,10 +66,10 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
+@@ -44,10 +67,10 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
          &javaScriptRuntimeFlags,
          &shouldInterruptScriptBeforeTimeout,
          nullptr, // moduleTypeIsAllowed
@@ -69,7 +70,7 @@ index 81101c17f7a..b5e730482e7 100644
          nullptr, // moduleLoaderEvaluate
          &promiseRejectionTracker,
          &reportUncaughtExceptionAtEventLoop,
-@@ -64,6 +86,9 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
+@@ -64,6 +87,9 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
  #if USE(BUN_JSC_ADDITIONS)
          nullptr, // requireBuiltinModule
          nullptr, // nativeBinding
@@ -79,10 +80,21 @@ index 81101c17f7a..b5e730482e7 100644
  #endif
      };
      return &table;
-@@ -74,8 +99,109 @@ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globa
+@@ -74,8 +100,120 @@ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globa
      Base::reportUncaughtExceptionAtEventLoop(globalObject, exception);
  }
  
++// A handler for a rejected promise calls the rejection callback with (promise, reason, true) in a microtask, so it
++// can fire rejectionhandled. `await` adds handlers without `then`.
++void JSAPIGlobalObject::promiseRejectionTracker(JSGlobalObject* globalObject, JSPromise* promise, JSPromiseRejectionOperation operation)
++{
++    VM& vm = globalObject->vm();
++    if (operation == JSPromiseRejectionOperation::Reject)
++        vm.promiseRejected(promise);
++    else if (JSObject* callback = globalObject->unhandledRejectionCallback())
++        vm.queueMicrotask(QueuedTask { nullptr, InternalMicrotask::BunInvokeJobWithArguments, 0, globalObject, callback, promise, promise->result(), jsBoolean(true) });
++}
++
 +// Like browsers: absolute URLs stay, and "/", "./" and "../" resolve against the importing module's URL.
 +Identifier JSAPIGlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, JSModuleLoader*, JSValue key, JSValue referrer, RefPtr<ScriptFetcher>, bool)
 +{
@@ -190,10 +202,16 @@ index 81101c17f7a..b5e730482e7 100644
      : Base(vm, structure, globalObjectMethodTable())
  {
 diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.h b/Source/JavaScriptCore/API/JSAPIGlobalObject.h
-index a530e481c76..aee05f9ac1b 100644
+index a530e481c76..dd6a03aa5d0 100644
 --- a/Source/JavaScriptCore/API/JSAPIGlobalObject.h
 +++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.h
-@@ -55,7 +55,13 @@ public:
+@@ -52,10 +52,19 @@ public:
+     static Structure* createStructure(VM&, JSValue prototype);
+ 
+     static void reportUncaughtExceptionAtEventLoop(JSGlobalObject*, Exception*);
++#if !JSC_OBJC_API_ENABLED
++    static void promiseRejectionTracker(JSGlobalObject*, JSPromise*, JSPromiseRejectionOperation);
++#endif
  
      JSValue loadAndEvaluateJSScriptModule(const JSLockHolder&, JSScript *);
  

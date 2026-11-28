@@ -1883,6 +1883,24 @@ fn node_perf_hooks_and_worker_thread_helpers() {
 }
 
 #[test]
+fn process_rejection_events_follow_late_await() {
+  run(
+    r#"
+        const {assert}=__apps,seen=[],wait=()=>new Promise(resolve=>setTimeout(resolve,10));
+        const onUnhandled=reason=>seen.push('unhandled:'+reason),onHandled=promise=>seen.push('handled:'+(promise===rejected));
+        process.on('unhandledRejection',onUnhandled);process.on('rejectionHandled',onHandled);
+        const rejected=Promise.reject('late');
+        (async()=>{try{await Promise.reject('now')}catch{}})();
+        await wait();
+        (async()=>{try{await rejected}catch{}})();
+        await wait();
+        process.off('unhandledRejection',onUnhandled);process.off('rejectionHandled',onHandled);
+        assert.deepStrictEqual(seen,['unhandled:late','handled:true']);
+    "#,
+  );
+}
+
+#[test]
 fn worker_finalization_registry_callbacks_run() {
   run(
     r#"
