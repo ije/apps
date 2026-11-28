@@ -1,6 +1,7 @@
 use super::{
   Builder, Entry, Realm, Shared, ascii_json,
   module::{Export, Import, Module, namespace_id, namespace_read, unbound},
+  report,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bbtree::unsync::BBTreeMap;
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use std::{
   collections::{BTreeSet, HashMap, VecDeque},
   fmt::Write,
+  path::Path,
   rc::Rc,
 };
 
@@ -269,11 +271,13 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       }
       let allocator = Allocator::default();
       let mut parsed = Parser::new(&allocator, &source, SourceType::cjs()).parse();
-      ensure!(
-        parsed.diagnostics.is_empty(),
-        "Invalid JavaScript in module {id}: {:?}",
-        parsed.diagnostics
-      );
+      if !parsed.diagnostics.is_empty() {
+        return Err(report(
+          parsed.diagnostics,
+          Path::new(&format!("module {id}")),
+          &source,
+        ));
+      }
       let result = Minifier::new(minifier(module)).minify(&allocator, &mut parsed.program);
       let scoping = result.scoping.as_ref().unwrap();
       let references = scoping.root_unresolved_references();
@@ -411,11 +415,13 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       let source = format!("{}\n;{}", module.code, tails[id]);
       let allocator = Allocator::default();
       let mut parsed = Parser::new(&allocator, &source, SourceType::cjs()).parse();
-      ensure!(
-        parsed.diagnostics.is_empty(),
-        "Invalid JavaScript in module {id}: {:?}",
-        parsed.diagnostics
-      );
+      if !parsed.diagnostics.is_empty() {
+        return Err(report(
+          parsed.diagnostics,
+          Path::new(&format!("module {id}")),
+          &source,
+        ));
+      }
       let mut linker = Slots {
         ast: AstBuilder::new(&allocator),
         allocator: &allocator,

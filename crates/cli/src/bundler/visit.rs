@@ -3,7 +3,7 @@ use super::{
   css::css,
   expand_braces, glob, is_asset,
   module::{Awaits, Export, Import, Imports, Module, TopLevelAwait, Writes},
-  property,
+  property, report,
   resolve::{
     ELECTRON, PACKAGES, entry_fields, in_packages, is_remote, native_specifier, resolve_file,
   },
@@ -223,12 +223,9 @@ impl Builder {
       SourceType::from_path(&path).unwrap_or(SourceType::mjs())
     };
     let parsed = Parser::new(&allocator, &source, source_type).parse();
-    ensure!(
-      parsed.diagnostics.is_empty(),
-      "Invalid source in {}: {:?}",
-      path.display(),
-      parsed.diagnostics
-    );
+    if !parsed.diagnostics.is_empty() {
+      return Err(report(parsed.diagnostics, &path, &source));
+    }
     let mut program = parsed.program;
     let react = self.realm == Realm::Renderer
       && !dependency
@@ -240,12 +237,9 @@ impl Builder {
       .with_enum_eval(true)
       .with_build_nodes(react)
       .build(&program);
-    ensure!(
-      semantic.diagnostics.is_empty(),
-      "Invalid source in {}: {:?}",
-      path.display(),
-      semantic.diagnostics
-    );
+    if !semantic.diagnostics.is_empty() {
+      return Err(report(semantic.diagnostics, &path, &source));
+    }
     // The React Compiler must run on the program as parsed, before any other transform.
     let compiled = react.then(|| {
       oxc_react_compiler::compile(
@@ -268,10 +262,9 @@ impl Builder {
           .semantic
           .into_scoping();
       }
-      Some(CompileResult::Fatal { diagnostics }) => bail!(
-        "Cannot compile React in {}: {diagnostics:?}",
-        path.display()
-      ),
+      Some(CompileResult::Fatal { diagnostics }) => {
+        return Err(report(diagnostics, &path, &source));
+      }
       _ => {}
     }
     for name in scoping.symbol_names().chain(
@@ -304,12 +297,9 @@ impl Builder {
     options.typescript.only_remove_type_imports = true;
     let transformed =
       Transformer::new(&allocator, &path, &options).build_with_scoping(scoping, &mut program);
-    ensure!(
-      transformed.diagnostics.is_empty(),
-      "Cannot transform {}: {:?}",
-      path.display(),
-      transformed.diagnostics
-    );
+    if !transformed.diagnostics.is_empty() {
+      return Err(report(transformed.diagnostics, &path, &source));
+    }
     let esm = program.body.iter().any(Statement::is_module_declaration);
     let references = transformed.scoping.root_unresolved_references();
     let commonjs = !esm

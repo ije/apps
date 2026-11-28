@@ -713,6 +713,21 @@ fn expand_braces(pattern: &str) -> Vec<String> {
   }
 }
 
+fn report(diagnostics: oxc_diagnostics::Diagnostics, name: &Path, source: &str) -> anyhow::Error {
+  let name = name.to_string_lossy();
+  anyhow::anyhow!(
+    "{}",
+    diagnostics
+      .into_vec()
+      .into_iter()
+      .map(|diagnostic| {
+        diagnostic.render_with_source_code(oxc_diagnostics::NamedSource::new(&name, source))
+      })
+      .collect::<String>()
+      .trim_end()
+  )
+}
+
 // JSC keeps a whole script as UTF-16 when it has one non-ASCII character.
 fn ascii_json(value: &Value) -> String {
   let json = value.to_string();
