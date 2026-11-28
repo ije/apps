@@ -270,6 +270,31 @@ fn page_navigation_stays_local_and_never_quits() {
 }
 
 #[test]
+fn ignored_web_preferences_warn() {
+  let desktop = app(
+    "globalThis.warns=[];globalThis.console={...console,warn:text=>warns.push(text)};__apps.app.whenReady().then(()=>{for(let i=0;i<2;i++)new __apps.BrowserWindow({webPreferences:{nodeIntegration:true,contextIsolation:false,sandbox:true,webviewTag:true,preload:'/tmp/preload.js'}});new __apps.BrowserWindow({webPreferences:{preload:'apps:///script-0.js'}})})",
+    &[],
+    std::path::PathBuf::new(),
+  );
+  let warns = desktop.js().eval("JSON.stringify(warns)", "test").unwrap();
+  let warns: Vec<String> = serde_json::from_str(&warns).unwrap();
+  assert_eq!(warns.len(), 4, "{warns:?}");
+  assert!(
+    warns[0].contains("nodeIntegration: true is ignored"),
+    "{warns:?}"
+  );
+  assert!(
+    warns[1].contains("contextIsolation: false is ignored"),
+    "{warns:?}"
+  );
+  assert!(
+    warns[2].contains("/tmp/preload.js does not run") && warns[2] == warns[3],
+    "{warns:?}"
+  );
+  assert_eq!(desktop.views[&3].script.as_deref(), Some("script-0.js"));
+}
+
+#[test]
 fn check_reports_page_script_errors() {
   for (script, fails) in [
     ("throw Error('page failure')", true),
