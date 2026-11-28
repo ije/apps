@@ -33,6 +33,8 @@ struct Checked {
   reject: bool,
   // The Node.js code and message of the last failed check.
   failure: Mutex<Option<(&'static str, String)>>,
+  // A custom checkServerIdentity replaces the host name check, as in Node.js.
+  hostname: bool,
 }
 impl ServerCertVerifier for Checked {
   fn verify_server_cert(
@@ -53,6 +55,9 @@ impl ServerCertVerifier for Checked {
       Err(rustls::Error::InvalidCertificate(error)) => error,
       result => return result,
     };
+      Err(rustls::Error::InvalidCertificate(
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+      )) if !self.hostname => return Ok(ServerCertVerified::assertion()),
     let own = |cert| {
       webpki::EndEntityCert::try_from(cert).is_ok_and(|cert| cert.issuer() == cert.subject())
     };
@@ -774,6 +779,7 @@ impl State {
         let mut events = Vec::new();
         let mut accepted = Vec::new();
         for (&id, server) in &mut self.servers {
+              hostname: options["check"] != true,
           for _ in 0..64 {
             let Ok(stream) = server.events.try_recv() else {
               break;

@@ -405,3 +405,65 @@ fn url_search_params_subclasses_can_override_keys_and_entries() {
     "#,
   );
 }
+
+// A TLS server that counts the application bytes it gets and never answers.
+fn recording_tls_server() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+  let config = Arc::new(
+    rustls::ServerConfig::builder()
+      .with_no_client_auth()
+      .with_single_cert(
+        vec![CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()],
+        PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap(),
+      )
+      .unwrap(),
+  );
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let counter = received.clone();
+  std::thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      let (config, counter) = (config.clone(), counter.clone());
+      std::thread::spawn(move || {
+        let mut tls =
+          rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), stream);
+        let mut buffer = [0; 4096];
+        while let Ok(size @ 1..) = tls.read(&mut buffer) {
+          counter.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        }
+      });
+    }
+  });
+  (port, received)
+}
+
+#[test]
+fn tls_sockets_send_nothing_before_check_server_identity_passes() {
+  let (pinned, received) = recording_tls_server();
+  run(
+    &(format!("const pinned={pinned},ca=`{CERT}`;")
+      + r#"
+        const {assert,https}=__apps,tls=__apps.module.createRequire()('tls'),pin=()=>Object.assign(new Error('pin'),{code:'ERR_PIN'});
+        const error=await new Promise(resolve=>{const req=https.request({host:'127.0.0.1',port:pinned,ca,agent:false,method:'POST',headers:{Authorization:'Bearer secret'},checkServerIdentity:pin});req.on('error',resolve);req.end('body');});
+        const socket=tls.connect({host:'127.0.0.1',port:pinned,ca,checkServerIdentity:pin});socket.write('secret');
+        const failed=await new Promise(resolve=>socket.on('error',resolve));
+        assert.deepStrictEqual([error.code,failed.code],['ERR_PIN','ERR_PIN']);
+        await new Promise(resolve=>setTimeout(resolve,100));
+    "#),
+  );
+  assert_eq!(received.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_custom_check_server_identity_replaces_the_host_name_check() {
+  let plain = tls_server(CERT, KEY, None);
+  run(
+    &(format!("const plain={plain},ca=`{CERT}`;")
+      + r#"
+        const {assert,https}=__apps;
+        const get=options=>new Promise((resolve,reject)=>https.get({host:'127.0.0.1',port:plain,ca,agent:false,servername:'other.test',...options},res=>{res.resume();res.on('end',()=>resolve('ok'));}).on('error',reject));
+        await assert.rejects(get({}),{code:'ERR_TLS_CERT_ALTNAME_INVALID'});
+        assert.strictEqual(await get({checkServerIdentity:()=>undefined}),'ok');
+    "#),
+  );
+}

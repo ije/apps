@@ -192,7 +192,11 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
       if (settings.pfx) throw unsupported('PFX certificates');
       super(options); this.encrypted = true; this.authorized = false; this.authorizationError = null; this.alpnProtocol = false; this.servername = options.servername || options.host || 'localhost';
       this._settings = { servername: this.servername, ca: settings.ca && [].concat(settings.ca).join('\n'), cert: settings.cert && [].concat(settings.cert).join('\n'), key: settings.key && [].concat(settings.key).join('\n'), alpn: [...options.ALPNProtocols ?? []].map(item => Buffer.from(item).toString('latin1')), reject: !!(options.rejectUnauthorized ?? globalThis.process?.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0') };
-      this._check = typeof options.checkServerIdentity === 'function' ? options.checkServerIdentity : null;
+      this._check = typeof options.checkServerIdentity === 'function' ? options.checkServerIdentity : null; this._settings.check = !!this._check;
+      // No application byte goes out before secureConnect is decided.
+      const write = this._write, final = this._final;
+      this._write = (chunk, encoding, callback) => { if (this._verified) write(chunk, encoding, callback); else this._held = () => write(chunk, encoding, callback); };
+      this._final = callback => { if (this._verified) final(callback); else this._held = () => final(callback); };
       if (!socket) return;
       if (socket._socket === undefined) throw fail('ERR_SOCKET_CLOSED', 'Socket is closed', Error);
       this._socket = socket._socket; socket._upgrade = this; this.once('close', () => socket.destroy());
@@ -243,6 +247,7 @@ globalThis.__appsNet = (call, EventEmitter, streams, Buffer, { decode }) => {
         else if (event.kind === 'secure') { socket.authorized = !event.error; socket.authorizationError = event.error ?? null; socket.alpnProtocol = event.alpn ?? false; socket._secure = { ...event, raw: Buffer.from(decode(event.bytes).buffer) };
           const mismatch = !event.error && socket._check?.(socket.servername, socket.getPeerCertificate());
           if (mismatch) { socket.authorized = false; socket.authorizationError = mismatch.code ?? mismatch.message; if (socket._settings.reject) { socket.destroy(mismatch); continue; } }
+          socket._verified = true; const held = socket._held; socket._held = null; held?.();
           socket.emit('secureConnect'); }
         else if (event.kind === 'finish') { const callback = socket._finished; socket._finished = null; callback?.(); }
         else if (event.kind === 'end') { socket.push(null); if (!socket.allowHalfOpen && socket.writable) socket.end(); }
