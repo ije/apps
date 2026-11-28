@@ -356,7 +356,8 @@ impl Builder {
       aliases: Vec::new(),
       resolved: serde_json::Map::new(),
       error: None,
-      webview: (!in_packages(&path)).then_some(false),
+      webview: (!in_packages(&path) && !path.to_string_lossy().starts_with("apps:"))
+        .then_some(false),
     };
     linker.visit_program(&mut program);
     if let Some(error) = linker.error {

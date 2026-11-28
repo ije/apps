@@ -144,6 +144,24 @@ pub(super) fn html(path: &Path, shared: &Shared) -> Result<Page> {
           (file, source)
         }
       };
+      // Classic scripts don't go through the module visit, so their marks come from the text.
+      if !in_packages(&file)
+        && [
+          "WebContentsView",
+          "<iframe",
+          "<webview",
+          "iframe'",
+          "iframe\"",
+          "iframe`",
+          "webview'",
+          "webview\"",
+          "webview`",
+        ]
+        .iter()
+        .any(|mark| source.contains(mark))
+      {
+        shared.webview.set(true);
+      }
       let allocator = oxc_allocator::Allocator::default();
       let parsed =
         oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script()).parse();

@@ -863,6 +863,19 @@ fn package_marks_system_web_views_of_app_code() {
     ("import 'lib'", "", "", false),
     ("const text = 'an iframe'", "", "", false),
     ("", "<iframe src=https://example.com></iframe>", "", true),
+    (
+      "",
+      "",
+      "import {app} from '@pierre/apps'; import 'electron'; app;",
+      false,
+    ),
+    ("", "<script src=old.js></script>", "", true),
+    (
+      "",
+      "<script>document.createElement('webview')</script>",
+      "",
+      true,
+    ),
   ] {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("node_modules/lib");
@@ -870,6 +883,11 @@ fn package_marks_system_web_views_of_app_code() {
     fs::write(lib.join("package.json"), "{}").unwrap();
     fs::write(lib.join("index.js"), "globalThis.tags = ['iframe'];").unwrap();
     fs::write(dir.path().join("page.ts"), page).unwrap();
+    fs::write(
+      dir.path().join("old.js"),
+      "document.body.innerHTML = '<iframe>';",
+    )
+    .unwrap();
     fs::write(
       dir.path().join("index.html"),
       format!("{html}<script type=module src=page.ts></script>"),
