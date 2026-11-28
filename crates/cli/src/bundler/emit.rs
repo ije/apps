@@ -14,16 +14,22 @@ use oxc_minifier::{
   TreeShakeOptions,
 };
 use oxc_parser::Parser;
+use oxc_sourcemap::{SourceMap, SourceMapBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use serde_json::{Value, json};
 use std::{
   collections::{BTreeSet, HashMap, VecDeque},
   fmt::Write,
-  path::Path,
+  path::{Path, PathBuf},
   rc::Rc,
 };
 
-pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> Result<String> {
+// The code of a bundle, and with source maps on, its source map.
+pub(super) fn bundle(
+  entries: Vec<Entry>,
+  realm: Realm,
+  shared: Rc<Shared>,
+) -> Result<(String, Option<String>)> {
   let production = shared.production;
   let key = (realm, entries[0].0.clone());
   let graph = shared.take_graph(&key);
@@ -68,6 +74,9 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
     .store_graph(key.clone(), std::mem::take(&mut builder.graph));
   let entries = result?;
   let mut chunked = serde_json::Map::new();
+  // The source map of each module factory, and its column in the module line.
+  let mut pieces: Vec<Option<(SourceMap<'static>, u32)>> =
+    (0..builder.lines.len()).map(|_| None).collect();
   if production {
     let modules = &builder.modules;
     let mut available: Vec<BTreeSet<String>> = modules
@@ -347,7 +356,7 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       if flat[id] {
         continue;
       }
-      factories[id] = factory(&parsed.program, result, id)?;
+      (factories[id], pieces[id]) = factory(&parsed.program, result, module, false)?;
     }
     // Barrel imports still need to run for their side effects.
     let mut through = BTreeSet::new();
@@ -455,6 +464,7 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
         .as_mut()
         .context("Missing module factory body")?
         .statements = parsed.program.body;
+      program.source_text = &source;
       let result = Minifier::new(minifier(module)).minify(&allocator, &mut program);
       // Pruned imports need no argument. Preserve parameter positions for imports that survive
       // minification.
@@ -471,7 +481,7 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       while arguments[id].last() == Some(&None) {
         arguments[id].pop();
       }
-      factories[id] = factory(&program, result, id)?;
+      (factories[id], pieces[id]) = factory(&program, result, module, true)?;
     }
     // An import that skips a pruned barrel still needs its origin to run, in the barrel's place.
     let linked_deps: Vec<Vec<usize>> = (0..modules.len())
@@ -587,6 +597,9 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
           ascii_json(&json!(imports))
         );
         factory = format!("function($scope){{with($scope)return {factory}}}");
+        if let Some((_, column)) = &mut pieces[id] {
+          *column += "function($scope){with($scope)return ".len() as u32;
+        }
       } else if realm == Realm::Renderer && builder.shared.preload.is_some() && module.linked {
         let imports: Vec<_> = module
           .imports
@@ -607,8 +620,12 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
       }
       // Compile raw non-ASCII templates from strings to keep the bundle ASCII.
       if factory.is_ascii() {
+        if let Some((_, column)) = &mut pieces[id] {
+          *column += (line.len() + ",factory:".len()) as u32;
+        }
         let _ = writeln!(line, ",factory:{factory}}});");
       } else {
+        pieces[id] = None;
         compiled[id] = true;
         let _ = writeln!(line, ",source:{}}});", ascii_json(&Value::String(factory)));
       }
@@ -645,7 +662,26 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
         source.push_str(builder.lines[id].as_deref().unwrap_or(""));
       }
       source.push_str("})");
+      let map = builder.shared.source_maps.then(|| {
+        joined(
+          &pieces,
+          members.iter().scan(1, |row, &id| {
+            let at = *row;
+            *row += builder.lines[id]
+              .as_deref()
+              .map_or(0, |line| line.matches('\n').count());
+            Some((id, at))
+          }),
+        )
+      });
       let index = builder.shared.script(source);
+      if let Some(map) = map {
+        builder
+          .shared
+          .maps
+          .borrow_mut()
+          .insert(format!("script-{index}.js"), map);
+      }
       chunked.insert(format!("script-{index}.js"), json!(members));
     }
     for (id, line) in builder.lines.iter_mut().enumerate() {
@@ -674,9 +710,16 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
   if classic {
     app.push_str("const $appsChunk=this.__appsChunk,$appsScripts=document.getElementsByTagName('script'),$appsClassic=(name,element)=>{__appsScript($appsScripts[element]);$appsChunk(name)};\n");
   }
-  for line in builder.lines.iter().flatten() {
-    app.push_str(line);
+  let mut rows = Vec::new();
+  let mut row = app.matches('\n').count();
+  for (id, line) in builder.lines.iter().enumerate() {
+    if let Some(line) = line {
+      rows.push((id, row));
+      row += line.matches('\n').count();
+      app.push_str(line);
+    }
   }
+  let map = (production && builder.shared.source_maps).then(|| joined(&pieces, rows.into_iter()));
   if !chunked.is_empty() {
     let _ = write!(
       app,
@@ -687,7 +730,46 @@ pub(super) fn bundle(entries: Vec<Entry>, realm: Realm, shared: Rc<Shared>) -> R
   } else if entries != [0] {
     let _ = write!(app, "return[{}];", json!(entries));
   }
-  Ok(app)
+  Ok((app, map))
+}
+
+// One source map for module lines at the given rows.
+fn joined(
+  pieces: &[Option<(SourceMap<'static>, u32)>],
+  rows: impl Iterator<Item = (usize, usize)>,
+) -> String {
+  let mut builder = SourceMapBuilder::default();
+  for (id, row) in rows {
+    let Some((map, column)) = &pieces[id] else {
+      continue;
+    };
+    let sources: Vec<_> = map
+      .get_sources()
+      .zip(map.get_source_contents())
+      .map(|(source, content)| builder.add_source_and_content(source, content.unwrap_or_default()))
+      .collect();
+    let names: Vec<_> = map.get_names().map(|name| builder.add_name(name)).collect();
+    for token in map.get_tokens() {
+      let line = token.get_dst_line();
+      // The factory code of a map starts after `$appsFactory=`.
+      let Some(at) = (if line == 0 {
+        (token.get_dst_col() + column).checked_sub("$appsFactory=".len() as u32)
+      } else {
+        Some(token.get_dst_col())
+      }) else {
+        continue;
+      };
+      builder.add_token(
+        row as u32 + line,
+        at,
+        token.get_src_line(),
+        token.get_src_col(),
+        token.get_source_id().map(|id| sources[id as usize]),
+        token.get_name_id().map(|id| names[id as usize]),
+      );
+    }
+  }
+  builder.into_sourcemap().to_json_string()
 }
 
 struct Slots<'a, 'b> {
@@ -881,22 +963,49 @@ impl<'a> Visit<'a> for Uses {
   }
 }
 
-fn factory(program: &Program, result: MinifierReturn, id: usize) -> Result<String> {
+// The code of a module factory. With source maps on, also the map from it to the module source.
+fn factory(
+  program: &Program,
+  result: MinifierReturn,
+  module: &Module,
+  flat: bool,
+) -> Result<(String, Option<(SourceMap<'static>, u32)>)> {
   let Some(Statement::ExpressionStatement(statement)) = program.body.first() else {
-    bail!("Missing module factory: {id}");
+    bail!("Missing module factory");
   };
   let Expression::AssignmentExpression(assignment) = &statement.expression else {
-    bail!("Invalid module factory: {id}");
+    bail!("Invalid module factory");
   };
   let mut codegen = Codegen::new()
     .with_options(CodegenOptions {
       minify: true,
       ascii_only: true,
       comments: CommentOptions::disabled(),
+      source_map_path: module.map.as_ref().map(|_| PathBuf::from("module")),
       ..CodegenOptions::default()
     })
     .with_scoping(result.scoping)
     .with_private_member_mappings(result.class_private_mappings);
-  codegen.print_expression(&assignment.right);
-  Ok(codegen.into_source_text())
+  let Some(input) = &module.map else {
+    codegen.print_expression(&assignment.right);
+    return Ok((codegen.into_source_text(), None));
+  };
+  let output = codegen.build(program);
+  let code = output
+    .code
+    .trim_end()
+    .strip_suffix(';')
+    .and_then(|code| code.strip_prefix("$appsFactory="))
+    .context("Invalid module factory")?
+    .to_owned();
+  // The module code starts on the second line of the factory source, or on the first for a flat module.
+  let mut input = input.clone();
+  if flat {
+    input["mappings"] = input["mappings"].as_str().unwrap_or_default()[1..].into();
+  }
+  let input = SourceMap::from_json_string(&input.to_string())
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?
+    .into_owned();
+  let map = output.map.map(|map| (map.into_owned().compose(input), 0));
+  Ok((code, map))
 }

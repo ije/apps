@@ -62,6 +62,9 @@ struct Shared {
   tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsConfig>>>>,
   browsers: RefCell<HashMap<PathBuf, Option<Rc<resolve::BrowserMap>>>>,
   webview: Cell<bool>,
+  source_maps: bool,
+  // The source maps of the scripts of a production build, by file name.
+  maps: RefCell<BBTreeMap<String, String>>,
 }
 
 struct TsConfig {
@@ -90,6 +93,21 @@ struct Loaders {
 }
 
 impl Shared {
+  // Keeps the map of a bundle that `script_source()` wraps.
+  fn keep_map(&self, name: String, map: Option<String>) {
+    if let Some(map) = map.and_then(|map| serde_json::from_str::<Value>(&map).ok()) {
+      let mut map = map;
+      let rows = script_source(&BBTreeMap::new(), true).matches('\n').count() - 1;
+      map["mappings"] = format!(
+        "{}{}",
+        ";".repeat(rows),
+        map["mappings"].as_str().unwrap_or_default()
+      )
+      .into();
+      self.maps.borrow_mut().insert(name, map.to_string());
+    }
+  }
+
   fn env(&self, realm: Realm) -> &Value {
     if realm == Realm::Main {
       &self.meta_env
@@ -178,7 +196,8 @@ impl Shared {
     // Reserve the index first: the chunk can reach itself again.
     let index = self.script(String::new());
     self.workers.borrow_mut().insert(key.clone(), index);
-    let app = bundle(vec![(key.0, None)], key.1, self.clone())?;
+    let (app, map) = bundle(vec![(key.0, None)], key.1, self.clone())?;
+    self.keep_map(format!("script-{index}.js"), map);
     self.scripts.borrow_mut()[index] =
       script_source(&BBTreeMap::from([("app.js".into(), app)]), true);
     Ok(index)
@@ -187,11 +206,13 @@ impl Shared {
   // The source of a bundled page, with its scripts bundled.
   fn html(self: &Rc<Self>, path: &Path) -> Result<String> {
     html::html(path, self)?.finish(|entries, realm| {
-      let app = bundle(entries, realm, self.clone())?;
-      Ok(self.script(script_source(
+      let (app, map) = bundle(entries, realm, self.clone())?;
+      let index = self.script(script_source(
         &BBTreeMap::from([("app.js".into(), app)]),
         true,
-      )))
+      ));
+      self.keep_map(format!("script-{index}.js"), map);
+      Ok(index)
     })
   }
 
@@ -778,6 +799,19 @@ pub fn compile(
   production: bool,
   cache: Option<Rc<Cache>>,
 ) -> Result<BBTreeMap<String, String>> {
+  compile_with_maps(entry, realm, inline, files, production, cache, false)
+}
+
+// Like `compile()`. A production build with `maps` also has a `<script>.map` file for each script.
+pub fn compile_with_maps(
+  entry: &Path,
+  realm: Realm,
+  inline: Option<String>,
+  files: Rc<RefCell<BTreeSet<PathBuf>>>,
+  production: bool,
+  cache: Option<Rc<Cache>>,
+  maps: bool,
+) -> Result<BBTreeMap<String, String>> {
   let root = entry.parent().context("Missing entry directory")?;
   let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
   let manifest = root
@@ -897,7 +931,8 @@ pub fn compile(
         vec![(entry.clone(), Some(code))],
         Realm::Main,
         shared.clone(),
-      )?,
+      )?
+      .0,
     )]);
     shared.finish(&mut output, entry.parent())?;
     let cached = cache
@@ -1002,6 +1037,7 @@ pub fn compile(
     files,
     production,
     cache,
+    source_maps: maps && production,
     ..Shared::default()
   });
   shared
@@ -1054,13 +1090,15 @@ pub fn compile(
     }
     Some(root.as_path())
   } else {
-    output.insert(
-      "app.js".into(),
-      bundle(vec![(entry.to_owned(), inline)], realm, shared.clone())?,
-    );
+    let (app, map) = bundle(vec![(entry.to_owned(), inline)], realm, shared.clone())?;
+    output.insert("app.js".into(), app);
+    shared.keep_map("app.js".into(), map);
     entry.parent().filter(|_| realm == Realm::Main)
   };
   shared.finish(&mut output, main)?;
+  for (name, map) in std::mem::take(&mut *shared.maps.borrow_mut()) {
+    output.insert(format!("{name}.map"), map);
+  }
   Ok(output)
 }
 

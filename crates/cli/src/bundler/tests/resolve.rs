@@ -877,3 +877,63 @@ fn tsconfig_extends_packages_and_arrays_and_sets_jsx_and_classes() {
   .unwrap();
   assert_eq!(run(false), "b(x):frag(y):1:true:mini i");
 }
+
+#[test]
+fn production_source_maps_point_to_source_lines() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    (
+      "lib.ts",
+      "type T = string;\nexport function fail(n: number): T {\n  // comment\n  throw new Error('flat ' + n);\n}\n",
+    ),
+    (
+      "late.ts",
+      "await 0;\n\nexport function late(): never {\n  throw new Error('late');\n}\n",
+    ),
+    (
+      "app.ts",
+      "import { fail } from './lib';\nimport { late } from './late';\nconst stack = (f: () => void) => { try { f(); } catch (error) { return (error as Error).stack; } };\nglobalThis.stacks = [stack(() => fail(1)), stack(late)];\n",
+    ),
+  ] {
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  let entry = dir.path().join("app.ts");
+  let files =
+    compile_with_maps(&entry, Realm::Main, None, Rc::default(), true, None, true).unwrap();
+  assert!(
+    !compile(&entry, Realm::Main, None, Rc::default(), true, None)
+      .unwrap()
+      .contains_key("app.js.map")
+  );
+  let engine = apps_runtime::host::context::JsContext::new(
+    apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+    Rc::default(),
+    apps_runtime::jsc::Role::Main,
+  )
+  .unwrap();
+  let mut app = files.clone();
+  app.remove("app.js.map");
+  engine.load_bundle(&app, "app.js").unwrap();
+  let map = oxc_sourcemap::SourceMap::from_json_string(&files["app.js.map"]).unwrap();
+  let table = map.generate_lookup_table();
+  for (index, (source, line)) in [("lib.ts", 3), ("late.ts", 3)].into_iter().enumerate() {
+    let stack = engine
+      .eval(&format!("globalThis.stacks[{index}]"), "test")
+      .unwrap();
+    let place = stack.lines().next().unwrap();
+    let mut parts = place.rsplitn(3, ':');
+    let column: u32 = parts.next().unwrap().parse().unwrap();
+    let row: u32 = parts.next().unwrap().parse().unwrap();
+    let token = map.lookup_token(&table, row - 1, column - 1).unwrap();
+    assert!(
+      map
+        .get_source(token.get_source_id().unwrap())
+        .unwrap()
+        .ends_with(source)
+        && token.get_src_line() == line,
+      "{stack} {}:{}",
+      token.get_src_line(),
+      token.get_src_col()
+    );
+  }
+}

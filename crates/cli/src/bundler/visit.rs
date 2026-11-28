@@ -637,7 +637,7 @@ impl Builder {
     let output = Codegen::new()
       .with_options(CodegenOptions {
         ascii_only: true,
-        source_map_path: (!self.shared.production).then(|| path.clone()),
+        source_map_path: (!self.shared.production || self.shared.source_maps).then(|| path.clone()),
         ..CodegenOptions::default()
       })
       .build(&program);

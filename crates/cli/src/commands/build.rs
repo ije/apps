@@ -6,6 +6,7 @@ use std::{
   time::Instant,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
   entry: &Path,
   out: &Path,
@@ -14,6 +15,7 @@ pub fn run(
   target: BuildTarget,
   bytecode: Option<bool>,
   aot: bool,
+  sourcemap: bool,
 ) -> Result<()> {
   let started = Instant::now();
   if rust.is_none() {
@@ -21,7 +23,23 @@ pub fn run(
       "Invalid runtime. Build the workspace or set APPS_RUNTIME to a matching executable",
     )?;
   }
-  let mut files = bundler::compile(entry, bundler::Realm::Main, None, Rc::default(), true, None)?;
+  let mut files = bundler::compile_with_maps(
+    entry,
+    bundler::Realm::Main,
+    None,
+    Rc::default(),
+    true,
+    None,
+    sourcemap,
+  )?;
+  let maps: Vec<_> = files
+    .iter()
+    .filter(|(name, _)| name.ends_with(".js.map"))
+    .map(|(name, map)| (name.clone(), map.clone()))
+    .collect();
+  for (name, _) in &maps {
+    files.remove(name);
+  }
   if let Some(source) = files.get("native.json") {
     let addons: std::collections::BTreeMap<String, PathBuf> = serde_json::from_str(source)?;
     for path in addons.values() {
@@ -85,6 +103,9 @@ pub fn run(
       })
       .as_deref(),
   )?;
+  for (name, map) in maps {
+    std::fs::write(out.join(&name), map).with_context(|| format!("Cannot write {name}"))?;
+  }
   println!(
     "apps: built {} bytes in {} ms → {}",
     bytes,

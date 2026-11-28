@@ -272,6 +272,8 @@ The allocator belongs to `apps-runtime`, so a Rust app cannot define another glo
 
 `apps run` reads the stderr of the app and maps places like `file:///app/main.ts:3:24` to the lines of the source files, with the source map of that module in the dev bundle. It reads a map only when a line names its module.
 
+`apps build --sourcemap` writes a source map for each script of the app, like `app.js.map` and `script-3.js.map`, to the output folder beside the app package, which doesn't hold them. They map the places in the stacks of the built app, like `app.js:3:88`, to the lines of the source files.
+
 With `APPS_TRACE_FCP=1`, the first frame with text or images prints its time. [fcp.mjs](../scripts/fcp.mjs) starts a built app several times and prints the median time from process start to that frame.
 
 `ELECTRON_RUN_AS_NODE=1` selects the [headless script runner](../crates/runtime/src/script.rs). It runs JavaScript with the supported Node APIs and no desktop windows. This also lets an app launch a bundled server chunk as a child process. `child_process.fork()` and `utilityProcess.fork()` start such a child with a JSON message channel on an extra descriptor.
