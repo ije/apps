@@ -510,7 +510,7 @@ fn window_open_and_modifier_clicks_ask_the_open_handler() {
     "import {contextBridge} from 'electron';contextBridge.exposeInMainWorld('api',{ok:1});",
   )
   .unwrap();
-  fs::write(dir.path().join("index.html"), "<a id='link' href='./child.html'>child</a><script type='module'>const link=document.getElementById('link');link.dispatchEvent(new MouseEvent('click',{metaKey:true,bubbles:true,cancelable:true}));link.dispatchEvent(new MouseEvent('click',{shiftKey:true,bubbles:true,cancelable:true}));open('./child.html');open(new URLSearchParams(location.search).get('file'));</script>").unwrap();
+  fs::write(dir.path().join("index.html"), "<a id='link' href='./child.html'>child</a><script type='module'>const link=document.getElementById('link');link.dispatchEvent(new MouseEvent('click',{metaKey:true,bubbles:true,cancelable:true}));link.dispatchEvent(new MouseEvent('click',{shiftKey:true,bubbles:true,cancelable:true}));link.dispatchEvent(new MouseEvent('click',{ctrlKey:true,bubbles:true,cancelable:true}));__appsDispatch('pointerdown',[link._id],{button:1,buttons:4});__appsDispatch('pointerup',[link._id],{button:1,buttons:0});open('./child.html');open(new URLSearchParams(location.search).get('file'));</script>").unwrap();
   fs::write(
     dir.path().join("child.html"),
     "<script type='module'>if(window.api?.ok!==1)throw Error('child preload');</script>",
@@ -530,14 +530,16 @@ fn window_open_and_modifier_clicks_ask_the_open_handler() {
     let loads = 0;
     app.whenReady().then(() => {
       const win = new BrowserWindow({show: false});
-      win.webContents.on('will-navigate', (_event, url) => seen.push(url));
+      win.webContents.on('will-navigate', (event, url) => { seen.push(url); event.preventDefault(); });
       win.webContents.setWindowOpenHandler(({disposition}) => {
         dispositions.push(disposition);
         return {action: 'allow', overrideBrowserWindowOptions: {show: false, webPreferences: {preload: path.join(__dirname, 'preload.ts')}}};
       });
       app.on('web-contents-created', (_event, contents) => contents.on('did-finish-load', () => {
-        if (++loads < 4) return;
-        app.exit(dispositions.join() === 'background-tab,new-window,foreground-tab,foreground-tab' && !seen.length ? 7 : 3);
+        // On macOS Ctrl+click is a context menu click, so it navigates the window like a plain click.
+        const mac = process.platform === 'darwin', want = ['background-tab', 'new-window', ...mac ? [] : ['background-tab'], 'background-tab', 'foreground-tab', 'foreground-tab'];
+        if (++loads < want.length) return;
+        app.exit(dispositions.join() === want.join() && seen.join() === (mac ? child : '') ? 7 : 3);
       }));
       win.loadFile('./index.html', {query: {file: pathToFileURL(path.join(__dirname, 'plain.html')).href}});
     });

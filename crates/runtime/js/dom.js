@@ -447,9 +447,9 @@
       else if ((type === 'submit' || type === 'image') && activator.form) activator.form.requestSubmit(activator);
       else if (type === 'file') pickFiles(activator);
       else if (tag === 'button' || tag === 'input') { if (type === 'reset' && activator.form) activator.form.reset(); invoke(activator, target); }
-      // As in Chrome, a modifier or middle click opens the link in a new window.
-      else if ((tag === 'a' || tag === 'area') && (event.metaKey || event.ctrlKey || event.shiftKey || event.button === 1 || !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? ''))) {
-        const tab = event.metaKey || event.ctrlKey || event.button === 1, name = activator.getAttribute('target') ?? '';
+      // As in Chrome, a modifier click opens the link in a new window. On macOS Ctrl makes it a context menu click.
+      else if ((tag === 'a' || tag === 'area') && (event.metaKey || event.shiftKey || event.ctrlKey && !navigator.platform.includes('Mac') || !/^(_self|_top|_parent)?$/i.test(activator.getAttribute('target') ?? ''))) {
+        const tab = event.metaKey || event.ctrlKey, name = activator.getAttribute('target') ?? '';
         openWindow(activator.href, /^_(self|top|parent)$/i.test(name) ? '' : name, '', tab ? event.shiftKey ? 'foreground-tab' : 'background-tab' : event.shiftKey ? 'new-window' : 'foreground-tab');
       }
       else if ((tag === 'a' || tag === 'area') && !activator.hasAttribute('download') && activator.protocol !== 'javascript:') location.assign(activator.href);
@@ -5798,7 +5798,7 @@
     if (ended) { pointerCapture = null; settleCapture(data); }
     if (name === 'pointerup' && press?.button === button) {
       const down = path(press.target), common = path(target).find(node => node.nodeType === 1 && down.includes(node)), detail = press.detail;
-      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))); }
+      if (!blocked && common?.isConnected) { if (button === 0) { fireClick(common, { ...init, detail }, true); if (detail === 2) dispatch(common, trusted(new MouseEvent('dblclick', { ...init, detail }))); } else if (dispatch(common, trusted(new PointerEvent('auxclick', { ...init, detail }))) && button === 1) { const link = path(common).find(node => /^(a|area)$/.test(node.localName) && node.hasAttribute('href')); if (link) openWindow(link.href, '', '', 'background-tab'); } }
     }
     if (ended) { selectionDrag = null; press = null; }
     // The press changes its own state, so only later changes check the hover.
