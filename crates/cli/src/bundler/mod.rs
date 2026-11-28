@@ -36,6 +36,8 @@ struct Builder {
   inlined: usize,
   package_roots: BTreeSet<PathBuf>,
   dynamic: BTreeSet<usize>,
+  // A value of a `browser` map resolves without the maps.
+  browsing: bool,
   shared: Rc<Shared>,
 }
 
@@ -60,7 +62,7 @@ struct Shared {
   process_entries: RefCell<BTreeSet<PathBuf>>,
   names: RefCell<HashMap<String, PathBuf>>,
   tsconfigs: RefCell<HashMap<PathBuf, Option<Rc<TsConfig>>>>,
-  browsers: RefCell<HashMap<PathBuf, Option<Rc<resolve::BrowserMap>>>>,
+  browsers: RefCell<HashMap<PathBuf, resolve::Browser>>,
   webview: Cell<bool>,
   source_maps: bool,
   // The source maps of the scripts of a production build, by file name.

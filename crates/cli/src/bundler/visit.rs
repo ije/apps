@@ -54,8 +54,9 @@ impl Builder {
       );
       return Ok(id);
     }
-    let dependency =
-      in_packages(&path) || self.package_roots.iter().any(|root| path.starts_with(root));
+    let dependency = in_packages(&path)
+      || path == Path::new(EMPTY)
+      || self.package_roots.iter().any(|root| path.starts_with(root));
     if inline.is_none()
       && path
         .extension()
@@ -132,7 +133,7 @@ impl Builder {
     let source = if let Some(source) = inline {
       source
     } else if path == Path::new(EMPTY) {
-      "const api={};export default api;export{api as 'module.exports'};".into()
+      "module.exports={};".into()
     } else if let Some((index, module, loaders)) = loader {
       self.shared.files.borrow_mut().insert(path.clone());
       let (code, source_type, map) = (|| -> Result<_> {

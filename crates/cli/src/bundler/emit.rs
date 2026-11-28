@@ -43,6 +43,7 @@ pub(super) fn bundle(
     inlined: 0,
     package_roots: BTreeSet::new(),
     dynamic: BTreeSet::new(),
+    browsing: false,
     shared,
   };
   let mut classic = false;

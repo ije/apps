@@ -172,21 +172,12 @@ impl Builder {
   ) -> Result<(PathBuf, Option<String>)> {
     let fields = entry_fields(self.realm == Realm::Renderer, require);
     if self.realm == Realm::Renderer
+      && !self.browsing
       && !specifier.starts_with(['.', '/', '#'])
       && let Some((root, map)) = self.browser(base)?
       && let Some((_, _, value)) = map.iter().find(|(key, _, _)| key == specifier)
     {
-      return match value {
-        Value::String(value) if value.starts_with('.') => {
-          Ok((self.mapped(resolve_file(&root.join(value), fields)?)?, None))
-        }
-        Value::String(value) if value != specifier => self.locate(base, value, require),
-        Value::Bool(false) => Ok((PathBuf::from(EMPTY), None)),
-        _ => bail!(
-          "Invalid browser field value for {specifier} in {}",
-          root.display()
-        ),
-      };
+      return self.browse(&root, base, value, require);
     }
     let builtin = |name: &str| {
       BUILTINS
@@ -318,7 +309,7 @@ impl Builder {
     if specifier.starts_with('.') || Path::new(specifier).is_absolute() {
       let path = base.join(specifier);
       let package = in_packages(&path);
-      let path = self.mapped(resolve_file(&path, fields)?)?;
+      let path = self.mapped(resolve_file(&path, fields)?, require)?;
       let root = path.parent().filter(|_| package).map(Path::to_owned);
       self.package_roots.extend(root.clone());
       self.shared.remember(resolution, (path.clone(), root, None));
@@ -440,7 +431,7 @@ impl Builder {
         .unwrap_or("index.js")
         .to_owned()
     };
-    let target = self.mapped(resolve_file(&directory.join(entry), fields)?)?;
+    let target = self.mapped(resolve_file(&directory.join(entry), fields)?, require)?;
     // Only package exports must stay inside their folder. App imports can reach symlinked packages.
     ensure!(
       imports || target.starts_with(&directory),
@@ -459,63 +450,81 @@ impl Builder {
 }
 
 impl Builder {
-  // The object form of the `browser` field of the package around a folder, for page code. Keys that are paths
-  // come with their resolved file.
-  fn browser(&self, folder: &Path) -> Result<Option<(PathBuf, Rc<BrowserMap>)>> {
-    let Some(root) = folder.ancestors().find(|root| {
-      self
-        .shared
-        .manifests
-        .borrow()
-        .contains_key(&root.join("package.json"))
-    }) else {
-      return Ok(None);
-    };
-    if let Some(map) = self.shared.browsers.borrow().get(root) {
-      return Ok(map.clone().map(|map| (root.to_owned(), map)));
+  // The object form of the `browser` field of the nearest package.json, for page code. Keys that name files come
+  // with their resolved file.
+  fn browser(&self, folder: &Path) -> Result<Browser> {
+    if let Some(found) = self.shared.browsers.borrow().get(folder) {
+      return Ok(found.clone());
     }
-    let manifest = self.shared.manifest(&root.join("package.json"))?;
-    let map = manifest["browser"].as_object().map(|map| {
-      Rc::new(
-        map
-          .iter()
-          .map(|(key, value)| {
-            let file = key
-              .starts_with('.')
-              .then(|| resolve_file(&root.join(key), entry_fields(true, false)).ok())
-              .flatten();
-            (key.clone(), file, value.clone())
-          })
-          .collect::<BrowserMap>(),
-      )
-    });
+    let found = match folder
+      .ancestors()
+      .find(|root| root.join("package.json").is_file())
+    {
+      Some(root) => {
+        let manifest = self.shared.manifest(&root.join("package.json"))?;
+        manifest["browser"].as_object().map(|map| {
+          let map = map
+            .iter()
+            .map(|(key, value)| {
+              let file = resolve_file(&root.join(key), entry_fields(true, false)).ok();
+              (key.clone(), file, value.clone())
+            })
+            .collect();
+          (root.to_owned(), Rc::new(map))
+        })
+      }
+      None => None,
+    };
     self
       .shared
       .browsers
       .borrow_mut()
-      .insert(root.to_owned(), map.clone());
-    Ok(map.map(|map| (root.to_owned(), map)))
+      .insert(folder.to_owned(), found.clone());
+    Ok(found)
   }
 
-  // A file of a package in page code, after the `browser` map of its package.
-  fn mapped(&self, file: PathBuf) -> Result<PathBuf> {
-    if self.realm != Realm::Renderer {
+  // The module that a value of a `browser` map names. Its own resolution skips the maps, so maps can't loop.
+  fn browse(
+    &mut self,
+    root: &Path,
+    base: &Path,
+    value: &Value,
+    require: bool,
+  ) -> Result<(PathBuf, Option<String>)> {
+    match value {
+      Value::String(value) if value.starts_with('.') => Ok((
+        resolve_file(&root.join(value), entry_fields(true, require))?,
+        None,
+      )),
+      Value::String(value) => {
+        self.browsing = true;
+        let found = self.locate(base, value, require);
+        self.browsing = false;
+        found
+      }
+      Value::Bool(false) => Ok((PathBuf::from(EMPTY), None)),
+      _ => bail!("Invalid browser field value {value} in {}", root.display()),
+    }
+  }
+
+  // A file in page code, after the `browser` map of its package.
+  fn mapped(&mut self, file: PathBuf, require: bool) -> Result<PathBuf> {
+    if self.realm != Realm::Renderer || self.browsing {
       return Ok(file);
     }
     let Some((root, map)) = self.browser(file.parent().unwrap_or(&file))? else {
       return Ok(file);
     };
-    match map.iter().find(|(_, key, _)| key.as_ref() == Some(&file)) {
-      Some((_, _, Value::String(value))) => {
-        resolve_file(&root.join(value), entry_fields(true, false))
-      }
-      Some((_, _, Value::Bool(false))) => Ok(PathBuf::from(EMPTY)),
-      Some((key, _, _)) => bail!(
-        "Invalid browser field value for {key} in {}",
-        root.display()
-      ),
-      None => Ok(file),
-    }
+    let Some((_, _, value)) = map.iter().find(|(_, key, _)| key.as_ref() == Some(&file)) else {
+      return Ok(file);
+    };
+    let (path, inline) = self.browse(&root, &root, value, require)?;
+    ensure!(
+      inline.is_none(),
+      "The browser field of {} maps a file to a built-in module",
+      root.display()
+    );
+    Ok(path)
   }
 }
 
@@ -523,6 +532,8 @@ impl Builder {
 pub(super) const EMPTY: &str = "apps:empty";
 
 pub(super) type BrowserMap = Vec<(String, Option<PathBuf>, Value)>;
+// The folder of a package.json and its `browser` map.
+pub(super) type Browser = Option<(PathBuf, Rc<BrowserMap>)>;
 
 pub(super) fn native_specifier(path: &Path) -> Result<String> {
   let components: Vec<_> = path.components().collect();

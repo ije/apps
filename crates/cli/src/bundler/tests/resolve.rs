@@ -993,3 +993,77 @@ fn production_source_maps_cover_pages_preloads_and_workers() {
     );
   }
 }
+
+#[test]
+fn browser_field_holds_after_rebuilds_and_in_the_app_package() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    (
+      "package.json",
+      r#"{"browser":{"path":false,"./node.js":"./web.js"}}"#,
+    ),
+    ("node.js", "export default 'node';"),
+    ("web.js", "export default 'web';"),
+    (
+      "node_modules/both/package.json",
+      r#"{"main":"index.js","browser":{"fs":false,"lib/a.js":"./lib/b.js","./lib/c.js":"other","x":"y","y":"x"}}"#,
+    ),
+    (
+      "node_modules/both/index.js",
+      "const {readFileSync} = require('fs'); module.exports = [typeof readFileSync, require('./lib/a.js'), require('./lib/c.js')].join(':');",
+    ),
+    ("node_modules/both/lib/a.js", "module.exports = 'a';"),
+    ("node_modules/both/lib/b.js", "module.exports = 'b';"),
+    ("node_modules/both/lib/c.js", "module.exports = 'c';"),
+    ("node_modules/other/package.json", "{}"),
+    ("node_modules/other/index.js", "module.exports = 'other';"),
+    (
+      "page.js",
+      "import both from 'both'; import {join} from 'path'; import where from './node.js'; globalThis.result = [both, typeof join, where].join(':');",
+    ),
+    ("cycle.js", "import 'both/x';"),
+  ] {
+    fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  let cache = Rc::new(Cache::default());
+  for production in [false, false, true] {
+    let files = compile(
+      &dir.path().join("page.js"),
+      Realm::Renderer,
+      None,
+      Rc::default(),
+      production,
+      (!production).then(|| cache.clone()),
+    )
+    .unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "test").unwrap();
+    assert_eq!(
+      engine.eval("result", "test").unwrap(),
+      "undefined:b:other:undefined:web"
+    );
+  }
+  fs::write(dir.path().join("cycle.js"), "import 'x';").unwrap();
+  fs::write(
+    dir.path().join("package.json"),
+    r#"{"browser":{"x":"y","y":"x"}}"#,
+  )
+  .unwrap();
+  assert!(
+    compile(
+      &dir.path().join("cycle.js"),
+      Realm::Renderer,
+      None,
+      Rc::default(),
+      false,
+      None
+    )
+    .is_err()
+  );
+}
