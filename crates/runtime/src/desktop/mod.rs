@@ -35,6 +35,8 @@ pub(crate) struct View {
   // The document revision that `title` was read at.
   titled: u64,
   preload: Option<Rc<JsContext>>,
+  // The bundled chunk of `webPreferences.preload`.
+  script: Option<String>,
   renderer: Option<Rc<JsContext>>,
   fullscreen: HtmlFullscreen,
   focused: bool,

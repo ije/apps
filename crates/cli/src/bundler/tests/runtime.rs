@@ -409,6 +409,52 @@ fn package_preload_exports_cross_isolated_contexts() {
 }
 
 #[test]
+fn window_preload_runs_after_the_package_preload() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("package.json"),
+    r#"{"preload":"./shared.ts"}"#,
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("shared.ts"),
+    "globalThis.order = ['package'];",
+  )
+  .unwrap();
+  fs::write(dir.path().join("preload.ts"), "import {contextBridge} from 'electron';order.push('window');contextBridge.exposeInMainWorld('api',{order:()=>order.join(),node:process.versions.node});").unwrap();
+  fs::write(dir.path().join("index.html"), "<script type='module'>const want=new URLSearchParams(location.search).get('preload')==='1';if(want?window.api?.order()!=='package,window'||api.node!=='24.0.0':'api' in window)throw Error('window preload '+location.search);</script>").unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, r#"
+    import {app, BrowserWindow} from 'electron';
+    import path from 'node:path';
+    import {fileURLToPath} from 'node:url';
+    app.whenReady().then(async () => {
+      const options = {show: false, webPreferences: {sandbox: true, preload: path.join(__dirname, 'preload')}};
+      const windows = [
+        new BrowserWindow(options),
+        new BrowserWindow({webPreferences: {preload: import.meta.resolve('./preload.ts')}}),
+        new BrowserWindow({webPreferences: {preload: fileURLToPath(new URL('./preload.ts', import.meta.url))}}),
+      ];
+      for (const win of windows) await win.loadFile('./index.html', {query: {preload: '1'}});
+      await windows[0].loadURL('data:text/html,<script type="module">if("api" in window)throw Error("HTML string")</script>');
+      await new BrowserWindow().loadFile('./index.html');
+      app.exit(7);
+    });
+  "#).unwrap();
+  for production in [false, true] {
+    let files = compile(&entry, Realm::Main, None, Rc::default(), production, None).unwrap();
+    assert_eq!(
+      apps_runtime::desktop::Desktop::new(&files)
+        .unwrap()
+        .check()
+        .unwrap(),
+      7,
+      "production={production}"
+    );
+  }
+}
+
+#[test]
 fn package_preload_validates_metadata_and_runs_without_imports() {
   let dir = tempfile::tempdir().unwrap();
   let entry = dir.path().join("main.ts");

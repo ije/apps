@@ -991,6 +991,37 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
           .alloc_str(&format!("apps:///script-{index}.js"));
         arguments[0] = Expression::new_string_literal(source.span(), value, None, &self.ast).into();
       }
+      fn named<'e, 'a>(
+        object: &'e mut ObjectExpression<'a>,
+        name: &str,
+      ) -> Option<&'e mut Expression<'a>> {
+        object
+          .properties
+          .iter_mut()
+          .find_map(|property| match property {
+            ObjectPropertyKind::ObjectProperty(property)
+              if property.key.is_specific_static_name(name) =>
+            {
+              Some(&mut property.value)
+            }
+            _ => None,
+          })
+      }
+      if self.builder.realm == Realm::Main
+        && let Expression::ObjectExpression(options) = &mut *expression
+        && let Some(Expression::ObjectExpression(preferences)) = named(options, "webPreferences")
+        && let Some(preload) = named(preferences, "preload")
+        && let Some(path) = self.local_path(preload)
+      {
+        let path = resolve_file(&path, entry_fields(false, false))
+          .with_context(|| format!("Cannot find the preload {}", path.display()))?;
+        self.cacheable = false;
+        let index = self.builder.shared.chunk(path, Realm::Preload)?;
+        let value = self
+          .allocator
+          .alloc_str(&format!("apps:///script-{index}.js"));
+        *preload = Expression::new_string_literal(preload.span(), value, None, &self.ast);
+      }
       if let Expression::NewExpression(url) = expression
         && url.callee.is_specific_id("URL")
         && let [
