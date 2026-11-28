@@ -25,7 +25,14 @@ pub struct Reader {
   stopped: OwnedFd,
 }
 
-pub struct Child(std::process::Child);
+pub struct Child {
+  process: std::process::Child,
+  // Ready when the PTY is hung up.
+  stopped: OwnedFd,
+}
+
+/// A program that still runs this long after a hangup gets `SIGKILL`.
+const KILL: Duration = Duration::from_secs(1);
 
 pub struct Program {
   pub pty: Pty,
@@ -152,6 +159,7 @@ pub fn spawn(
     stopped,
   };
   let writer = master.try_clone()?;
+  let hung_up = reader.stopped.try_clone()?;
   let child = command.spawn()?;
   Ok(Program {
     pty: Pty {
@@ -161,7 +169,10 @@ pub fn spawn(
     reader,
     writer,
     pid: child.id(),
-    child: Child(child),
+    child: Child {
+      process: child,
+      stopped: hung_up,
+    },
   })
 }
 
@@ -212,13 +223,18 @@ impl Reader {
 }
 
 impl Child {
-  /// Waits without reaping, so the PID stays ours until `reap`.
+  /// Waits without reaping, so the PID stays ours until `reap`. After a hangup, the process group gets
+  /// `SIGKILL` when the program still runs after `KILL`.
   pub fn wait(&self) {
+    let pid = self.process.id() as i32;
+    if self.exited(None) == Some(false) && self.exited(Some(KILL)) == Some(false) {
+      unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     while unsafe {
       libc::waitid(
         libc::P_PID,
-        self.0.id() as _,
+        pid as _,
         &mut info,
         libc::WEXITED | libc::WNOWAIT,
       )
@@ -227,12 +243,88 @@ impl Child {
     {}
   }
 
+  // Without a time, waits for the exit or the hangup. With a time, waits only for the exit. `None` when the
+  // system can't wait for the process.
+  #[cfg(target_os = "macos")]
+  fn exited(&self, time: Option<Duration>) -> Option<bool> {
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+      return None;
+    }
+    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+    let event = |ident, filter, fflags| libc::kevent {
+      ident,
+      filter,
+      flags: libc::EV_ADD | libc::EV_ONESHOT,
+      fflags,
+      data: 0,
+      udata: std::ptr::null_mut(),
+    };
+    let mut changes = vec![event(
+      self.process.id() as _,
+      libc::EVFILT_PROC,
+      libc::NOTE_EXIT,
+    )];
+    if time.is_none() {
+      changes.push(event(self.stopped.as_raw_fd() as _, libc::EVFILT_READ, 0));
+    }
+    let timeout = time.map(|time| libc::timespec {
+      tv_sec: time.as_secs() as _,
+      tv_nsec: time.subsec_nanos() as _,
+    });
+    let timeout = timeout
+      .as_ref()
+      .map_or(std::ptr::null(), |time| time as *const _);
+    let mut out: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+    let count = unsafe {
+      libc::kevent(
+        queue.as_raw_fd(),
+        changes.as_ptr(),
+        changes.len() as _,
+        out.as_mut_ptr(),
+        2,
+        timeout,
+      )
+    };
+    match count {
+      // A process that already ended can't be watched.
+      ..0 => (Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(true),
+      0 => Some(false),
+      _ => Some(out[..count as usize].iter().any(|event| {
+        event.filter == libc::EVFILT_PROC
+          || event.flags & libc::EV_ERROR != 0 && event.data == libc::ESRCH as _
+      })),
+    }
+  }
+
+  #[cfg(not(target_os = "macos"))]
+  fn exited(&self, time: Option<Duration>) -> Option<bool> {
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, self.process.id(), 0) };
+    if process < 0 {
+      return None;
+    }
+    let process = unsafe { OwnedFd::from_raw_fd(process as _) };
+    let mut fds = [process.as_raw_fd(), self.stopped.as_raw_fd()].map(|fd| libc::pollfd {
+      fd,
+      events: libc::POLLIN,
+      revents: 0,
+    });
+    let timeout = time.map_or(-1, |time| time.as_millis() as i32);
+    let count = if time.is_some() { 1 } else { 2 };
+    while unsafe { libc::poll(fds.as_mut_ptr(), count, timeout) } < 0 {
+      if Error::last_os_error().kind() != ErrorKind::Interrupted {
+        return None;
+      }
+    }
+    Some(fds[0].revents != 0)
+  }
+
   /// Processes that keep the PTY open go on without the program.
   pub fn end_rest(&self) {}
 
   /// The exit code, or the name of the signal, like `Terminated: 15`.
   pub fn reap(mut self) -> (Option<u32>, Option<String>) {
-    let Ok(status) = self.0.wait() else {
+    let Ok(status) = self.process.wait() else {
       return (None, None);
     };
     let Some(signal) = status.signal() else {
