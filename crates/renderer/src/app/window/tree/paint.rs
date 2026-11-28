@@ -434,6 +434,11 @@ impl Tree {
       window.scope(Scope::Clip(Some(mask)), |window| {
         self.paint_node(index, true, window)
       });
+      // WARNING: the mask comes from prepaint, which has no effect layers. In a layer it holds the clips from
+      // outside the layer, which can cut the box where the paint around it cuts nothing.
+      if !window.scene.at_root() {
+        window.cull();
+      }
     }
     self.layers.insert(context, list);
   }

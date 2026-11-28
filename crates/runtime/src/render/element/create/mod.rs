@@ -211,6 +211,9 @@ pub(super) fn create(
       scope,
       hashed(positioner),
     );
+  }
+  // The margins of the boxes in a block collapse through it by the display of its parent.
+  if matches!(position, "absolute" | "fixed") || matches!(display, "block" | "list-item") {
     reader.log(
       Query::FlatParent,
       depth,

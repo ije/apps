@@ -991,10 +991,9 @@ impl Tree {
         }
         self.calm(index, visited);
         self.relist(index, visited, (by, was, placement.mask), window);
-        self.nests |= self.slots[index as usize]
-          .events
-          .as_ref()
-          .is_some_and(|events| events.scroll.is_some());
+        let slot = &self.slots[index as usize];
+        self.nests |=
+          slot.nests || (slot.events.as_ref()).is_some_and(|events| events.scroll.is_some());
         let slot = &mut self.slots[index as usize];
         // Paint places the box where its hooks moved it, like a translate, so the scroll moves that place.
         slot.painted.origin += by;
