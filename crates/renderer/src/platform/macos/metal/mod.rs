@@ -1416,7 +1416,9 @@ impl PageStore for Pages {
   }
 
   fn trim(&mut self) {
-    self.pages.iter_mut().for_each(PageList::trim);
+    for list in &mut self.pages {
+      list.trim();
+    }
   }
 }
 

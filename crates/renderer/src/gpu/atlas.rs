@@ -437,13 +437,14 @@ impl<T> PageList<T> {
     true
   }
 
-  pub fn trim(&mut self) {
-    if let Some(index) = self.spare.take()
-      && self.is_empty(index)
-    {
+  // True when it dropped a page.
+  pub fn trim(&mut self) -> bool {
+    let index = self.spare.take().filter(|&index| self.is_empty(index));
+    if let Some(index) = index {
       self.pages[index] = None;
       self.free.push(index);
     }
+    index.is_some()
   }
 
   pub fn allocate(

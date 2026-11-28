@@ -1222,7 +1222,13 @@ impl PageStore for Pages {
   }
 
   fn trim(&mut self) {
-    self.pages.iter_mut().for_each(PageList::trim);
-    self.generation += 1;
+    if self
+      .pages
+      .iter_mut()
+      .map(PageList::trim)
+      .fold(false, |a, b| a | b)
+    {
+      self.generation += 1;
+    }
   }
 }
