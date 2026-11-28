@@ -734,7 +734,7 @@ fn export_conditions_follow_the_build_mode_and_module() {
   fs::create_dir_all(&package).unwrap();
   fs::write(
     package.join("package.json"),
-    r#"{"exports":{"./development":{"types":"./a.d.ts","development":"./true.js","production":"./false.js","default":"./fallback.js"},"./module":{"module":"./esm.js","default":"./other.js"}}}"#,
+    r#"{"exports":{"./development":{"types":"./a.d.ts","development":"./true.js","production":"./false.js","default":"./fallback.js"},"./module":{"module":"./esm.js","require":"./other.js","default":"./other.js"}}}"#,
   )
   .unwrap();
   for (name, source) in [
@@ -749,10 +749,10 @@ fn export_conditions_follow_the_build_mode_and_module() {
   let entry = dir.path().join("app.js");
   fs::write(
     &entry,
-    "import dev from 'esm-env/development';import kind from 'esm-env/module';globalThis.result=dev+':'+kind",
+    "import dev from 'esm-env/development';import kind from 'esm-env/module';import {createRequire} from 'node:module';const require=createRequire(import.meta.url);globalThis.result=dev+':'+kind+':'+(require('esm-env/module')===kind)",
   )
   .unwrap();
-  for (production, expected) in [(false, "true:module"), (true, "false:module")] {
+  for (production, expected) in [(false, "true:module:true"), (true, "false:module:true")] {
     let files = compile(&entry, Realm::Main, None, Rc::default(), production, None).unwrap();
     let engine = apps_runtime::host::context::JsContext::new(
       apps_runtime::jsc::JavaScriptCore::load().unwrap(),

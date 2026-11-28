@@ -391,13 +391,14 @@ impl Builder {
     let metadata = self.shared.manifest(&package_file)?;
     let entry = if let Some(exports) = metadata.get(if imports { "imports" } else { "exports" }) {
       let (renderer, production) = (self.realm == Realm::Renderer, self.shared.production);
-      // The package decides the order. Like esbuild, `module` applies to imports only.
+      // The package decides the order. Like esbuild, `module` applies to `require()` too, so a package has one copy.
       let condition = |name: &str| match name {
         "default" => true,
         "browser" => renderer,
         "node" | "module-sync" | "node-addons" => !renderer,
         "require" => require,
-        "import" | "module" => !require,
+        "import" => !require,
+        "module" => true,
         "production" => production,
         "development" => !production,
         _ => false,
