@@ -1355,9 +1355,11 @@ fn native_input_reaches_pages_with_hidden_hooks() {
       "test",
     )
     .unwrap();
-  let data = r#"{"pointerId":1,"pointerType":"mouse","clientX":0,"clientY":0,"buttons":1}"#;
-  for name in ["\"pointerdown\"", "\"pointerup\""] {
-    page.call("__appsDispatch", &[name, &ids, data]).unwrap();
+  for (name, buttons) in [("\"pointerdown\"", 1), ("\"pointerup\"", 0)] {
+    let data = format!(
+      r#"{{"pointerId":1,"pointerType":"mouse","clientX":0,"clientY":0,"buttons":{buttons}}}"#
+    );
+    page.call("__appsDispatch", &[name, &ids, &data]).unwrap();
   }
   page.eval("i.focus()", "test").unwrap();
   page.call("__appsInput", &["\"ab\""]).unwrap();
@@ -1365,6 +1367,6 @@ fn native_input_reaches_pages_with_hidden_hooks() {
     page
       .eval("[Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')).length, ...log].join()", "test")
       .unwrap(),
-    "0,pointerdown:true,mousedown:true,focus:true,mouseup:true,click:true,input:true:ab"
+    "0,pointerdown:true,mousedown:true,focus:true,pointerup:true,mouseup:true,click:true,input:true:ab"
   );
 }
