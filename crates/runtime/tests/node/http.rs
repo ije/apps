@@ -251,3 +251,14 @@ fn gunzip_takes_a_numeric_flush_option() {
 fn process_has_the_node_to_string_tag() {
   run("__apps.assert.strictEqual(Object.prototype.toString.call(process),'[object process]');");
 }
+
+#[test]
+fn url_search_params_subclasses_can_override_keys_and_entries() {
+  run(
+    r#"
+        const {assert}=__apps;
+        class Params extends URLSearchParams{keys(){return [...new Set(super.keys())].values();}*entries(){for(const name of this.keys())yield [name,this.get(name)];}}
+        assert.deepStrictEqual([...new Params([['a','1'],['a','2'],['b','3']]).entries()],[['a','1'],['b','3']]);
+    "#,
+  );
+}

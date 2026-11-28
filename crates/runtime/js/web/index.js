@@ -244,9 +244,9 @@ globalThis.__appsWeb = (call, codec) => {
     }
     sort() { params.get(this).list.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); updateParams(this); }
     *entries() { for (let i = 0; i < params.get(this).list.length; i++) yield params.get(this).list[i].slice(); }
-    *keys() { for (const [key] of this) yield key; }
-    *values() { for (const [, value] of this) yield value; }
-    forEach(fn, thisArg) { for (const [key, value] of this) fn.call(thisArg, value, key, this); }
+    *keys() { for (let i = 0; i < params.get(this).list.length; i++) yield params.get(this).list[i][0]; }
+    *values() { for (let i = 0; i < params.get(this).list.length; i++) yield params.get(this).list[i][1]; }
+    forEach(fn, thisArg) { for (let i = 0; i < params.get(this).list.length; i++) { const [key, value] = params.get(this).list[i]; fn.call(thisArg, value, key, this); } }
     [Symbol.iterator]() { return this.entries(); }
     toString() { return params.get(this).list.map(([name, value]) => `${form(name)}=${form(value)}`).join('&'); }
   }
