@@ -453,7 +453,6 @@ impl Scene {
   }
 
   // The window regions to draw again, or `None` for the whole window.
-  #[cfg(any(target_os = "macos", target_os = "linux", test))]
   pub(crate) fn damage_regions(
     &self,
     window: [u32; 2],

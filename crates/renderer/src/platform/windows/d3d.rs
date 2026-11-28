@@ -457,6 +457,8 @@ pub(crate) struct Renderer {
   background: [f32; 4],
   size: [u32; 2],
   surface: Option<Surface>,
+  // The window shows the last scene, drawn whole at this size.
+  shown: bool,
   pool: Pool<Image>,
   frame: RenderFrame,
   pub snapshots: Vec<crate::Snapshot>,
@@ -475,6 +477,7 @@ impl Renderer {
       background: [0., 0., 0., f32::from(u8::from(!transparent))],
       size,
       surface: Some(surface),
+      shown: false,
       pool: Pool::default(),
       frame: RenderFrame::default(),
       snapshots: Vec::new(),
@@ -486,6 +489,7 @@ impl Renderer {
   }
 
   pub fn set_background(&mut self, color: Color) {
+    self.shown = false;
     self.background = match self.opaque {
       true => [color.r, color.g, color.b, 1.],
       false => [
@@ -503,6 +507,7 @@ impl Renderer {
       return Ok(());
     }
     self.size = size;
+    self.shown = false;
     let Some(surface) = &mut self.surface else {
       return Ok(());
     };
@@ -560,7 +565,17 @@ impl Renderer {
       }
       self.gpu = gpu;
       self.surface = Some(Surface::new(&self.gpu, self.hwnd, self.size, self.opaque)?);
+      self.shown = false;
     }
+    // Nothing changed, so the window keeps its last frame.
+    if self.shown
+      && !capture
+      && !scene.shots.iter().any(|shot| shot.read)
+      && (scene.damage_regions(self.size, &[])).is_some_and(|damage| damage.is_empty())
+    {
+      return Ok(None);
+    }
+    self.shown = false;
     let mut frame = mem::take(&mut self.frame);
     frame.record(scene, self.size, self.gpu.max_side as u32, true);
     let encoded = self.encode(&frame);
@@ -586,6 +601,7 @@ impl Renderer {
     // The pacing thread times frames, so presents don't wait for a vertical blank.
     // SAFETY: presents the back buffer that was just drawn.
     unsafe { surface.chain.Present(0, DXGI_PRESENT(0)) }.ok()?;
+    self.shown = true;
     Ok(pixels)
   }
 
