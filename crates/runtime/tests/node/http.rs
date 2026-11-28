@@ -42,13 +42,17 @@ dyBw+hJbiBUtFpMMtVxJadF5nkNvvVw9Y5LHIfpTsQQAlrZT9XEW4J4G
 ";
 
 fn run(source: &str) {
+  run_as(Role::Main, source);
+}
+
+fn run_as(role: Role, source: &str) {
   static EXTRA: std::sync::Once = std::sync::Once::new();
   EXTRA.call_once(|| {
     let path = std::env::temp_dir().join(format!("apps-http-test-{}.pem", std::process::id()));
     std::fs::write(&path, EXTRA_CERT).unwrap();
     unsafe { std::env::set_var("NODE_EXTRA_CA_CERTS", path) };
   });
-  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), role).unwrap();
   engine.eval(&format!("globalThis.result='pending';(async()=>{{{source}}})().then(()=>result='ok',e=>result=String(e)+'\\n'+e.stack);"), "http").unwrap();
   let deadline = Instant::now() + Duration::from_secs(60);
   loop {
@@ -511,5 +515,35 @@ fn paused_responses_stop_reading() {
         assert.ok(res.socket.bytesRead<1<<20,`read ${res.socket.bytesRead} bytes ahead`);
         res.destroy();server.close();
     "#,
+  );
+}
+
+#[test]
+fn proxy_agents_can_rebuild_the_head() {
+  run(
+    r#"
+        const {assert,http}=__apps,req=http.request({host:'127.0.0.1',port:1,agent:false});req.on('error',()=>{});
+        req._header=null;req.path='http://example.test/a';req._implicitHeader();
+        assert.ok(req._header.startsWith('GET http://example.test/a HTTP/1.1\r\n'));req.destroy();
+    "#,
+  );
+}
+
+#[test]
+fn preload_fetch_does_not_trust_extra_certificates() {
+  let extra = tls_server(EXTRA_CERT, EXTRA_KEY, None);
+  let source = format!("const extra={extra};")
+    + r#"
+        const {assert,https}=__apps;
+        assert.strictEqual(await new Promise((resolve,reject)=>https.get({host:'127.0.0.1',port:extra,agent:false},res=>{res.resume();res.on('end',()=>resolve('ok'));}).on('error',reject)),'ok');
+        const failed=await fetch(`https://127.0.0.1:${extra}/`).then(()=>'trusted',error=>error.message);
+        assert.match(failed,/UnknownIssuer/);
+    "#;
+  run_as(Role::Preload(1), &source);
+  run(
+    &(format!("const extra={extra};")
+      + r#"
+        const {assert}=__apps;assert.strictEqual((await fetch(`https://127.0.0.1:${extra}/`)).status,200);
+    "#),
   );
 }

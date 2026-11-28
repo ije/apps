@@ -275,6 +275,7 @@ globalThis.__appsHTTP = (serve, stream, EventEmitter, net) => {
       if(!this._wrote&&!this._header)this._length=chunk==null?0:typeof chunk==='string'?Buffer.byteLength(chunk,encoding||'utf8'):chunk.byteLength;
       super.end(chunk,encoding,callback);return this;
     }
+    _implicitHeader(){this._header='';this._head();}
     _send(){if(!this._header)this._head();if(this._sent)return true;this._sent=true;return this.socket.write(this._header,'latin1');}
     _write(chunk,encoding,done){
       const socket=this.socket;
@@ -326,8 +327,7 @@ globalThis.__appsHTTP = (serve, stream, EventEmitter, net) => {
       super();
       if(protocols&&typeof protocols==='object'&&!Array.isArray(protocols)){options=protocols;protocols=undefined;}
       const list=[].concat(protocols??[]);
-      // A runtime WebSocket without the options form reads this object as its protocol list.
-      this._socket=url instanceof globalThis.WebSocket?url:new globalThis.WebSocket(url,options?.headers?{protocols:list,headers:options.headers,[Symbol.iterator]:()=>list[Symbol.iterator]()}:list);this._socket.binaryType='arraybuffer';for(const type of ['open','error','close','message'])this._socket.addEventListener(type,event=>{if(type==='message')this.emit(type,Buffer.from(event.data),typeof event.data!=='string');else if(type==='close')this.emit(type,event.code,Buffer.from(event.reason));else this.emit(type,event);});}
+      this._socket=url instanceof globalThis.WebSocket?url:new globalThis.WebSocket(url,options?.headers?{protocols:list,headers:options.headers}:list);this._socket.binaryType='arraybuffer';for(const type of ['open','error','close','message'])this._socket.addEventListener(type,event=>{if(type==='message')this.emit(type,Buffer.from(event.data),typeof event.data!=='string');else if(type==='close')this.emit(type,event.code,Buffer.from(event.reason));else this.emit(type,event);});}
     get readyState(){return this._socket.readyState;}get bufferedAmount(){return this._socket.bufferedAmount;}get protocol(){return this._socket.protocol;}
     send(data,options,callback){if(typeof options==='function')callback=options;try{this._socket.send(data);callback?.();}catch(error){if(callback)callback(error);else throw error;}}
     close(code,reason){this._socket.close(code,reason);}terminate(){this._socket.close();}

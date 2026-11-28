@@ -412,6 +412,8 @@ impl Drop for Fetch {
 
 pub struct State {
   renderer: bool,
+  // Main-process contexts trust NODE_EXTRA_CA_CERTS in fetch and WebSocket, as Node.js does. Pages and preloads don't.
+  node: bool,
   platform: crate::web::platform::State,
   servers: crate::web::serve::State,
   sockets: crate::web::websocket::State,
@@ -460,11 +462,13 @@ pub(crate) fn url(input: &str, base: Option<&str>, set: Option<(&str, &str)>) ->
 impl State {
   pub(crate) fn new(
     renderer: bool,
+    node: bool,
     assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     run_worker: crate::web::worker::Run,
   ) -> Self {
     Self {
       renderer,
+      node,
       platform: Default::default(),
       servers: Default::default(),
       sockets: Default::default(),
@@ -534,7 +538,7 @@ impl State {
         let mut body = bytes::Bytes::from(bytes(&args[0]["body"])?);
         let redirect = args[0]["redirect"].as_str().unwrap_or("follow").to_owned();
         let network = network()?;
-        let renderer = self.renderer;
+        let (renderer, node) = (self.renderer, self.node);
         let agent = self
           .agent
           .get_or_insert_with(|| {
@@ -542,7 +546,7 @@ impl State {
               .pool_timer(hyper_util::rt::TokioTimer::new())
               .build(hyper_rustls::HttpsConnector::new(
                 Connector(renderer),
-                tls(!renderer),
+                tls(node),
                 false,
                 Arc::new(hyper_rustls::DefaultServerNameResolver::default()),
               ))
@@ -719,7 +723,7 @@ impl State {
         Some(("serve", op)) => self
           .servers
           .call(op, args, &mut self.sockets, &mut self.tcp),
-        Some(("socket", op)) => self.sockets.call(op, args, self.renderer),
+        Some(("socket", op)) => self.sockets.call(op, args, self.renderer, self.node),
         Some(("crypto", op)) => crate::web::crypto::call(op, args),
         Some(("worker", op)) => self.workers.call(op, args),
         Some(("tcp", op)) => self.tcp.call(op, args),
