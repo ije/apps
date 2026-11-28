@@ -275,10 +275,11 @@ globalThis.__appsChildProcess = (call, EventEmitter, stream, fail, view) => {
     let id = null, referenced = true;
     const readable = new stream.Readable({
       read() {
-        if (id === null) { id = call('child.input'); children.set(id, { child: { fd0: readable, stdio: [], emit() {}, get _unreferenced() { return !referenced || readable.destroyed || !readable.readableFlowing && !readable.listenerCount('readable'); } } }); }
+        // Without stdin, like a closed descriptor 0, the stream ends at once.
+        if (id === null) { id = call('child.input') ?? -1; if (id < 0) return this.push(null); children.set(id, { child: { fd0: readable, stdio: [], emit() {}, get _unreferenced() { return !referenced || readable.destroyed || !readable.readableFlowing && !readable.listenerCount('readable'); } } }); }
         else if (this._paused) { this._paused = false; call('child.pause', id, 'fd0', false); }
       },
-      destroy(error, callback) { if (id !== null) call('child.destroy', id, 'fd0'); callback(error); },
+      destroy(error, callback) { if (id > 0) call('child.destroy', id, 'fd0'); callback(error); },
     });
     return Object.assign(readable, { fd: 0, ref() { referenced = true; return this; }, unref() { referenced = false; return this; } });
   };

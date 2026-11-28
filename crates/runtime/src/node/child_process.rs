@@ -721,11 +721,16 @@ impl State {
         Ok(json!(process.kill(signal)?))
       }
       "input" => {
-        // A `File` and not `io::stdin()`, whose reader methods would add code.
+        // On Unix a `File`, since the methods of `io::stdin()` add code. Windows keeps `io::stdin()`, which reads a
+        // console as UTF-8 and a missing handle as empty.
         #[cfg(unix)]
-        let stdin = || std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned();
+        let Ok(stdin) = std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned() else {
+          return Ok(Value::Null);
+        };
+        #[cfg(unix)]
+        let stdin: Box<dyn Read + Send> = Box::new(std::fs::File::from(stdin));
         #[cfg(windows)]
-        let stdin = || std::os::windows::io::AsHandle::as_handle(&io::stdin()).try_clone_to_owned();
+        let stdin: Box<dyn Read + Send> = Box::new(io::stdin());
         let (sender, receiver) = mpsc::sync_channel(8);
         let mut process = Process::new(None, receiver, false);
         process.pipe_out(
@@ -733,7 +738,7 @@ impl State {
           &Waker::current(),
           #[cfg(unix)]
           Vec::new(),
-          vec![("fd0", Box::new(std::fs::File::from(stdin()?)))],
+          vec![("fd0", stdin)],
         )?;
         Ok(json!(self.add(process)))
       }
