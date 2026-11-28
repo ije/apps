@@ -899,7 +899,7 @@ impl Desktop {
     if let Some(at) = api.shrink_at()
       && shrinking.get().is_none_or(|armed| at < armed)
     {
-      shrink_when_quiet(runtime.clone(), cx, at);
+      shrink_when_quiet(runtime.clone(), cx, at, None);
     }
     match result {
       Ok(Some(delay)) => {
@@ -1177,7 +1177,13 @@ fn scripted<R>(cx: Option<&mut App>, f: impl FnOnce() -> R) -> R {
   }
 }
 
-fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App, at: Instant) {
+// `before` is the frame count 1 s before the deadline.
+fn shrink_when_quiet(
+  runtime: Rc<RefCell<Desktop>>,
+  cx: &mut App,
+  at: Instant,
+  before: Option<u64>,
+) {
   let (api, shrinking) = {
     let app = runtime.borrow();
     (app.api.clone(), app.shrinking.clone())
@@ -1194,64 +1200,64 @@ fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App, at: Instant) {
       .sum()
   };
   shrinking.set(Some(at));
-  // Count the frames of the last second before the deadline.
-  let count = at.checked_sub(Duration::from_secs(1)).unwrap_or(at);
-  cx.timer(count.saturating_duration_since(Instant::now()), move |cx| {
+  let delay = match before {
+    Some(_) => Duration::from_secs(1),
+    None => (at.checked_sub(Duration::from_secs(1)).unwrap_or(at))
+      .saturating_duration_since(Instant::now()),
+  };
+  cx.timer(delay, move |cx| {
     if shrinking.get() != Some(at) {
       return;
     }
-    let before = frames(&runtime, cx);
-    cx.timer(Duration::from_secs(1), move |cx| {
-      if shrinking.get() != Some(at) {
-        return;
+    let Some(before) = before else {
+      let before = frames(&runtime, cx);
+      return shrink_when_quiet(runtime, cx, at, Some(before));
+    };
+    shrinking.set(None);
+    // Defer GC during animation: it blocks rendering. Allow caret-only frames so focused fields cannot
+    // prevent GC.
+    if frames(&runtime, cx).saturating_sub(before) > 4 {
+      return shrink_when_quiet(runtime, cx, Instant::now(), None);
+    }
+    if !api.shrink_due() {
+      if let Some(next) = api.shrink_at() {
+        shrink_when_quiet(runtime, cx, next, None);
       }
-      shrinking.set(None);
-      // Defer GC during animation: it blocks rendering. Allow caret-only frames so focused fields cannot
-      // prevent GC.
-      if frames(&runtime, cx).saturating_sub(before) > 4 {
-        return shrink_when_quiet(runtime, cx, Instant::now());
+      return;
+    }
+    api.shrink();
+    if let Ok(app) = runtime.try_borrow() {
+      for view in app.views.values() {
+        if let Some(page) = &view.renderer {
+          let _ = page.eval("__appsDomSweep?.(true)", "apps:trim");
+        }
       }
-      if !api.shrink_due() {
-        if let Some(next) = api.shrink_at() {
-          shrink_when_quiet(runtime, cx, next);
+      let host = app.host.borrow();
+      for page in host.store.borrow_mut().pages.values_mut() {
+        if page.state.trim(&mut page.doc) {
+          page.dirty = true;
         }
-        return;
       }
-      api.shrink();
-      if let Ok(app) = runtime.try_borrow() {
-        for view in app.views.values() {
-          if let Some(page) = &view.renderer {
-            let _ = page.eval("__appsDomSweep?.(true)", "apps:trim");
-          }
-        }
-        let host = app.host.borrow();
-        for page in host.store.borrow_mut().pages.values_mut() {
-          if page.state.trim(&mut page.doc) {
-            page.dirty = true;
-          }
-        }
+      #[cfg(target_os = "macos")]
+      crate::malloc::flush();
+    }
+    Desktop::drive(runtime, cx);
+    cx.timer(Duration::from_secs(1), |_| {
+      std::thread::spawn(|| {
         #[cfg(target_os = "macos")]
-        crate::malloc::flush();
-      }
-      Desktop::drive(runtime, cx);
-      cx.timer(Duration::from_secs(1), |_| {
-        std::thread::spawn(|| {
-          #[cfg(target_os = "macos")]
-          {
-            unsafe extern "C" {
-              fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-            }
-            // SAFETY: a null zone means all zones, and a goal of 0 means as much as possible.
-            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        {
+          unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
           }
-          #[cfg(all(target_os = "linux", target_env = "gnu"))]
-          // SAFETY: it only returns free heap memory.
-          unsafe {
-            libc::malloc_trim(0);
-          }
-        });
-      })
-      .detach();
+          // SAFETY: a null zone means all zones, and a goal of 0 means as much as possible.
+          unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: it only returns free heap memory.
+        unsafe {
+          libc::malloc_trim(0);
+        }
+      });
     })
     .detach();
   })
