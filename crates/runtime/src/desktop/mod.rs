@@ -1193,58 +1193,65 @@ fn shrink_when_quiet(runtime: Rc<RefCell<Desktop>>, cx: &mut App, at: Instant) {
       .filter_map(|handle| cx.update_window(handle, |window, _| window.frames_drawn()))
       .sum()
   };
-  let (before, start) = (frames(&runtime, cx), Instant::now());
   shrinking.set(Some(at));
-  cx.timer(at.saturating_duration_since(start), move |cx| {
+  // Count the frames of the last second before the deadline.
+  let count = at.checked_sub(Duration::from_secs(1)).unwrap_or(at);
+  cx.timer(count.saturating_duration_since(Instant::now()), move |cx| {
     if shrinking.get() != Some(at) {
       return;
     }
-    shrinking.set(None);
-    // Defer GC during animation: it blocks rendering. Allow caret-only frames so focused fields cannot
-    // prevent GC.
-    let drawn = frames(&runtime, cx).saturating_sub(before) as u128;
-    if drawn * 1000 > 4 * start.elapsed().as_millis().max(1000) {
-      return shrink_when_quiet(runtime, cx, Instant::now() + Duration::from_secs(1));
-    }
-    if !api.shrink_due() {
-      if let Some(next) = api.shrink_at() {
-        shrink_when_quiet(runtime, cx, next);
+    let before = frames(&runtime, cx);
+    cx.timer(Duration::from_secs(1), move |cx| {
+      if shrinking.get() != Some(at) {
+        return;
       }
-      return;
-    }
-    api.shrink();
-    if let Ok(app) = runtime.try_borrow() {
-      for view in app.views.values() {
-        if let Some(page) = &view.renderer {
-          let _ = page.eval("__appsDomSweep?.(true)", "apps:trim");
+      shrinking.set(None);
+      // Defer GC during animation: it blocks rendering. Allow caret-only frames so focused fields cannot
+      // prevent GC.
+      if frames(&runtime, cx).saturating_sub(before) > 4 {
+        return shrink_when_quiet(runtime, cx, Instant::now());
+      }
+      if !api.shrink_due() {
+        if let Some(next) = api.shrink_at() {
+          shrink_when_quiet(runtime, cx, next);
         }
+        return;
       }
-      let host = app.host.borrow();
-      for page in host.store.borrow_mut().pages.values_mut() {
-        if page.state.trim(&mut page.doc) {
-          page.dirty = true;
-        }
-      }
-      #[cfg(target_os = "macos")]
-      crate::malloc::flush();
-    }
-    Desktop::drive(runtime, cx);
-    cx.timer(Duration::from_secs(1), |_| {
-      std::thread::spawn(|| {
-        #[cfg(target_os = "macos")]
-        {
-          unsafe extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+      api.shrink();
+      if let Ok(app) = runtime.try_borrow() {
+        for view in app.views.values() {
+          if let Some(page) = &view.renderer {
+            let _ = page.eval("__appsDomSweep?.(true)", "apps:trim");
           }
-          // SAFETY: a null zone means all zones, and a goal of 0 means as much as possible.
-          unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
         }
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: it only returns free heap memory.
-        unsafe {
-          libc::malloc_trim(0);
+        let host = app.host.borrow();
+        for page in host.store.borrow_mut().pages.values_mut() {
+          if page.state.trim(&mut page.doc) {
+            page.dirty = true;
+          }
         }
-      });
+        #[cfg(target_os = "macos")]
+        crate::malloc::flush();
+      }
+      Desktop::drive(runtime, cx);
+      cx.timer(Duration::from_secs(1), |_| {
+        std::thread::spawn(|| {
+          #[cfg(target_os = "macos")]
+          {
+            unsafe extern "C" {
+              fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            // SAFETY: a null zone means all zones, and a goal of 0 means as much as possible.
+            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+          }
+          #[cfg(all(target_os = "linux", target_env = "gnu"))]
+          // SAFETY: it only returns free heap memory.
+          unsafe {
+            libc::malloc_trim(0);
+          }
+        });
+      })
+      .detach();
     })
     .detach();
   })
