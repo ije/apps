@@ -847,10 +847,10 @@ pub fn bytecode<'a>(
   Ok(bytecode)
 }
 
-// `apps run` keeps the bytecode of the runtime scripts in a file: a magic, the hash of these scripts, a CRC of the
-// rest, then for each script in list order its size as 8 bytes and its bytecode, padded to 8 bytes. JSC doesn't
-// check bytecode, so a bad file would crash.
-const CACHE_MAGIC: &[u8; 8] = b"APPSBC1\0";
+// `apps run` keeps the bytecode of the runtime scripts in a file: a magic, the hash of these scripts, the build ID
+// of the JSC library, a CRC of the rest, then for each script in list order its size as 8 bytes and its bytecode,
+// padded to 8 bytes. JSC doesn't check bytecode, so a bad file would crash.
+const CACHE_MAGIC: &[u8; 8] = b"APPSBC2\0";
 
 fn script_urls() -> impl Iterator<Item = &'static str> {
   NODE_SCRIPTS
@@ -860,7 +860,53 @@ fn script_urls() -> impl Iterator<Item = &'static str> {
     .map(|(url, _)| *url)
 }
 
-pub fn bytecode_cache_file() -> Result<Vec<u8>> {
+// The build ID of a library, from the start of its file: LC_UUID on macOS and the GNU build ID on Linux.
+pub fn library_identity(path: &Path) -> Option<[u8; 16]> {
+  use std::io::Read;
+  let mut head = Vec::new();
+  std::fs::File::open(path)
+    .ok()?
+    .take(1 << 16)
+    .read_to_end(&mut head)
+    .ok()?;
+  let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
+  let id = |at: usize| head.get(at..at + 16)?.try_into().ok();
+  #[cfg(target_os = "macos")]
+  if word(0)? == 0xfeed_facf {
+    let mut at = 32;
+    for _ in 0..word(16)? {
+      if word(at)? == 0x1b {
+        return id(at + 8);
+      }
+      at += word(at + 4)? as usize;
+    }
+  }
+  #[cfg(target_os = "linux")]
+  if word(0)? == 0x464c_457f {
+    let long =
+      |at: usize| Some(u64::from_le_bytes(head.get(at..at + 8)?.try_into().ok()?) as usize);
+    let (table, shape) = (long(32)?, word(54)?);
+    for index in 0..(shape >> 16) as usize {
+      let entry = table + index * (shape & 0xffff) as usize;
+      // A PT_NOTE segment holds notes, and the GNU note of type 3 is the build ID.
+      if word(entry)? != 4 {
+        continue;
+      }
+      let (mut at, end) = (long(entry + 8)?, long(entry + 8)? + long(entry + 32)?);
+      while at + 12 <= end {
+        let (name, data) = (word(at)? as usize, word(at + 4)? as usize);
+        let start = at + 12 + name.next_multiple_of(4);
+        if word(at + 8)? == 3 && head.get(at + 12..at + 16)? == b"GNU\0" {
+          return id(start);
+        }
+        at = start + data.next_multiple_of(4);
+      }
+    }
+  }
+  None
+}
+
+pub fn bytecode_cache_file(identity: &[u8; 16]) -> Result<Vec<u8>> {
   let bytecode = bytecode(true, &[])?;
   let mut body = Vec::new();
   for url in script_urls() {
@@ -872,18 +918,22 @@ pub fn bytecode_cache_file() -> Result<Vec<u8>> {
     body.extend(data);
     body.resize(body.len().next_multiple_of(8), 0);
   }
-  let mut file = [CACHE_MAGIC, RUNTIME_SCRIPTS.as_bytes()].concat();
+  let mut file = [CACHE_MAGIC, RUNTIME_SCRIPTS.as_bytes(), identity].concat();
   file.extend(crc32fast::hash(&body).to_le_bytes());
   file.extend([0; 4]);
   file.extend(body);
   Ok(file)
 }
 
-pub fn cached_bytecode(file: &[u8]) -> Option<Vec<(&'static str, &[u8])>> {
-  let (header, body) = file.split_at_checked(32)?;
+pub fn cached_bytecode<'a>(
+  file: &'a [u8],
+  identity: &[u8; 16],
+) -> Option<Vec<(&'static str, &'a [u8])>> {
+  let (header, body) = file.split_at_checked(48)?;
   if header[..8] != *CACHE_MAGIC
     || header[8..24] != *RUNTIME_SCRIPTS.as_bytes()
-    || header[24..28] != crc32fast::hash(body).to_le_bytes()
+    || header[24..40] != *identity
+    || header[40..44] != crc32fast::hash(body).to_le_bytes()
   {
     return None;
   }
@@ -898,16 +948,24 @@ pub fn cached_bytecode(file: &[u8]) -> Option<Vec<(&'static str, &[u8])>> {
   (at == body.len()).then_some(bytecode)
 }
 
+// Takes the bytecode of a cache file for the JSC library that this runtime loads.
 pub fn load_cached_bytecode(path: &Path) {
-  let Some(map) = std::fs::File::open(path)
+  let identity = std::env::current_exe()
     .ok()
-    .and_then(|file| unsafe { memmap2::Mmap::map(&file) }.ok())
-  else {
+    .and_then(|exe| library_path(&exe, std::env::consts::OS).ok())
+    .and_then(|library| library_identity(&library));
+  let Some((identity, map)) = identity.zip(
+    std::fs::File::open(path)
+      .ok()
+      .and_then(|file| unsafe { memmap2::Mmap::map(&file) }.ok()),
+  ) else {
     return;
   };
   // JSC reads the bytecode in place, so the mapping stays for the rest of the process.
   let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
-  let bytecode = cached_bytecode(map).unwrap_or_default().into_iter();
+  let bytecode = cached_bytecode(map, &identity)
+    .unwrap_or_default()
+    .into_iter();
   let bytecode = bytecode.filter(|(_, data)| !data.is_empty());
   SCRIPTS
     .lock()
@@ -1155,8 +1213,10 @@ mod tests {
 
   #[test]
   fn cached_bytecode_with_a_changed_byte_or_other_scripts_is_rejected() {
-    let file = bytecode_cache_file().unwrap();
-    let bytecode = cached_bytecode(&file).unwrap();
+    let identity = [7; 16];
+    let file = bytecode_cache_file(&identity).unwrap();
+    let bytecode = cached_bytecode(&file, &identity).unwrap();
+    assert!(cached_bytecode(&file, &[8; 16]).is_none());
     assert!(
       bytecode
         .iter()
@@ -1170,10 +1230,10 @@ mod tests {
     for at in [0, 9, 26, file.len() / 2, file.len() - 1] {
       let mut changed = file.clone();
       changed[at] ^= 1;
-      assert!(cached_bytecode(&changed).is_none(), "byte {at}");
+      assert!(cached_bytecode(&changed, &identity).is_none(), "byte {at}");
     }
-    assert!(cached_bytecode(&file[..file.len() - 1]).is_none());
-    assert!(cached_bytecode(&[]).is_none());
+    assert!(cached_bytecode(&file[..file.len() - 1], &identity).is_none());
+    assert!(cached_bytecode(&[], &identity).is_none());
   }
 
   #[test]

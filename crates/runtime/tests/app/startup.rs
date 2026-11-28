@@ -303,7 +303,14 @@ fn checks_run_every_timer_that_is_due_at_startup() {
 #[test]
 fn a_damaged_bytecode_cache_is_not_used() {
   let directory = tempfile::tempdir().unwrap();
-  let good = apps_runtime::jsc::bytecode_cache_file().unwrap();
+  let library = apps_runtime::jsc::library_path(
+    std::path::Path::new(env!("CARGO_BIN_EXE_apps-runtime")),
+    std::env::consts::OS,
+  )
+  .unwrap();
+  let identity = apps_runtime::jsc::library_identity(&library).unwrap();
+  let good = apps_runtime::jsc::bytecode_cache_file(&identity).unwrap();
+  let other = apps_runtime::jsc::bytecode_cache_file(&[0; 16]).unwrap();
   let mut bad = good.clone();
   let mut seed = 0x2545_f491_4f6c_dd1d_u64;
   for _ in 0..256 {
@@ -329,7 +336,11 @@ fn a_damaged_bytecode_cache_is_not_used() {
     ]),
     ..Default::default()
   };
-  for (name, file) in [("good.bin", &good), ("bad.bin", &bad)] {
+  for (name, file) in [
+    ("good.bin", &good),
+    ("bad.bin", &bad),
+    ("other.bin", &other),
+  ] {
     let path = directory.path().join(name);
     fs::write(&path, file).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))

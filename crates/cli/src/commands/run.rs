@@ -44,15 +44,25 @@ pub fn run(
           .as_ref()
           == Some(&library)
     })
-    .and_then(|_| library_identity(&library))
+    .and_then(|_| apps_runtime::jsc::library_identity(&library))
     .map(|identity| {
-      apps_runtime::bundle::cache_folder().join(format!(
-        "apps/bytecode-{}-{identity}.bin",
+      let name: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
+      let path = apps_runtime::bundle::cache_folder().join(format!(
+        "apps/bytecode-{}-{name}.bin",
         apps_runtime::jsc::RUNTIME_SCRIPTS
-      ))
+      ));
+      (path, identity)
     });
-  let mut cached = bytecode.as_ref().is_some_and(|path| {
-    std::fs::read(path).is_ok_and(|file| apps_runtime::jsc::cached_bytecode(&file).is_some())
+  let mut cached = bytecode.as_ref().is_some_and(|(path, identity)| {
+    let valid = std::fs::read(path)
+      .is_ok_and(|file| apps_runtime::jsc::cached_bytecode(&file, identity).is_some());
+    // The time of the file is its last use, which keeps it in the cache.
+    valid
+      && std::fs::File::options()
+        .append(true)
+        .open(path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        .is_ok()
   });
   let mut files = Rc::new(RefCell::new(BTreeSet::new()));
   let cache = watch.then(Rc::<bundler::Cache>::default);
@@ -203,7 +213,7 @@ pub fn run(
             .arg("--")
             .arg(entry);
         }
-        if let Some(path) = bytecode.as_ref().filter(|_| cached) {
+        if let Some((path, _)) = bytecode.as_ref().filter(|_| cached) {
           cmd.env("APPS_BYTECODE", path);
         }
         // Set MallocSpaceEfficient before launch to avoid the runtime's 10 ms restart.
@@ -246,8 +256,8 @@ pub fn run(
           println!("apps: watching {} and its imports", entry.display());
         }
         // The first run compiles the runtime scripts itself, and the next runs read this cache.
-        if let Some(path) = bytecode.as_ref().filter(|_| !cached) {
-          cached = write_bytecode(path).is_ok();
+        if let Some((path, identity)) = bytecode.as_ref().filter(|_| !cached) {
+          cached = write_bytecode(path, identity).is_ok();
         }
       }
       if writer
@@ -461,43 +471,13 @@ fn write_dev_bundle(path: &Path, bundle: &Bundle) -> Result<()> {
   Ok(())
 }
 
-// The build ID of the library on macOS, else a hash of the file.
-fn library_identity(library: &Path) -> Option<String> {
-  use std::io::Read;
-  let mut head = Vec::new();
-  std::fs::File::open(library)
-    .ok()?
-    .take(1 << 16)
-    .read_to_end(&mut head)
-    .ok()?;
-  let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
-  let mut identity = None;
-  if word(0)? == 0xfeed_facf {
-    let mut at = 32;
-    for _ in 0..word(16)? {
-      if word(at)? == 0x1b {
-        identity = Some(head.get(at + 8..at + 24)?.to_vec());
-        break;
-      }
-      at += word(at + 4)? as usize;
-    }
-  }
-  let identity = match identity {
-    Some(identity) => identity,
-    None => {
-      use sha2::Digest;
-      sha2::Sha256::digest(std::fs::read(library).ok()?)[..16].to_vec()
-    }
-  };
-  Some(identity.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-// Writes the file by rename and keeps the 3 newest files, since each runtime build and library has its own.
-fn write_bytecode(path: &Path) -> Result<()> {
+// Writes the file by rename. Each runtime build and library has its own file, so files not used for 30 days go,
+// and the oldest go while all take more than 256 MB.
+fn write_bytecode(path: &Path, identity: &[u8; 16]) -> Result<()> {
   let folder = path.parent().context("Missing cache folder")?;
   let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
   std::fs::create_dir_all(folder)?;
-  let written = apps_runtime::jsc::bytecode_cache_file()
+  let written = apps_runtime::jsc::bytecode_cache_file(identity)
     .and_then(|file| Ok(std::fs::write(&temporary, file)?))
     .and_then(|()| Ok(std::fs::rename(&temporary, path)?));
   if written.is_err() {
@@ -512,15 +492,17 @@ fn write_bytecode(path: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&path);
         return None;
       }
-      Some((
-        entry.metadata().and_then(|data| data.modified()).ok()?,
-        path,
-      ))
+      let data = entry.metadata().ok()?;
+      Some((data.modified().ok()?, data.len(), path))
     })
     .collect();
-  kept.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-  for (_, old) in kept.iter().skip(3) {
-    let _ = std::fs::remove_file(old);
+  kept.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+  let (mut total, month) = (0, std::time::Duration::from_secs(30 * 24 * 3600));
+  for (modified, size, old) in kept {
+    total += size;
+    if total > 256 << 20 || modified.elapsed().is_ok_and(|age| age > month) {
+      let _ = std::fs::remove_file(old);
+    }
   }
   written
 }
