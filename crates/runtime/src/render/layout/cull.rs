@@ -390,10 +390,10 @@ pub(crate) fn flags(
   let display = style.get(Prop::DISPLAY).unwrap_or("inline");
   let position = style.get(Prop::POSITION).unwrap_or("static");
   let auto = |prop| style.get(prop).is_none_or(|value| value == "auto");
-  let moved = super::super::effects::establishes(style).transformed
-    || style
-      .get(Prop::WRITING_MODE)
-      .is_some_and(|value| value.starts_with("vertical") || value.starts_with("sideways"));
+  let turned = style
+    .get(Prop::WRITING_MODE)
+    .is_some_and(|value| value.starts_with("vertical") || value.starts_with("sideways"));
+  let moved = super::super::effects::establishes(style).transformed || turned;
   let pinned = replaced(tag)
         // The page can draw all of a drawable element, also the parts far from the view.
         || style.get(Prop::CANVAS_CONTENT) == Some("drawable")
@@ -492,19 +492,13 @@ pub(crate) fn flags(
     (reads_height(style), READS_HEIGHT),
     (skippable(tag, style), SKIPS),
     (
-      style.iter().any(|(prop, value)| {
-        let bytes = value.as_bytes();
-        !prop.is_custom()
-          && bytes.iter().enumerate().any(|(index, &byte)| {
-            byte == b'v'
-              && matches!(bytes.get(index + 1), Some(b'w' | b'h' | b'i' | b'b' | b'm'))
-              && bytes[..index]
-                .iter()
-                .rev()
-                .find(|byte| !matches!(byte, b's' | b'l' | b'd'))
-                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
-          })
-      }),
+      // Turned boxes take the viewport height as room, and emphasis marks take margins as percentages of its width.
+      turned
+        || style
+          .get(Prop::TEXT_EMPHASIS_STYLE)
+          .is_some_and(|value| value != "none")
+        || (style.iter())
+          .any(|(prop, value)| !prop.is_custom() && css::value::units::reads_viewport(value)),
       READS_VIEWPORT,
     ),
   ]
@@ -719,6 +713,24 @@ mod tests {
   }
 
   #[test]
+  fn viewport_units_read_the_viewport_in_any_case() {
+    let (doc, styles, id) = page(
+      "<div id=a style='width:10VW'></div><div id=b style='height:10Vh'></div>\
+       <div id=c style='margin:1Dvmin'></div><div id=d style='width:10px'></div>",
+    );
+    for (name, reads) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+      let node = id(name);
+      let flags = super::flags(
+        &doc.nodes[node].tag,
+        &styles.values[node],
+        &styles.lengths[node],
+        600.,
+      );
+      assert_eq!(flags & READS_VIEWPORT != 0, reads, "{name}");
+    }
+  }
+
+  #[test]
   fn flags_follow_the_box_style() {
     let (doc, styles, id) = page(
       "<style>#s{box-shadow:0 0 0 900px red}#t{box-shadow:0 2px 4px red}</style>\
@@ -765,7 +777,10 @@ mod tests {
       ("s", UNCULLABLE | PLAIN_BLOCK),
       ("t", PLAIN_BLOCK),
       ("g", UNCULLABLE | PINNED),
-      ("h", MOVES_CONTENT | UNCULLABLE | PLAIN_BLOCK | READS_HEIGHT),
+      (
+        "h",
+        MOVES_CONTENT | UNCULLABLE | PLAIN_BLOCK | READS_HEIGHT | READS_VIEWPORT,
+      ),
       ("i", PLAIN_BLOCK),
       ("j", PLAIN_BLOCK),
       ("k", 0),

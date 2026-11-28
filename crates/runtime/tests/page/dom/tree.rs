@@ -294,6 +294,28 @@ fn custom_element_reactions_and_slot_changes() {
 }
 
 #[test]
+fn child_lists_stay_true_after_page_writes() {
+  checked_page(
+    "<body><div id=p><a></a>t<b></b><i></i></div></body>",
+    r#"
+        const p = document.getElementById('p'), [a, b, i] = p.children, t = p.childNodes[1];
+        p.children.splice(0, 1); a.remove();
+        check('a removal after the page spliced children', () => p.children.length === 2 && p.children[0] === b && p.children[1] === i);
+        p.childNodes.splice(0, 1); b.remove();
+        check('a removal after the page spliced childNodes', () => p.childNodes.length === 2 && p.childNodes[0] === t && p.childNodes[1] === i);
+        p.children.reverse(); p.childNodes.reverse(); p.append(b);
+        check('the lists keep their nodes after the page reversed them', () => p.children.length === 2 && p.children.includes(i) && p.children.includes(b) && p.childNodes.length === 3 && p.childNodes.includes(t));
+        p.children.splice(0, 2); p.insertBefore(a, i);
+        check('an insert after the page spliced children', () => p.children.length === 3 && p.children[0] === a && p.children[1] === i && p.children[2] === b);
+        p.childNodes.length = 0; p.insertBefore(b, a);
+        check('an insert after the page cleared childNodes', () => [t, b, a, i].every((node, at) => p.childNodes[at] === node) && p.childNodes.length === 4);
+        const q = document.createElement('div'); q.innerHTML = '<a></a><b></b>'; q.childNodes.reverse(); q.children.length = 0;
+        check('the runtime reads the tree, not the arrays of the page', () => new XMLSerializer().serializeToString(q) === '<div xmlns="http://www.w3.org/1999/xhtml"><a></a><b></b></div>');
+        "#,
+  );
+}
+
+#[test]
 fn child_lists_inline_shorthands_and_serialization_stay_current() {
   checked_page(
     "<html><body><div id='box'></div></body></html>",

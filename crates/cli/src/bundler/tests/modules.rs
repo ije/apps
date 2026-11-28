@@ -1228,3 +1228,47 @@ fn exports_fall_back_to_the_next_condition_and_module_bindings_are_scoped() {
     assert_eq!(engine.eval("result", "test").unwrap(), "a:b:2");
   }
 }
+
+#[test]
+fn build_errors_show_the_file_line_and_code() {
+  let dir = tempfile::tempdir().unwrap();
+  let entry = dir.path().join("app.ts");
+  for (source, place) in [
+    ("const a = 1;\nconst b = ;\n", "app.ts:2:11]"),
+    ("const a = 1;\nlet a = 2;\n", "app.ts:1:7]"),
+  ] {
+    fs::write(&entry, source).unwrap();
+    let error = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+      message.contains(place) && message.contains(" 2 | "),
+      "{message}"
+    );
+  }
+}
+
+#[test]
+fn build_errors_cut_long_lines_and_count_characters() {
+  let dir = tempfile::tempdir().unwrap();
+  let entry = dir.path().join("app.js");
+  fs::write(
+    &entry,
+    format!("{}let x = ;{}", "a;".repeat(100_000), "b;".repeat(100_000)),
+  )
+  .unwrap();
+  let message = format!(
+    "{:#}",
+    compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err()
+  );
+  assert!(
+    message.len() < 1000 && message.contains("app.js:1:200009]"),
+    "{}",
+    &message[..message.len().min(2000)]
+  );
+  fs::write(&entry, "const s = 'é ö 日本語'; let y = ;").unwrap();
+  let message = format!(
+    "{:#}",
+    compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err()
+  );
+  assert!(message.contains("app.js:1:30]"), "{message}");
+}

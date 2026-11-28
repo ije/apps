@@ -328,14 +328,14 @@ impl AppInfo {
     Ok(app)
   }
 
-  // Adds the native addons and script chunks of a development bundle.
+  // Adds the native addons, script chunks and style sheets of a development bundle.
   pub fn install(&mut self, files: &BBTreeMap<String, String>) -> Result<()> {
     let paths: HashMap<String, std::path::PathBuf> =
       serde_json::from_str(files.get("native.json").map_or("{}", String::as_str))?;
     self.native_modules.extend(paths);
     let mut scripts = files
       .iter()
-      .filter(|(name, _)| name.starts_with("script-"))
+      .filter(|(name, _)| name.starts_with("script-") || name.starts_with("sheet-"))
       .peekable();
     if scripts.peek().is_some() {
       std::sync::Arc::make_mut(&mut self.scripts)
@@ -359,6 +359,34 @@ pub(crate) fn local_path(
     }
     _ => None,
   }
+}
+
+// The path of `path` with its links resolved, when it is in `folder`. Read this path, not the one checked.
+pub(crate) fn inside(path: &Path, folder: &Path) -> Option<std::path::PathBuf> {
+  let path = std::fs::canonicalize(path).ok()?;
+  path
+    .starts_with(std::fs::canonicalize(folder).ok()?)
+    .then_some(path)
+}
+
+// Reads a regular file of at most `limit` bytes. The checks are on the open file, so a file that became a link, a
+// pipe or a device after an earlier check is not read.
+pub(crate) fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(unix)]
+  std::os::unix::fs::OpenOptionsExt::custom_flags(
+    &mut options,
+    libc::O_NOFOLLOW | libc::O_NONBLOCK,
+  );
+  let mut file = options.open(path).ok()?;
+  let metadata = file.metadata().ok()?;
+  if !metadata.is_file() || metadata.len() > limit {
+    return None;
+  }
+  let mut bytes = Vec::with_capacity(metadata.len() as usize);
+  std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, limit + 1), &mut bytes).ok()?;
+  (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 pub(crate) fn local_file(
@@ -439,7 +467,7 @@ pub fn write(
       ));
     } else {
       ensure!(
-        name.ends_with(".js") || name == "package.json",
+        name.ends_with(".js") || name.starts_with("sheet-") || name == "package.json",
         "Unsupported bundle file: {name}"
       );
       bundle.files.push((name.as_str(), source.as_bytes()));
@@ -472,22 +500,32 @@ pub fn write(
   Ok(bytes.len())
 }
 
-// Replace stdin with /dev/null so child processes cannot read bundles or keep the bundle pipe open.
-pub fn from_stdin() -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
+// Pages of `apps run` get the hooks that swap sheets.
+pub(crate) static DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// `apps run` sends the bundle and its updates on this descriptor, a Windows handle on Windows. Children of the
+// app must not get it: they could read bundles or keep the pipe open.
+pub fn from_descriptor(fd: usize) -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
+  DEV.store(true, std::sync::atomic::Ordering::Relaxed);
   #[cfg(unix)]
   let input = unsafe {
     use std::os::fd::FromRawFd;
-    let fd = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 64);
-    ensure!(fd >= 0, "Cannot read stdin");
-    let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-    if null >= 0 {
-      libc::dup2(null, 0);
-      libc::close(null);
-    }
+    let fd = i32::try_from(fd)?;
+    ensure!(
+      libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0,
+      "Cannot read descriptor {fd}"
+    );
     fs::File::from_raw_fd(fd)
   };
-  #[cfg(not(unix))]
-  let input = std::io::stdin();
+  #[cfg(windows)]
+  let input = unsafe {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{
+      HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    SetHandleInformation(HANDLE(fd as _), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+    fs::File::from_raw_handle(fd as _)
+  };
   let mut input = std::io::BufReader::new(input);
   let mut line = Vec::new();
   std::io::BufRead::read_until(&mut input, b'\n', &mut line)?;
@@ -573,7 +611,7 @@ pub fn read(directory: &Path) -> Result<Bundle> {
   for (name, source) in mapped.files {
     let duplicate = if name == "app.js" {
       bundle.main.replace(bytes.slice_ref(source)).is_some()
-    } else if name.starts_with("script-") || name.ends_with(".node") {
+    } else if name.starts_with("script-") || name.starts_with("sheet-") || name.ends_with(".node") {
       bundle
         .scripts
         .insert(name, bytes.slice_ref(source))
@@ -704,6 +742,31 @@ pub(crate) mod map {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn file_reads_take_only_regular_files_and_no_last_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let [file, link, pipe] = ["a.css", "b.css", "c.css"].map(|name| directory.path().join(name));
+    fs::write(&file, "a").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(
+      std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert_eq!(read_file(&file, 1).as_deref(), Some(&b"a"[..]));
+    assert_eq!(read_file(&file, 0), None);
+    assert_eq!(read_file(&link, 1), None);
+    assert_eq!(read_file(&pipe, 1), None);
+    assert_eq!(read_file(directory.path(), 1), None);
+    assert_eq!(
+      inside(&link, directory.path()),
+      Some(fs::canonicalize(&file).unwrap())
+    );
+    assert_eq!(inside(&file, &directory.path().join("missing")), None);
+  }
+
   use super::*;
   use crate::{host::Host, jsc::Role, render::Page, style};
   use serde_json::json;

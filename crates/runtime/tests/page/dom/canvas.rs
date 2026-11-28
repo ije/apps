@@ -672,3 +672,155 @@ fn images_decode_on_workers_and_load_after_a_wake() {
   assert_eq!(host.pages[&1].state.media.retired.len(), 1);
   assert!(host.pages[&1].state.media.images.contains_key(&id));
 }
+
+#[test]
+fn srcset_picks_a_source_for_the_pixel_ratio_like_chrome() {
+  let (wake, woken) = std::sync::mpsc::channel();
+  apps_runtime::jsc::Waker::install(move || {
+    let _ = wake.send(());
+  });
+  let directory = tempfile::tempdir().unwrap();
+  for (name, width, height) in [
+    ("a", 101, 51),
+    ("b", 200, 100),
+    ("c", 300, 150),
+    ("d", 400, 200),
+  ] {
+    image::RgbaImage::new(width, height)
+      .save(directory.path().join(format!("{name}.png")))
+      .unwrap();
+  }
+  let html = r#"<body>
+    <img id=i1 srcset="a.png 2x">
+    <img id=i2 src="b.png" srcset="c.png 1.5x, d.png 2x">
+    <img id=i3 srcset="b.png 200w, d.png 400w" sizes="(max-width: 10px) 50px, 100px">
+    <img id=i4 src="b.png" srcset="c.png 3x">
+    <picture><source srcset="d.png 2x" media="(min-width: 1px)"><img id=i5 src="b.png"></picture>
+    <picture><source srcset="d.png" type="image/x-none"><img id=i6 src="b.png"></picture>
+    <img id=i7 srcset="b.png 200w"></body>"#;
+  let host = Rc::new(RefCell::new(Host::default()));
+  let mut page = Page {
+    doc: Document::parse(html),
+    ..Default::default()
+  };
+  let base = url::Url::from_directory_path(directory.path())
+    .unwrap()
+    .join("index.html")
+    .unwrap();
+  page.state.base = Some(base.clone());
+  page.state.pixel_ratio = 2.;
+  host.borrow().store.borrow_mut().pages.insert(1, page);
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!(base.as_str()).to_string()],
+    )
+    .unwrap();
+  engine.call("__appsImages", &[]).unwrap();
+  engine
+    .eval("globalThis.images = [...document.images];", "test")
+    .unwrap();
+  let started = std::time::Instant::now();
+  while engine
+    .eval("images.every(image => image.complete)", "test")
+    .unwrap()
+    != "true"
+  {
+    let _ = woken.recv_timeout(std::time::Duration::from_millis(10));
+    engine.tick().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+  }
+  // The values of Chrome with a device scale factor of 2.
+  assert_eq!(
+    engine
+      .eval("images.map(i => [i.id, i.currentSrc.split('/').pop(), i.naturalWidth, i.naturalHeight].join()).join(' ')", "test")
+      .unwrap(),
+    "i1,a.png,50,25 i2,d.png,200,100 i3,b.png,100,50 i4,c.png,100,50 i5,d.png,200,100 i6,b.png,200,100 i7,b.png,800,400"
+  );
+}
+
+#[test]
+fn images_choose_once_per_task_and_follow_picture_changes_like_chrome() {
+  let (wake, woken) = std::sync::mpsc::channel();
+  apps_runtime::jsc::Waker::install(move || {
+    let _ = wake.send(());
+  });
+  let directory = tempfile::tempdir().unwrap();
+  for (name, width) in [("s", 100), ("v", 200), ("b", 300), ("d", 400)] {
+    image::RgbaImage::new(width, 10)
+      .save(directory.path().join(format!("{name}.png")))
+      .unwrap();
+  }
+  let base = url::Url::from_directory_path(directory.path())
+    .unwrap()
+    .join("index.html")
+    .unwrap();
+  let host = Rc::new(RefCell::new(Host::default()));
+  let mut page = Page {
+    doc: Document::parse("<body></body>"),
+    ..Default::default()
+  };
+  page.state.base = Some(base.clone());
+  page.state.pixel_ratio = 2.;
+  host.borrow().store.borrow_mut().pages.insert(1, page);
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  engine
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!(base.as_str()).to_string()],
+    )
+    .unwrap();
+  engine
+    .eval("globalThis.testResult = 'pending'; ''", "setup")
+    .unwrap();
+  engine
+    .eval(
+      r#"const settle = image => new Promise(resolve => { image.onload = () => resolve('load'); image.onerror = () => resolve('error'); });
+      (async () => {
+        const steps = [], name = image => image.currentSrc.split('/').pop();
+        // React, Vue and Svelte set the props of the img before they put it in the picture.
+        const picture = document.createElement('picture'), source = document.createElement('source'), image = document.createElement('img');
+        source.srcset = 'v.png'; source.media = '(min-width: 1px)'; source.type = 'image/png; charset=x'; picture.append(source);
+        image.src = 's.png'; let done = settle(image); picture.append(image); document.body.append(picture);
+        steps.push(await done, name(image));
+        done = settle(image); source.remove(); steps.push(await done, name(image));
+        const plain = document.createElement('img'); plain.src = 's.png'; plain.srcset = 'd.png 2x'; done = settle(plain); document.body.append(plain);
+        steps.push(await done, name(plain));
+        done = settle(plain); plain.removeAttribute('srcset'); steps.push(await done, name(plain));
+        // One task with three changes makes one load.
+        const bytes = await (await new OffscreenCanvas(300, 10).convertToBlob()).arrayBuffer(), real = globalThis.fetch;
+        let fetches = 0; globalThis.fetch = () => { fetches++; return Promise.resolve(new Response(bytes)); };
+        const counted = document.createElement('img'), remote = 'http://images.test/';
+        done = settle(counted); counted.src = remote + 's.png'; counted.srcset = `${remote}b.png 300w, ${remote}d.png 400w`; counted.sizes = 'calc(50vw - 300px)'; document.body.append(counted);
+        steps.push(await done, name(counted), counted.complete, fetches); globalThis.fetch = real;
+        const invalid = document.createElement('img'); invalid.src = 's.png'; invalid.srcset = 'd.png 2x 3x, b.png 0x, v.png 400.5w'; done = settle(invalid);
+        steps.push(await done, name(invalid));
+        return steps.join();
+      })().then(value => testResult = value, error => testResult = String(error) + error.stack);"#,
+      "test",
+    )
+    .unwrap();
+  let started = std::time::Instant::now();
+  while engine.eval("testResult", "test").unwrap() == "pending" {
+    let _ = woken.recv_timeout(std::time::Duration::from_millis(10));
+    engine.tick().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+  }
+  // At 800px wide, `calc(50vw - 300px)` is 100px, so `b.png` has the density 3, the first one of at least 2.
+  assert_eq!(
+    engine.eval("testResult", "test").unwrap(),
+    "load,v.png,load,s.png,load,d.png,load,s.png,load,b.png,true,1,load,s.png"
+  );
+}
+
+#[test]
+fn page_workers_have_no_native_hooks() {
+  let (.., result) = offscreen_page(
+    r#"
+        const inner = worker(`const seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); for (const name of ['__appsStart', '__appsGPUPoll', '__appsNext', '__appsDomSweep']) Object.defineProperty(Object.prototype, name, { configurable: true, get() { if (this !== globalThis) seen.push(name + ' getter'); } }); setTimeout(function probe() { if (probe.caller) seen.push('timer caller'); }); onmessage = function probe() { if (probe.caller) seen.push('message caller'); setTimeout(() => postMessage(seen.join())); };`);
+        same(await new Promise(resolve => { inner.onmessage = event => resolve(event.data); inner.postMessage(1); }), '', 'worker hooks');
+    "#,
+  );
+  assert_eq!(result, "ok");
+}

@@ -262,6 +262,29 @@ fn media_results_restyle_their_nodes_and_rebuild_scopes_only_for_other_rules() {
 }
 
 #[test]
+fn viewport_units_in_any_case_size_fonts_again_on_a_resize() {
+  let doc = Document::parse(
+    "<div id=a style='font-size:5VW'></div><div id=b style='font-size:10px;line-height:10VH'></div>\
+     <div id=c style='font-size:calc(2VW + 4px)'></div>",
+  );
+  let ids = ["#a", "#b", "#c"].map(|id| element(&doc, id));
+  let mut cache = StyleCache::default();
+  for [width, height] in [[800., 600.], [400., 600.], [400., 300.]] {
+    let compute = |cache: &mut StyleCache| {
+      let computed = compute_styles(&doc, width, height, None, &mut HashMap::new(), cache, None);
+      cache.finish();
+      ids.map(|id| [computed.lengths[id].font.em, computed.lengths[id].font.lh])
+    };
+    let kept = compute(&mut cache);
+    assert_eq!(
+      kept,
+      compute(&mut StyleCache::default()),
+      "{width}x{height}"
+    );
+  }
+}
+
+#[test]
 fn inherited_custom_properties_are_shared_until_a_node_sets_one() {
   let vars: String = (0..300).map(|i| format!("--v{i}:{i}px;")).collect();
   let doc = Document::parse(&format!(

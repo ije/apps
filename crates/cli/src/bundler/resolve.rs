@@ -6,16 +6,18 @@ use std::{
   collections::HashMap,
   fs,
   path::{Path, PathBuf},
+  rc::Rc,
 };
 
-type Paths = (
+// The options of a tsconfig.json after its `extends` chain: `paths` with the folder they are relative to without
+// `baseUrl`, `baseUrl`, and `compilerOptions`. Each value comes from the nearest config that sets it.
+pub(super) type TsConfig = (
   Option<(PathBuf, serde_json::Map<String, Value>)>,
   Option<PathBuf>,
+  serde_json::Map<String, Value>,
 );
 
-// Returns `paths` with the folder they are relative to without `baseUrl`, and `baseUrl`. Each comes from the nearest
-// config in the `extends` chain that sets it.
-pub(super) fn tsconfig_paths(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Result<Paths> {
+pub(super) fn tsconfig(file: &Path, depth: usize, read: &mut Vec<PathBuf>) -> Result<TsConfig> {
   ensure!(
     depth < 16,
     "tsconfig.json extends itself: {}",
@@ -57,31 +59,68 @@ pub(super) fn tsconfig_paths(file: &Path, depth: usize, read: &mut Vec<PathBuf>)
       _ => json.push(c),
     }
   }
-  let config: Value =
+  let mut config: Value =
     serde_json::from_str(&json).with_context(|| format!("Invalid {}", file.display()))?;
   let directory = file.parent().context("Missing tsconfig.json folder")?;
-  let options = &config["compilerOptions"];
-  let mut paths = options["paths"]
-    .as_object()
-    .map(|paths| (directory.to_owned(), paths.clone()));
-  let mut base = options["baseUrl"].as_str().map(|url| directory.join(url));
-  if let Some(parent) = config["extends"]
-    .as_str()
-    .filter(|_| paths.is_none() || base.is_none())
-    && parent.starts_with('.')
-  {
-    let mut parent = directory.join(parent);
-    if parent
-      .extension()
-      .is_none_or(|extension| extension != "json")
-    {
-      parent.as_mut_os_string().push(".json");
-    }
-    let (inherited, inherited_base) = tsconfig_paths(&parent, depth + 1, read)?;
+  let mut options = match config["compilerOptions"].take() {
+    Value::Object(options) => options,
+    _ => serde_json::Map::new(),
+  };
+  let mut paths = options
+    .remove("paths")
+    .and_then(|paths| Some((directory.to_owned(), paths.as_object()?.clone())));
+  let mut base = options
+    .remove("baseUrl")
+    .and_then(|url| Some(directory.join(url.as_str()?)));
+  // In an array, a later config wins over an earlier one.
+  let parents = match &config["extends"] {
+    Value::String(parent) => vec![parent.as_str()],
+    Value::Array(parents) => parents.iter().rev().filter_map(Value::as_str).collect(),
+    _ => Vec::new(),
+  };
+  for parent in parents {
+    let file = if parent.starts_with('.') || Path::new(parent).is_absolute() {
+      let mut file = directory.join(parent);
+      if file.extension().is_none_or(|extension| extension != "json") {
+        file.as_mut_os_string().push(".json");
+      }
+      file
+    } else {
+      let found = directory
+        .ancestors()
+        .map(|folder| folder.join("node_modules").join(parent))
+        .find(|path| path.exists())
+        .and_then(|package| {
+          let mut json = package.clone().into_os_string();
+          json.push(".json");
+          [package.clone(), json.into(), package.join("tsconfig.json")]
+            .into_iter()
+            .find(|path| path.is_file())
+        });
+      let Some(found) = found else {
+        eprintln!(
+          "apps: warning: cannot find {parent}, which {} extends",
+          file.display()
+        );
+        continue;
+      };
+      found
+    };
+    // Like esbuild, a config that can't be read only warns.
+    let (inherited, inherited_base, inherited_options) = match tsconfig(&file, depth + 1, read) {
+      Ok(inherited) => inherited,
+      Err(error) => {
+        eprintln!("apps: warning: {error:#}");
+        continue;
+      }
+    };
     paths = paths.or(inherited);
     base = base.or(inherited_base);
+    for (key, value) in inherited_options {
+      options.entry(key).or_insert(value);
+    }
   }
-  Ok((paths, base))
+  Ok((paths, base, options))
 }
 
 pub(super) const ELECTRON: &[&str] = &[
@@ -138,6 +177,14 @@ impl Builder {
     require: bool,
   ) -> Result<(PathBuf, Option<String>)> {
     let fields = entry_fields(self.realm == Realm::Renderer, require);
+    if self.realm == Realm::Renderer
+      && !self.browsing
+      && !specifier.starts_with(['.', '/', '#'])
+      && let Some((root, map)) = self.browser(base)?
+      && let Some((_, _, value)) = map.iter().find(|(key, _, _)| key == specifier)
+    {
+      return self.browse(&root, base, value, require);
+    }
     let builtin = |name: &str| {
       BUILTINS
         .lines()
@@ -197,6 +244,24 @@ impl Builder {
       );
       return Ok((path, Some(source)));
     }
+    // The helpers of TypeScript's experimental decorators.
+    if let Some(source) = match specifier.strip_prefix("@oxc-project/runtime/helpers/") {
+      Some("decorate") => Some(
+        "export default function(decorators,target,key,desc){var c=arguments.length,r=c<3?target:desc===null?desc=Object.getOwnPropertyDescriptor(target,key):desc,d;if(typeof Reflect==='object'&&typeof Reflect.decorate==='function')r=Reflect.decorate(decorators,target,key,desc);else for(var i=decorators.length-1;i>=0;i--)if(d=decorators[i])r=(c<3?d(r):c>3?d(target,key,r):d(target,key))||r;return c>3&&r&&Object.defineProperty(target,key,r),r}",
+      ),
+      Some("decorateParam") => Some(
+        "export default function(index,decorator){return function(target,key){decorator(target,key,index)}}",
+      ),
+      Some("decorateMetadata") => Some(
+        "export default function(key,value){if(typeof Reflect==='object'&&typeof Reflect.metadata==='function')return Reflect.metadata(key,value)}",
+      ),
+      _ => None,
+    } {
+      return Ok((
+        PathBuf::from(format!("apps:{specifier}")),
+        Some(source.into()),
+      ));
+    }
     if let Some((path, source)) = remote(
       base,
       specifier,
@@ -249,7 +314,7 @@ impl Builder {
     if specifier.starts_with('.') || Path::new(specifier).is_absolute() {
       let path = base.join(specifier);
       let package = in_packages(&path);
-      let path = resolve_file(&path, fields)?;
+      let path = self.mapped(resolve_file(&path, fields)?, require)?;
       let root = path.parent().filter(|_| package).map(Path::to_owned);
       self.package_roots.extend(root.clone());
       self.shared.remember(resolution, (path.clone(), root, None));
@@ -330,13 +395,20 @@ impl Builder {
     let package_file = directory.join("package.json");
     let metadata = self.shared.manifest(&package_file)?;
     let entry = if let Some(exports) = metadata.get(if imports { "imports" } else { "exports" }) {
-      let conditions: &[&str] = match (self.realm == Realm::Renderer, require) {
-        (true, true) => &["browser", "require", "default"],
-        (true, false) => &["browser", "import", "default"],
-        (false, true) => &["node", "require", "module-sync", "node-addons", "default"],
-        (false, false) => &["node", "import", "module-sync", "node-addons", "default"],
+      let (renderer, production) = (self.realm == Realm::Renderer, self.shared.production);
+      // The package decides the order. Like esbuild, `module` applies to `require()` too, so a package has one copy.
+      let condition = |name: &str| match name {
+        "default" => true,
+        "browser" => renderer,
+        "node" | "module-sync" | "node-addons" => !renderer,
+        "require" => require,
+        "import" => !require,
+        "module" => true,
+        "production" => production,
+        "development" => !production,
+        _ => false,
       };
-      let value = exported(exports, &key, conditions, imports)?;
+      let value = exported(exports, &key, &condition, imports)?;
       if imports && !value.starts_with(['.', '/', '#']) {
         ensure!(
           !self.shared.aliased(&value),
@@ -365,7 +437,7 @@ impl Builder {
         .unwrap_or("index.js")
         .to_owned()
     };
-    let target = resolve_file(&directory.join(entry), fields)?;
+    let target = self.mapped(resolve_file(&directory.join(entry), fields)?, require)?;
     // Only package exports must stay inside their folder. App imports can reach symlinked packages.
     ensure!(
       imports || target.starts_with(&directory),
@@ -382,6 +454,92 @@ impl Builder {
     Ok((target, None))
   }
 }
+
+impl Builder {
+  // The object form of the `browser` field of the nearest package.json, for page code. Keys that name files come
+  // with their resolved file.
+  fn browser(&self, folder: &Path) -> Result<Browser> {
+    if let Some(found) = self.shared.browsers.borrow().get(folder) {
+      return Ok(found.clone());
+    }
+    let found = match folder
+      .ancestors()
+      .find(|root| root.join("package.json").is_file())
+    {
+      Some(root) => {
+        let manifest = self.shared.manifest(&root.join("package.json"))?;
+        manifest["browser"].as_object().map(|map| {
+          let map = map
+            .iter()
+            .map(|(key, value)| {
+              let file = resolve_file(&root.join(key), entry_fields(true, false)).ok();
+              (key.clone(), file, value.clone())
+            })
+            .collect();
+          (root.to_owned(), Rc::new(map))
+        })
+      }
+      None => None,
+    };
+    self
+      .shared
+      .browsers
+      .borrow_mut()
+      .insert(folder.to_owned(), found.clone());
+    Ok(found)
+  }
+
+  // The module that a value of a `browser` map names. Its own resolution skips the maps, so maps can't loop.
+  fn browse(
+    &mut self,
+    root: &Path,
+    base: &Path,
+    value: &Value,
+    require: bool,
+  ) -> Result<(PathBuf, Option<String>)> {
+    match value {
+      Value::String(value) if value.starts_with('.') => Ok((
+        resolve_file(&root.join(value), entry_fields(true, require))?,
+        None,
+      )),
+      Value::String(value) => {
+        self.browsing = true;
+        let found = self.locate(base, value, require);
+        self.browsing = false;
+        found
+      }
+      Value::Bool(false) => Ok((PathBuf::from(EMPTY), None)),
+      _ => bail!("Invalid browser field value {value} in {}", root.display()),
+    }
+  }
+
+  // A file in page code, after the `browser` map of its package.
+  fn mapped(&mut self, file: PathBuf, require: bool) -> Result<PathBuf> {
+    if self.realm != Realm::Renderer || self.browsing {
+      return Ok(file);
+    }
+    let Some((root, map)) = self.browser(file.parent().unwrap_or(&file))? else {
+      return Ok(file);
+    };
+    let Some((_, _, value)) = map.iter().find(|(_, key, _)| key.as_ref() == Some(&file)) else {
+      return Ok(file);
+    };
+    let (path, inline) = self.browse(&root, &root, value, require)?;
+    ensure!(
+      inline.is_none(),
+      "The browser field of {} maps a file to a built-in module",
+      root.display()
+    );
+    Ok(path)
+  }
+}
+
+// The module of a `false` in a `browser` map.
+pub(super) const EMPTY: &str = "apps:empty";
+
+pub(super) type BrowserMap = Vec<(String, Option<PathBuf>, Value)>;
+// The folder of a package.json and its `browser` map.
+pub(super) type Browser = Option<(PathBuf, Rc<BrowserMap>)>;
 
 pub(super) fn native_specifier(path: &Path) -> Result<String> {
   let components: Vec<_> = path.components().collect();
@@ -503,7 +661,7 @@ pub(super) fn resolve_file(path: &Path, fields: &[&str]) -> Result<PathBuf> {
 pub(super) fn exported(
   exports: &Value,
   key: &str,
-  conditions: &[&str],
+  condition: &dyn Fn(&str) -> bool,
   imports: bool,
 ) -> Result<String> {
   let mut replacement = None;
@@ -544,7 +702,7 @@ pub(super) fn exported(
       Value::Object(values) => candidates.extend(
         values
           .iter()
-          .filter(|(key, _)| conditions.contains(&key.as_str()))
+          .filter(|(key, _)| condition(key))
           .map(|(_, value)| value)
           .rev(),
       ),

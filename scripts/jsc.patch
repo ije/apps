@@ -17,10 +17,10 @@ index 2eec0af71a6..fa882521192 100644
          throwException(globalObject, scope, toJS(globalObject, exception));
          return JSValue::encode(jsUndefined());
 diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
-index 81101c17f7a..b5e730482e7 100644
+index 81101c17f7a..3e8ed39c1cb 100644
 --- a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
 +++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
-@@ -27,11 +27,33 @@
+@@ -27,11 +27,35 @@
  #include "JSAPIGlobalObject.h"
  
  #include "GlobalObjectMethodTable.h"
@@ -38,12 +38,14 @@ index 81101c17f7a..b5e730482e7 100644
 +#include "JSObjectInlines.h"
 +#include "JSPromise.h"
 +#include "JSSourceCode.h"
++#include "MicrotaskQueue.h"
 +#include "ObjectConstructor.h"
 +#include "SourceOrigin.h"
 +#include <wtf/URL.h>
 +#include <wtf/text/MakeString.h>
 +#endif
  #include "StructureCreateInlines.h"
++#include "TopExceptionScope.h"
  
  namespace JSC {
  
@@ -54,7 +56,7 @@ index 81101c17f7a..b5e730482e7 100644
  const ClassInfo JSAPIGlobalObject::s_info = { "GlobalObject"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSAPIGlobalObject) };
  
  #if !JSC_OBJC_API_ENABLED
-@@ -44,10 +66,10 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
+@@ -44,10 +68,10 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
          &javaScriptRuntimeFlags,
          &shouldInterruptScriptBeforeTimeout,
          nullptr, // moduleTypeIsAllowed
@@ -69,7 +71,7 @@ index 81101c17f7a..b5e730482e7 100644
          nullptr, // moduleLoaderEvaluate
          &promiseRejectionTracker,
          &reportUncaughtExceptionAtEventLoop,
-@@ -64,6 +86,9 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
+@@ -64,18 +88,142 @@ const GlobalObjectMethodTable* JSAPIGlobalObject::globalObjectMethodTable()
  #if USE(BUN_JSC_ADDITIONS)
          nullptr, // requireBuiltinModule
          nullptr, // nativeBinding
@@ -79,10 +81,34 @@ index 81101c17f7a..b5e730482e7 100644
  #endif
      };
      return &table;
-@@ -74,8 +99,109 @@ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globa
-     Base::reportUncaughtExceptionAtEventLoop(globalObject, exception);
  }
  
++// Errors of deferred work, like FinalizationRegistry callbacks, go to the global reportError(), as in browsers.
+ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObject, Exception* exception)
+ {
+-    Base::reportUncaughtExceptionAtEventLoop(globalObject, exception);
++    VM& vm = globalObject->vm();
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    JSValue report = globalObject->get(globalObject, Identifier::fromString(vm, "reportError"_s));
++    if (!scope.exception() && report.isCallable()) {
++        MarkedArgumentBuffer arguments;
++        arguments.append(exception->value());
++        call(globalObject, report, JSC::getCallData(report), jsUndefined(), arguments);
++    }
++    scope.clearExceptionExceptTermination();
++}
++
++// A handler for a rejected promise calls the rejection callback with (promise, reason, true) in a microtask, so it
++// can fire rejectionhandled. `await` adds handlers without `then`.
++void JSAPIGlobalObject::promiseRejectionTracker(JSGlobalObject* globalObject, JSPromise* promise, JSPromiseRejectionOperation operation)
++{
++    VM& vm = globalObject->vm();
++    if (operation == JSPromiseRejectionOperation::Reject)
++        vm.promiseRejected(promise);
++    else if (JSObject* callback = globalObject->unhandledRejectionCallback())
++        vm.queueMicrotask(QueuedTask { nullptr, InternalMicrotask::BunInvokeJobWithArguments, 0, globalObject, callback, promise, promise->result(), jsBoolean(true) });
++}
++
 +// Like browsers: absolute URLs stay, and "/", "./" and "../" resolve against the importing module's URL.
 +Identifier JSAPIGlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, JSModuleLoader*, JSValue key, JSValue referrer, RefPtr<ScriptFetcher>, bool)
 +{
@@ -172,8 +198,8 @@ index 81101c17f7a..b5e730482e7 100644
 +    JSObject* meta = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
 +    meta->putDirect(vm, Identifier::fromString(vm, "url"_s), key);
 +    return meta;
-+}
-+
+ }
+ 
  #endif
  
 +template<typename Visitor>
@@ -190,10 +216,16 @@ index 81101c17f7a..b5e730482e7 100644
      : Base(vm, structure, globalObjectMethodTable())
  {
 diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.h b/Source/JavaScriptCore/API/JSAPIGlobalObject.h
-index a530e481c76..aee05f9ac1b 100644
+index a530e481c76..dd6a03aa5d0 100644
 --- a/Source/JavaScriptCore/API/JSAPIGlobalObject.h
 +++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.h
-@@ -55,7 +55,13 @@ public:
+@@ -52,10 +52,19 @@ public:
+     static Structure* createStructure(VM&, JSValue prototype);
+ 
+     static void reportUncaughtExceptionAtEventLoop(JSGlobalObject*, Exception*);
++#if !JSC_OBJC_API_ENABLED
++    static void promiseRejectionTracker(JSGlobalObject*, JSPromise*, JSPromiseRejectionOperation);
++#endif
  
      JSValue loadAndEvaluateJSScriptModule(const JSLockHolder&, JSScript *);
  
@@ -346,10 +378,23 @@ index f96eb07c459..023862c184b 100644
      auto typeCounts = vm.heap.objectTypeCounts();
      JSObject* objectTypeCounts = constructEmptyObject(globalObject);
 diff --git a/Source/JavaScriptCore/API/JSContextRef.cpp b/Source/JavaScriptCore/API/JSContextRef.cpp
-index b8e3b2619e2..a6c7a603d9e 100644
+index b8e3b2619e2..5d9deeaa601 100644
 --- a/Source/JavaScriptCore/API/JSContextRef.cpp
 +++ b/Source/JavaScriptCore/API/JSContextRef.cpp
-@@ -43,7 +43,9 @@
+@@ -29,6 +29,7 @@
+ 
+ #include "APICast.h"
+ #include "CallFrame.h"
++#include "DeferredWorkTimer.h"
+ #include "InitializeThreading.h"
+ #include "IntegrityInlines.h"
+ #include "JSAPIGlobalObject.h"
+@@ -39,11 +40,14 @@
+ #include "JSObjectInlines.h"
+ #include "StackVisitor.h"
+ #include "StrongInlines.h"
++#include "TopExceptionScope.h"
+ #include "Watchdog.h"
  #include <wtf/text/StringBuilder.h>
  
  #if ENABLE(REMOTE_INSPECTOR)
@@ -359,7 +404,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  #include "JSGlobalObjectInspectorController.h"
  #include "JSRemoteInspector.h"
  #endif
-@@ -85,6 +87,28 @@ void JSContextGroupRelease(JSContextGroupRef group)
+@@ -85,6 +89,28 @@ void JSContextGroupRelease(JSContextGroupRef group)
      vm.derefSuppressingSaferCPPChecking();
  }
  
@@ -388,7 +433,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  static bool internalScriptTimeoutCallback(JSGlobalObject* globalObject, void* callbackPtr, void* callbackData)
  {
      JSShouldTerminateCallback callback = reinterpret_cast<JSShouldTerminateCallback>(callbackPtr);
-@@ -105,6 +129,12 @@ void JSContextGroupSetExecutionTimeLimit(JSContextGroupRef group, double limit,
+@@ -105,6 +131,30 @@ void JSContextGroupSetExecutionTimeLimit(JSContextGroupRef group, double limit,
          watchdog->setTimeLimit(Seconds { limit });
  }
  
@@ -398,10 +443,28 @@ index b8e3b2619e2..a6c7a603d9e 100644
 +    toJS(group)->notifyNeedTermination();
 +}
 +
++void JSContextGroupSetDeferredWorkCallback(JSContextGroupRef group, void (*callback)(void* info), void* info)
++{
++    toJS(group)->deferredWorkTimer->setWorkDueCallback(callback, info);
++}
++
++bool JSContextGroupRunDeferredWork(JSContextGroupRef group)
++{
++    VM& vm = *toJS(group);
++    JSLockHolder locker(vm);
++    if (vm.deferredWorkTimer->isScheduled()) {
++        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++        vm.deferredWorkTimer->doWork(vm);
++        // A stopped script ends this run only, as it ends an API call.
++        scope.clearException();
++    }
++    return vm.deferredWorkTimer->hasImminentlyScheduledWork();
++}
++
  void JSContextGroupClearExecutionTimeLimit(JSContextGroupRef group)
  {
      VM& vm = *toJS(group);
-@@ -166,7 +196,7 @@ JSGlobalContextRef JSGlobalContextRetain(JSGlobalContextRef ctx)
+@@ -166,7 +216,7 @@ JSGlobalContextRef JSGlobalContextRetain(JSGlobalContextRef ctx)
  {
      JSGlobalObject* globalObject = toJS(ctx);
      VM& vm = globalObject->vm();
@@ -410,7 +473,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  
      gcProtect(globalObject);
      vm.refSuppressingSaferCPPChecking();
-@@ -177,7 +207,7 @@ void JSGlobalContextRelease(JSGlobalContextRef ctx)
+@@ -177,7 +227,7 @@ void JSGlobalContextRelease(JSGlobalContextRef ctx)
  {
      JSGlobalObject* globalObject = toJS(ctx);
      VM& vm = globalObject->vm();
@@ -419,7 +482,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  
      bool protectCountIsZero = vm.heap.unprotect(globalObject);
      if (protectCountIsZero)
-@@ -192,7 +222,7 @@ JSObjectRef JSContextGetGlobalObject(JSContextRef ctx)
+@@ -192,7 +242,7 @@ JSObjectRef JSContextGetGlobalObject(JSContextRef ctx)
          return nullptr;
      }
      JSGlobalObject* globalObject = toJS(ctx);
@@ -428,7 +491,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  
      return toRef(uncheckedDowncast<JSObject>(JSValue(globalObject).toThis(globalObject, ECMAMode::sloppy())));
  }
-@@ -214,7 +244,7 @@ JSGlobalContextRef JSContextGetGlobalContext(JSContextRef ctx)
+@@ -214,7 +264,7 @@ JSGlobalContextRef JSContextGetGlobalContext(JSContextRef ctx)
          return nullptr;
      }
      JSGlobalObject* globalObject = toJS(ctx);
@@ -437,7 +500,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  
      return toGlobalRef(globalObject);
  }
-@@ -227,6 +257,7 @@ JSStringRef JSGlobalContextCopyName(JSGlobalContextRef ctx)
+@@ -227,6 +277,7 @@ JSStringRef JSGlobalContextCopyName(JSGlobalContextRef ctx)
      }
  
      JSGlobalObject* globalObject = toJS(ctx);
@@ -445,7 +508,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  
      String name = globalObject->name();
      if (name.isNull())
-@@ -243,6 +274,7 @@ void JSGlobalContextSetName(JSGlobalContextRef ctx, JSStringRef name)
+@@ -243,6 +294,7 @@ void JSGlobalContextSetName(JSGlobalContextRef ctx, JSStringRef name)
      }
  
      JSGlobalObject* globalObject = toJS(ctx);
@@ -453,7 +516,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
      globalObject->setName(name ? name->string() : String());
  }
  
-@@ -274,6 +306,67 @@ void JSGlobalContextSetInspectable(JSGlobalContextRef ctx, bool inspectable)
+@@ -274,6 +326,67 @@ void JSGlobalContextSetInspectable(JSGlobalContextRef ctx, bool inspectable)
      globalObject->setInspectable(inspectable);
  }
  
@@ -521,7 +584,7 @@ index b8e3b2619e2..a6c7a603d9e 100644
  void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef ctx, JSObjectRef function, JSValueRef* exception)
  {
      if (!ctx) {
-@@ -283,7 +376,7 @@ void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef ctx, JSObje
+@@ -283,7 +396,7 @@ void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef ctx, JSObje
  
      JSGlobalObject* globalObject = toJS(ctx);
      VM& vm = globalObject->vm();
@@ -531,10 +594,10 @@ index b8e3b2619e2..a6c7a603d9e 100644
      JSObject* object = toJS(function);
      if (!object->isCallable()) {
 diff --git a/Source/JavaScriptCore/API/JSContextRefPrivate.h b/Source/JavaScriptCore/API/JSContextRefPrivate.h
-index c009bb5a2e5..b4550edaee4 100644
+index c009bb5a2e5..cfb67b43475 100644
 --- a/Source/JavaScriptCore/API/JSContextRefPrivate.h
 +++ b/Source/JavaScriptCore/API/JSContextRefPrivate.h
-@@ -69,6 +69,139 @@ JS_EXPORT JSStringRef JSContextCreateBacktrace(JSContextRef ctx, unsigned maxSta
+@@ -69,6 +69,152 @@ JS_EXPORT JSStringRef JSContextCreateBacktrace(JSContextRef ctx, unsigned maxSta
  typedef bool
  (*JSShouldTerminateCallback) (JSContextRef ctx, void* context);
  
@@ -550,6 +613,19 @@ index c009bb5a2e5..b4550edaee4 100644
 +@abstract Stops the script of a context group from any thread, also while it waits in Atomics.wait.
 +*/
 +JS_EXPORT void JSContextGroupTerminate(JSContextGroupRef group);
++
++/*!
++@function
++@abstract Sets a function that JavaScriptCore calls on any thread when deferred work is due: FinalizationRegistry callbacks and async WebAssembly results. The function must not call JavaScriptCore. Pass NULL to remove it.
++*/
++JS_EXPORT void JSContextGroupSetDeferredWorkCallback(JSContextGroupRef group, void (*callback)(void* info), void* info);
++
++/*!
++@function
++@abstract Runs the deferred work that is due, and the microtasks it queues. Call it on the thread of the group. A script that is stopped ends only this run.
++@result true while work is still to come, like an async WebAssembly compile.
++*/
++JS_EXPORT bool JSContextGroupRunDeferredWork(JSContextGroupRef group);
 +
 +/*!
 +@function
@@ -1351,6 +1427,131 @@ index 8efc3dcab2f..7fdee2ca1bc 100644
  }
  
  void AgentRegistry::append(UniqueRef<InspectorAgentBase>&& agent)
+diff --git a/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp b/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
+index 1aded7422b2..aedb7fa845e 100644
+--- a/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
++++ b/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
+@@ -98,6 +98,12 @@ void DeferredWorkTimer::doWork(VM& vm)
+     SUPPRESS_UNCOUNTED_LAMBDA_CAPTURE auto stopRunLoopIfNecessary = makeScopeExit([&] {
+         locker.assertIsHolding(m_taskLock);
+         if (vm.hasPendingTerminationException()) {
++            // An embedder that runs the work stops only this run, and runs the tasks that are left later.
++            if (m_workDue) {
++                if (!m_tasks.isEmpty())
++                    fireSoon();
++                return;
++            }
+             vm.setExecutionForbidden();
+             if (m_shouldStopRunLoopWhenAllTicketsFinish)
+                 RunLoop::currentSingleton().stop();
+@@ -245,10 +251,24 @@ bool DeferredWorkTimer::scheduleWorkSoonIfActive(const WeakTicket& weakTicket, T
+     Locker locker { m_taskLock };
+     m_tasks.append(std::make_tuple(ticket.releaseNonNull(), WTF::move(task)));
+     if (!isScheduled() && !m_currentlyRunningTask)
+-        setTimeUntilFire(0_s);
++        fireSoon();
+     return true;
+ }
+ 
++void DeferredWorkTimer::fireSoon()
++{
++    setTimeUntilFire(0_s);
++    if (m_workDue)
++        m_workDue(m_workDueInfo);
++}
++
++void DeferredWorkTimer::setWorkDueCallback(void (*callback)(void*), void* info)
++{
++    Locker locker { m_taskLock };
++    m_workDue = callback;
++    m_workDueInfo = info;
++}
++
+ // Since Ticket is ThreadSafeWeakPtr now, we should optimize the DeferredWorkTimer's
+ // workflow, e.g. directly clear the Ticket from cancelPendingWork.
+ // https://bugs.webkit.org/show_bug.cgi?id=276538
+@@ -288,7 +308,7 @@ void DeferredWorkTimer::cancelPendingWorkSafe(JSGlobalObject* globalObject)
+             cancelPendingWork(ticket.get());
+     }
+     if (!isScheduled() && !m_currentlyRunningTask)
+-        setTimeUntilFire(0_s);
++        fireSoon();
+ }
+ 
+ void DeferredWorkTimer::cancelPendingWork(VM& vm)
+@@ -330,7 +350,7 @@ void DeferredWorkTimer::cancelPendingWork(VM& vm)
+     // we also need to remove the corresponding pending task. Since doWork handles all cases
+     // for removal, we should let it handle that for consistency.
+     if (needToFire && !isScheduled() && !m_currentlyRunningTask)
+-        setTimeUntilFire(0_s);
++        fireSoon();
+ }
+ 
+ void DeferredWorkTimer::didResumeScriptExecutionOwner()
+@@ -338,7 +358,7 @@ void DeferredWorkTimer::didResumeScriptExecutionOwner()
+     ASSERT(!m_currentlyRunningTask);
+     Locker locker { m_taskLock };
+     if (!isScheduled() && m_tasks.size())
+-        setTimeUntilFire(0_s);
++        fireSoon();
+ }
+ 
+ bool DeferredWorkTimer::hasAnyPendingWork() const
+diff --git a/Source/JavaScriptCore/runtime/DeferredWorkTimer.h b/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
+index 7a808c5a5a6..9acb1d32dc1 100644
+--- a/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
++++ b/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
+@@ -116,10 +116,16 @@ public:
+     WTF::Function<void(Ref<Ticket>&&, WorkType)> onAddPendingWork;
+     WTF::Function<void(Ref<Ticket>&&, Task&&)> onScheduleWorkSoon;
+     WTF::Function<void(Ticket&)> onCancelPendingWork;
++
++    // Without a run loop, the embedder gets this call on any thread when work is due, and runs the work with doWork() on the thread of the VM.
++    JS_EXPORT_PRIVATE void setWorkDueCallback(void (*)(void*), void*);
+ private:
+     JS_EXPORT_PRIVATE DeferredWorkTimer(VM&);
++    void fireSoon() WTF_REQUIRES_LOCK(m_taskLock);
+ 
+     Lock m_taskLock;
++    void (*m_workDue)(void*) WTF_GUARDED_BY_LOCK(m_taskLock) { nullptr };
++    void* m_workDueInfo WTF_GUARDED_BY_LOCK(m_taskLock) { nullptr };
+     bool m_runTasks { true };
+     bool m_shouldStopRunLoopWhenAllTicketsFinish { false };
+     bool m_currentlyRunningTask { false };
+diff --git a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
+index 110236ea101..bba5c6670c2 100644
+--- a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
++++ b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
+@@ -29,6 +29,7 @@
+ #include "AOTRemovableFeature.h"
+ #include "AbstractSlotVisitor.h"
+ #include "DeferredWorkTimer.h"
++#include "TopExceptionScope.h"
+ #include "GlobalObjectMethodTable.h"
+ #include "JSCInlines.h"
+ #include "JSInternalFieldObjectImplInlines.h"
+@@ -180,14 +181,19 @@ void JSFinalizationRegistry::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionSc
+ void JSFinalizationRegistry::runFinalizationCleanup(JSGlobalObject* globalObject)
+ {
+     VM& vm = globalObject->vm();
+-    auto scope = DECLARE_THROW_SCOPE(vm);
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     while (JSValue value = takeDeadHoldingsValue()) {
+         auto args = WTF::toArray<EncodedJSValue>({
+             JSValue::encode(value),
+         });
+         call(globalObject, callback(), ArgList { args.data(), args.size() }, "This should not be visible: please report a bug to bugs.webkit.org"_s);
+-        RETURN_IF_EXCEPTION(scope, void());
++        // A callback that throws is reported, and the other holdings still get their callbacks.
++        if (Exception* exception = scope.exception()) {
++            if (!scope.clearExceptionExceptTermination())
++                return;
++            globalObject->globalObjectMethodTable()->reportUncaughtExceptionAtEventLoop(globalObject, exception);
++        }
+     }
+ }
+ 
 diff --git a/Source/JavaScriptCore/runtime/JSGlobalObject.h b/Source/JavaScriptCore/runtime/JSGlobalObject.h
 index 72b4bf59581..9ec4f8bf939 100644
 --- a/Source/JavaScriptCore/runtime/JSGlobalObject.h
