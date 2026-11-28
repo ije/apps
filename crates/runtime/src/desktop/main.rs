@@ -578,10 +578,13 @@ impl Main {
     let state = || window.state().unwrap_or_default();
     let change = match action {
       "title" => return window.set_title(args[2].as_str().unwrap_or("")),
-      "bounds" if cfg!(any(target_os = "macos", windows)) => WindowChange::Frame(Rect::new(
-        point(number(2), number(3)),
-        size(number(4), number(5)),
-      )),
+      // On Windows a size change keeps the position, which can be newer than the cached one of the script.
+      "bounds" if cfg!(target_os = "macos") || cfg!(windows) && args[7] == true => {
+        WindowChange::Frame(Rect::new(
+          point(number(2), number(3)),
+          size(number(4), number(5)),
+        ))
+      }
       "bounds" => {
         let state = state();
         window.resize(size(

@@ -494,8 +494,11 @@ fn window_state_events_and_close_follow_electron() {
     r#"[{"x":0,"y":72,"width":200,"height":100},{"x":0,"y":100,"width":200,"height":72}]"#
   );
   assert_eq!(
-    desktop.commands()[1],
-    serde_json::json!(["bounds", 1, 0, 72, 200, 100, 2])
+    desktop.commands()[..2],
+    [
+      serde_json::json!(["bounds", 1, 0, 0, 200, 100, 1, false]),
+      serde_json::json!(["bounds", 1, 0, 72, 200, 100, 2, true])
+    ]
   );
   for script in [
     "win.setSize('x', 1)",

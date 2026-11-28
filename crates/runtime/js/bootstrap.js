@@ -845,12 +845,13 @@
   const resize = (win, next, content) => {
     const windowState = state(win), { bounds, content: inner } = windowState, base = content ? inner : bounds, target = { ...base };
     for (const key of ['x', 'y', 'width', 'height']) if (next?.[key] !== undefined) target[key] = int(next[key], key);
-    if (info.platform === 'linux' && (target.x !== base.x || target.y !== base.y)) throw Error('Moving a window is not supported on Linux');
+    const moved = target.x !== base.x || target.y !== base.y;
+    if (info.platform === 'linux' && moved) throw Error('Moving a window is not supported on Linux');
     const [dx, dy, dw, dh] = [inner.x - bounds.x, inner.y - bounds.y, bounds.width - inner.width, bounds.height - inner.height];
     if (content) Object.assign(target, { x: target.x - dx, y: target.y - dy, width: target.width + dw, height: target.height + dh });
     target.width = Math.min(Math.max(target.width, windowState.min[0], 1), windowState.max[0] || 16384);
     target.height = Math.min(Math.max(target.height, windowState.min[1], 1), windowState.max[1] || 16384);
-    call('window', 'bounds', win.id, target.x, target.y, target.width, target.height, ++windowState.sized);
+    call('window', 'bounds', win.id, target.x, target.y, target.width, target.height, ++windowState.sized, moved);
     windowState.bounds = target;
     if (win.isNormal()) windowState.normal = { ...target };
     windowState.content = { x: target.x + dx, y: target.y + dy, width: target.width - dw, height: target.height - dh };
