@@ -218,95 +218,121 @@ mod os {
     fn wide(text: &str) -> Vec<u16> {
       text.encode_utf16().chain([0]).collect()
     }
-    // Runs `data` through AES with the chaining mode `mode`, and with `iv` for CBC.
-    pub(super) fn run(
-      key: &[u8],
-      mode: &str,
-      iv: Option<[u8; 16]>,
-      decrypt: bool,
-      data: &mut [u8],
-    ) -> Result<()> {
-      let (mut algorithm, mut handle) = (std::ptr::null_mut(), std::ptr::null_mut());
-      let mode = wide(mode);
-      let mut status = unsafe {
-        BCryptOpenAlgorithmProvider(&mut algorithm, wide("AES").as_ptr(), std::ptr::null(), 0)
-      };
-      ensure!(status >= 0, "AES failed");
-      status = unsafe {
-        BCryptSetProperty(
-          algorithm,
-          wide("ChainingMode").as_ptr(),
-          mode.as_ptr().cast(),
-          (mode.len() * 2) as u32,
-          0,
-        )
-      };
-      if status >= 0 {
-        status = unsafe {
-          BCryptGenerateSymmetricKey(
-            algorithm,
-            &mut handle,
-            std::ptr::null_mut(),
-            0,
-            key.as_ptr(),
-            key.len() as u32,
-            0,
-          )
+    // An AES key with the chaining mode `mode`. The provider and key are made once for all the runs of a call.
+    pub(super) struct Key(*mut c_void, *mut c_void);
+    impl Key {
+      pub(super) fn new(key: &[u8], mode: &str) -> Result<Self> {
+        let mode = wide(mode);
+        let mut this = Key(std::ptr::null_mut(), std::ptr::null_mut());
+        let mut status = unsafe {
+          BCryptOpenAlgorithmProvider(&mut this.0, wide("AES").as_ptr(), std::ptr::null(), 0)
         };
+        if status >= 0 {
+          status = unsafe {
+            BCryptSetProperty(
+              this.0,
+              wide("ChainingMode").as_ptr(),
+              mode.as_ptr().cast(),
+              (mode.len() * 2) as u32,
+              0,
+            )
+          };
+        }
+        if status >= 0 {
+          status = unsafe {
+            BCryptGenerateSymmetricKey(
+              this.0,
+              &mut this.1,
+              std::ptr::null_mut(),
+              0,
+              key.as_ptr(),
+              key.len() as u32,
+              0,
+            )
+          };
+        }
+        ensure!(status >= 0, "AES failed");
+        Ok(this)
       }
-      if status >= 0 && !data.is_empty() {
-        let (mut iv, mut done, mut output) = (iv, 0, vec![0; data.len()]);
+      // Runs `data` through the key, with `iv` for CBC. `output` is scratch space.
+      pub(super) fn run(
+        &self,
+        iv: Option<[u8; 16]>,
+        decrypt: bool,
+        data: &mut [u8],
+        output: &mut Vec<u8>,
+      ) -> Result<()> {
+        if data.is_empty() {
+          return Ok(());
+        }
+        let (mut iv, mut done) = (iv, 0);
+        output.resize(data.len(), 0);
         let (iv_pointer, iv_size) = iv
           .as_mut()
           .map_or((std::ptr::null_mut(), 0), |iv| (iv.as_mut_ptr(), 16));
-        status = unsafe {
+        let status = unsafe {
           (if decrypt {
             BCryptDecrypt
           } else {
             BCryptEncrypt
           })(
-            handle,
+            self.1,
             data.as_ptr(),
             data.len() as u32,
             std::ptr::null(),
             iv_pointer,
             iv_size,
             output.as_mut_ptr(),
-            output.len() as u32,
+            data.len() as u32,
             &mut done,
             0,
           )
         };
-        data.copy_from_slice(&output);
+        ensure!(status >= 0, "AES failed");
+        data.copy_from_slice(&output[..data.len()]);
+        Ok(())
       }
-      unsafe {
-        if !handle.is_null() {
-          BCryptDestroyKey(handle);
+    }
+    impl Drop for Key {
+      fn drop(&mut self) {
+        unsafe {
+          if !self.1.is_null() {
+            BCryptDestroyKey(self.1);
+          }
+          if !self.0.is_null() {
+            BCryptCloseAlgorithmProvider(self.0, 0);
+          }
         }
-        BCryptCloseAlgorithmProvider(algorithm, 0);
       }
-      ensure!(status >= 0, "AES failed");
-      Ok(())
     }
   }
   #[cfg(windows)]
   fn with<T>(key: &[u8], run: impl FnOnce(&dyn Fn(&mut [u8], bool)) -> T) -> Result<T> {
-    let failed = std::cell::Cell::new(false);
+    let cipher = bcrypt::Key::new(key, "ChainingModeECB")?;
+    let (failed, output) = (
+      std::cell::Cell::new(false),
+      std::cell::RefCell::new(Vec::new()),
+    );
     let result = run(&|data: &mut [u8], decrypt: bool| {
-      failed.set(failed.get() | bcrypt::run(key, "ChainingModeECB", None, decrypt, data).is_err())
+      failed.set(
+        failed.get()
+          | cipher
+            .run(None, decrypt, data, &mut output.borrow_mut())
+            .is_err(),
+      )
     });
     anyhow::ensure!(!failed.get(), "AES failed");
     Ok(result)
   }
   #[cfg(windows)]
   pub(super) fn cbc(key: &[u8], iv: &[u8; 16], decrypt: bool, data: &mut [u8]) -> Result<()> {
-    bcrypt::run(key, "ChainingModeCBC", Some(*iv), decrypt, data)
+    bcrypt::Key::new(key, "ChainingModeCBC")?.run(Some(*iv), decrypt, data, &mut Vec::new())
   }
 
   pub(super) fn ctr(key: &[u8], counter: &[u8; 16], skip: usize, data: &mut [u8]) -> Result<()> {
     with(key, |ecb| {
       let (start, mut block, mut at, mut skip) = (u128::from_be_bytes(*counter), 0u128, 0, skip);
-      let mut stream = [0; 1024];
+      let mut stream = [0; 4096];
       while at < data.len() {
         for item in stream.as_chunks_mut::<16>().0 {
           *item = start.wrapping_add(block).to_be_bytes();
