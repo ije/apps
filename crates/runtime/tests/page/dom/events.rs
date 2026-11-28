@@ -216,6 +216,17 @@ fn assigned_slots_follow_slot_changes() {
         check('a new slot attribute', () => b.assignedSlot === two);
         two.remove(); b.dispatchEvent(new Event('ping', { composed: true }));
         check('a removed slot', () => b.assignedSlot === null && seen[1] === -1);
+        const box = document.createElement('p'); box.innerHTML = '<span><slot name=c id=three></slot></span>'; root.prepend(box);
+        check('a subtree with a slot', () => b.assignedSlot === root.getElementById('three'));
+        box.firstChild.innerHTML = '<slot name=c id=four></slot>';
+        check('innerHTML in a shadow tree', () => b.assignedSlot === root.getElementById('four'));
+        const other = document.createElement('x-other'), shadow = other.attachShadow({ mode: 'open' }), moved = document.createElement('b');
+        moved.slot = 'c'; other.append(moved); document.body.append(other); shadow.append(box);
+        check('a slot that moves to another shadow tree', () => b.assignedSlot === null && moved.assignedSlot === shadow.getElementById('four'));
+        box.firstChild.textContent = '';
+        check('a slot that textContent removes', () => moved.assignedSlot === null);
+        const empty = document.createElement('i'); shadow.append(empty); moved.assignedSlot; empty.innerHTML = '<slot name=c></slot>';
+        check('innerHTML of an empty node in a shadow tree', () => moved.assignedSlot === empty.firstChild);
         "#,
   );
 }

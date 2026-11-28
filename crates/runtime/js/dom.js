@@ -44,7 +44,7 @@
     if (!lists.length) return;
     version++;
     for (const rec of records) if (rec?.kids.length) rec.kids = [];
-    shape++;
+    shape++; slotEpoch++;
     ids.clear();
     for (const list of lists) {
       for (let i = 0; i < list.length;) {
@@ -63,9 +63,12 @@
   // Replace trailing lone high surrogates with U+FFFD before concatenation, or adjacent strings can pair them
   // and change UTF-16 lengths.
   const alone = value => { const last = value.charCodeAt(value.length - 1); return last >= 0xd800 && last < 0xdc00 ? value.slice(0, -1) + '\u{fffd}' : value; };
+  // A change of a shadow tree that can add or remove a slot drops the slot map of its root.
+  let slotEpoch = 0;
+  const dropSlots = rec => { while (rec.up) rec = rec.up; const root = rec.host && rec.ref?.deref(); if (root) root._slots = null; };
   const op = (code, a, b = 0, c = 0) => {
     if (size === codes.length) { const grown = new Int32Array(size * 2); grown.set(codes); codes = grown; }
-    changed = stale = true; staleAt = geometry[2]; version++; if (code === 2 || code === 3) { shape++; if (readers) { const kid = records[b]; if (code === 2 && kid.up) noteTree(kid, kid.up); noteTree(kid, records[a], code === 3); } } codes[size] = code; codes[size + 1] = a; codes[size + 2] = typeof b === 'string' ? (texts.push(alone(b)), b.length) : b; codes[size + 3] = typeof c === 'string' ? (texts.push(alone(c)), c.length) : c; size += 4;
+    changed = stale = true; staleAt = geometry[2]; version++; if (code === 2 || code === 3) { shape++; if (shadows) { const kid = records[b]; if (kid.tag === 'slot' || kid.kids.length) { dropSlots(records[a]); if (code === 2 && kid.up) dropSlots(kid.up); } } if (readers) { const kid = records[b]; if (code === 2 && kid.up) noteTree(kid, kid.up); noteTree(kid, records[a], code === 3); } } codes[size] = code; codes[size + 1] = a; codes[size + 2] = typeof b === 'string' ? (texts.push(alone(b)), b.length) : b; codes[size + 3] = typeof c === 'string' ? (texts.push(alone(c)), c.length) : c; size += 4;
     if (!scheduled) { scheduled = true; microtask(drain); } else if (size > 1 << 18) flush();
   };
   // Parsed `<webview>` records wait for a wrapper until the next layout. A wrapper registers its guest.
@@ -244,7 +247,7 @@
   const own = rec => rec.text ??= host('dom.source', rec.id);
   const text = root => { let value = ''; const stack = [root]; while (stack.length) { const rec = stack.pop(); if (rec !== root && (rec.tag === '#comment' || rec.tag === '#doctype')) continue; value += own(rec); for (let i = rec.kids.length; i--;) stack.push(rec.kids[i]); } return value; };
   const find = (root, test) => { const stack = []; for (let i = root.kids.length; i--;) stack.push(root.kids[i]); while (stack.length) { const rec = stack.pop(); if (test(rec)) return of(rec); if (rec.tag !== 'template') for (let i = rec.kids.length; i--;) stack.push(rec.kids[i]); } return null; };
-  const detach = rec => { version++; shape++; if (rec.kids.length) { if (readers) for (const kid of rec.kids) noteTree(kid, rec); for (const kid of rec.kids) kid.up = null; rec.kids = []; detached = true; relist(rec); } rec.text = ''; };
+  const detach = rec => { version++; shape++; if (rec.kids.length) { if (shadows) dropSlots(rec); if (readers) for (const kid of rec.kids) noteTree(kid, rec); for (const kid of rec.kids) kid.up = null; rec.kids = []; detached = true; relist(rec); } rec.text = ''; };
   const unhold = child => { const parent = child._parent; if (!parent) return; const last = parent._held.pop(); if (last !== child) { parent._held[child._slot] = last; last._slot = child._slot; } };
   const hold = (parent, child) => { unhold(child); child._parent = parent; child._slot = (parent._held ??= []).push(child) - 1; };
   const release = node => { if (node._held) for (const child of node._held) child._parent = null; node._held = null; };
@@ -264,11 +267,11 @@
   const XHTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg';
   const listOf = (Type, items) => Object.setPrototypeOf(items, Type.prototype);
   const quote = value => '"' + String(value).replace(/["\\]/g, '\\$&') + '"';
-  // The first slot of each name in a shadow tree. A change of any tree or of a slot name makes the map again.
+  // The first slot of each name in a shadow tree. A change of its tree or of a slot name makes the map again.
   const slotNamed = (root, name) => {
     let slots = root._slots;
-    if (root._slotsAt !== shape || !slots) {
-      slots = root._slots = new Map(); root._slotsAt = shape;
+    if (root._slotsAt !== slotEpoch || !slots) {
+      slots = root._slots = new Map(); root._slotsAt = slotEpoch;
       find(root._m, rec => { if (rec.tag === 'slot') { const key = rec.attrs.get('name') ?? ''; if (!slots.has(key)) slots.set(key, rec); } return false; });
     }
     return of(slots.get(name));
@@ -653,7 +656,7 @@
   });
   const setHTML = (node, value, inert = false) => replaceAll(node, removed => {
     const list = json(node.nodeType === 1 ? call('dom.html', node._id, String(value), contextTag(node)) : call('dom.html', node._id, String(value)));
-    release(node); detach(node._m); const media = load(list); relist(node._m); removed();
+    release(node); detach(node._m); const media = load(list); relist(node._m); if (shadows) dropSlots(node._m); removed();
     if (!inert) { if (media) __appsImages(node); if (node._select && !node._network) node._select(); if (definitions.size) for (const kid of node._m.kids) reactions(kid); }
   });
   class List extends Array { static get [Symbol.species]() { return Array; } item(index) { return this[index] ?? null; } toString() { return Object.prototype.toString.call(this); } }
