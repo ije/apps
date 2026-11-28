@@ -7,6 +7,7 @@ mod commands;
 mod napi_exports;
 mod packaging;
 mod rust;
+mod stack;
 
 use anyhow::{Context, Result, bail, ensure};
 use build_target::BuildTarget;
