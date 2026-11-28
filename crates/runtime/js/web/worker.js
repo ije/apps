@@ -102,7 +102,10 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
         case 'element': result = ElementImage._revive(node[1], new Uint8Array(visit(node[2]))); break;
         case 'buffer': result = typeof node[1] === 'number' ? (received ??= buffers())[node[1]].buffer : (typeof node[1] === 'string' ? decodeBytes(node[1]) : new Uint8Array(node[1])).buffer; break;
         case 'view': {
-          const buffer = visit(node[2]), Type = globalThis[node[1]];
+          // Values of the first format name subclasses too, like `Buffer`: they get their typed array class.
+          const buffer = visit(node[2]);
+          let Type = globalThis[node[1]];
+          while (Type?.prototype instanceof TypedArray && Object.getPrototypeOf(Type) !== TypedArray) Type = Object.getPrototypeOf(Type);
           if (node[1] === 'DataView') result = new DataView(buffer, node[3], node[4]);
           else if (Object.getPrototypeOf(Type ?? 0) === TypedArray) result = new Type(buffer, node[3], node[4] / Type.BYTES_PER_ELEMENT);
           else throw new DOMException('Invalid clone data', 'DataCloneError');
