@@ -167,7 +167,7 @@
     for (let i = 0; i < ticks.length; i++) { const [fn, args] = ticks[i]; try { fn(...args); } catch (error) { ticks.splice(0, i + 1); i = -1; fail(error); } }
     ticks.length = 0;
   };
-  const pollWeb = globalThis.__appsWeb(call, codec);
+  const pollWeb = globalThis.__appsWeb(call, codec, nodeRole);
   delete globalThis.__appsWeb;
   const download = globalThis.fetch;
   const moduleLoader = globalThis.__appsModuleLoader = (url, resolve, reject) => {

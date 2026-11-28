@@ -857,6 +857,21 @@ fn pages_share_one_shared_worker() {
 }
 
 #[test]
+fn page_websockets_take_no_options_object() {
+  let host = Rc::new(RefCell::new(Host::default()));
+  host.borrow().store.borrow_mut().pages.insert(
+    1,
+    Page {
+      doc: Document::parse("<body></body>"),
+      dirty: false,
+      ..Default::default()
+    },
+  );
+  let page = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
+  assert_eq!(page.eval("[{protocols:['p']},{headers:{a:'b'}}].map(options=>{try{new WebSocket('ws://127.0.0.1:9/',options);return 'opened'}catch(e){return e.name+' '+(e instanceof DOMException)}}).join()", "test").unwrap(), "SyntaxError true,SyntaxError true");
+}
+
+#[test]
 fn page_workers_from_strings_need_js_execute() {
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow_mut().update_app(|app| {

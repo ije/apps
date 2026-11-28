@@ -1,4 +1,4 @@
-globalThis.__appsWeb = (call, codec) => {
+globalThis.__appsWeb = (call, codec, node) => {
   const disturbed = globalThis.__appsStreamDisturbed;
   delete globalThis.__appsStreamDisturbed;
   const bytes = value => {
@@ -560,8 +560,9 @@ globalThis.__appsWeb = (call, codec) => {
         if (!['ws:', 'wss:'].includes(address.protocol) || address.hash) throw new DOMException('Invalid WebSocket URL', 'SyntaxError');
         // As in Node, outside pages the second argument can be `{ protocols, headers }`.
         let headers = null;
-        if (typeof protocols === 'object' && protocols !== null && !(Symbol.iterator in protocols)) ({ protocols = [], headers = null } = protocols);
-        protocols = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
+        const list = value => typeof value === 'object' && value !== null && Symbol.iterator in value;
+        if (node && typeof protocols === 'object' && protocols !== null && !list(protocols)) ({ protocols = [], headers = null } = protocols);
+        protocols = list(protocols) ? Array.from(protocols, String) : [String(protocols)];
         if (new Set(protocols).size !== protocols.length || protocols.some(p => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(p))) throw new DOMException('Invalid WebSocket protocols', 'SyntaxError');
         this.url = address.href;
         this._socket = call('web.socket.connect', this.url, protocols, headers && Object.fromEntries(new Headers(headers)));
