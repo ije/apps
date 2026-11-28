@@ -108,6 +108,8 @@ A page and its preload have separate globals but share a VM and host. On macOS, 
 
 A worker message crosses threads as JSON text, and each side parses it once. Data that JSON keeps exact, like objects, arrays, strings and finite numbers without shared objects, goes as plain JSON. Other values use a graph form that keeps types, shared objects and cycles. Binary buffers travel beside the text: a transferred `ArrayBuffer` moves its memory to the other VM without a copy, a `SharedArrayBuffer` or a shared `WebAssembly.Memory` shares it, and other buffers are copied once. A `WebAssembly.Module` shares its compiled code. Functions of [jsc.patch](../scripts/jsc.patch) take these contents out of one VM and make the object again in the other.
 
+A `BroadcastChannel` and the `storage` event use lists of subscribers for the whole process. A post or a `localStorage` write queues the change for each other subscriber and wakes its thread. Pages and native contexts have separate channel lists, and only a context with a `storage` listener joins the storage list, so other windows don't wake.
+
 Synchronous page calls, such as `ipcRenderer.sendSync()` and `window.open()`, can wait for main. On macOS, native input and IME queries wait at most 100 ms for a page. Live resize waits at most 8 ms for a frame. Main continues native work during these waits.
 
 Window commands execute on main. Close and quit requests interrupt page JavaScript so a hung page script cannot prevent shutdown. Native calls and addons still execute on the thread that calls them.

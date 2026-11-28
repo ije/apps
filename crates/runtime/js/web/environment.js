@@ -13,9 +13,9 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
     get length() { return native(storageKinds.get(this) + '.length'); }
     key(index) { return native(storageKinds.get(this) + '.key', Number(index) >>> 0); }
     getItem(key) { return native(storageKinds.get(this) + '.get', String(key)); }
-    setItem(key, value) { native(storageKinds.get(this) + '.set', String(key), String(value)); }
-    removeItem(key) { native(storageKinds.get(this) + '.remove', String(key)); }
-    clear() { native(storageKinds.get(this) + '.clear'); }
+    setItem(key, value) { native(storageKinds.get(this) + '.set', String(key), String(value), current.href); }
+    removeItem(key) { native(storageKinds.get(this) + '.remove', String(key), current.href); }
+    clear() { native(storageKinds.get(this) + '.clear', current.href); }
   }
   for (const [name, kind] of [['localStorage', 'local'], ['sessionStorage', 'session']]) globalThis[name] = new Proxy(new Storage(kind), {
     get(target, key) { if (typeof key === 'symbol' || key in target) { const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value; } return target.getItem(key) ?? undefined; },
@@ -272,4 +272,10 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
   function entryChanged() { navigation.dispatchEvent(new Event('currententrychange')); }
   Object.assign(globalThis, { Location, History, Navigation, NavigationHistoryEntry, location: new Location(), history: new History(), navigation });
   globalThis.__appsSetLocation = url => { current = new URL(String(url)); entries = [{ url: current.href, state: null }]; position = 0; };
+  // Only a context with a `storage` listener gets the changes of other windows, so the others never wake.
+  let listening = false;
+  globalThis.__appsStorageListen = () => { if (!listening) { listening = true; native('local.listen'); } };
+  return () => {
+    if (listening) for (const [key, oldValue, newValue, url] of native('local.events')) dispatchEvent(Object.assign(new (globalThis.StorageEvent ?? Event)('storage'), { key, oldValue, newValue, url, storageArea: localStorage }));
+  };
 };

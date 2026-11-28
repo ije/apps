@@ -300,21 +300,21 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     _referenced = true;
     constructor(name) {
       super(); this.#name = String(name);
-      if (!channels.has(this.#name)) { channels.set(this.#name, new Set()); if (nativeAccess) call('web.worker.channel.subscribe', subscriber ??= call('web.worker.channel.open'), this.#name, true); }
+      if (!channels.has(this.#name)) { channels.set(this.#name, new Set()); call('web.worker.channel.subscribe', subscriber ??= call('web.worker.channel.open'), this.#name, true); }
       channels.get(this.#name).add(this);
     }
     get name() { return this.#name; }
     postMessage(value) {
       if (this.#closed) throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
       dispatch(this.#name, value, this);
-      if (nativeAccess) call('web.worker.channel.post', subscriber, this.#name, ...message(value, undefined, 'many'));
+      call('web.worker.channel.post', subscriber, this.#name, ...message(value, undefined, 'many'));
     }
     close() {
       if (this.#closed) return;
       this.#closed = true;
       const set = channels.get(this.#name);
       set.delete(this);
-      if (!set.size) { channels.delete(this.#name); if (nativeAccess) call('web.worker.channel.subscribe', subscriber, this.#name, false); }
+      if (!set.size) { channels.delete(this.#name); call('web.worker.channel.subscribe', subscriber, this.#name, false); }
     }
     ref() { this._referenced = true; return this; }
     unref() { this._referenced = false; return this; }

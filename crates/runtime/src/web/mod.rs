@@ -425,7 +425,7 @@ impl State {
       platform: Default::default(),
       servers: Default::default(),
       sockets: Default::default(),
-      workers: crate::web::worker::State::new(run_worker),
+      workers: crate::web::worker::State::new(run_worker, renderer),
       tcp: Default::default(),
       storage: Default::default(),
       next_id: 0,

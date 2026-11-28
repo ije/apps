@@ -187,7 +187,7 @@
   let children, servers, node, pty, browsers, net, nativeShell, uncaught = () => false;
   const workers = globalThis.__appsWorkers(call, nodeRole, task, fail, pollWeb.blob, value => native('web.buffer.take', value), !disabled.has('jsExecute'));
   delete globalThis.__appsWorkers;
-  globalThis.__appsBrowserEnvironment(call, task);
+  const storagePoll = globalThis.__appsBrowserEnvironment(call, task);
   delete globalThis.__appsBrowserEnvironment;
   // A terminal session is a terminal with its program. A preload script creates it, and a `<terminal>` element of
   // the page shows it. The page and the preload script each have their own object for a session, and the
@@ -278,6 +278,7 @@
         pty?.poll();
         browsers?.poll();
         workers.poll();
+        storagePoll();
         net?.poll();
         nativeShell?.poll?.();
       } catch (error) { fail(error); }
