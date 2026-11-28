@@ -194,6 +194,33 @@ mod process {
   }
 
   #[test]
+  fn starts_the_app_with_the_variables_of_env_files() {
+    let app = App::new();
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nhead -n 1 > \"$APPS_RUN_BUNDLE\"\nprintf '%s %s %s\\n' \"$SECRET\" \"$KEEP\" \"$LOCAL\" >> \"$APPS_RUN_LOG\"\n",
+    )
+    .unwrap();
+    fs::write(app.root.join("package.json"), "{}").unwrap();
+    fs::write(app.root.join(".env"), "SECRET=hidden\nKEEP=file\nLOCAL=a\n").unwrap();
+    fs::write(app.root.join(".env.development.local"), "LOCAL=b\n").unwrap();
+    fs::write(
+      app.root.join("index.js"),
+      "console.log(process.env.SECRET);",
+    )
+    .unwrap();
+    let output = app.command().env("KEEP", "real").output().unwrap();
+    assert!(
+      output.status.success(),
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(app.launches(), "hidden real b\n");
+    let bundle = fs::read_to_string(app.directory.path().join("bundle.json")).unwrap();
+    assert!(!bundle.contains("hidden"));
+  }
+
+  #[test]
   fn streams_large_bundles_from_read_only_projects() {
     let app = App::new();
     let value = "large bundle 🫖".repeat(16384);

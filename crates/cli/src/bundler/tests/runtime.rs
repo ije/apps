@@ -984,40 +984,27 @@ fn builtin_table_matches_the_runtime() {
 }
 
 #[test]
-fn env_files_reach_main_and_only_public_names_reach_pages() {
+fn env_files_give_only_public_names_to_bundles() {
   let dir = tempfile::tempdir().unwrap();
   for (name, source) in [
     ("package.json", r#"{"env":{"FROM_PACKAGE":"p"}}"#),
-    (
-      ".env",
-      "SECRET=s1\nPUBLIC_A=a\nVITE_B=\"b\\nc\"\n# SECRET=no\nexport Q='q # not a comment' # comment\nMULTI=\"one\ntwo\"\n",
-    ),
-    (".env.local", "PUBLIC_A=local\n"),
+    (".env", "SECRET=hidden1\nPUBLIC_A=a\n"),
+    (".env.local", "PUBLIC_A=local\nLOCAL_SECRET=hidden2\n"),
     (".env.production", "PUBLIC_A=prod\n"),
     (
       "main.js",
-      "globalThis.result = [import.meta.env.SECRET, import.meta.env.PUBLIC_A, import.meta.env.VITE_B, process.env.SECRET, process.env.Q, process.env.MULTI, import.meta.env.FROM_PACKAGE].join('|');",
+      "globalThis.result = [import.meta.env.SECRET, import.meta.env.PUBLIC_A, process.env.SECRET, import.meta.env.FROM_PACKAGE].join('|');",
     ),
     (
       "page.js",
-      "globalThis.result = [import.meta.env.SECRET, import.meta.env.PUBLIC_A, JSON.stringify(import.meta.env).includes('s1'), import.meta.env.FROM_PACKAGE].join('|');",
+      "globalThis.result = [import.meta.env.SECRET, import.meta.env.PUBLIC_A, JSON.stringify(import.meta.env).includes('SECRET'), import.meta.env.FROM_PACKAGE].join('|');",
     ),
   ] {
     fs::write(dir.path().join(name), source).unwrap();
   }
   for (entry, realm, production, expected) in [
-    (
-      "main.js",
-      Realm::Main,
-      false,
-      "s1|local|b\nc|s1|q # not a comment|one\ntwo|p",
-    ),
-    (
-      "main.js",
-      Realm::Main,
-      true,
-      "s1|prod|b\nc|s1|q # not a comment|one\ntwo|p",
-    ),
+    ("main.js", Realm::Main, false, "|local||p"),
+    ("main.js", Realm::Main, true, "|prod||p"),
     ("page.js", Realm::Renderer, false, "|local|false|p"),
     ("page.js", Realm::Renderer, true, "|prod|false|p"),
   ] {
@@ -1030,6 +1017,10 @@ fn env_files_reach_main_and_only_public_names_reach_pages() {
       None,
     )
     .unwrap();
+    assert!(
+      files.values().all(|text| !text.contains("hidden")),
+      "{entry}"
+    );
     let engine = apps_runtime::host::context::JsContext::new(
       apps_runtime::jsc::JavaScriptCore::load().unwrap(),
       Rc::default(),
@@ -1039,4 +1030,29 @@ fn env_files_reach_main_and_only_public_names_reach_pages() {
     engine.load_bundle(&files, "app.js").unwrap();
     assert_eq!(engine.eval("result", "test").unwrap(), expected);
   }
+  let (env, _) = env_files(dir.path(), false);
+  assert_eq!(env.get("SECRET").map(String::as_str), Some("hidden1"));
+  assert_eq!(env.get("PUBLIC_A").map(String::as_str), Some("local"));
+}
+
+#[test]
+fn env_files_parse_like_dotenv() {
+  let mut env = BTreeMap::new();
+  parse_env(
+    "\u{feff}BOM=1\r\nHASH=a#b\nSPACED = x # c\nexport Q='q # in quotes' # c\nESC=\"a\\\"b\"\nNL=\"one\\ntwo\"\nRAW='one\\ntwo'\nMULTI=\"one\ntwo\"\nEMPTY=\n# NOT=1\nCOLON: yes\nOPEN=\"no end\n",
+    &mut env,
+  );
+  let get = |key: &str| env.get(key).map(String::as_str);
+  assert_eq!(get("BOM"), Some("1"));
+  assert_eq!(get("HASH"), Some("a"));
+  assert_eq!(get("SPACED"), Some("x"));
+  assert_eq!(get("Q"), Some("q # in quotes"));
+  assert_eq!(get("ESC"), Some("a\\\"b"));
+  assert_eq!(get("NL"), Some("one\ntwo"));
+  assert_eq!(get("RAW"), Some("one\\ntwo"));
+  assert_eq!(get("MULTI"), Some("one\ntwo"));
+  assert_eq!(get("EMPTY"), Some(""));
+  assert_eq!(get("NOT"), None);
+  assert_eq!(get("COLON"), Some("yes"));
+  assert_eq!(get("OPEN"), Some("\"no end"));
 }

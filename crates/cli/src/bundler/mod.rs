@@ -12,7 +12,7 @@ use resolve::{entry_fields, native_specifier, remote_base, resolve_file, tsconfi
 use serde_json::{Value, json};
 use std::{
   cell::{Cell, RefCell},
-  collections::{BTreeSet, HashMap},
+  collections::{BTreeMap, BTreeSet, HashMap},
   fmt::Write,
   fs,
   path::{Path, PathBuf},
@@ -47,9 +47,6 @@ struct Shared {
   files: Rc<RefCell<BTreeSet<PathBuf>>>,
   production: bool,
   meta_env: Value,
-  // `import.meta.env` of preload and page code, without the variables of `.env` files that have no public prefix.
-  page_env: Value,
-  dotenv: serde_json::Map<String, Value>,
   pages: RefCell<BBTreeMap<PathBuf, (String, String)>>,
   manifests: RefCell<BBTreeMap<PathBuf, Rc<Value>>>,
   workers: RefCell<BBTreeMap<(PathBuf, Realm), usize>>,
@@ -107,14 +104,6 @@ impl Shared {
       )
       .into();
       self.maps.borrow_mut().insert(name, map.to_string());
-    }
-  }
-
-  fn env(&self, realm: Realm) -> &Value {
-    if realm == Realm::Main {
-      &self.meta_env
-    } else {
-      &self.page_env
     }
   }
 
@@ -354,7 +343,7 @@ impl Shared {
       files.insert(format!("script-{index}.js"), code);
     }
     let sources = &mut *self.files.borrow_mut();
-    let mut native = std::collections::BTreeMap::new();
+    let mut native = BTreeMap::new();
     for path in sources.iter().filter(|path| {
       path
         .extension()
@@ -961,55 +950,18 @@ pub fn compile_with_maps(
       }
     });
   }
-  let mode = if production {
-    "production"
-  } else {
-    "development"
-  };
-  let folder = manifest
-    .as_ref()
-    .and_then(|path| path.parent())
-    .unwrap_or(&root);
-  let mut dotenv = serde_json::Map::new();
-  for name in [
-    ".env".to_owned(),
-    ".env.local".to_owned(),
-    format!(".env.{mode}"),
-    format!(".env.{mode}.local"),
-  ] {
-    let path = folder.join(name);
-    if let Ok(text) = fs::read_to_string(&path) {
-      parse_env(&text, &mut dotenv);
-    }
-    files.borrow_mut().insert(path);
-  }
-  // As in Vite, the environment of the build wins over the files.
-  for (key, value) in dotenv.iter_mut() {
-    if let Ok(real) = std::env::var(key) {
-      *value = real.into();
-    }
-  }
-  let mut page_env = meta_env(production, metadata.get("env"));
+  let (dotenv, paths) = env_files(&root, production);
+  files.borrow_mut().extend(paths);
+  // Bundles get only public names. As in Vite, the environment of the build wins over the files.
   let public = |key: &str| key.starts_with("PUBLIC_") || key.starts_with("VITE_");
-  if let Some(env) = page_env.as_object_mut() {
-    env.extend(
-      dotenv
-        .iter()
-        .filter(|(key, _)| public(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .chain(
-          std::env::vars()
-            .filter(|(key, _)| public(key))
-            .map(|(key, value)| (key, value.into())),
-        ),
-    );
-  }
-  let mut meta_env = page_env.clone();
+  let mut meta_env = meta_env(production, metadata.get("env"));
   if let Some(env) = meta_env.as_object_mut() {
     env.extend(
       dotenv
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone())),
+        .into_iter()
+        .chain(std::env::vars())
+        .filter(|(key, _)| public(key))
+        .map(|(key, value)| (key, value.into())),
     );
   }
   if let Some(cache) = &cache {
@@ -1033,8 +985,6 @@ pub fn compile_with_maps(
     preload,
     loaders,
     meta_env,
-    page_env,
-    dotenv,
     root: root.clone(),
     files,
     production,
@@ -1122,50 +1072,89 @@ fn meta_env(production: bool, values: Option<&Value>) -> Value {
   env
 }
 
-// The variables of a `.env` file, like dotenv: `KEY=value` lines with `#` comments, `export`, and quotes. Double quotes
-// read `\n` as a line break.
-fn parse_env(text: &str, env: &mut serde_json::Map<String, Value>) {
-  let mut rest = text;
+// The variables of the `.env`, `.env.local`, `.env.[mode]` and `.env.[mode].local` files beside the nearest
+// package.json, where a later file wins, and the paths of these files.
+pub fn env_files(folder: &Path, production: bool) -> (BTreeMap<String, String>, Vec<PathBuf>) {
+  let folder = folder
+    .ancestors()
+    .find(|folder| folder.join("package.json").is_file())
+    .unwrap_or(folder);
+  let mode = if production {
+    "production"
+  } else {
+    "development"
+  };
+  let mut env = BTreeMap::new();
+  let paths: Vec<_> = [
+    ".env".to_owned(),
+    ".env.local".to_owned(),
+    format!(".env.{mode}"),
+    format!(".env.{mode}.local"),
+  ]
+  .into_iter()
+  .map(|name| folder.join(name))
+  .collect();
+  for path in &paths {
+    if let Ok(text) = fs::read_to_string(path) {
+      parse_env(&text, &mut env);
+    }
+  }
+  (env, paths)
+}
+
+// A `.env` file, as dotenv 17 reads it.
+fn parse_env(text: &str, env: &mut BTreeMap<String, String>) {
+  let text = text
+    .trim_start_matches('\u{feff}')
+    .replace("\r\n", "\n")
+    .replace('\r', "\n");
+  let mut rest = text.as_str();
   while !rest.is_empty() {
-    let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
-    rest = next;
-    let line = line.trim();
-    let line = line.strip_prefix("export ").unwrap_or(line);
-    let Some((key, value)) = line.split_once('=').filter(|_| !line.starts_with('#')) else {
+    let line = rest.trim_start();
+    let line = line
+      .strip_prefix("export")
+      .filter(|after| after.starts_with([' ', '\t']))
+      .map_or(line, str::trim_start);
+    let key = line
+      .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+      .unwrap_or(line.len());
+    let (name, after) = line.split_at(key);
+    let after = after.trim_start_matches([' ', '\t']);
+    let value = match after.strip_prefix('=') {
+      Some(value) => Some(value),
+      None => after
+        .strip_prefix(':')
+        .filter(|value| value.starts_with([' ', '\t'])),
+    };
+    let (Some(value), false) = (value, name.is_empty()) else {
+      rest = line.split_once('\n').map_or("", |(_, next)| next);
       continue;
     };
-    let (key, value) = (key.trim(), value.trim_start());
-    let value = match value
+    let value = value.trim_start_matches([' ', '\t']);
+    // A quoted value can span lines and holds escaped quotes. Without its closing quote, it is read unquoted.
+    let quoted = value
       .chars()
       .next()
       .filter(|c| matches!(c, '"' | '\'' | '`'))
-    {
-      Some(quote) => {
-        // A quoted value can go on over the next lines.
-        let mut body = value[1..].to_owned();
-        while !body.contains(quote) && !rest.is_empty() {
-          let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
-          body.push('\n');
-          body.push_str(line.trim_end_matches('\r'));
-          rest = next;
-        }
-        body.truncate(body.find(quote).unwrap_or(body.len()));
-        if quote == '"' {
-          body.replace("\\n", "\n")
-        } else {
-          body
-        }
+      .and_then(|quote| {
+        let mut escaped = false;
+        let end = value[1..].char_indices().find_map(|(at, c)| {
+          let end = c == quote && !escaped;
+          escaped = c == '\\' && !escaped;
+          end.then_some(at + 1)
+        })?;
+        Some((quote, &value[1..end], &value[end + 1..]))
+      });
+    let (value, after) = match quoted {
+      Some(('"', body, after)) => (body.replace("\\n", "\n").replace("\\r", "\r"), after),
+      Some((_, body, after)) => (body.to_owned(), after),
+      None => {
+        let end = value.find(['#', '\n']).unwrap_or(value.len());
+        (value[..end].trim().to_owned(), &value[end..])
       }
-      None => value
-        .split(" #")
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_owned(),
     };
-    if !key.is_empty() {
-      env.insert(key.to_owned(), value.into());
-    }
+    env.insert(name.to_owned(), value);
+    rest = after.split_once('\n').map_or("", |(_, next)| next);
   }
 }
 
