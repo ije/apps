@@ -19,12 +19,12 @@ globalThis.__appsSQLite = native => {
     authorizing = true;
     try { return callback(action, ...args); } finally { authorizing = false; }
   };
-  const resources = typeof __appsFinalizers === 'function' ? new __appsFinalizers(({ op, id, cursor }) => {
+  const resources = new FinalizationRegistry(({ op, id, cursor }) => {
     if (cursor && !cursor.active) return;
     if (cursor) cursor.active = false;
     authorizers.delete(id);
     try { call(op, id); } catch {}
-  }) : null;
+  });
   const boolean = (name, value) => {
     if (typeof value !== 'boolean') throw new TypeError(name + ' must be a boolean');
     return value;
@@ -77,14 +77,14 @@ globalThis.__appsSQLite = native => {
       this.#id = call('sqlite.open', this.#path, this.#options);
       databases.set(this, this.#id);
       this.#connection = { open: true, database: this };
-      resources?.register(this, { op: 'sqlite.releaseDatabase', id: this.#id }, this);
+      resources.register(this, { op: 'sqlite.releaseDatabase', id: this.#id }, this);
     }
     close() {
       open(this);
       call('sqlite.close', this.#id);
       authorizers.delete(this.#id); databases.delete(this);
       this.#id = undefined; this.#connection.open = false;
-      resources?.unregister(this);
+      resources.unregister(this);
     }
     exec(sql) {
       open(this);
@@ -134,7 +134,7 @@ globalThis.__appsSQLite = native => {
       this.#arrays = options.returnArrays ?? false;
       this.#bare = options.allowBareNamedParameters ?? true;
       this.#unknown = options.allowUnknownNamedParameters ?? false;
-      resources?.register(this, { op: 'sqlite.releaseStatement', id: this.#id }, this);
+      resources.register(this, { op: 'sqlite.releaseStatement', id: this.#id }, this);
     }
     #bind(args) {
       if (this.#id === undefined || !this.#connection.open) throw fail(Error, 'ERR_INVALID_STATE', 'statement has been finalized');
@@ -212,7 +212,7 @@ globalThis.__appsSQLite = native => {
         return: () => { finish(); return { done: true, value: undefined }; },
         [Symbol.iterator]() { return this; },
       };
-      resources?.register(iterator, { op: 'sqlite.reset', id: this.#id, cursor });
+      resources.register(iterator, { op: 'sqlite.reset', id: this.#id, cursor });
       return iterator;
     }
     get sourceSQL() { return this.#source; }
@@ -227,7 +227,7 @@ globalThis.__appsSQLite = native => {
       if (this.#id === undefined) return;
       call('sqlite.releaseStatement', this.#id);
       this.#id = undefined;
-      resources?.unregister(this);
+      resources.unregister(this);
     }
   }
   if (Symbol.dispose) {

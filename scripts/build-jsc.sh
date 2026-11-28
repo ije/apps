@@ -289,7 +289,7 @@ if ((aot)); then
     if [[ $system == linux ]] && command -v clang-21 >/dev/null && command -v clang++-21 >/dev/null; then
       aot_compiler=(-DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21)
     fi
-    cmake -S "$source_dir" -B "$build" -G Ninja "${aot_options[@]}" "$@" "${aot_compiler[@]}"
+    cmake -S "$source_dir" -B "$build" -G Ninja "${aot_options[@]}" "$@" ${aot_compiler[@]+"${aot_compiler[@]}"}
     "${APPS_BUN:-bun}" "$root/scripts/jsc-aot-table.ts" "$bun_source" \
       "$source_dir/Source/JavaScriptCore" "$build/JavaScriptCore/DerivedSources/aot"
     cmake --build "$build" --target JavaScriptCore --parallel "$jobs"

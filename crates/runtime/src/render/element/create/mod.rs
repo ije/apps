@@ -136,7 +136,7 @@ pub(super) fn create(
   // Every layer needs a stacking context so z-indexed descendants cannot escape its transform, opacity or
   // clip.
   let stacking = id == 0 || composited || made.stacking || layered || joins;
-  let chain: Rc<[usize]> = ancestors.iter().copied().chain([id]).collect();
+  let chain = ancestors.push(id);
   // A column width can give columns for a wider content box than the containing one, so it always counts here.
   let multicol = columns(style, &units, containing[0]).is_some()
     || style
@@ -199,12 +199,12 @@ pub(super) fn create(
   let build = &child_build;
   let position = style.get(Prop::POSITION).unwrap_or("static");
   let parent = box_parent(doc, styles, id);
-  let positioner = positioner(position, ancestors.iter().rev().copied(), |ancestor| {
+  let positioner = positioner(position, ancestors.iter(), |ancestor| {
     crate::render::effects::establishes(&styles.values[ancestor])
   });
   if matches!(position, "absolute" | "fixed") {
     let scope = positioner
-      .and_then(|block| ancestors.iter().rposition(|&ancestor| ancestor == block))
+      .and_then(|block| ancestors.place(block))
       .map_or(1, |index| index + 1);
     reader.log(
       Query::Positioner(position == "fixed"),
@@ -1910,9 +1910,8 @@ pub(super) fn create(
     }
   }
   if info[id].flags & cull::SKIPS != 0 && style.get(Prop::CONTENT_VISIBILITY) == Some("auto") {
-    let clips = ancestors
+    let mut clips: Vec<usize> = ancestors
       .iter()
-      .copied()
       .filter(|&ancestor| {
         !viewport_overflow(doc, styles, ancestor)
           && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
@@ -1924,6 +1923,8 @@ pub(super) fn create(
             })
       })
       .collect();
+    clips.reverse();
+    let clips = clips.into();
     if let Some(dom) = view.store.borrow_mut().page_state_mut(view.id) {
       let last = dom
         .layout

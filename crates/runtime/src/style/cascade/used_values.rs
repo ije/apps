@@ -160,11 +160,9 @@ impl NodePass<'_> {
       || [Prop::FONT_SIZE, Prop::LINE_HEIGHT]
         .into_iter()
         .any(|prop| {
-          style.get(prop).is_some_and(|value| {
-            ["vw", "vh", "vi", "vb", "vmin", "vmax"]
-              .iter()
-              .any(|unit| value.contains(unit))
-          })
+          style
+            .get(prop)
+            .is_some_and(crate::css::value::units::reads_viewport)
         });
     let size = match style.get(Prop::FONT_SIZE).unwrap_or("medium") {
       "xx-small" => Some(9.),

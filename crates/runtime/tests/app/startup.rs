@@ -27,7 +27,7 @@ fn runs_a_streamed_bundle_with_project_assets_and_metadata() {
         ..Default::default()
     };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .args(["--bundle-stdin", "--check"])
+    .args(["--bundle-fd=0", "--check"])
     .current_dir(directory.path())
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -63,7 +63,7 @@ fn runs_runtime_scripts_and_app_code_from_bundled_bytecode() {
   let files = bbtree::unsync::BBTreeMap::from([
         ("app.js".into(), define("__apps.app.whenReady().then(() => new __apps.BrowserWindow().loadFile('apps:///page.html'));")),
         ("page.html".into(), "<h1>Bytecode</h1><script type='preload' src='apps:///script-1.js'></script><script type='module' src='apps:///script-0.js'></script>".into()),
-        ("script-0.js".into(), chunk("if(document.querySelector('h1').textContent!=='Bytecode'||new URL('a','https://b.c/').href!=='https://b.c/a')throw Error('renderer');")),
+        ("script-0.js".into(), chunk("if(document.querySelector('h1').textContent!=='Bytecode'||new URL('a','https://b.c/').href!=='https://b.c/a'||typeof __appsSheets+typeof __appsStyle!=='undefinedundefined')throw Error('renderer');")),
         ("script-1.js".into(), chunk("if(!new TextEncoder().encode('x').length)throw Error('preload');")),
     ]);
   let main = apps_runtime::jsc::script_source(&files, true);
@@ -99,7 +99,7 @@ fn runs_runtime_scripts_and_app_code_from_bundled_bytecode() {
 #[test]
 fn rejects_invalid_streamed_bundles_and_conflicting_arguments() {
   for (input, error) in [
-    ("{", "Cannot read the app bundle from stdin"),
+    ("{", "Cannot read the app bundle"),
     (r#"{"files":[],"pages":[]}"#, "Missing app.js"),
     (
       r#"{"files":[["app.js",""],["app.js",""]],"pages":[]}"#,
@@ -107,7 +107,7 @@ fn rejects_invalid_streamed_bundles_and_conflicting_arguments() {
     ),
   ] {
     let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-      .args(["--bundle-stdin", "--check"])
+      .args(["--bundle-fd=0", "--check"])
       .stdin(Stdio::piped())
       .stderr(Stdio::piped())
       .spawn()
@@ -127,13 +127,13 @@ fn rejects_invalid_streamed_bundles_and_conflicting_arguments() {
     );
   }
   let output = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .args([".", "--bundle-stdin", "--check"])
+    .args([".", "--bundle-fd=0", "--check"])
     .stdin(Stdio::null())
     .output()
     .unwrap();
   assert!(!output.status.success());
   assert!(
-    String::from_utf8_lossy(&output.stderr).contains("Cannot use a directory with --bundle-stdin")
+    String::from_utf8_lossy(&output.stderr).contains("Cannot use a directory with --bundle-fd")
   );
 }
 
@@ -188,7 +188,7 @@ fn process_exit_argv_and_non_utf8_environment() {
     ..Default::default()
   };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .args(["--bundle-stdin", "--", "/app/main.js", "a", "--b"])
+    .args(["--bundle-fd=0", "--", "/app/main.js", "a", "--b"])
     .env(
       "APPS_BAD",
       <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"),
@@ -247,14 +247,24 @@ fn a_busy_window_keeps_timers_captures_and_the_exit_code() {
     ]),
     ..Default::default()
   };
+  let (reader, mut sender) = std::io::pipe().unwrap();
+  let handle = {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let handle = reader.as_raw_handle();
+    unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+      .unwrap();
+    handle as usize
+  };
   let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
-    .arg("--bundle-stdin")
-    .stdin(Stdio::piped())
+    .arg(format!("--bundle-fd={handle}"))
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-  serde_json::to_writer(child.stdin.take().unwrap(), &bundle).unwrap();
+  drop(reader);
+  serde_json::to_writer(&mut sender, &bundle).unwrap();
+  drop(sender);
   let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
   while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -266,4 +276,86 @@ fn a_busy_window_keeps_timers_captures_and_the_exit_code() {
   for step in ["TIMER true", "FRAMES true", "PNG true"] {
     assert!(text.contains(step), "{step}: {text}");
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_on_its_own_descriptor_leaves_stdin_to_the_app() {
+  use std::os::{fd::AsRawFd, unix::process::CommandExt};
+  let code = "process.stdout.write('got ' + globalThis.__apps.fs.readFileSync(0, 'utf8'));";
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([(
+      "app.js".into(),
+      format!("$appsDefine({definition});"),
+    )]),
+    ..Default::default()
+  };
+  let (reader, mut sender) = std::io::pipe().unwrap();
+  let fd = reader.as_raw_fd();
+  let mut command = Command::new(env!("CARGO_BIN_EXE_apps-runtime"));
+  unsafe {
+    command.pre_exec(move || {
+      if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    });
+  }
+  let mut child = command
+    .arg(format!("--bundle-fd={fd}"))
+    .arg("--check")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  drop(reader);
+  serde_json::to_writer(&mut sender, &bundle).unwrap();
+  sender.write_all(b"\n").unwrap();
+  child.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+  let output = child.wait_with_output().unwrap();
+  assert!(
+    String::from_utf8_lossy(&output.stdout).starts_with("got hello\n"),
+    "{}{}",
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  drop(sender);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_update_on_another_base_stops_the_app_for_a_restart() {
+  let code = "setTimeout(() => {}, 5000);";
+  let definition = serde_json::json!({
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+  });
+  let bundle = apps_runtime::bundle::Bundle {
+    files: bbtree::unsync::BBTreeMap::from([
+      ("app.js".into(), format!("$appsDefine({definition});")),
+      ("index.html".into(), "<p>one</p>".into()),
+    ]),
+    ..Default::default()
+  };
+  let mut child = Command::new(env!("CARGO_BIN_EXE_apps-runtime"))
+    .args(["--bundle-fd=0", "--check"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut input = child.stdin.take().unwrap();
+  serde_json::to_writer(&mut input, &bundle).unwrap();
+  let update = serde_json::json!({"files": {"index.html": [3, 4, "two", 99]}, "pages": {"index.html": "reload"}});
+  writeln!(input, "\n{update}").unwrap();
+  let output = child.wait_with_output().unwrap();
+  assert_eq!(
+    output.status.code(),
+    Some(75),
+    "{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
 }

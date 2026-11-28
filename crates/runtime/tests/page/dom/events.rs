@@ -196,6 +196,42 @@ fn inner_html_of_a_form_drops_nested_forms() {
 }
 
 #[test]
+fn assigned_slots_follow_slot_changes() {
+  checked_page(
+    "<body><x-host><b slot=a>b</b>t</x-host></body>",
+    r#"
+        const host = document.querySelector('x-host'), b = host.firstChild, t = host.lastChild, root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<div><slot name=a id=one></slot></div><slot id=all></slot>';
+        const one = root.getElementById('one'), all = root.getElementById('all'), seen = [];
+        b.addEventListener('ping', event => seen.push(event.composedPath().indexOf(one)));
+        b.dispatchEvent(new Event('ping', { composed: true }));
+        check('a named slot', () => b.assignedSlot === one && t.assignedSlot === all && seen[0] === 1);
+        const two = document.createElement('slot'); two.name = 'a'; root.prepend(two);
+        check('an earlier slot of the same name takes the node', () => b.assignedSlot === two);
+        two.name = 'c';
+        check('a renamed slot loses the node', () => b.assignedSlot === one);
+        one.removeAttribute('name');
+        check('a slot without a name is the default slot', () => b.assignedSlot === null && t.assignedSlot === one);
+        b.slot = 'c';
+        check('a new slot attribute', () => b.assignedSlot === two);
+        two.remove(); b.dispatchEvent(new Event('ping', { composed: true }));
+        check('a removed slot', () => b.assignedSlot === null && seen[1] === -1);
+        const box = document.createElement('p'); box.innerHTML = '<span><slot name=c id=three></slot></span>'; root.prepend(box);
+        check('a subtree with a slot', () => b.assignedSlot === root.getElementById('three'));
+        box.firstChild.innerHTML = '<slot name=c id=four></slot>';
+        check('innerHTML in a shadow tree', () => b.assignedSlot === root.getElementById('four'));
+        const other = document.createElement('x-other'), shadow = other.attachShadow({ mode: 'open' }), moved = document.createElement('b');
+        moved.slot = 'c'; other.append(moved); document.body.append(other); shadow.append(box);
+        check('a slot that moves to another shadow tree', () => b.assignedSlot === null && moved.assignedSlot === shadow.getElementById('four'));
+        box.firstChild.textContent = '';
+        check('a slot that textContent removes', () => moved.assignedSlot === null);
+        const empty = document.createElement('i'); shadow.append(empty); moved.assignedSlot; empty.innerHTML = '<slot name=c></slot>';
+        check('innerHTML of an empty node in a shadow tree', () => moved.assignedSlot === empty.firstChild);
+        "#,
+  );
+}
+
+#[test]
 fn shadow_slots_render_light_dom_and_receive_pointer_events() {
   let (host, engine) = css_page(
     "<html><head><style>button { color:#123456; }</style></head><body><test-slots><button id='edit'>Edit</button><span slot='missing'>hidden</span><em>text</em></test-slots></body></html>",
@@ -1341,4 +1377,32 @@ fn an_xhr_aborted_mid_body_has_no_response_text() {
         "#,
   );
   assert_eq!(result, "ok");
+}
+
+#[test]
+fn native_input_reaches_pages_with_hidden_hooks() {
+  let (_host, page) = hidden_page("<body><button id=b>go</button><input id=i></body>");
+  page
+    .eval("globalThis.b = document.getElementById('b'); globalThis.i = document.getElementById('i'); globalThis.log = []; for (const type of ['pointerdown', 'mousedown', 'focus', 'pointerup', 'mouseup', 'click']) b.addEventListener(type, event => log.push(type + ':' + event.isTrusted)); i.addEventListener('input', event => log.push('input:' + event.isTrusted + ':' + i.value));", "test")
+    .unwrap();
+  let ids = page
+    .eval(
+      "JSON.stringify([b._id, document.body._id, document.documentElement._id, document._id])",
+      "test",
+    )
+    .unwrap();
+  for (name, buttons) in [("\"pointerdown\"", 1), ("\"pointerup\"", 0)] {
+    let data = format!(
+      r#"{{"pointerId":1,"pointerType":"mouse","clientX":0,"clientY":0,"buttons":{buttons}}}"#
+    );
+    page.call("__appsDispatch", &[name, &ids, &data]).unwrap();
+  }
+  page.eval("i.focus()", "test").unwrap();
+  page.call("__appsInput", &["\"ab\""]).unwrap();
+  assert_eq!(
+    page
+      .eval("[Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')).length, ...log].join()", "test")
+      .unwrap(),
+    "0,pointerdown:true,mousedown:true,focus:true,pointerup:true,mouseup:true,click:true,input:true:ab"
+  );
 }

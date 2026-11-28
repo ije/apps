@@ -60,6 +60,14 @@ fn sync_main<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 #[cfg(target_os = "macos")]
+fn off_main() -> Option<MainPost> {
+  MAIN_THREAD
+    .get()
+    .filter(|_| unsafe { pthread_main_np() } == 0)
+    .map(|&(_, post)| post)
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct Native(*mut c_void);
 // SAFETY: only the main thread reads through it.
@@ -214,12 +222,8 @@ impl Browser {
       let set = move || unsafe {
         apps_browser_bounds(browser.get(), bounds[0], bounds[1], bounds[2], bounds[3]);
       };
-      // Do not wait for main during paint. On main, set them now.
-      match MAIN_THREAD
-        .get()
-        .filter(|_| unsafe { pthread_main_np() } == 0)
-      {
-        Some((_, post)) => post(Box::new(set)),
+      match off_main() {
+        Some(post) => post(Box::new(set)),
         None => set(),
       }
     }
@@ -352,7 +356,7 @@ impl Browser {
       let operation = CString::new(operation)?;
       let arguments = CString::new(arguments.to_string())?;
       let browser = Native(self.handle.as_ptr());
-      let error = sync_main(move || {
+      let run = move || {
         let pointer =
           unsafe { apps_browser_command(browser.get(), operation.as_ptr(), arguments.as_ptr()) };
         if pointer.is_null() {
@@ -363,9 +367,18 @@ impl Browser {
           .into_owned();
         unsafe { apps_browser_free(pointer) };
         Some(error)
-      });
-      if let Some(error) = error {
-        bail!("{error}");
+      };
+      match off_main() {
+        Some(post) => post(Box::new(move || {
+          if let Some(error) = run() {
+            eprintln!("apps: iframe: {error}");
+          }
+        })),
+        None => {
+          if let Some(error) = run() {
+            bail!("{error}");
+          }
+        }
       }
     }
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -407,7 +420,15 @@ impl Drop for Browser {
     #[cfg(target_os = "macos")]
     {
       let browser = Native(self.handle.as_ptr());
-      sync_main(move || unsafe { apps_browser_destroy(browser.get()) });
+      let events = std::mem::take(&mut self.events);
+      let destroy = move || {
+        unsafe { apps_browser_destroy(browser.get()) };
+        drop(events);
+      };
+      match off_main() {
+        Some(post) => post(Box::new(destroy)),
+        None => destroy(),
+      }
     }
   }
 }
@@ -424,6 +445,31 @@ mod tests {
     });
     assert!(browser.set_bounds([0., 0., -1., 10.]).is_err());
     assert!(browser.set_bounds([f64::NAN, 0., 1., 1.]).is_err());
+  }
+
+  type Task = Box<dyn FnOnce() + Send>;
+
+  #[test]
+  fn commands_off_main_do_not_wait_for_main() {
+    static POSTED: Mutex<Option<Vec<Task>>> = Mutex::new(None);
+    on_main_thread(
+      |task| task(),
+      |task| match &mut *POSTED.lock().unwrap() {
+        Some(posted) => posted.push(task),
+        None => task(),
+      },
+    );
+    *POSTED.lock().unwrap() = Some(Vec::new());
+    let browser = std::mem::ManuallyDrop::new(Browser {
+      handle: NonNull::dangling(),
+      events: Box::default(),
+    });
+    browser.command("visible", &Value::Bool(false)).unwrap();
+    browser.load_url("https://example.test/").unwrap();
+    let posted = POSTED.lock().unwrap().take().unwrap();
+    assert_eq!(posted.len(), 2);
+    // The handle is not a view, so the tasks must never run.
+    std::mem::forget(posted);
   }
 
   #[test]

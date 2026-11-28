@@ -241,4 +241,35 @@ mod tests {
     assert!(locations.into_iter().eq(0..ATTRIBUTES as u32));
     assert_eq!(mem::size_of::<Instance>(), 14 * 16);
   }
+
+  #[test]
+  fn hlsl_port_follows_the_wgsl() {
+    let wgsl = include_str!("shaders.wgsl");
+    let hlsl = include_str!("../platform/windows/shaders.hlsl");
+    let hash = (wgsl.bytes()).fold(0xcbf29ce484222325, |hash: u64, byte| {
+      (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let line = format!("// WGSL {hash:016x}\n");
+    assert!(
+      hlsl.contains(&line),
+      "shaders.wgsl changed: port the change to shaders.hlsl and write `{}` in its header",
+      line.trim_end()
+    );
+    // Direct3D copies and clears textures without shaders.
+    for name in wgsl
+      .split("\nfn ")
+      .skip(1)
+      .filter_map(|rest| rest.split('(').next())
+    {
+      if !["copy_", "clear_", "erase_"]
+        .iter()
+        .any(|skip| name.starts_with(skip))
+      {
+        assert!(
+          hlsl.contains(&format!(" {name}(")),
+          "shaders.hlsl has no {name}"
+        );
+      }
+    }
+  }
 }

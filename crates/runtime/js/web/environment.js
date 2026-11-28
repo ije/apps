@@ -1,4 +1,6 @@
+'use strict';
 globalThis.__appsBrowserEnvironment = (call, task) => {
+  const internal = globalThis.__appsInternal;
   const codec = globalThis.__appsStorageClone, retries = globalThis.__appsRetries;
   delete globalThis.__appsStorageClone; delete globalThis.__appsRetries;
   const clone = codec.clone;
@@ -232,7 +234,7 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
     toString() { return current.href; }
     valueOf() { return this.toString(); }
   }
-  for (const name of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(Location.prototype, name, { enumerable: true, get: () => name === 'origin' ? originOf(current) : current[name], ...(name === 'origin' ? {} : { set: value => { if (name === 'hash') { const href = new URL(current.href.split('#')[0] + '#' + String(value).replace(/^#/, '')).href; if (fragment(href) !== fragment(current.href)) navigate(href); return; } const url = new URL(current); url[name] = value; navigate(url); } }) });
+  for (const name of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(Location.prototype, name, { enumerable: true, get: () => name === 'origin' ? originOf(current) : current[name], ...(name === 'origin' ? {} : { set: value => { if (name === 'href') return navigate(value); if (name === 'hash') { const href = new URL(current.href.split('#')[0] + '#' + String(value).replace(/^#/, '')).href; if (fragment(href) !== fragment(current.href)) navigate(href); return; } const url = new URL(current); url[name] = value; navigate(url); } }) });
   class History {
     get length() { return entries.length; }
     get state() { return clone(entries[position].state); }
@@ -271,7 +273,7 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
   const navigation = new Navigation();
   function entryChanged() { navigation.dispatchEvent(new Event('currententrychange')); }
   Object.assign(globalThis, { Location, History, Navigation, NavigationHistoryEntry, location: new Location(), history: new History(), navigation });
-  globalThis.__appsSetLocation = url => { current = new URL(String(url)); entries = [{ url: current.href, state: null }]; position = 0; };
+  internal.__appsSetLocation = url => { current = new URL(String(url)); entries = [{ url: current.href, state: null }]; position = 0; };
   // A wake from a writer brings the events. A page registers when it has a `storage` listener on `window`.
   return woken => {
     if (woken) for (const [key, oldValue, newValue, url] of native('local.events')) dispatchEvent(Object.assign(new (globalThis.StorageEvent ?? Event)('storage'), { key, oldValue, newValue, url, storageArea: localStorage }));

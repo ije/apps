@@ -1,3 +1,4 @@
+'use strict';
 (() => {
   const readable = new WeakMap(), readers = new WeakMap(), writable = new WeakMap(), writers = new WeakMap();
   const controllers = new WeakMap(), requests = new WeakMap();

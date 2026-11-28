@@ -1272,10 +1272,16 @@ fn script_links_load_bundled_sheets_and_drop_them_when_removed() {
   host.borrow().store.borrow_mut().pages.insert(1, page);
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
   engine
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!("apps:///index.html").to_string()],
+    )
+    .unwrap();
+  // As a window does when it loads the page, before its scripts run.
+  engine.call("__appsImages", &[]).unwrap();
+  engine
     .eval(
-      r#"__appsSetLocation('apps:///index.html'); globalThis.testResult = 'pending';
-      // As a window does when it loads the page, before its scripts run.
-      __appsImages(document);
+      r#"globalThis.testResult = 'pending';
       const width = () => getComputedStyle(document.getElementById('a')).width;
       const loaded = link => new Promise(resolve => { link.onload = () => resolve('load'); link.onerror = () => resolve('error'); });
       (async () => {
@@ -1339,20 +1345,24 @@ fn local_pages_link_only_regular_files_in_their_folder() {
   host.borrow().store.borrow_mut().pages.insert(1, page);
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
   engine
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!(base.as_str()).to_string()],
+    )
+    .unwrap();
+  engine
     .eval(
-      &format!(
-        r#"__appsSetLocation('{base}'); globalThis.testResult = 'pending';
+      r#"globalThis.testResult = 'pending';
       const width = () => getComputedStyle(document.getElementById('a')).width;
-      (async () => {{
+      (async () => {
         const steps = [];
-        for (const href of ['near.css', '../far.css', 'link.css', 'pipe.css', 'file:///dev/zero', 'missing.css']) {{
+        for (const href of ['near.css', '../far.css', 'link.css', 'pipe.css', 'file:///dev/zero', 'missing.css']) {
           const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = href;
-          const done = new Promise(resolve => {{ link.onload = () => resolve('load'); link.onerror = () => resolve('error'); }});
+          const done = new Promise(resolve => { link.onload = () => resolve('load'); link.onerror = () => resolve('error'); });
           document.head.append(link); steps.push(href + ':' + await done + ':' + width()); link.remove();
-        }}
+        }
         return steps.join();
-      }})().then(value => testResult = value, error => testResult = String(error));"#
-      ),
+      })().then(value => testResult = value, error => testResult = String(error));"#,
       "test",
     )
     .unwrap();

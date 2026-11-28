@@ -91,7 +91,7 @@ globalThis.__appsFFI = (native, codec) => {
     const value = view[getters[kind]](offset, little);
     return kind === 11 ? BigInt(value) : value;
   };
-  const resources = typeof __appsFinalizers === 'function' ? new __appsFinalizers(id => { try { bridge('close', [id]); } catch {} }) : null;
+  const resources = new FinalizationRegistry(id => { try { bridge('close', [id]); } catch {} });
   const callbackOwners = new Set();
   class DynamicLibrary {
     #id;
@@ -103,7 +103,7 @@ globalThis.__appsFFI = (native, codec) => {
       if (path !== null && (typeof path !== 'string' || !path || path.includes('\0'))) throw new TypeError('Library path must be a string or null');
       this.#id = bridge('open', [path]);
       Object.defineProperty(this, 'path', { value: path, enumerable: true });
-      resources?.register(this, this.#id, this);
+      resources.register(this, this.#id, this);
     }
     #open() { if (this.#id === undefined) throw new Error('Library is closed'); return this.#id; }
     get functions() { return this.#functions; }
@@ -114,7 +114,7 @@ globalThis.__appsFFI = (native, codec) => {
       this.#id = undefined;
       this.#callbacks.clear();
       callbackOwners.delete(this);
-      resources?.unregister(this);
+      resources.unregister(this);
     }
     getFunction(name, definition = {}) {
       this.#open();

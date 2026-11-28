@@ -712,10 +712,14 @@ fn srcset_picks_a_source_for_the_pixel_ratio_like_chrome() {
   host.borrow().store.borrow_mut().pages.insert(1, page);
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
   engine
-    .eval(
-      &format!("__appsSetLocation('{base}'); __appsImages(document); globalThis.images = [...document.images];"),
-      "test",
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!(base.as_str()).to_string()],
     )
+    .unwrap();
+  engine.call("__appsImages", &[]).unwrap();
+  engine
+    .eval("globalThis.images = [...document.images];", "test")
     .unwrap();
   let started = std::time::Instant::now();
   while engine
@@ -762,10 +766,13 @@ fn images_choose_once_per_task_and_follow_picture_changes_like_chrome() {
   host.borrow().store.borrow_mut().pages.insert(1, page);
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), host, Role::Renderer(1)).unwrap();
   engine
-    .eval(
-      &format!(r#"__appsSetLocation('{base}'); globalThis.testResult = 'pending'; ''"#),
-      "setup",
+    .call(
+      "__appsSetLocation",
+      &[&serde_json::json!(base.as_str()).to_string()],
     )
+    .unwrap();
+  engine
+    .eval("globalThis.testResult = 'pending'; ''", "setup")
     .unwrap();
   engine
     .eval(
@@ -805,4 +812,15 @@ fn images_choose_once_per_task_and_follow_picture_changes_like_chrome() {
     engine.eval("testResult", "test").unwrap(),
     "load,v.png,load,s.png,load,d.png,load,s.png,load,b.png,true,1,load,s.png"
   );
+}
+
+#[test]
+fn page_workers_have_no_native_hooks() {
+  let (.., result) = offscreen_page(
+    r#"
+        const inner = worker(`const seen = Object.getOwnPropertyNames(globalThis).filter(name => name.startsWith('__apps')); for (const name of ['__appsStart', '__appsGPUPoll', '__appsNext', '__appsDomSweep']) Object.defineProperty(Object.prototype, name, { configurable: true, get() { if (this !== globalThis) seen.push(name + ' getter'); } }); setTimeout(function probe() { if (probe.caller) seen.push('timer caller'); }); onmessage = function probe() { if (probe.caller) seen.push('message caller'); setTimeout(() => postMessage(seen.join())); };`);
+        same(await new Promise(resolve => { inner.onmessage = event => resolve(event.data); inner.postMessage(1); }), '', 'worker hooks');
+    "#,
+  );
+  assert_eq!(result, "ok");
 }

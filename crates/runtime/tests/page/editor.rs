@@ -9,6 +9,7 @@ use std::{
 
 #[test]
 fn editor_selection_keyboard_and_input_events() {
+  apps_runtime::host::context::expose_hooks();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,
@@ -55,6 +56,7 @@ fn editor_selection_keyboard_and_input_events() {
 
 #[test]
 fn page_text_selection_respects_user_select() {
+  apps_runtime::host::context::expose_hooks();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(1, Page {
         doc: Document::parse("<html><body><p id='first'>alpha beta</p><p id='blocked' style='user-select:none'>hidden<span id='override' style='user-select:text'>visible</span></p><p id='last'>gamma delta</p><p id='all' style='user-select:all'>whole <span>group</span></p><p id='alias' style='-webkit-user-select:none'>alias</p><button>button</button></body></html>"),
@@ -132,6 +134,7 @@ fn page_text_selection_respects_user_select() {
 
 #[test]
 fn selection_paint_ranges_and_native_text_offsets() {
+  apps_runtime::host::context::expose_hooks();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(
     1,
@@ -372,6 +375,7 @@ fn caret_hit_testing_uses_the_nearest_visible_text() {
 
 #[test]
 fn contenteditable_spaces_block_joins_and_typing_style_like_chrome() {
+  apps_runtime::host::context::expose_hooks();
   let host = Rc::new(RefCell::new(Host::default()));
   host.borrow().store.borrow_mut().pages.insert(1, Page {
         doc: Document::parse("<html><body><div id=a contenteditable>ab</div><div id=b contenteditable><p>one</p><p>two <i>it</i></p></div><div id=c contenteditable>x <b id=cb>bold</b></div><div id=e contenteditable>one <b id=eb>twZo</b> three</div><div id=g contenteditable>x <b>bold</b> rest</div><div id=h contenteditable><p>one</p><p>two</p></div><div id=k contenteditable>start</div><div id=m contenteditable><p>a <b>b</b></p><p>c <i>d</i></p></div><div id=n contenteditable><p id=n0>alpha one</p><p>beta</p><p>gamma</p></div><div id=r contenteditable><p>one</p><p>two</p></div><div id=t contenteditable><p>bee</p></div><div id=q contenteditable>\n<p>one</p>\n<blockquote>\n<p>two</p>\n</blockquote>\n</div></body></html>"),

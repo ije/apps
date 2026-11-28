@@ -500,22 +500,32 @@ pub fn write(
   Ok(bytes.len())
 }
 
-// Replace stdin with /dev/null so child processes cannot read bundles or keep the bundle pipe open.
-pub fn from_stdin() -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
+// Pages of `apps run` get the hooks that swap sheets.
+pub(crate) static DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// `apps run` sends the bundle and its updates on this descriptor, a Windows handle on Windows. Children of the
+// app must not get it: they could read bundles or keep the pipe open.
+pub fn from_descriptor(fd: usize) -> Result<(Bundle, impl std::io::BufRead + Send + 'static)> {
+  DEV.store(true, std::sync::atomic::Ordering::Relaxed);
   #[cfg(unix)]
   let input = unsafe {
     use std::os::fd::FromRawFd;
-    let fd = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 64);
-    ensure!(fd >= 0, "Cannot read stdin");
-    let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-    if null >= 0 {
-      libc::dup2(null, 0);
-      libc::close(null);
-    }
+    let fd = i32::try_from(fd)?;
+    ensure!(
+      libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0,
+      "Cannot read descriptor {fd}"
+    );
     fs::File::from_raw_fd(fd)
   };
-  #[cfg(not(unix))]
-  let input = std::io::stdin();
+  #[cfg(windows)]
+  let input = unsafe {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{
+      HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    SetHandleInformation(HANDLE(fd as _), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+    fs::File::from_raw_handle(fd as _)
+  };
   let mut input = std::io::BufReader::new(input);
   let mut line = Vec::new();
   std::io::BufRead::read_until(&mut input, b'\n', &mut line)?;

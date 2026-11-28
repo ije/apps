@@ -1150,6 +1150,10 @@ pub(super) fn sheet(
           *disabled = args[2].as_bool().unwrap_or(false);
           return Ok(Value::Null);
         }
+        if kind == "text" {
+          *sheet = css::sheet::Stylesheet::parse(text);
+          return Ok(Value::Null);
+        }
         sheet.edit(&path, edit(kind, text))
       });
   state.styles.invalidate();

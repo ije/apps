@@ -8,6 +8,8 @@ typedef void (*AppsCallback)(void *, const char *);
 
 @interface AppsBrowser : NSObject <WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate, NSWindowDelegate>
 @property(nonatomic, strong) WKWebView *view;
+// A browser with `store` has no view: it reads and clears the data of its partition.
+@property(nonatomic, strong) WKWebsiteDataStore *store;
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic) AppsCallback callback;
 @property(nonatomic) void *context;
@@ -126,6 +128,8 @@ void *apps_browser_create(void *parent, const char *optionsJSON, const char *scr
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     WKWebsiteDataStore *store = AppsDataStore(options[@"partition"] ?: @"");
     if (!store) return NULL;
+    owner.store = store;
+    if ([options[@"store"] boolValue]) return (__bridge_retained void *)owner;
     configuration.websiteDataStore = store;
     WKWebpagePreferences *preferences = [WKWebpagePreferences new];
     preferences.allowsContentJavaScript = options[@"javascript"] ? [options[@"javascript"] boolValue] : YES;
@@ -156,6 +160,7 @@ void *apps_browser_create(void *parent, const char *optionsJSON, const char *scr
 double apps_browser_dock(void *handle, double width) {
     AppsBrowser *owner = (__bridge AppsBrowser *)handle;
     NSView *view = owner.view;
+    if (!view) return 0;
     if (!owner.page) owner.page = view.superview;
     NSView *page = owner.page, *content = page.superview;
     if (!content) return 0;
@@ -190,6 +195,7 @@ void apps_browser_destroy(void *handle) {
 
 void apps_browser_attach(void *handle, void *parent) {
     AppsBrowser *owner = (__bridge AppsBrowser *)handle;
+    if (!owner.view) return;
     NSView *previous = owner.view.superview, *next = (__bridge NSView *)parent;
     NSRect frame = owner.view.frame;
     double top = previous && !previous.isFlipped ? previous.bounds.size.height - NSMaxY(frame) : frame.origin.y;
@@ -204,6 +210,7 @@ void apps_browser_attach(void *handle, void *parent) {
 
 void apps_browser_bounds(void *handle, double x, double y, double width, double height) {
     AppsBrowser *owner = (__bridge AppsBrowser *)handle;
+    if (!owner.view) return;
     NSView *parent = owner.view.superview;
     owner.view.hidden = !owner.visible || width <= 0 || height <= 0;
     owner.view.frame = NSMakeRect(x, parent && !parent.isFlipped ? parent.bounds.size.height - y - height : y, MAX(0, width), MAX(0, height));
@@ -216,6 +223,7 @@ char *apps_browser_command(void *handle, const char *operation, const char *argu
     NSString *op = AppsString(operation);
     id args = AppsValue(argumentsJSON);
     WKWebView *view = owner.view;
+    if (!view && ![op hasPrefix:@"cookies."] && ![op isEqualToString:@"clearStorage"]) return strdup("This browser has no view");
     if ([op isEqualToString:@"loadURL"]) {
         NSURL *url = [NSURL URLWithString:args];
         if (!url || ![@[@"https", @"http", @"file", @"about", @"data"] containsObject:url.scheme.lowercaseString]) return strdup("Unsupported browser URL scheme");
@@ -259,7 +267,7 @@ char *apps_browser_command(void *handle, const char *operation, const char *argu
         }];
     } else if ([op hasPrefix:@"cookies."]) {
         NSNumber *request = args[@"id"];
-        WKHTTPCookieStore *store = view.configuration.websiteDataStore.httpCookieStore;
+        WKHTTPCookieStore *store = owner.store.httpCookieStore;
         if ([op isEqualToString:@"cookies.set"]) {
             NSDictionary *details = args[@"details"];
             NSURL *url = [NSURL URLWithString:details[@"url"]];
@@ -295,7 +303,7 @@ char *apps_browser_command(void *handle, const char *operation, const char *argu
         }
     } else if ([op isEqualToString:@"clearStorage"]) {
         NSNumber *request = args[@"id"];
-        [view.configuration.websiteDataStore removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast completionHandler:^{ AppsEmit(owner, @{ @"type": @"evaluation", @"id": request, @"value": [NSNull null] }); }];
+        [owner.store removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast completionHandler:^{ AppsEmit(owner, @{ @"type": @"evaluation", @"id": request, @"value": [NSNull null] }); }];
     } else if ([op isEqualToString:@"capture"]) {
         NSNumber *request = args[@"id"];
         WKSnapshotConfiguration *configuration = [WKSnapshotConfiguration new];

@@ -186,6 +186,8 @@ impl Drop for Worker {
 pub(crate) struct Job {
   pub(crate) app: crate::bundle::AppInfo,
   pub(crate) source: bytes::Bytes,
+  // The name of the script in stacks: its bundled file, so a build's source map of that name applies.
+  pub(crate) url: String,
   // Main process and preload workers get the Node.js APIs.
   pub(crate) native: bool,
   // Ends when it has no work left, like a worker of `node:worker_threads`.
@@ -199,15 +201,6 @@ impl Job {
   // Tells the parent that the worker runs.
   pub(crate) fn online(&self) {
     notify(None, Event::Online);
-  }
-
-  // The buffers of the message that the worker receives now.
-  pub(crate) fn receive(&self, buffers: Vec<bytes::Bytes>) {
-    PARENT.with(|parent| {
-      if let Some(parent) = parent.borrow_mut().as_mut() {
-        parent.received = buffers;
-      }
-    });
   }
 }
 
@@ -251,14 +244,14 @@ impl State {
   }
 
   // The script of a new worker: a bundled script for its URL, or the text of a data: or blob: URL.
-  fn source(&self, source: &Value, bundled: bool, native: bool) -> Result<bytes::Bytes> {
+  fn source(&self, source: &Value, bundled: bool, native: bool) -> Result<(bytes::Bytes, String)> {
     let source = source.as_str().context("Expected worker source")?;
     ensure!(
       native || bundled || self.app.features.has(crate::bundle::Feature::JsExecute),
       "Page workers from data: and blob: URLs need the jsExecute feature"
     );
     if !bundled {
-      return Ok(source.to_owned().into());
+      return Ok((source.to_owned().into(), "apps:worker".into()));
     }
     let name = source
       .strip_prefix("apps:///")
@@ -267,13 +260,13 @@ impl State {
       .app
       .scripts
       .get(name)
-      .cloned()
+      .map(|script| (script.clone(), name.to_owned()))
       .with_context(|| format!("Missing bundled worker: {name}"))
   }
 
   fn spawn(
     &self,
-    source: bytes::Bytes,
+    (source, url): (bytes::Bytes, String),
     native: bool,
     ends: bool,
     data: Payload,
@@ -299,6 +292,7 @@ impl State {
     let job = Job {
       app,
       source,
+      url,
       native,
       ends,
       stop: cancelled.clone(),
@@ -323,7 +317,9 @@ impl State {
             code: None,
           })
         });
-        let result = run(job);
+        // A panic must still end the worker with its error and exit events, so that `terminate()` resolves.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
+          .unwrap_or_else(|_| Err(anyhow::anyhow!("Worker thread panicked")));
         if let Some(key) = key {
           let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
           if shared.get(&key).is_some_and(|entry| entry.id == id) {
@@ -667,5 +663,23 @@ mod tests {
     assert!(super::CHANNELS.lock().unwrap().contains_key(&id));
     drop(state);
     assert!(!super::CHANNELS.lock().unwrap().contains_key(&id));
+  }
+
+  #[test]
+  fn a_worker_thread_that_panics_reports_an_error_and_its_exit() {
+    let mut state = super::State::new(|_| panic!("test panic"), false, Default::default());
+    let mut start = serde_json::json!(["", true, false, false, null]);
+    state.call("start", &mut start).unwrap();
+    let mut events = String::new();
+    for _ in 0..500 {
+      let poll = state.call("poll", &mut serde_json::Value::Null).unwrap();
+      events += poll["$appsRaw"].as_str().unwrap();
+      if events.contains(r#""kind":"exit""#) {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(events.contains("Worker thread panicked"), "{events}");
+    assert!(events.contains(r#""code":1"#), "{events}");
   }
 }

@@ -11,12 +11,13 @@ use std::{
   cell::{OnceCell, RefCell},
   collections::{BTreeMap, HashMap, VecDeque},
   ffi::{CString, c_char, c_void},
+  hash::BuildHasher,
   io::{BufRead, BufReader, IoSlice, Read, Write},
   net::{TcpListener, TcpStream},
   rc::Rc,
   sync::{
     Mutex, MutexGuard, OnceLock, PoisonError,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
   },
   time::{Duration, Instant},
@@ -117,7 +118,9 @@ static ONE_THREAD: AtomicBool = AtomicBool::new(false);
 // The start, the process CPU time then, and the threads that profile.
 type Running = (Instant, f64, Vec<Option<u64>>);
 static PROFILE: Mutex<Option<Running>> = Mutex::new(None);
-static LOGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+// The last 1000 console messages, the number of the newest one, and the newest one that `console` without
+// `since` gave.
+static LOGS: Mutex<(VecDeque<String>, u64, u64)> = Mutex::new((VecDeque::new(), 0, 0));
 
 thread_local! {
     static CHANNEL: OnceCell<(mpsc::Receiver<Call>, u64)> = const { OnceCell::new() };
@@ -135,25 +138,99 @@ const PAUSED: &str = "The app is paused in the debugger. Resume it with the debu
 // Pages can redefine globals, so this formatter uses only syntax and builtins it checks itself.
 const SHOW: &str = r#"function(){const seen=new WeakSet(),plain=(v,d)=>{if(typeof v==='bigint')return v+'n';if(typeof v==='symbol'||v===undefined)return String(v);if(typeof v==='function')return`[Function ${v.name||'(anonymous)'}]`;if(v===null||typeof v!=='object')return v;if(typeof Node==='function'&&v instanceof Node)return String(v.outerHTML??v.textContent??'').slice(0,4000);if(v instanceof Error)return`${v.name}: ${v.message}`+(v.stack?'\n'+v.stack:'');if(v instanceof Date)return v.toISOString();if(seen.has(v))return'[Circular]';if(d>4)return Array.isArray(v)?`[Array(${v.length})]`:`[${v.constructor?.name??'Object'}]`;seen.add(v);if(v instanceof Map||v instanceof Set||Array.isArray(v)||ArrayBuffer.isView(v))return Array.from(v).slice(0,100).map(e=>plain(e,d+1));const o={};for(const k of Object.keys(v).slice(0,100)){try{o[k]=plain(v[k],d+1)}catch{o[k]='[Thrown]'}}return o},show=v=>{const p=plain(v,0),s=typeof p==='string'?p:JSON.stringify(p)??String(p);return s.length>120&&typeof p==='object'?JSON.stringify(p,null,1):s};return this instanceof Promise?this.then(show,e=>{throw show(e)}):show(this)}"#;
 
+// A client must name this token as the first part of each path. `apps run` keeps the port and the token in the
+// file of APPS_DEVTOOLS_MCP_FILE, so they stay the same when the app starts again.
+static TOKEN: OnceLock<String> = OnceLock::new();
+// Connections that showed the token, and the ones that did not yet, by id with the time of their accept. A new
+// connection pushes out the old ones without the token, so they cannot take the place of the developer's tools.
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+type Strangers = VecDeque<(u64, TcpStream)>;
+static STRANGERS: Mutex<Strangers> = Mutex::new(VecDeque::new());
+
 #[unsafe(no_mangle)]
 pub extern "C" fn apps_devtools_mcp_start(port: u16, host: &'static Host) -> *mut c_char {
   let _ = HOST.set(host);
   let start = || -> Result<()> {
+    let file = std::env::var_os("APPS_DEVTOOLS_MCP_FILE");
+    let saved = file
+      .as_ref()
+      .and_then(|file| std::fs::read_to_string(file).ok())
+      .and_then(|text| {
+        let mut parts = text.split_whitespace();
+        let (port, token) = (parts.next()?.parse().ok()?, parts.next()?.to_owned());
+        Some((port, token, parts.next()?.parse().ok()?))
+      });
+    let now = || {
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+    };
+    let fresh = saved.is_none();
+    let (port, token, first) = saved.unwrap_or_else(|| {
+      let random = std::collections::hash_map::RandomState::new();
+      let token = format!("{:016x}{:016x}", random.hash_one(1), random.hash_one(2));
+      (port, token, now())
+    });
+    // Console numbers count from 1000 for each millisecond since the first start, so the numbers of a new
+    // start come after the old ones and `since` stays right.
+    let base = now().saturating_sub(first) * 1000;
+    *lock(&LOGS) = (VecDeque::new(), base, base);
     let listener = TcpListener::bind(("127.0.0.1", port))
       .with_context(|| format!("Cannot start the devtools MCP server on port {port}"))?;
+    let port = listener.local_addr()?.port();
+    if let Some(file) = file.filter(|_| fresh) {
+      let mut options = std::fs::OpenOptions::new();
+      #[cfg(unix)]
+      std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+      let mut saved = options.write(true).create(true).truncate(true).open(file)?;
+      saved.write_all(format!("{port} {token} {first}").as_bytes())?;
+    }
+    let url = format!("http://127.0.0.1:{port}/{token}");
+    let _ = TOKEN.set(token);
     let (main, calls) = mpsc::channel();
     MAIN_CHANNEL.with(|channel| channel.set(calls)).ok();
     let _ = MAIN.set(main);
     std::thread::Builder::new()
       .name("apps-mcp".into())
       .spawn(move || {
-        for stream in listener.incoming().flatten() {
-          let _ = std::thread::Builder::new()
+        for (id, stream) in (0u64..).zip(listener.incoming().flatten()) {
+          let Ok(copy) = stream.try_clone() else {
+            continue;
+          };
+          let mut strangers = lock(&STRANGERS);
+          if strangers.len() >= 64
+            && let Some((_, mut old)) = strangers.pop_front()
+          {
+            let _ = old.set_write_timeout(Some(Duration::from_millis(100)));
+            let text = b"Too many connections";
+            let _ = respond(
+              &mut old,
+              "503 Service Unavailable",
+              "text/plain",
+              text,
+              true,
+              false,
+            );
+            let _ = old.shutdown(std::net::Shutdown::Both);
+          }
+          strangers.push_back((id, copy));
+          drop(strangers);
+          let spawned = std::thread::Builder::new()
             .name("apps-mcp-client".into())
-            .spawn(move || serve(stream));
+            .spawn(move || {
+              let mut known = false;
+              let _ = serve(stream, id, &mut known);
+              if known {
+                CLIENTS.fetch_sub(1, Ordering::AcqRel);
+              }
+              lock(&STRANGERS).retain(|(other, _)| *other != id);
+            });
+          if spawned.is_err() {
+            lock(&STRANGERS).retain(|(other, _)| *other != id);
+          }
         }
       })?;
-    println!("apps: devtools MCP server at http://127.0.0.1:{port}/mcp");
+    println!("apps: devtools MCP server at {url}");
     Ok(())
   };
   match start() {
@@ -210,10 +287,32 @@ fn respond(
   Ok(())
 }
 
-fn serve(mut stream: TcpStream) -> Result<()> {
+// A connection that must end its reads by a deadline.
+struct Head(TcpStream, Option<Instant>);
+
+impl Read for Head {
+  fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+    if let Some(deadline) = self.1 {
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+      }
+      self.0.set_read_timeout(Some(left))?;
+    }
+    self.0.read(buffer)
+  }
+}
+
+fn serve(mut stream: TcpStream, id: u64, known: &mut bool) -> Result<()> {
   const LIMIT: usize = 64 << 20;
   stream.set_nodelay(true)?;
-  let mut reader = BufReader::new(stream.try_clone()?);
+  stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+  let token = TOKEN.get().map_or("", String::as_str);
+  // Without the token, the whole request head must come within 3 seconds of the accept.
+  let mut reader = BufReader::new(Head(
+    stream.try_clone()?,
+    Some(Instant::now() + Duration::from_secs(3)),
+  ));
   let local = |host: &str| {
     let host = host
       .rsplit_once(':')
@@ -266,6 +365,43 @@ fn serve(mut stream: TcpStream) -> Result<()> {
         "expect" => expect = value.eq_ignore_ascii_case("100-continue"),
         _ => {}
       }
+    }
+    let path = match path
+      .split('?')
+      .next()
+      .and_then(|path| path.strip_prefix('/')?.strip_prefix(token))
+    {
+      Some("") if allowed => "/",
+      Some(path) if allowed && path.starts_with('/') => path,
+      _ => {
+        let text = b"Only local clients with the URL that the app printed may connect";
+        return respond(
+          &mut stream,
+          "403 Forbidden",
+          "text/plain",
+          text,
+          true,
+          false,
+        );
+      }
+    };
+    if !*known {
+      if CLIENTS.fetch_add(1, Ordering::AcqRel) >= 16 {
+        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+        let text = b"Too many connections";
+        return respond(
+          &mut stream,
+          "503 Service Unavailable",
+          "text/plain",
+          text,
+          true,
+          false,
+        );
+      }
+      lock(&STRANGERS).retain(|(other, _)| *other != id);
+      *known = true;
+      reader.get_mut().1 = None;
+      stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     }
     if bad || length > LIMIT {
       let (status, text) = match bad {
@@ -326,7 +462,6 @@ fn serve(mut stream: TcpStream) -> Result<()> {
         false,
       );
     }
-    let path = path.split('?').next().unwrap_or("");
     let tool = path.strip_prefix('/').filter(|tool| {
       tools()
         .as_array()
@@ -337,14 +472,9 @@ fn serve(mut stream: TcpStream) -> Result<()> {
     if body.iter().all(u8::is_ascii_whitespace) {
       body = b"{}".to_vec();
     }
-    let (status, kind, response) = match (allowed, method, path, tool) {
-      (false, ..) => (
-        "403 Forbidden",
-        "text/plain",
-        b"Only local clients may connect".to_vec(),
-      ),
-      (_, "GET", "/", _) => ("200 OK", "text/plain; charset=utf-8", help().into_bytes()),
-      (_, "POST", "/mcp", _) => match serde_json::from_slice::<Value>(&body) {
+    let (status, kind, response) = match (method, path, tool) {
+      ("GET", "/", _) => ("200 OK", "text/plain; charset=utf-8", help().into_bytes()),
+      ("POST", "/mcp", _) => match serde_json::from_slice::<Value>(&body) {
         Ok(request) => match rpc(&request) {
           Some(response) => (
             "200 OK",
@@ -362,8 +492,8 @@ fn serve(mut stream: TcpStream) -> Result<()> {
         ),
       },
       // No server-sent event stream: MCP clients expect 405 for GET.
-      (_, _, "/mcp", _) => ("405 Method Not Allowed", "text/plain", Vec::new()),
-      (_, "POST", _, Some(tool)) => match serde_json::from_slice::<Value>(&body)
+      (_, "/mcp", _) => ("405 Method Not Allowed", "text/plain", Vec::new()),
+      ("POST", _, Some(tool)) => match serde_json::from_slice::<Value>(&body)
         .map_err(anyhow::Error::from)
         .and_then(|args| call(tool, args))
       {
@@ -381,10 +511,10 @@ fn serve(mut stream: TcpStream) -> Result<()> {
           format!("{error:#}").into_bytes(),
         ),
       },
-      (_, "GET" | "POST", ..) => (
+      ("GET" | "POST", ..) => (
         "404 Not Found",
         "text/plain",
-        b"Not found. GET / lists the tools".to_vec(),
+        b"Not found. GET <URL>/ lists the tools".to_vec(),
       ),
       _ => ("405 Method Not Allowed", "text/plain", Vec::new()),
     };
@@ -442,14 +572,44 @@ fn rpc(request: &Value) -> Option<Value> {
   Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-fn call(tool: &str, mut args: Value) -> Result<Answer> {
+fn call(tool: &str, args: Value) -> Result<Answer> {
   match tool {
-    "console" => return Ok(console(&args).into()),
+    "console" => return console(&args).map(Answer::from),
     "windows" => return windows(&args),
     "profile" => return profile(&args),
+    "wait" => {
+      let timeout = Duration::from_millis(args["timeout"].as_u64().unwrap_or(5000).min(60_000));
+      let started = Instant::now();
+      while route("wait", args.clone())?.value != "true" {
+        ensure!(
+          started.elapsed() < timeout,
+          "The condition is still false after {} ms",
+          timeout.as_millis()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+      }
+      return Ok(Value::from("Done").into());
+    }
+    "navigate" => {
+      let window = args["window"].as_u64().context("Expected a window id")?;
+      let load = match args["url"].as_str() {
+        Some(url) => format!("c.loadURL({})", json!(url)),
+        None => "new Promise((ok,no)=>{const done=()=>{c.off('did-fail-load',fail);ok()},fail=(e,code,text)=>{c.off('did-finish-load',done);no(text)};c.once('did-finish-load',done);c.once('did-fail-load',fail);c.reload()})".into(),
+      };
+      let expression = format!(
+        "(async()=>{{const w=__apps.BrowserWindow.fromId({window});if(!w)throw 'No window {window}';const c=w.webContents;await {load};return c.getURL()}})()"
+      );
+      return dispatch("evaluate", json!({"expression": expression}), None);
+    }
     _ => {}
   }
-  if (tool == "evaluate" || tool == "debugger") && args["window"].is_null() {
+  route(tool, args)
+}
+
+// Sends a call to the thread of its context.
+fn route(tool: &str, mut args: Value) -> Result<Answer> {
+  let main_wait = tool == "wait" && args["selector"].is_null();
+  if (tool == "evaluate" || tool == "debugger" || main_wait) && args["window"].is_null() {
     // While only pages are paused, evaluate and the stepping actions follow the paused context.
     let follow = tool == "evaluate"
       || matches!(
@@ -595,8 +755,20 @@ const TOOLS: &str = r#"[
     "window": {"type": "integer", "description": "Window id from `windows`. Defaults to the first window."},
     "selector": {"type": "string"},
     "styles": {"description": "true for all computed styles, or a list of property names.", "anyOf": [{"type": "boolean"}, {"type": "array", "items": {"type": "string"}}]},
-    "max_length": {"type": "integer", "description": "Maximum HTML length. Default 20000."}
+    "max_length": {"type": "integer", "description": "Maximum HTML length. Default 20000."},
+    "rules": {"type": "boolean", "description": "Also list the CSS rules that match the element, in sheet order, with the at-rules around them, and its style attribute."}
   }}},
+  {"name": "wait", "description": "Waits until an element matches a selector in a page, or a JavaScript condition is true. Promises are awaited.", "inputSchema": {"type": "object", "properties": {
+    "window": {"type": "integer", "description": "Window id from `windows`. A selector defaults to the first window, an expression to the main process."},
+    "preload": {"type": "boolean", "description": "Use the preload context of the window."},
+    "selector": {"type": "string"},
+    "expression": {"type": "string"},
+    "timeout": {"type": "integer", "description": "Milliseconds, at most 60000. Default 5000."}
+  }}},
+  {"name": "navigate", "description": "Loads a URL in a window, or reloads its page, and answers the URL when the page has loaded. Uses the main process JavaScript.", "inputSchema": {"type": "object", "properties": {
+    "window": {"type": "integer", "description": "Window id from `windows`."},
+    "url": {"type": "string", "description": "An apps:, file: or data:text/html URL. Omit to reload."}
+  }, "required": ["window"]}},
   {"name": "input", "description": "Sends real mouse and keyboard input to a window: click, move, press, pressed_move and release for a paced drag, drag (from x, y to to_x, to_y), drop (paths dragged from another app, from x, y to to_x, to_y, canceled with leave), scroll, key (for example `enter`, `cmd-a`, `shift-tab`) or type (text into the focused element).", "inputSchema": {"type": "object", "properties": {
     "window": {"type": "integer", "description": "Window id from `windows`. Defaults to the first window."},
     "action": {"type": "string", "enum": ["click", "move", "press", "pressed_move", "release", "drag", "drop", "scroll", "key", "type"]},
@@ -617,8 +789,8 @@ const TOOLS: &str = r#"[
     "lines": {"type": "boolean", "description": "Scroll deltas are mouse wheel lines instead of trackpad pixels."},
     "phase": {"type": "string", "enum": ["began", "changed", "ended", "momentum", "momentum_ended"], "description": "Where a trackpad scroll is in its gesture. With it, the scroll reaches its offset over the next frames. Without it, the box bounces back 100 ms after the last scroll."}
   }, "required": ["action"]}},
-  {"name": "console", "description": "Returns console messages and uncaught errors from all contexts since the last call.", "inputSchema": {"type": "object", "properties": {
-    "keep": {"type": "boolean", "description": "Keep the messages for the next call."}
+  {"name": "console", "description": "Returns console messages and uncaught errors from all contexts. Each message starts with its number. Without `since`, it gives the messages after the last call without `since`.", "inputSchema": {"type": "object", "properties": {
+    "since": {"type": "integer", "description": "Give only the messages after this number, and leave the messages of the calls without `since` as they are. Use it when more clients read the console."}
   }}},
   {"name": "memory", "description": "Reports process memory, the JavaScript heap and DOM sizes. Can collect garbage first or write a heap snapshot.", "inputSchema": {"type": "object", "properties": {
     "window": {"type": "integer", "description": "Window id from `windows`. Defaults to the first window."},
@@ -650,7 +822,7 @@ fn tools() -> &'static Value {
 
 fn help() -> String {
   let mut text = String::from(
-    "apps devtools. POST /<tool> with JSON arguments; the answer is text, JSON or PNG.\nMCP clients use POST /mcp.\n",
+    "apps devtools. POST <URL>/<tool> with JSON arguments, where <URL> is the one that the app printed. The answer is text, JSON or PNG.\nMCP clients use POST <URL>/mcp.\n",
   );
   for tool in tools().as_array().unwrap() {
     text += &format!(
@@ -731,7 +903,7 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
   else {
     return;
   };
-  let mut state = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+  let mut state = lock(&LOGS);
   for log in logs {
     let text = if log["type"] == "error" {
       format!("[error] {}", log["message"].as_str().unwrap_or(""))
@@ -750,10 +922,12 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
         log["params"]["text"].as_str().unwrap_or("")
       )
     };
-    if state.len() == 1000 {
-      state.pop_front();
+    if state.0.len() == 1000 {
+      state.0.pop_front();
     }
-    state.push_back(text);
+    state.1 += 1;
+    let number = state.1;
+    state.0.push_back(format!("{number} {text}"));
   }
 }
 
@@ -824,6 +998,19 @@ fn run(Call { tool, args, reply }: Call, app: *mut c_void) {
       Ok(None)
     }
     "evaluate" => evaluate(&args, &reply),
+    "wait" => (|| {
+      let mut args = args.clone();
+      let check = match (args["selector"].as_str(), args["expression"].as_str()) {
+        (Some(selector), None) => format!("!!document.querySelector({})", json!(selector)),
+        (None, Some(expression)) => format!("Promise.resolve({expression}\n).then(Boolean)"),
+        _ => bail!("Pass a selector or an expression"),
+      };
+      if args["selector"].is_string() {
+        args["window"] = window(&args)?.into();
+      }
+      args["expression"] = check.into();
+      evaluate(&args, &reply)
+    })(),
     "screenshot" => screenshot(&args, app, &reply),
     "dom" => dom(&args).map(Some),
     "input" => input(&args, app, &reply),
@@ -1210,6 +1397,11 @@ fn screenshot(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Va
   Ok(None)
 }
 
+// The page script of `dom`. Nested rules match with their parent selector in place of `&`. Page JavaScript can't
+// test container queries, so their rules have `checked: false`. `dom` finds no element in a shadow root, so
+// the sheets are the ones of the document.
+const DOM: &str = r#"(s,p,m)=>{const e=s?document.querySelector(s):document.documentElement;if(!e)return null;const r=e.getBoundingClientRect(),c=getComputedStyle(e),rules=[],walk=(list,at,up,open)=>{for(const x of list){let t=x.selectorText;if(t!==undefined){if(up)t=t.includes('&')?t.replaceAll('&',`:is(${up})`):`:is(${up}) ${t}`;try{if(e.matches(t))rules.push({selector:t,style:x.style.cssText,...at&&{at},...open&&{checked:false}})}catch{}if(x.cssRules.length)walk(x.cssRules,at,t,open);continue}if(!x.cssRules||x.media&&!matchMedia(x.conditionText).matches)continue;const kind=x.constructor.name;if(kind==='CSSSupportsRule'&&!CSS.supports(x.conditionText))continue;walk(x.cssRules,(at?at+' ':'')+x.cssText.split('{')[0].trim(),up,open||kind==='CSSContainerRule')}};if(m){for(const sheet of [...document.styleSheets,...document.adoptedStyleSheets])walk(sheet.cssRules,'','',false);if(e.getAttribute('style'))rules.push({selector:'style attribute',style:e.getAttribute('style')})}return{html:e.outerHTML,rect:[r.x,r.y,r.width,r.height],style:p===true?Object.fromEntries(Array.from(c,k=>[k,c.getPropertyValue(k)])):Object.fromEntries(p.map(k=>[k,c.getPropertyValue(k)])),rules:m?rules:undefined}}"#;
+
 fn dom(args: &Value) -> Result<Value> {
   let window = window(args)?;
   let styles = match &args["styles"] {
@@ -1220,8 +1412,9 @@ fn dom(args: &Value) -> Result<Value> {
   let mut value = page_value(
     window,
     &format!(
-      "((s,p)=>{{const e=s?document.querySelector(s):document.documentElement;if(!e)return null;const r=e.getBoundingClientRect(),c=getComputedStyle(e);return{{html:e.outerHTML,rect:[r.x,r.y,r.width,r.height],style:p===true?Object.fromEntries(Array.from(c,k=>[k,c.getPropertyValue(k)])):Object.fromEntries(p.map(k=>[k,c.getPropertyValue(k)]))}}}})({},{styles})",
+      "({DOM})({},{styles},{})",
       json!(args["selector"].as_str()),
+      args["rules"] == true,
     ),
   )?;
   ensure!(
@@ -1265,17 +1458,26 @@ fn input(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Value>>
   Ok(None)
 }
 
-fn console(args: &Value) -> Value {
-  let mut logs = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
-  let text = logs.iter().cloned().collect::<Vec<_>>().join("\n");
-  if args["keep"] != true {
-    logs.clear();
+fn console(args: &Value) -> Result<Value> {
+  ensure!(
+    args.get("keep").is_none(),
+    "`keep` is gone: pass `since` with the last number you read"
+  );
+  let mut logs = lock(&LOGS);
+  let (list, last, read) = &mut *logs;
+  let since = args["since"].as_u64().unwrap_or(*read);
+  let start = list
+    .len()
+    .saturating_sub(last.saturating_sub(since) as usize);
+  let text = list.range(start..).cloned().collect::<Vec<_>>().join("\n");
+  if args["since"].is_null() {
+    *read = *last;
   }
-  if text.is_empty() {
+  Ok(if text.is_empty() {
     "No console messages.".into()
   } else {
     text.into()
-  }
+  })
 }
 
 fn memory(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Value>> {
@@ -1351,4 +1553,140 @@ fn memory(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Value>
             }));
         })?;
   Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::net::Shutdown;
+
+  extern "C" fn connect(_: usize) -> i32 {
+    -1
+  }
+  extern "C" fn inspect(_: usize, _: *const u8, _: usize) -> bool {
+    false
+  }
+  extern "C" fn messages(_: *mut c_void, _: extern "C" fn(*mut c_void, usize, *const u8, usize)) {}
+  extern "C" fn contexts(_: *mut c_void, _: extern "C" fn(*mut c_void, usize, u32, u64)) {}
+  extern "C" fn wake(_: u64) {}
+  extern "C" fn call(
+    _: *mut c_void,
+    _: *const u8,
+    _: usize,
+    _: *const u8,
+    _: usize,
+    _: *mut c_void,
+    _: Done,
+  ) {
+  }
+  static NONE: Host = Host {
+    connect,
+    inspect,
+    messages,
+    contexts,
+    wake,
+    call,
+  };
+
+  fn ask(port: u16, request: &str) -> (TcpStream, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+      .set_read_timeout(Some(Duration::from_secs(10)))
+      .unwrap();
+    let request = request.replace("Host: 127.0.0.1", &format!("Host: 127.0.0.1:{port}"));
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = vec![0; 1 << 16];
+    let read = stream.read(&mut answer).unwrap();
+    (
+      stream,
+      String::from_utf8_lossy(&answer[..read]).into_owned(),
+    )
+  }
+
+  #[test]
+  fn clients_without_the_token_cannot_take_the_place_of_the_tools_and_numbers_go_on() {
+    let file = std::env::temp_dir().join(format!("apps-devtools-test-{}", std::process::id()));
+    let port = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
+    let first = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_millis()
+      - 1000;
+    let saved = format!("{port} secret {first}");
+    std::fs::write(&file, &saved).unwrap();
+    unsafe { std::env::set_var("APPS_DEVTOOLS_MCP_FILE", &file) };
+    assert!(apps_devtools_mcp_start(0, &NONE).is_null());
+
+    // The numbers of a later start come after the ones of the first start, and nothing writes the file again.
+    let logs = br#"[{"method":"Runtime.consoleAPICalled","params":{"type":"log","text":"after","context":"main"}}]"#;
+    unsafe { apps_devtools_mcp_logs(logs.as_ptr(), logs.len()) };
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let body = r#"{"since":1000000}"#;
+    let (_, answer) = ask(
+      port,
+      &format!(
+        "POST /secret/console HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+      ),
+    );
+    let line = answer.lines().last().unwrap();
+    let number: u64 = line.split(' ').next().unwrap().parse().unwrap();
+    assert!(
+      (1_000_001..2_000_000).contains(&number) && line.ends_with("[log] main: after"),
+      "{answer}"
+    );
+    let (_, answer) = ask(
+      port,
+      "POST /secret/console HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"keep\":true}",
+    );
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+
+    // A request without the token gets 403 and the connection closes, even with keep-alive.
+    for _ in 0..20 {
+      let (mut stream, answer) = ask(port, "GET /wrong/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+      assert_eq!(stream.read(&mut [0; 16]).unwrap(), 0);
+    }
+    // 64 silent connections can't keep the tools out: the oldest one gets 503 and closes.
+    let mut strangers: Vec<_> = (0..64)
+      .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+      .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let mut tools = Vec::new();
+    for _ in 0..16 {
+      let (stream, answer) = ask(port, "GET /secret/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+      tools.push(stream);
+    }
+    let mut pushed = String::new();
+    strangers[0].read_to_string(&mut pushed).unwrap();
+    assert!(pushed.starts_with("HTTP/1.1 503"), "{pushed}");
+    let (_, answer) = ask(port, "GET /secret/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    // A head that comes one byte at a time must still end 3 seconds after the accept.
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let started = Instant::now();
+    while slow.write_all(b"G").is_ok() && started.elapsed() < Duration::from_secs(8) {
+      std::thread::sleep(Duration::from_millis(500));
+      slow
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+      if matches!(slow.read(&mut [0; 16]), Ok(0)) {
+        break;
+      }
+    }
+    assert!(
+      started.elapsed() < Duration::from_secs(5),
+      "{:?}",
+      started.elapsed()
+    );
+    for stream in tools {
+      stream.shutdown(Shutdown::Both).unwrap();
+    }
+    let _ = std::fs::remove_file(file);
+  }
 }

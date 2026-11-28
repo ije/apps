@@ -402,6 +402,12 @@ pub struct State {
   fetches: HashMap<u64, Fetch>,
   agent: Option<Agent>,
   assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
+  // Files of the app that the blocking pool has read for `fetch()`.
+  reads: (
+    std::sync::mpsc::Sender<crate::jsc::payload::Payload>,
+    std::sync::mpsc::Receiver<crate::jsc::payload::Payload>,
+  ),
+  canceled: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(crate) fn url(input: &str, base: Option<&str>, set: Option<(&str, &str)>) -> Result<Url> {
@@ -457,6 +463,8 @@ impl State {
       fetches: HashMap::new(),
       agent: None,
       assets,
+      reads: std::sync::mpsc::channel(),
+      canceled: HashMap::new(),
     }
   }
 
@@ -471,15 +479,61 @@ impl State {
         url::form_urlencoded::parse(args[0].as_str().context("Expected query")?.as_bytes())
           .collect::<Vec<_>>()
       )),
+      // A read of a small file costs less than a hop to the pool, so it returns the bytes at once.
       "asset" => {
         let url = Url::parse(args[0].as_str().context("Expected URL")?)?;
-        let name = url.path().trim_start_matches('/');
-        let path = self.assets.get(name);
-        Ok(match path.map(std::fs::read) {
-          Some(Ok(data)) => crate::jsc::payload::write(data),
-          _ => Value::Null,
-        })
+        let Some(path) = self.assets.get(url.path().trim_start_matches('/')).cloned() else {
+          return Ok(Value::Null);
+        };
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 256 << 10) {
+          return Ok(std::fs::read(&path).map_or(Value::Null, crate::jsc::payload::write));
+        }
+        self.next_id += 1;
+        let (id, sender, wake) = (
+          self.next_id,
+          self.reads.0.clone(),
+          crate::jsc::Waker::current(),
+        );
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.canceled.insert(id, cancel.clone());
+        crate::node::blocking(move || {
+          let canceled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+          let data = (!canceled()).then(|| std::fs::read(path).ok()).flatten();
+          let event = match data.filter(|_| !canceled()) {
+            Some(data) => {
+              crate::jsc::payload::Payload::with_bytes(json!({"id": id}), "bytes", data)
+            }
+            None => json!({"id": id}).into(),
+          };
+          if sender.send(event).is_ok() {
+            wake.wake();
+          }
+        })?;
+        Ok(json!(id))
       }
+      "asset.cancel" => {
+        if let Some(cancel) = self
+          .canceled
+          .remove(&args[0].as_u64().context("Expected read ID")?)
+        {
+          cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(Value::Null)
+      }
+      "asset.poll" => Ok(json!(
+        self
+          .reads
+          .1
+          .try_iter()
+          .map(|event| {
+            let value = event.into_value();
+            self
+              .canceled
+              .remove(&value["id"].as_u64().unwrap_or_default());
+            value
+          })
+          .collect::<Vec<_>>()
+      )),
       "fetch.start" => {
         ensure!(self.fetches.len() < 256, "Too many active fetch requests");
         let mut url = Url::parse(args[0]["url"].as_str().context("Expected URL")?)?;

@@ -726,3 +726,377 @@ fn require_of_a_folder_uses_main() {
   assert!(files["app.js"].contains("CJS_MARKER"));
   assert!(!files["app.js"].contains("ESM_MARKER"));
 }
+
+#[test]
+fn export_conditions_follow_the_build_mode_and_module() {
+  let dir = tempfile::tempdir().unwrap();
+  let package = dir.path().join("node_modules/esm-env");
+  fs::create_dir_all(&package).unwrap();
+  fs::write(
+    package.join("package.json"),
+    r#"{"exports":{"./development":{"types":"./a.d.ts","development":"./true.js","production":"./false.js","default":"./fallback.js"},"./module":{"module":"./esm.js","require":"./other.js","default":"./other.js"}}}"#,
+  )
+  .unwrap();
+  for (name, source) in [
+    ("true.js", "export default true"),
+    ("false.js", "export default false"),
+    ("fallback.js", "export default 'fallback'"),
+    ("esm.js", "export default 'module'"),
+    ("other.js", "export default 'default'"),
+  ] {
+    fs::write(package.join(name), source).unwrap();
+  }
+  let entry = dir.path().join("app.js");
+  fs::write(
+    &entry,
+    "import dev from 'esm-env/development';import kind from 'esm-env/module';import {createRequire} from 'node:module';const require=createRequire(import.meta.url);globalThis.result=dev+':'+kind+':'+(require('esm-env/module')===kind)",
+  )
+  .unwrap();
+  for (production, expected) in [(false, "true:module:true"), (true, "false:module:true")] {
+    let files = compile(&entry, Realm::Main, None, Rc::default(), production, None).unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "app.js").unwrap();
+    assert_eq!(engine.eval("result", "test").unwrap(), expected);
+  }
+}
+
+#[test]
+fn browser_field_maps_files_and_modules_in_page_code() {
+  let dir = tempfile::tempdir().unwrap();
+  let package = dir.path().join("node_modules/both");
+  fs::create_dir_all(package.join("lib")).unwrap();
+  for (name, source) in [
+    (
+      "package.json",
+      r#"{"main":"./lib/node.js","browser":{"./lib/node.js":"./lib/web.js","./lib/extra":false,"fs":false,"other":"./lib/shim.js","alias":"aliased"}}"#,
+    ),
+    ("lib/node.js", "module.exports = 'node';"),
+    (
+      "lib/web.js",
+      "const fs = require('fs'); const extra = require('./extra'); module.exports = ['web', typeof fs, Object.keys(extra).length, require('other'), require('alias')].join(':');",
+    ),
+    ("lib/extra.js", "module.exports = {extra: 1};"),
+    ("lib/shim.js", "module.exports = 'shim';"),
+  ] {
+    fs::write(package.join(name), source).unwrap();
+  }
+  let aliased = dir.path().join("node_modules/aliased");
+  fs::create_dir_all(&aliased).unwrap();
+  fs::write(aliased.join("package.json"), "{}").unwrap();
+  fs::write(aliased.join("index.js"), "module.exports = 'aliased';").unwrap();
+  let entry = dir.path().join("page.js");
+  fs::write(&entry, "import both from 'both'; globalThis.result = both;").unwrap();
+  for (realm, expected) in [
+    (Realm::Renderer, "web:object:0:shim:aliased"),
+    (Realm::Main, "node"),
+  ] {
+    for production in [false, true] {
+      let files = compile(&entry, realm, None, Rc::default(), production, None).unwrap();
+      let engine = apps_runtime::host::context::JsContext::new(
+        apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+        Rc::default(),
+        apps_runtime::jsc::Role::Main,
+      )
+      .unwrap();
+      engine.load_bundle(&files, "test").unwrap();
+      assert_eq!(engine.eval("result", "test").unwrap(), expected);
+    }
+  }
+}
+
+#[test]
+fn tsconfig_extends_packages_and_arrays_and_sets_jsx_and_classes() {
+  let dir = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "node_modules/@cfg/base/tsconfig.json",
+      r#"{"compilerOptions":{"experimentalDecorators":true,"target":"ES2020","jsx":"react-jsx"}}"#,
+    ),
+    (
+      "local.json",
+      r#"{"compilerOptions":{"jsx":"react","jsxFactory":"h","jsxFragmentFactory":"Frag"}}"#,
+    ),
+    (
+      "tsconfig.json",
+      r#"{"extends":["@missing/cfg","@cfg/base/tsconfig.json","./local"]}"#,
+    ),
+    (
+      "other/tsconfig.json",
+      r#"{"compilerOptions":{"jsxImportSource":"mini"}}"#,
+    ),
+    ("other/view.tsx", "export const view = <i>v</i>;"),
+    (
+      "node_modules/mini/package.json",
+      r#"{"exports":{"./jsx-runtime":"./runtime.js","./jsx-dev-runtime":"./runtime.js"}}"#,
+    ),
+    (
+      "node_modules/mini/runtime.js",
+      "export const Fragment = 'f'; export const jsx = (type) => 'mini ' + type; export const jsxs = jsx, jsxDEV = jsx;",
+    ),
+    (
+      "app.tsx",
+      "import {view} from './other/view'; const Frag = 'frag'; function h(type: string, props: unknown, ...children: string[]) { return type + '(' + children.join() + ')'; } function mark(...args: unknown[]) { (args[0] as any).count = args.length; } @mark class A {} class B { x: number; } globalThis.result = [<b>x</b>, <>y</>, (A as any).count, 'x' in new B(), view].join(':');",
+    ),
+  ] {
+    fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+    fs::write(dir.path().join(path), source).unwrap();
+  }
+  let entry = dir.path().join("app.tsx");
+  let cache = Rc::new(Cache::default());
+  let run = |production: bool| {
+    let files = compile(
+      &entry,
+      Realm::Main,
+      None,
+      Rc::default(),
+      production,
+      (!production).then(|| cache.clone()),
+    )
+    .unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "app.js").unwrap();
+    engine.eval("result", "test").unwrap()
+  };
+  for production in [false, true] {
+    assert_eq!(run(production), "b(x):frag(y):1:false:mini i");
+  }
+  fs::write(
+    dir.path().join("local.json"),
+    r#"{"compilerOptions":{"jsx":"react","jsxFactory":"h","jsxFragmentFactory":"Frag","useDefineForClassFields":true}}"#,
+  )
+  .unwrap();
+  assert_eq!(run(false), "b(x):frag(y):1:true:mini i");
+}
+
+#[test]
+fn production_source_maps_point_to_source_lines() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    (
+      "lib.ts",
+      "type T = string;\nexport function fail(n: number): T {\n  // comment\n  throw new Error('flat ' + n);\n}\n",
+    ),
+    (
+      "late.ts",
+      "await 0;\n\nexport function late(): never {\n  throw new Error('late');\n}\n",
+    ),
+    (
+      "app.ts",
+      "import { fail } from './lib';\nimport { late } from './late';\nconst stack = (f: () => void) => { try { f(); } catch (error) { return (error as Error).stack; } };\nglobalThis.stacks = [stack(() => fail(1)), stack(late)];\n",
+    ),
+  ] {
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  let entry = dir.path().join("app.ts");
+  let files =
+    compile_with_maps(&entry, Realm::Main, None, Rc::default(), true, None, true).unwrap();
+  assert!(
+    !compile(&entry, Realm::Main, None, Rc::default(), true, None)
+      .unwrap()
+      .contains_key("app.js.map")
+  );
+  let engine = apps_runtime::host::context::JsContext::new(
+    apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+    Rc::default(),
+    apps_runtime::jsc::Role::Main,
+  )
+  .unwrap();
+  let mut app = files.clone();
+  app.remove("app.js.map");
+  engine.load_bundle(&app, "app.js").unwrap();
+  let map = oxc_sourcemap::SourceMap::from_json_string(&files["app.js.map"]).unwrap();
+  let table = map.generate_lookup_table();
+  for (index, (source, line)) in [("lib.ts", 3), ("late.ts", 3)].into_iter().enumerate() {
+    let stack = engine
+      .eval(&format!("globalThis.stacks[{index}]"), "test")
+      .unwrap();
+    let place = stack.lines().next().unwrap();
+    let mut parts = place.rsplitn(3, ':');
+    let column: u32 = parts.next().unwrap().parse().unwrap();
+    let row: u32 = parts.next().unwrap().parse().unwrap();
+    let token = map.lookup_token(&table, row - 1, column - 1).unwrap();
+    assert!(
+      map
+        .get_source(token.get_source_id().unwrap())
+        .unwrap()
+        .ends_with(source)
+        && token.get_src_line() == line,
+      "{stack} {}:{}",
+      token.get_src_line(),
+      token.get_src_col()
+    );
+  }
+}
+
+#[test]
+fn production_source_maps_cover_pages_preloads_and_workers() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    ("package.json", r#"{"name":"maps","preload":"preload.ts"}"#),
+    (
+      "lib.ts",
+      "type T = string;\nexport function fail(where: string): T {\n  throw new Error('boom ' + where);\n}\n",
+    ),
+    (
+      "preload.ts",
+      "import { ipcRenderer } from 'electron';\nimport { fail } from './lib';\ntry { fail('preload'); } catch {}\nexport const done = () => ipcRenderer.send('done');\n",
+    ),
+    (
+      "page.ts",
+      "import { done } from './preload';\nimport { fail } from './lib';\ntry { fail('page'); } catch {}\ndone();\n",
+    ),
+    (
+      "w.ts",
+      "import { parentPort } from 'node:worker_threads';\nparentPort!.postMessage(1);\n",
+    ),
+    (
+      "index.html",
+      "<script type=\"module\" src=\"./page.ts\"></script>",
+    ),
+    (
+      "main.ts",
+      "import { app, BrowserWindow } from '@pierre/apps';\nimport { Worker } from 'node:worker_threads';\nnew Worker(new URL('./w.ts', import.meta.url));\napp.whenReady().then(() => new BrowserWindow().loadFile('index.html'));\n",
+    ),
+  ] {
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  let files = compile_with_maps(
+    &dir.path().join("main.ts"),
+    Realm::Main,
+    None,
+    Rc::default(),
+    true,
+    None,
+    true,
+  )
+  .unwrap();
+  let scripts: Vec<_> = files
+    .keys()
+    .filter(|name| name.starts_with("script-") && name.ends_with(".js"))
+    .collect();
+  assert!(scripts.len() >= 2, "{:?}", files.keys().collect::<Vec<_>>());
+  for name in scripts {
+    let map = oxc_sourcemap::SourceMap::from_json_string(&files[&format!("{name}.map")]).unwrap();
+    assert!(
+      map.get_sources().any(|source| source.ends_with(".ts")),
+      "{name}"
+    );
+  }
+}
+
+#[test]
+fn browser_field_holds_after_rebuilds_and_in_the_app_package() {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in [
+    (
+      "package.json",
+      r#"{"browser":{"path":false,"./node.js":"./web.js"}}"#,
+    ),
+    ("node.js", "export default 'node';"),
+    ("web.js", "export default 'web';"),
+    (
+      "node_modules/both/package.json",
+      r#"{"main":"index.js","browser":{"fs":false,"lib/a.js":"./lib/b.js","./lib/c.js":"other","x":"y","y":"x"}}"#,
+    ),
+    (
+      "node_modules/both/index.js",
+      "const {readFileSync} = require('fs'); module.exports = [typeof readFileSync, require('./lib/a.js'), require('./lib/c.js')].join(':');",
+    ),
+    ("node_modules/both/lib/a.js", "module.exports = 'a';"),
+    ("node_modules/both/lib/b.js", "module.exports = 'b';"),
+    ("node_modules/both/lib/c.js", "module.exports = 'c';"),
+    ("node_modules/other/package.json", "{}"),
+    ("node_modules/other/index.js", "module.exports = 'other';"),
+    (
+      "page.js",
+      "import both from 'both'; import {join} from 'path'; import where from './node.js'; globalThis.result = [both, typeof join, where].join(':');",
+    ),
+    ("cycle.js", "import 'both/x';"),
+  ] {
+    fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+    fs::write(dir.path().join(name), source).unwrap();
+  }
+  let cache = Rc::new(Cache::default());
+  for production in [false, false, true] {
+    let files = compile(
+      &dir.path().join("page.js"),
+      Realm::Renderer,
+      None,
+      Rc::default(),
+      production,
+      (!production).then(|| cache.clone()),
+    )
+    .unwrap();
+    let engine = apps_runtime::host::context::JsContext::new(
+      apps_runtime::jsc::JavaScriptCore::load().unwrap(),
+      Rc::default(),
+      apps_runtime::jsc::Role::Main,
+    )
+    .unwrap();
+    engine.load_bundle(&files, "test").unwrap();
+    assert_eq!(
+      engine.eval("result", "test").unwrap(),
+      "undefined:b:other:undefined:web"
+    );
+  }
+  fs::write(dir.path().join("cycle.js"), "import 'x';").unwrap();
+  fs::write(
+    dir.path().join("package.json"),
+    r#"{"browser":{"x":"y","y":"x"}}"#,
+  )
+  .unwrap();
+  assert!(
+    compile(
+      &dir.path().join("cycle.js"),
+      Realm::Renderer,
+      None,
+      Rc::default(),
+      false,
+      None
+    )
+    .is_err()
+  );
+}
+
+#[test]
+fn broken_tsconfigs_only_warn() {
+  for config in [
+    "{ not json",
+    r#"{"extends":"./missing.json","compilerOptions":{"jsx":"react"}}"#,
+    r#"{"extends":"./tsconfig.json"}"#,
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("tsconfig.json"), config).unwrap();
+    let entry = dir.path().join("app.ts");
+    fs::write(
+      &entry,
+      "import { join } from 'node:path'; globalThis.result = typeof join;",
+    )
+    .unwrap();
+    let files = compile(&entry, Realm::Main, None, Rc::default(), false, None)
+      .unwrap_or_else(|error| panic!("{config}: {error:#}"));
+    assert!(files.contains_key("app.js"));
+  }
+  let dir = tempfile::tempdir().unwrap();
+  let entry = dir.path().join("app.js");
+  fs::write(
+    &entry,
+    "import helper from '@oxc-project/runtime/helpers/other';",
+  )
+  .unwrap();
+  let error = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap_err();
+  assert!(
+    format!("{error:#}").contains("Cannot resolve @oxc-project/runtime"),
+    "{error:#}"
+  );
+}

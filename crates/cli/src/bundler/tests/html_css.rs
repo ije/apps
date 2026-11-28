@@ -510,7 +510,8 @@ fn resolved_html_survives_relocation() {
       None,
     )
     .unwrap();
-    assert_eq!(watched.borrow().len(), 5);
+    // Four of them are the `.env` files, which don't exist.
+    assert_eq!(watched.borrow().len(), 9);
     assert_eq!(
       files.keys().filter(|name| name.ends_with(".html")).count(),
       1
@@ -947,9 +948,31 @@ fn fallback_page_names_do_not_collide() {
 
 #[test]
 fn package_marks_system_web_views_of_app_code() {
-  for (page, webview) in [
-    ("document.createElement('iframe')", true),
-    ("import 'lib'", false),
+  for (page, html, main, webview) in [
+    ("document.createElement('iframe')", "", "", true),
+    ("el.innerHTML = `<webview src=${url}>`", "", "", true),
+    (
+      "",
+      "",
+      "import {WebContentsView as View} from '@pierre/apps'; View;",
+      true,
+    ),
+    ("import 'lib'", "", "", false),
+    ("const text = 'an iframe'", "", "", false),
+    ("", "<iframe src=https://example.com></iframe>", "", true),
+    (
+      "",
+      "",
+      "import {app} from '@pierre/apps'; import 'electron'; app;",
+      false,
+    ),
+    ("", "<script src=old.js></script>", "", true),
+    (
+      "",
+      "<script>document.createElement('webview')</script>",
+      "",
+      true,
+    ),
   ] {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("node_modules/lib");
@@ -958,15 +981,35 @@ fn package_marks_system_web_views_of_app_code() {
     fs::write(lib.join("index.js"), "globalThis.tags = ['iframe'];").unwrap();
     fs::write(dir.path().join("page.ts"), page).unwrap();
     fs::write(
+      dir.path().join("old.js"),
+      "document.body.innerHTML = '<iframe>';",
+    )
+    .unwrap();
+    fs::write(
       dir.path().join("index.html"),
-      "<script type=module src=page.ts></script>",
+      format!("{html}<script type=module src=page.ts></script>"),
     )
     .unwrap();
     let entry = dir.path().join("app.ts");
-    fs::write(&entry, "import.meta.resolve('./index.html')").unwrap();
-    let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
-    let package = files["package.json"].as_str();
-    assert_eq!(package.contains(r#""webview":true"#), webview, "{page}");
+    fs::write(&entry, format!("{main}import.meta.resolve('./index.html')")).unwrap();
+    let cache = Rc::new(Cache::default());
+    for _ in 0..2 {
+      let files = compile(
+        &entry,
+        Realm::Main,
+        None,
+        Rc::default(),
+        false,
+        Some(cache.clone()),
+      )
+      .unwrap();
+      let package = files["package.json"].as_str();
+      assert_eq!(
+        package.contains(r#""webview":true"#),
+        webview,
+        "{page}{html}{main}"
+      );
+    }
   }
 }
 
@@ -993,4 +1036,22 @@ fn referenced_legacy_variant_definitions_apply() {
     .pop()
     .unwrap();
   assert_eq!(style["display"], "none");
+}
+
+#[test]
+fn classic_scripts_with_bad_syntax_warn_in_dev_and_fail_the_build() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("index.html"),
+    "<script src=\"old.js\"></script>",
+  )
+  .unwrap();
+  fs::write(dir.path().join("old.js"), "var a = 1;\nvar b = ;\n").unwrap();
+  let entry = dir.path().join("main.ts");
+  fs::write(&entry, "import {app, BrowserWindow} from '@pierre/apps'; app.whenReady().then(() => new BrowserWindow().loadFile(import.meta.resolve('./index.html')));").unwrap();
+  let files = compile(&entry, Realm::Main, None, Rc::default(), false, None).unwrap();
+  assert!(files.values().any(|text| text.contains("var b = ;")));
+  let error = compile(&entry, Realm::Main, None, Rc::default(), true, None).unwrap_err();
+  let message = format!("{error:#}");
+  assert!(message.contains("old.js:2:9]"), "{message}");
 }

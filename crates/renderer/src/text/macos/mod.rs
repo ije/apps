@@ -687,13 +687,7 @@ impl Book {
         _ => None,
       });
       if let Some(value) = value {
-        // Each value makes a font, so a transition steps in values that look the same.
-        let value = match tag {
-          open_type::WGHT | open_type::WDTH => value.round(),
-          _ if max > min => min + ((value - min) * 256. / (max - min)).round() * (max - min) / 256.,
-          _ => value,
-        }
-        .clamp(min, max);
+        let value = super::axis_value(tag.to_be_bytes(), value, min, max);
         let now = current
           .iter()
           .find(|(name, _)| *name == tag)
