@@ -342,10 +342,14 @@ impl Desktop {
                   eprintln!("apps: {error:#}");
                 }
               }
-              None if !view.dropped && !self.host.borrow().app.packaged => {
+              None
+                if !view.dropped
+                  && message.value["kind"] == "event"
+                  && !self.host.borrow().app.packaged =>
+              {
                 view.dropped = true;
                 eprintln!(
-                  "apps: webContents.send() to window {id} does nothing: its page has no preload script"
+                  "apps: a message from main to window {id} does nothing: its page has no preload script"
                 );
               }
               None => {}
