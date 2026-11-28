@@ -156,6 +156,12 @@ pub struct JavaScriptCore {
   // An older library has no such functions. Buffers are then copied, and shared buffers can't be sent.
   contents: payload::Contents,
   terminate: unsafe extern "C" fn(Ptr),
+  // An older library has no such functions. FinalizationRegistry callbacks and async Wasm then never run.
+  deferred: Option<(
+    unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
+    unsafe extern "C" fn(Ptr),
+  )>,
+  deferred_waker: std::cell::OnceCell<Box<Waker>>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
   create: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
@@ -440,6 +446,12 @@ impl JavaScriptCore {
         inspectable: *library.get(b"JSGlobalContextSetInspectable\0")?,
         extra_memory: *library.get(b"JSReportExtraMemoryCost\0")?,
         terminate: *library.get(b"JSContextGroupTerminate\0")?,
+        deferred: library
+          .get(b"JSContextGroupSetDeferredWorkCallback\0")
+          .ok()
+          .zip(library.get(b"JSContextGroupRunDeferredWork\0").ok())
+          .map(|(set, run)| (*set, *run)),
+        deferred_waker: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
           bytes: *library.get(b"JSContentsGetBytes\0")?,
@@ -635,6 +647,28 @@ impl JavaScriptCore {
     over
   }
 
+  // Runs FinalizationRegistry callbacks and async Wasm results that are due. JSC wakes the thread when they are.
+  pub(crate) fn run_deferred(&self) {
+    let Some((set, run)) = self.deferred else {
+      return;
+    };
+    self.deferred_waker.get_or_init(|| {
+      extern "C" fn wake(waker: Ptr) {
+        unsafe { &*waker.cast::<Waker>() }.wake();
+      }
+      let waker = Box::new(Waker::current());
+      unsafe {
+        set(
+          self.group,
+          Some(wake),
+          ptr::from_ref(&*waker).cast_mut().cast(),
+        )
+      };
+      waker
+    });
+    unsafe { run(self.group) };
+  }
+
   pub(crate) fn terminator(&self) -> Terminator {
     Terminator(self.group as usize, self.terminate)
   }
@@ -679,6 +713,9 @@ impl JavaScriptCore {
 
 impl Drop for JavaScriptCore {
   fn drop(&mut self) {
+    if let (Some((set, _)), Some(_)) = (self.deferred, self.deferred_waker.get()) {
+      unsafe { set(self.group, None, ptr::null_mut()) };
+    }
     unsafe { (self.group_release)(self.group) };
   }
 }

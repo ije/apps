@@ -1883,6 +1883,19 @@ fn node_perf_hooks_and_worker_thread_helpers() {
 }
 
 #[test]
+fn worker_finalization_registry_callbacks_run() {
+  run(
+    r#"
+        const {worker_threads:{Worker}}=__apps;
+        const worker=new Worker(`const{parentPort}=require('node:worker_threads');let released=0,rounds=0;const registry=new FinalizationRegistry(()=>released++);const step=()=>{for(let i=0;i<20000;i++)registry.register({data:new Array(16)},i);if(released>=1000||++rounds===500)parentPort.postMessage(released);else setTimeout(step,1)};step();`,{eval:true});
+        const released=await new Promise(resolve=>worker.once('message',resolve));
+        await worker.terminate();
+        if(released<1000)throw Error(`${released} callbacks ran`);
+    "#,
+  );
+}
+
+#[test]
 fn worker_messages_ports_and_listener_errors() {
   run(
     r#"

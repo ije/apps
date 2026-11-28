@@ -187,6 +187,42 @@ fn weak_finalizers_run_without_finalization_registry() {
 }
 
 #[test]
+fn finalization_registry_callbacks_run_after_gc_and_wake_the_thread_once() {
+  let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  apps_runtime::jsc::Waker::install({
+    let wakes = wakes.clone();
+    move || {
+      wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+  });
+  let released = |engine: &JsContext| {
+    engine
+      .eval("released", "test")
+      .unwrap()
+      .parse::<usize>()
+      .unwrap()
+  };
+  for engine in [
+    JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap(),
+    page().0,
+  ] {
+    engine.eval("globalThis.released=0;globalThis.registry=new FinalizationRegistry(()=>released++);(()=>{for(let i=0;i<10000;i++)registry.register({},i)})()", "test").unwrap();
+    engine.tick().unwrap();
+    wakes.store(0, std::sync::atomic::Ordering::Relaxed);
+    engine.collect_garbage();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    engine.tick().unwrap();
+    assert!(
+      released(&engine) >= 9000,
+      "{} callbacks ran",
+      released(&engine)
+    );
+    engine.tick().unwrap();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+  }
+}
+
+#[test]
 fn binary_files_and_compression_preserve_views_and_large_data() {
   let dir = tempfile::tempdir().unwrap();
   let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
