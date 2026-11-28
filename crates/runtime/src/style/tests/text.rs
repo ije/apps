@@ -1302,3 +1302,40 @@ fn dir_lists_reset_list_item_like_chrome() {
   let item = |selector| computed.list_items.get(&element(&doc, selector)).copied();
   assert_eq!(["#a", "#b", "#c"].map(item), [Some(1), Some(2), Some(1)]);
 }
+
+#[test]
+fn list_markers_follow_chrome_rules_for_list_item_directives() {
+  let doc = Document::parse(
+    "<style>li::before{content:counter(list-item)}</style><ol><li id=a1 style='counter-reset:list-item 4;counter-increment:list-item 2'>a</li><li id=a2>b</li></ol><ol><li id=b1 value=3>a</li><li id=b2 style='counter-reset:list-item 10;counter-increment:list-item 1'>b</li></ol><ol><li id=c1 value=7>a</li><li id=c2>b</li></ol><ol reversed><li id=d1>a</li><div><li id=d2>b</li><li id=d3>c</li></div></ol><div><div id=e1 style='display:list-item'>a</div><div id=e2 style='display:list-item;counter-reset:list-item 5'>b</div><div id=e3 style='display:list-item'>c</div></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let item = |selector| {
+    computed
+      .list_items
+      .get(&element(&doc, selector))
+      .copied()
+      .unwrap_or(0)
+  };
+  let text = |selector| {
+    computed.generated(element(&doc, selector)).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+      .unwrap_or_default()
+  };
+  assert_eq!(
+    [
+      "#a1", "#a2", "#b1", "#b2", "#c1", "#c2", "#d1", "#d2", "#d3", "#e1", "#e2", "#e3"
+    ]
+    .map(item),
+    [6, 7, 3, 14, 7, 8, 3, 2, 1, 1, 2, 3]
+  );
+  assert_eq!(["#c1", "#c2", "#d1"].map(text), ["\"1\"", "\"2\"", "\"0\""]);
+}

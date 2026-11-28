@@ -25,8 +25,9 @@ type Counter = (u32, i64, usize, usize);
 type Names = Rc<FxHashMap<Box<str>, u32>>;
 
 const LIST_ITEM: u32 = 0;
-// The number of the last marker of a list, which Chrome counts apart from `list-item`.
+// The number of the last marker of a list, which Chrome counts apart from `list-item`, and of a reversed list.
 const ORDINAL: u32 = u32::MAX;
+const REVERSED: u32 = u32::MAX - 1;
 // The scope of a counter that a `::before` or `::after` makes for itself.
 const PSEUDO: usize = usize::MAX - 1;
 
@@ -405,19 +406,29 @@ pub(crate) fn number_lists(
             sibling = old;
           }
           if container(&node.tag) {
-            let first = match list {
-              (start, true) => start
-                .unwrap_or(
-                  node
-                    .children
-                    .iter()
-                    .filter(|&&child| list_item(&styles[child]))
-                    .count() as i64,
-                )
-                .saturating_add(1),
+            // Like Chrome, the markers of a reversed list count down from its items, also those in other boxes in
+            // it, and its `list-item` counter from `start`, or else from 0.
+            let marker = match list {
+              (None, true) => {
+                let (mut items, mut stack) = (0, node.children.clone());
+                while let Some(child) = stack.pop() {
+                  let inner = &doc.nodes[child];
+                  if style_flags[child] & DISPLAY_NONE != 0 || container(&inner.tag) {
+                    continue;
+                  }
+                  items += i64::from(list_item(&styles[child]));
+                  stack.extend(&inner.children);
+                }
+                items.saturating_add(1)
+              }
+              (start, true) => start.unwrap_or_default().saturating_add(1),
               (start, false) => start.unwrap_or(1).saturating_sub(1),
             };
-            counters.push((ORDINAL, first, id, parent));
+            let first = match list {
+              (start, true) => start.unwrap_or_default().saturating_add(1),
+              _ => marker,
+            };
+            counters.push((if list.1 { REVERSED } else { ORDINAL }, marker, id, parent));
             // Like Chrome, lists reset `list-item` unless their `counter-reset` names it.
             if style
               .get(Prop::COUNTER_RESET)
@@ -430,11 +441,15 @@ pub(crate) fn number_lists(
           scopes.remove(&id);
         }
         let item = list_item(style);
+        // Like Chrome, an item outside a list counts its markers in its parent.
+        if item && !counters.iter().any(|counter| counter.0 >= REVERSED) {
+          counters.push((ORDINAL, 0, parent, parent));
+        }
         let reversed = item
-          && node.parent.is_some_and(|parent| {
-            let list = &doc.nodes[parent];
-            list.tag == "ol" && list.attrs.contains_key("reversed")
-          });
+          && counters
+            .iter()
+            .rfind(|counter| counter.0 >= REVERSED)
+            .is_some_and(|ordinal| ordinal.0 == REVERSED);
         apply(
           names,
           &mut counters,
@@ -444,37 +459,32 @@ pub(crate) fn number_lists(
           item.then_some(if reversed { -1 } else { 1 }),
         );
         if item {
-          if let Some(value) = integer(node.attrs.get("value")) {
+          let value = integer(node.attrs.get("value"));
+          if let Some(value) = value {
             values.insert(id, value);
-            match counters.iter_mut().rfind(|counter| counter.0 == LIST_ITEM) {
-              Some(counter) => counter.1 = value,
-              None => make(&mut counters, LIST_ITEM, value, id, parent),
-            }
           } else if !values.is_empty() {
             values.remove(&id);
           }
-          // Like Chrome, a marker counts in its list by `value`, `counter-set` and `counter-increment` of
-          // `list-item`, and not by `counter-reset`.
+          // Like Chrome, a marker takes `value`, or else the `counter-set` of `list-item`. Else it adds the
+          // `counter-increment` of `list-item`, with the `counter-reset` of `list-item` when there is one, to the
+          // last marker of its list.
           let named = |prop, default| {
-            list(style.get(prop), default)
-              .into_iter()
-              .rfind(|item| item.0 == "list-item")
+            let list = list(style.get(prop), default).into_iter();
+            let mut list = list
+              .filter(|item| item.0 == "list-item")
               .map(|item| item.1)
+              .peekable();
+            list.peek().is_some().then(|| list)
           };
-          let explicit = integer(node.attrs.get("value")).or_else(|| named(Prop::COUNTER_SET, 0));
-          let step = named(Prop::COUNTER_INCREMENT, 1).unwrap_or(if reversed { -1 } else { 1 });
-          let number = match counters.iter_mut().rfind(|counter| counter.0 == ORDINAL) {
-            Some(ordinal) => {
-              ordinal.1 = explicit.unwrap_or(ordinal.1.saturating_add(step));
-              Some(ordinal.1)
-            }
-            None => counters
-              .iter()
-              .rfind(|counter| counter.0 == LIST_ITEM)
-              .map(|counter| counter.1),
-          };
-          if let Some(number) = number {
-            list_items.insert(id, number);
+          let explicit = value.or_else(|| named(Prop::COUNTER_SET, 0).and_then(Iterator::last));
+          let step =
+            named(Prop::COUNTER_INCREMENT, 1).map_or(if reversed { -1 } else { 1 }, |steps| {
+              let reset = named(Prop::COUNTER_RESET, 0).and_then(Iterator::last);
+              steps.fold(reset.unwrap_or_default(), i64::saturating_add)
+            });
+          if let Some(ordinal) = counters.iter_mut().rfind(|counter| counter.0 >= REVERSED) {
+            ordinal.1 = explicit.unwrap_or(ordinal.1.saturating_add(step));
+            list_items.insert(id, ordinal.1);
           }
         }
         pseudo(names, extras, &mut edited, &mut counters, id, 0);
