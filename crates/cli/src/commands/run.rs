@@ -34,17 +34,25 @@ pub fn run(
     .context("Cannot find the runtime. Build the workspace or set APPS_RUNTIME to an executable")?;
   let library = apps_runtime::jsc::library_path(&runtime, std::env::consts::OS)?;
   // Bytecode comes from the JavaScriptCore of this process, so make it only when the runtime uses the same.
-  let mut bytecode = apps_runtime::jsc::bytecode_cache(&library).filter(|folder| {
-    rust.is_none()
-      && !folder.exists()
-      && std::env::current_exe()
-        .and_then(|exe| exe.canonicalize())
-        .is_ok_and(|exe| {
-          apps_runtime::jsc::library_path(&exe, std::env::consts::OS)
-            .ok()
-            .as_ref()
-            == Some(&library)
-        })
+  let bytecode = std::env::current_exe()
+    .and_then(|exe| exe.canonicalize())
+    .ok()
+    .filter(|exe| {
+      rust.is_none()
+        && apps_runtime::jsc::library_path(exe, std::env::consts::OS)
+          .ok()
+          .as_ref()
+          == Some(&library)
+    })
+    .and_then(|_| library_identity(&library))
+    .map(|identity| {
+      apps_runtime::bundle::cache_folder().join(format!(
+        "apps/bytecode-{}-{identity}.bin",
+        apps_runtime::jsc::RUNTIME_SCRIPTS
+      ))
+    });
+  let mut cached = bytecode.as_ref().is_some_and(|path| {
+    std::fs::read(path).is_ok_and(|file| apps_runtime::jsc::cached_bytecode(&file).is_some())
   });
   let mut files = Rc::new(RefCell::new(BTreeSet::new()));
   let cache = watch.then(Rc::<bundler::Cache>::default);
@@ -195,6 +203,9 @@ pub fn run(
             .arg("--")
             .arg(entry);
         }
+        if let Some(path) = bytecode.as_ref().filter(|_| cached) {
+          cmd.env("APPS_BYTECODE", path);
+        }
         // Set MallocSpaceEfficient before launch to avoid the runtime's 10 ms restart.
         #[cfg(target_os = "macos")]
         cmd.env("MallocSpaceEfficient", "1");
@@ -235,20 +246,8 @@ pub fn run(
           println!("apps: watching {} and its imports", entry.display());
         }
         // The first run compiles the runtime scripts itself, and the next runs read this cache.
-        if let Some(folder) = bytecode.take() {
-          let temporary = folder.with_extension(format!("{}.tmp", std::process::id()));
-          let made = apps_runtime::jsc::bytecode(true, &[]).and_then(|bytecode| {
-            std::fs::create_dir_all(&temporary)?;
-            let files = BBTreeMap::from([
-              ("app.js".into(), String::new()),
-              ("package.json".into(), "{}".into()),
-            ]);
-            apps_runtime::bundle::write(&temporary.join("app.bundle"), &files, &bytecode)?;
-            Ok(std::fs::rename(&temporary, &folder)?)
-          });
-          if made.is_err() {
-            let _ = std::fs::remove_dir_all(&temporary);
-          }
+        if let Some(path) = bytecode.as_ref().filter(|_| !cached) {
+          cached = write_bytecode(path).is_ok();
         }
       }
       if writer
@@ -460,4 +459,68 @@ fn write_dev_bundle(path: &Path, bundle: &Bundle) -> Result<()> {
   drop(file);
   std::fs::rename(temp, path)?;
   Ok(())
+}
+
+// The build ID of the library on macOS, else a hash of the file.
+fn library_identity(library: &Path) -> Option<String> {
+  use std::io::Read;
+  let mut head = Vec::new();
+  std::fs::File::open(library)
+    .ok()?
+    .take(1 << 16)
+    .read_to_end(&mut head)
+    .ok()?;
+  let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
+  let mut identity = None;
+  if word(0)? == 0xfeed_facf {
+    let mut at = 32;
+    for _ in 0..word(16)? {
+      if word(at)? == 0x1b {
+        identity = Some(head.get(at + 8..at + 24)?.to_vec());
+        break;
+      }
+      at += word(at + 4)? as usize;
+    }
+  }
+  let identity = match identity {
+    Some(identity) => identity,
+    None => {
+      use sha2::Digest;
+      sha2::Sha256::digest(std::fs::read(library).ok()?)[..16].to_vec()
+    }
+  };
+  Some(identity.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+// Writes the file by rename and keeps the 3 newest files, since each runtime build and library has its own.
+fn write_bytecode(path: &Path) -> Result<()> {
+  let folder = path.parent().context("Missing cache folder")?;
+  let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+  std::fs::create_dir_all(folder)?;
+  let written = apps_runtime::jsc::bytecode_cache_file()
+    .and_then(|file| Ok(std::fs::write(&temporary, file)?))
+    .and_then(|()| Ok(std::fs::rename(&temporary, path)?));
+  if written.is_err() {
+    let _ = std::fs::remove_file(&temporary);
+  }
+  let mut kept: Vec<_> = std::fs::read_dir(folder)?
+    .flatten()
+    .filter(|entry| entry.file_name().to_string_lossy().starts_with("bytecode-"))
+    .filter_map(|entry| {
+      let path = entry.path();
+      if path.extension().is_some_and(|extension| extension == "tmp") {
+        let _ = std::fs::remove_file(&path);
+        return None;
+      }
+      Some((
+        entry.metadata().and_then(|data| data.modified()).ok()?,
+        path,
+      ))
+    })
+    .collect();
+  kept.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+  for (_, old) in kept.iter().skip(3) {
+    let _ = std::fs::remove_file(old);
+  }
+  written
 }

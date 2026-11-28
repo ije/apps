@@ -827,19 +827,59 @@ pub fn bytecode<'a>(
   Ok(bytecode)
 }
 
-// `apps run` keeps the bytecode of the runtime scripts in this folder, for one set of scripts and one library.
-pub fn bytecode_cache(library: &Path) -> Option<PathBuf> {
-  let file = std::fs::metadata(library).ok()?;
-  let modified = file
-    .modified()
-    .ok()?
-    .duration_since(std::time::UNIX_EPOCH)
-    .ok()?;
-  Some(crate::bundle::cache_folder().join(format!(
-    "apps/bytecode-{RUNTIME_SCRIPTS}-{:x}-{:x}",
-    file.len(),
-    modified.as_nanos()
-  )))
+// `apps run` keeps the bytecode of the runtime scripts in a file: a magic, the hash of these scripts, a CRC of the
+// rest, then an index and blocks at 8-byte aligned offsets. JSC doesn't check bytecode, so a bad file would crash.
+const CACHE_MAGIC: &[u8; 8] = b"APPSBC1\0";
+
+pub fn bytecode_cache_file() -> Result<Vec<u8>> {
+  let bytecode = bytecode(true, &[])?;
+  let index: Vec<(&str, usize)> = bytecode
+    .iter()
+    .map(|(name, data)| (*name, data.len()))
+    .collect();
+  let mut body = postcard::to_allocvec(&index)?;
+  for (_, data) in &bytecode {
+    body.resize((body.len() + 32).next_multiple_of(8) - 32, 0);
+    body.extend_from_slice(data);
+  }
+  let mut file = [CACHE_MAGIC, RUNTIME_SCRIPTS.as_bytes()].concat();
+  file.extend(crc32fast::hash(&body).to_le_bytes());
+  file.extend([0; 4]);
+  file.extend(body);
+  Ok(file)
+}
+
+pub fn cached_bytecode(file: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+  let (header, body) = file.split_at_checked(32)?;
+  if header[..8] != *CACHE_MAGIC
+    || header[8..24] != *RUNTIME_SCRIPTS.as_bytes()
+    || header[24..28] != crc32fast::hash(body).to_le_bytes()
+  {
+    return None;
+  }
+  let (index, rest): (Vec<(&str, usize)>, _) = postcard::take_from_bytes(body).ok()?;
+  let mut at = file.len() - rest.len();
+  let mut bytecode = Vec::new();
+  for (name, size) in index {
+    at = at.next_multiple_of(8);
+    bytecode.push((name, file.get(at..at.checked_add(size)?)?));
+    at += size;
+  }
+  Some(bytecode)
+}
+
+pub fn load_cached_bytecode(path: &Path) {
+  let Some(map) = std::fs::File::open(path)
+    .ok()
+    .and_then(|file| unsafe { memmap2::Mmap::map(&file) }.ok())
+  else {
+    return;
+  };
+  // JSC reads the bytecode in place, so the mapping stays for the rest of the process.
+  let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+  for (name, data) in cached_bytecode(map).unwrap_or_default() {
+    add_bytecode(name, "", data);
+  }
 }
 
 pub(crate) fn add_bytecode(url: &'static str, source: &'static str, bytecode: &'static [u8]) {
@@ -1067,6 +1107,29 @@ mod tests {
       ["a\u{fffd}", "\\ud83d", "\n\u{fffd}", "\u{1f}"]
     );
     assert!(!in_place(b"heap"));
+  }
+
+  #[test]
+  fn cached_bytecode_with_a_changed_byte_or_other_scripts_is_rejected() {
+    let file = bytecode_cache_file().unwrap();
+    let bytecode = cached_bytecode(&file).unwrap();
+    assert!(
+      bytecode
+        .iter()
+        .any(|(name, data)| *name == "apps:web" && !data.is_empty())
+    );
+    assert!(
+      bytecode
+        .iter()
+        .all(|(_, data)| data.as_ptr() as usize % 8 == file.as_ptr() as usize % 8)
+    );
+    for at in [0, 9, 26, file.len() / 2, file.len() - 1] {
+      let mut changed = file.clone();
+      changed[at] ^= 1;
+      assert!(cached_bytecode(&changed).is_none(), "byte {at}");
+    }
+    assert!(cached_bytecode(&file[..file.len() - 1]).is_none());
+    assert!(cached_bytecode(&[]).is_none());
   }
 
   #[test]

@@ -16,15 +16,8 @@ fn main() {
       home = home.parent().unwrap().join("Resources");
     }
     let packaged = home.join("app.bundle").is_file();
-    // `apps run` keeps the bytecode of the runtime scripts in a cache folder for its bundles.
-    let dev = std::env::var_os("APPS_DEV_BUNDLE").is_some()
-      || std::env::args_os().any(|arg| arg == "--bundle-stdin");
-    let library = std::env::current_exe()
-      .ok()
-      .filter(|_| dev && !packaged)
-      .and_then(|exe| apps_runtime::jsc::library_path(&exe, std::env::consts::OS).ok());
-    if let Some(folder) = library.and_then(|library| apps_runtime::jsc::bytecode_cache(&library)) {
-      let _ = apps_runtime::bundle::read(&folder);
+    if let Some(path) = std::env::var_os("APPS_BYTECODE").filter(|_| !packaged) {
+      apps_runtime::jsc::load_cached_bytecode(std::path::Path::new(&path));
     }
     if std::env::var_os("ELECTRON_RUN_AS_NODE")
       .is_some_and(|value| !value.is_empty() && value != "0")
