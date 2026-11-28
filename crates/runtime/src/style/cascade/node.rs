@@ -4,12 +4,12 @@ use crate::css::value::units::{FontUnits, Lengths};
 use crate::css::value::{anchor, color::color};
 use crate::dom::Document;
 use crate::style::cascade::computed::{
-  AGENT_DISPLAY, CAPTION, CELL, COUNTED, ComputedStyles, DISPLAY_CONTENTS, DISPLAY_NONE, Extras,
-  INVISIBLE, NO_EXTRAS, SELECT_ALL, SELECT_NONE, SELECT_TEXT, TABLE_DISPLAYS, empty, rare,
+  AGENT_DISPLAY, CAPTION, CELL, COUNTED, COUNTERS, ComputedStyles, DISPLAY_CONTENTS, DISPLAY_NONE,
+  Extras, INVISIBLE, NO_EXTRAS, SELECT_ALL, SELECT_NONE, SELECT_TEXT, TABLE_DISPLAYS, empty, rare,
   table_box,
 };
 use crate::style::cascade::container::{ContainerQuery, query_containers};
-use crate::style::cascade::counters::{list_item, listed};
+use crate::style::cascade::counters::list_item;
 use crate::style::cascade::memo::{CachedNode, CachedStyle, Inputs, Share, StyleKey, StyleRef};
 use crate::style::cascade::moves::mark_moves;
 use crate::style::cascade::rank::{AGENT, CascadeRank, physical, put};
@@ -47,14 +47,14 @@ pub(crate) struct NodePass<'a> {
 }
 
 impl NodePass<'_> {
-  // Styles the dirty nodes and the nodes below them, or all nodes. Returns whether list numbers must be counted
-  // again, and whether any node uses counters.
+  // Styles the dirty nodes and the nodes below them, or all nodes. Returns the nodes whose list numbers must be
+  // counted again, and whether any node uses counters.
   pub(crate) fn run(
     &self,
     style_cache: &mut StyleCache,
     out: &mut ComputedStyles,
     orphans: &mut Vec<usize>,
-  ) -> (bool, bool) {
+  ) -> (Vec<(usize, usize)>, bool) {
     let (doc, context, walk, scopes, shadows, previous, registry, theme) = (
       self.doc,
       self.context,
@@ -112,8 +112,10 @@ impl NodePass<'_> {
     let mut changed = std::mem::take(&mut style_cache.changed);
     style_cache.stamp += 1;
     let stamp = style_cache.stamp << 8;
-    // A fast pass numbers the counters again only when one of their inputs changed.
-    let mut recount = false;
+    // A fast pass numbers the counters again only when one of their inputs changed. Each entry is a node that must
+    // count, or `usize::MAX`, and the node to number again from.
+    let mut recount = Vec::new();
+    let counting = previous.is_some_and(|previous| previous.counting.is_some());
     if fast {
       mark_moves(
         doc,
@@ -123,7 +125,7 @@ impl NodePass<'_> {
         matches,
         out,
         &mut changed,
-        &mut recount,
+        counting.then_some(&mut recount),
         (&unstyled, &empty),
       );
     }
@@ -208,15 +210,20 @@ impl NodePass<'_> {
                         | u8::from(pointer(old.exported.as_ref()) != pointer(new.exported.as_ref()))
                             * DEEP);
                     all |= (id == 0 || html.contains(&id)) && font != Some(root);
-                    if !recount {
-                        let old = previous.anonymous.get(&id).or(previous.flags.get(id));
-                        let old = old.copied().unwrap_or(0);
-                        let before = previous.authored.get(&id).or(previous.values.get(id));
-                        recount = (old | style_flags[id]) & COUNTED != 0
-                            || (old ^ style_flags[id]) & DISPLAY_NONE != 0
-                            || listed(doc, id)
-                            || list_item(&styles[id])
-                            || before.is_some_and(|before| list_item(before));
+                    let pseudos = old.generated.as_ref().map(Rc::as_ptr) != new.generated.as_ref().map(Rc::as_ptr);
+                    let old = previous.anonymous.get(&id).or(previous.flags.get(id));
+                    let old = old.copied().unwrap_or(0);
+                    let before = previous.authored.get(&id).or(previous.values.get(id));
+                    if (old ^ style_flags[id]) & (COUNTED | DISPLAY_NONE) != 0
+                        || style_flags[id] & COUNTED != 0
+                            && (pseudos || before.is_none_or(|before| {
+                                COUNTERS
+                                    .into_iter()
+                                    .any(|prop| before.get(prop) != styles[id].get(prop))
+                            }))
+                        || before.is_some_and(|before| list_item(before) != list_item(&styles[id]))
+                    {
+                        recount.push((usize::MAX, doc.nodes[id].parent.unwrap_or(id)));
                     }
                 }
                 counters |= style_flags[id] & COUNTED != 0;
@@ -1613,20 +1620,13 @@ impl NodePass<'_> {
       style.set_vars(if keep { vars.clone() } else { empty.clone() });
       let get = |prop| style.get(prop).unwrap_or("");
       let flag = |set, value| if set { value } else { 0 };
-      let counted = [
-        Prop::COUNTER_RESET,
-        Prop::COUNTER_INCREMENT,
-        Prop::COUNTER_SET,
-      ]
-      .into_iter()
-      .any(|prop| style.contains(prop))
+      let counted = COUNTERS.into_iter().any(|prop| style.contains(prop))
         || extra.generated.as_ref().is_some_and(|pseudos| {
           pseudos.iter().any(|pseudo| {
             pseudo
               .get(Prop::CONTENT)
               .is_some_and(|content| content.contains("counter"))
-              || pseudo.contains(Prop::COUNTER_INCREMENT)
-              || pseudo.contains(Prop::COUNTER_RESET)
+              || COUNTERS.into_iter().any(|prop| pseudo.contains(prop))
           })
         });
       let bits = flag(get(Prop::DISPLAY) == "none", DISPLAY_NONE)

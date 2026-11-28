@@ -468,13 +468,9 @@ pub(crate) fn flags(
   ]
   .into_iter()
   .any(|prop| style.get(prop).is_some_and(|value| value.contains("url(")))
-    || [
-      Prop::COUNTER_RESET,
-      Prop::COUNTER_INCREMENT,
-      Prop::COUNTER_SET,
-    ]
-    .into_iter()
-    .any(|prop| style.get(prop).is_some_and(|value| value != "none"))
+    || crate::style::COUNTERS
+      .into_iter()
+      .any(|prop| style.get(prop).is_some_and(|value| value != "none"))
     || [Prop::COLUMN_COUNT, Prop::COLUMN_WIDTH]
       .into_iter()
       .any(|prop| style.get(prop).is_some_and(|value| value != "auto"));

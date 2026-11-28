@@ -3,8 +3,16 @@ use crate::css::properties::{Style, Vars};
 use crate::dom::{Document, SelectorCache};
 use crate::style::Shadows;
 use crate::style::cascade::computed::ComputedStyles;
+use crate::style::cascade::counters::counts;
 use crate::style::cascade::{Styled, TreeWalk};
+use rustc_hash::FxHashSet;
 use std::rc::Rc;
+// The entries of old walks that tests saw scanned for old parents.
+#[cfg(test)]
+thread_local! {
+  pub(crate) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mark_moves(
   doc: &Document,
@@ -14,7 +22,7 @@ pub(crate) fn mark_moves(
   matches: &mut SelectorCache,
   out: &mut ComputedStyles,
   changed: &mut Vec<u64>,
-  recount: &mut bool,
+  recount: Option<&mut Vec<(usize, usize)>>,
   (unstyled, empty): (&Rc<Style>, &Vars),
 ) {
   let order = walk.walk.order();
@@ -22,16 +30,65 @@ pub(crate) fn mark_moves(
     changed.resize(doc.nodes.len(), 0);
   }
   if let Some(old) = styled.filter(|old| !walk.walk.holds(&old.nodes)) {
-    // Text and comments that move need no new count.
-    let changed = walk.walk.changed_since(old.serial).map_or(0, <[u32]>::len);
-    *recount = walk.walk.since(old.serial).is_none_or(|touched| {
-      touched[..touched.len() - changed].iter().any(|&id| {
-        doc
-          .nodes
-          .get(id as usize)
-          .is_none_or(|node| !node.tag.starts_with('#'))
-      })
-    });
+    // The lists around the elements that joined, left or moved count again when one of them counts. For a node that
+    // joined or did not count before, the numbering checks it after the cascade. An element that left goes with
+    // `usize::MAX`, so the numbering drops what it kept of it. Text and comments need no new count. Slots are parents
+    // only in the composed walk, so all trees count then.
+    if let Some(recount) = recount {
+      let trees = walk.trees.iter().map(|tree| (usize::MAX, tree.0));
+      match walk.walk.moved_since(old.serial) {
+        Some(moved) => {
+          let (mut shifted, mut left, mut counted) = (Vec::new(), Vec::new(), false);
+          for &id in moved {
+            let Some(node) = doc
+              .nodes
+              .get(id as usize)
+              .filter(|node| !node.tag.starts_with('#'))
+            else {
+              continue;
+            };
+            let old = (&out.values[id as usize], out.flags[id as usize]);
+            if !walk.walk.contains(id as usize) {
+              counted |= counts(node, old.0, old.1);
+              left.push(id);
+              recount.push((id as usize, usize::MAX));
+            } else if Rc::ptr_eq(old.0, unstyled) {
+              recount.extend(node.parent.map(|parent| (id as usize, parent)));
+            } else {
+              counted |= counts(node, old.0, old.1);
+              shifted.push(id);
+            }
+          }
+          // A moved node can have moved with its parent, so all old parents count when one node counted.
+          for &id in &shifted {
+            let parent = doc.nodes[id as usize].parent;
+            recount.extend(
+              parent.map(|parent| (if counted { usize::MAX } else { id as usize }, parent)),
+            );
+          }
+          let placed: FxHashSet<u32> = if counted {
+            shifted.into_iter().chain(left).collect()
+          } else {
+            FxHashSet::default()
+          };
+          if placed.len() > 64 {
+            recount.extend(trees);
+          } else if !placed.is_empty() {
+            #[cfg(test)]
+            SCANNED.with(|scanned| scanned.set(scanned.get() + old.nodes.len()));
+            for &(id, parent) in old.nodes.iter() {
+              if parent != u32::MAX && placed.contains(&id) {
+                if doc.nodes[parent as usize].tag == "slot" {
+                  recount.extend(trees.clone());
+                }
+                recount.push((usize::MAX, parent as usize));
+              }
+            }
+          }
+        }
+        None => recount.extend(trees),
+      }
+    }
     const GONE: u32 = u32::MAX - 1;
     const KEPT: u32 = u32::MAX - 2;
     let root = |tree: &[u32], trees: &[(usize, usize)], id: usize| {

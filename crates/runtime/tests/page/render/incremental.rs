@@ -938,3 +938,31 @@ fn resized_windows_measure_again_only_what_reads_the_viewport() {
   assert_eq!(line("TALL "), line("TALLFRESH "), "{text}");
   assert_eq!(line("NARROW "), line("FRESH "), "{text}");
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn counter_texts_that_a_recount_changes_draw_like_a_fresh_load() {
+  let style = "<style>body{margin:0;font:16px Menlo}.c{counter-reset:s}.c p{margin:0;counter-increment:s}.c p::before{content:counter(s) '. '}.c p::after{content:' [' counter(s) ']'}</style>";
+  let page = |body: &str| format!("<body>{style}<div class=c id=c>{body}</div></body>");
+  let pages = [
+    page("<p id=a>a</p><p>b</p><div id=w><p>w</p></div><p hidden id=h>h</p><p>z</p>"),
+    page(
+      "<p>n</p><p id=a style='counter-increment:s 5'>a</p><p>b</p><div id=w style='display:none'><p>w</p></div><p id=h>h</p><p>z</p>",
+    ),
+  ];
+  run_hidden(
+    r#"
+        const shot = async () => [...(await win.webContents.capturePage({ x: 0, y: 0, width: 300, height: 140 })).toBitmap()].join();
+        await load('changed.html');
+        await run(`const n = document.createElement('p'); n.textContent = 'n'; document.getElementById('c').prepend(n);`);
+        await win.webContents.capturePage();
+        await run(`document.getElementById('a').style.counterIncrement = 's 5';`);
+        await win.webContents.capturePage();
+        await run(`document.getElementById('w').style.display = 'none'; document.getElementById('h').hidden = false;`);
+        const changed = await shot();
+        await load('fresh.html');
+        if (changed !== await shot()) fail('counter texts differ from a fresh load');
+        "#,
+    &[("changed.html", &pages[0]), ("fresh.html", &pages[1])],
+  );
+}

@@ -578,7 +578,6 @@ pub(crate) fn resolved(
     "border-right-width" if none(Prop::BORDER_RIGHT_STYLE) => "0px".into(),
     "border-bottom-width" if none(Prop::BORDER_BOTTOM_STYLE) => "0px".into(),
     "border-left-width" if none(Prop::BORDER_LEFT_STYLE) => "0px".into(),
-    "column-rule-width" if none(Prop::COLUMN_RULE_STYLE) => "0px".into(),
     "width" | "height"
       if size.is_some()
         && !style

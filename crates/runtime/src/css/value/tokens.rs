@@ -8,8 +8,8 @@ pub(crate) fn components(value: &str, separator: char) -> Vec<&str> {
       if index < quote_end {
         continue;
       }
-      // The tokenizer ends a value after a block, as in `rotate(1deg)scale(2)`, so this fast scan must
-      // give up there.
+      // The tokenizer ends a value after a block or a string, as in `rotate(1deg)scale(2)` and `"a"counter(b)`, so
+      // this fast scan must give up there.
       if std::mem::take(&mut closed)
         && separator == ' '
         && !byte.is_ascii_whitespace()
@@ -24,7 +24,10 @@ pub(crate) fn components(value: &str, separator: char) -> Vec<&str> {
             .iter()
             .position(|&c| c == byte || matches!(c, b'\\' | b'\n' | b'\r' | b'\x0c'))
           {
-            Some(end) if bytes[index + 1 + end] == byte => quote_end = index + end + 2,
+            Some(end) if bytes[index + 1 + end] == byte => {
+              quote_end = index + end + 2;
+              closed = depth == 0;
+            }
             _ => break 'scan false,
           }
         }
@@ -97,6 +100,7 @@ pub(crate) fn tokenized(value: &str, separator: char) -> Vec<&str> {
       }
       start = position;
     }
+    block |= matches!(token, cssparser::Token::QuotedString(_));
     if matches!(token, cssparser::Token::Comma) && separator == ','
       || matches!(token, cssparser::Token::WhiteSpace(_)) && separator == ' '
       || matches!(token, cssparser::Token::Delim(delim) if delim == separator)

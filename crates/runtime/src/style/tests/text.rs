@@ -943,3 +943,485 @@ fn text_emphasis_expands_inherits_and_makes_marks_like_chrome() {
   assert_eq!(mark("#u").map(|mark| mark.0), Some("ab".into()));
   assert_eq!(mark("#s"), None);
 }
+
+#[test]
+fn counters_follow_chrome_scopes_and_order() {
+  let doc = Document::parse(
+    "<style>.c{counter-reset:s}.c p{counter-increment:s}.c p::before{content:counter(s) '/' counters(s, '.')}.r{counter-reset:s 100}.set p:nth-child(2){counter-set:s 10}.both p:nth-child(2){counter-increment:s 3;counter-set:s 20}.st::before{content:counter(list-item)}</style><div class=c><p id=a1>a</p><div class=r><p id=a2>b</p></div><p id=a3>c</p></div><div class=c><p>a</p><p class=r id=b2>b</p><p id=b3>c</p></div><div class='c set'><p>a</p><p id=c2>b</p><p id=c3>c</p></div><div class='c both'><p>a</p><p id=d2>b</p></div><div><ol><li>a</li><li>b</li></ol><p class=st id=x>x</p></div><div><ul start=5><li id=u1>a</li></ul></div><div><ul reversed><li id=u2>a</li><li id=u3>b</li></ul></div><div reversed><li id=v1>a</li><li id=v2>b</li></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let before = |selector| {
+    computed.generated(element(&doc, selector)).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+  };
+  for (selector, text) in [
+    ("#a1", "\"1\" '/' \"1\""),
+    ("#a2", "\"101\" '/' \"1.101\""),
+    ("#a3", "\"2\" '/' \"2\""),
+    ("#b2", "\"101\" '/' \"1.101\""),
+    ("#b3", "\"2\" '/' \"2\""),
+    ("#c2", "\"10\" '/' \"10\""),
+    ("#c3", "\"11\" '/' \"11\""),
+    ("#d2", "\"20\" '/' \"20\""),
+    ("#x", "\"2\""),
+  ] {
+    assert_eq!(before(selector).as_deref(), Some(text), "{selector}");
+  }
+  let item = |selector| computed.list_items.get(&element(&doc, selector)).copied();
+  assert_eq!(
+    ["#u1", "#u2", "#u3", "#v1", "#v2"].map(item),
+    [Some(1), Some(1), Some(2), Some(1), Some(2)]
+  );
+}
+
+#[test]
+fn list_numbers_count_again_only_around_changes() {
+  // A patched tree walk, which a small change of a big page gets, tells which nodes moved.
+  let mut doc = Document::parse(&format!(
+    "<style>.cr{{counter-reset:n}}.cr p{{counter-increment:n}}.cr p::before{{content:counter(n)}}li:hover{{color:red}}.hot{{color:blue}}</style><div class=cr id=cr><p>a</p><p id=b>b</p></div><nav><ul><li id=i1>x</li><li id=i2>y</li></ul></nav><ol id=o><li>a</li><li id=l2>b</li></ol><p id=after>z</p>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let [cr, b, i1, i2, o, l2] =
+    ["#cr", "#b", "#i1", "#i2", "#o", "#l2"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let scopes = |out: &ComputedStyles| out.counting.as_ref().unwrap().scopes.clone();
+  let mut at = Some(i1);
+  while let Some(id) = at {
+    doc.nodes.edit(id).unwrap().state = crate::css::selector::HOVER;
+    at = doc.nodes[id].parent;
+  }
+  let hovered = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert!(Rc::ptr_eq(&scopes(&first), &scopes(&hovered)));
+  doc
+    .nodes
+    .edit(i2)
+    .unwrap()
+    .attrs
+    .insert("class".into(), "hot".into());
+  let hot = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert!(Rc::ptr_eq(&scopes(&first), &scopes(&hot)));
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "li".into(),
+    parent: Some(o),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(o).unwrap().children.push(added);
+  doc
+    .nodes
+    .edit(l2)
+    .unwrap()
+    .attrs
+    .insert("value".into(), "7".into());
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert!(Rc::ptr_eq(&scopes(&first)[&cr], &scopes(&out)[&cr]));
+  assert!(!Rc::ptr_eq(&scopes(&first)[&o], &scopes(&out)[&o]));
+  assert_eq!([out.list_items[&l2], out.list_items[&added]], [7, 8]);
+  doc.nodes[l2].parent = None;
+  doc.nodes[o].children.retain(|&child| child != l2);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(out.list_items.get(&l2), None);
+  assert_eq!(out.list_items[&added], 2);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"2\"")
+  );
+}
+
+#[test]
+fn a_counter_set_in_a_pseudo_element_counts_after_a_class_change() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}.pb::before{{content:'*';counter-set:s 50}}</style><div class=c><p>a</p><span id=x>x</span><p id=b>b</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let (x, b) = (element(&doc, "#x"), element(&doc, "#b"));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  for (class, number) in [("", "2"), ("pb", "51"), ("", "2")] {
+    doc
+      .nodes
+      .edit(x)
+      .unwrap()
+      .attrs
+      .insert("class".into(), class.into());
+    let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    let text = format!("\"{number}\"");
+    assert_eq!(
+      out.generated(b).unwrap()[0].get(Prop::CONTENT),
+      Some(text.as_str()),
+      "{class}"
+    );
+  }
+}
+
+#[test]
+fn tree_changes_that_touch_no_counter_number_nothing() {
+  let filler = "<div><p>filler <b>x</b></p></div>".repeat(100);
+  for counted in [false, true] {
+    let style = if counted {
+      "<style>.c{counter-reset:s}.c p{counter-increment:s}.c p::before{content:counter(s)}</style><div class=c><p>a</p></div>"
+    } else {
+      ""
+    };
+    let mut doc = Document::parse(&format!("{style}<main id=m>{filler}</main>"));
+    let main = element(&doc, "#m");
+    let mut cache = StyleCache::default();
+    let mut last = None;
+    let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    let gone = doc.nodes[main].children[3];
+    doc.nodes[gone].parent = None;
+    doc.nodes[main].children.retain(|&child| child != gone);
+    let added = doc.nodes.len();
+    doc.nodes.push(crate::dom::Node {
+      tag: "i".into(),
+      parent: Some(main),
+      ..Default::default()
+    });
+    doc.nodes.get_mut(main).unwrap().children.push(added);
+    crate::style::cascade::moves::SCANNED.with(|scanned| scanned.set(0));
+    let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    assert_eq!(
+      crate::style::cascade::moves::SCANNED.with(|scanned| scanned.get()),
+      0
+    );
+    let scopes = |out: &ComputedStyles| {
+      out
+        .counting
+        .as_ref()
+        .map(|counting| counting.scopes.clone())
+    };
+    assert_eq!(scopes(&first).is_some(), counted);
+    if let (Some(a), Some(b)) = (scopes(&first), scopes(&out)) {
+      assert!(Rc::ptr_eq(&a, &b));
+    }
+  }
+}
+
+#[test]
+fn removing_a_plain_wrapper_of_counted_nodes_counts_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c id=c><p>a</p><div id=w><section><p>b</p></section></div><p id=z>z</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let (c, w, z) = (
+    element(&doc, "#c"),
+    element(&doc, "#w"),
+    element(&doc, "#z"),
+  );
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(z).unwrap()[0].get(Prop::CONTENT),
+    Some("\"3\"")
+  );
+  doc.nodes[w].parent = None;
+  doc.nodes[c].children.retain(|&child| child != w);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(z).unwrap()[0].get(Prop::CONTENT),
+    Some("\"2\"")
+  );
+}
+
+#[test]
+fn a_list_change_numbers_its_next_siblings_only_up_to_a_list_that_ends_the_same() {
+  let filler = "<p>text</p>".repeat(100);
+  let mut doc = Document::parse(&format!(
+    "<style>h2{{counter-increment:h}}</style><h2>h</h2><ol id=a><li>a</li></ol>{filler}<ol id=b><li>b</li></ol>{filler}<ol id=c><li id=x>c</li></ol>{filler}"
+  ));
+  let [a, b, c, x] = ["#a", "#b", "#c", "#x"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "li".into(),
+    parent: Some(a),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(a).unwrap().children.push(added);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let scope = |out: &ComputedStyles, id| out.counting.as_ref().unwrap().scopes[&id].clone();
+  assert!(!Rc::ptr_eq(&scope(&first, b), &scope(&out, b)));
+  assert!(Rc::ptr_eq(&scope(&first, c), &scope(&out, c)));
+  assert_eq!([out.list_items[&added], out.list_items[&x]], [2, 1]);
+}
+
+#[test]
+fn list_markers_count_like_chrome_beside_css_counters() {
+  let doc = Document::parse(
+    "<style>li::before{content:counter(list-item)}</style><ol><li id=a1 style='counter-reset:list-item 4'>a</li><li id=a2>b</li></ol><ol><li id=b1 style='counter-set:list-item 4'>a</li><li id=b2>b</li></ol><ol style='counter-reset:list-item 7'><li id=c1>a</li><li id=c2>b</li></ol><ol style='counter-set:list-item 7'><li id=d1>a</li><li id=d2>b</li></ol><ol><li id=e1>a</li><li id=e2 style='counter-increment:list-item 3'>b</li><li id=e3>c</li></ol><ol><li id=f1>a</li><li id=f2 style='counter-increment:none'>b</li><li id=f3>c</li></ol>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let item = |selector| {
+    computed
+      .list_items
+      .get(&element(&doc, selector))
+      .copied()
+      .unwrap_or(0)
+  };
+  let text = |selector| {
+    computed.generated(element(&doc, selector)).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+      .unwrap_or_default()
+  };
+  assert_eq!(
+    [
+      "#a1", "#a2", "#b1", "#b2", "#c1", "#c2", "#d1", "#d2", "#e1", "#e2", "#e3", "#f1", "#f2",
+      "#f3"
+    ]
+    .map(item),
+    [1, 2, 4, 5, 1, 2, 1, 2, 1, 4, 5, 1, 2, 3]
+  );
+  assert_eq!(
+    ["#a1", "#a2", "#b1", "#b2", "#c1", "#c2"].map(text),
+    ["\"4\"", "\"1\"", "\"4\"", "\"5\"", "\"8\"", "\"9\""]
+  );
+}
+
+#[test]
+fn an_empty_list_that_joins_or_leaves_resets_list_item_for_its_next_siblings() {
+  let mut doc = Document::parse(&format!(
+    "<style>.st::before{{content:counter(list-item)}}</style><div id=d><ol><li>a</li><li>b</li></ol><p class=st id=x>x</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let (d, x) = (element(&doc, "#d"), element(&doc, "#x"));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let text = |out: &ComputedStyles| {
+    out.generated(x).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+  };
+  assert_eq!(
+    text(&incremental(&doc, &mut cache, &mut last, [800., 600.])).as_deref(),
+    Some("\"2\"")
+  );
+  let added = doc.nodes.len();
+  let mut list = crate::dom::Node {
+    tag: "ol".into(),
+    parent: Some(d),
+    ..Default::default()
+  };
+  list.attrs.insert("start".into(), "10".into());
+  doc.nodes.push(list);
+  doc.nodes.get_mut(d).unwrap().children.insert(1, added);
+  assert_eq!(
+    text(&incremental(&doc, &mut cache, &mut last, [800., 600.])).as_deref(),
+    Some("\"9\"")
+  );
+  doc.nodes[added].parent = None;
+  doc.nodes[d].children.retain(|&child| child != added);
+  assert_eq!(
+    text(&incremental(&doc, &mut cache, &mut last, [800., 600.])).as_deref(),
+    Some("\"2\"")
+  );
+}
+
+#[test]
+fn moving_nodes_that_count_nothing_numbers_nothing() {
+  let filler = "<div><p>filler <b>x</b></p></div>".repeat(100);
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c><p>a</p></div><main id=m>{filler}</main>"
+  ));
+  let main = element(&doc, "#m");
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let first = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let moved = doc.nodes[main].children.remove(0);
+  doc.nodes[main].children.push(moved);
+  crate::style::cascade::moves::SCANNED.with(|scanned| scanned.set(0));
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    crate::style::cascade::moves::SCANNED.with(|scanned| scanned.get()),
+    0
+  );
+  let scopes = |out: &ComputedStyles| out.counting.as_ref().unwrap().scopes.clone();
+  assert!(Rc::ptr_eq(&scopes(&first), &scopes(&out)));
+}
+
+#[test]
+fn moving_a_plain_wrapper_of_counted_nodes_counts_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p{{counter-increment:s}}.c p::before{{content:counter(s)}}</style><div class=c id=c><p>a</p><div id=w><section><p id=b>b</p></section></div><p id=z>z</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let [c, w, b, z] = ["#c", "#w", "#b", "#z"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  doc.nodes[c].children.retain(|&child| child != w);
+  doc.nodes[c].children.push(w);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  let text = |id| {
+    out.generated(id).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+  };
+  assert_eq!(
+    [text(z), text(b)],
+    [Some("\"2\"".into()), Some("\"3\"".into())]
+  );
+}
+
+#[test]
+fn dir_lists_reset_list_item_like_chrome() {
+  let doc = Document::parse(
+    "<style>li::before{content:counter(list-item)}</style><ol><li>o</li></ol><dir><li id=a>a</li><li id=b>b</li></dir><dir><li id=c>c</li></dir>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let item = |selector| computed.list_items.get(&element(&doc, selector)).copied();
+  assert_eq!(["#a", "#b", "#c"].map(item), [Some(1), Some(2), Some(1)]);
+}
+
+#[test]
+fn list_markers_follow_chrome_rules_for_list_item_directives() {
+  let doc = Document::parse(
+    "<style>li::before{content:counter(list-item)}</style><ol><li id=a1 style='counter-reset:list-item 4;counter-increment:list-item 2'>a</li><li id=a2>b</li></ol><ol><li id=b1 value=3>a</li><li id=b2 style='counter-reset:list-item 10;counter-increment:list-item 1'>b</li></ol><ol><li id=c1 value=7>a</li><li id=c2>b</li></ol><ol reversed><li id=d1>a</li><div><li id=d2>b</li><li id=d3>c</li></div></ol><div><div id=e1 style='display:list-item'>a</div><div id=e2 style='display:list-item;counter-reset:list-item 5'>b</div><div id=e3 style='display:list-item'>c</div></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let item = |selector| {
+    computed
+      .list_items
+      .get(&element(&doc, selector))
+      .copied()
+      .unwrap_or(0)
+  };
+  let text = |selector| {
+    computed.generated(element(&doc, selector)).unwrap()[0]
+      .get(Prop::CONTENT)
+      .map(str::to_owned)
+      .unwrap_or_default()
+  };
+  assert_eq!(
+    [
+      "#a1", "#a2", "#b1", "#b2", "#c1", "#c2", "#d1", "#d2", "#d3", "#e1", "#e2", "#e3"
+    ]
+    .map(item),
+    [6, 7, 3, 14, 7, 8, 3, 2, 1, 1, 2, 3]
+  );
+  assert_eq!(["#c1", "#c2", "#d1"].map(text), ["\"1\"", "\"2\"", "\"0\""]);
+}
+
+#[test]
+fn counter_contents_without_spaces_between_parts_number() {
+  let doc = Document::parse(
+    "<style>.c{counter-reset:s}.c p{counter-increment:s}.c p::after{content:\" [\"counter(s)\"]\"}</style><div class=c><p id=a>a</p></div>",
+  );
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  assert_eq!(
+    computed.generated(element(&doc, "#a")).unwrap()[1].get(Prop::CONTENT),
+    Some("\" [\" \"1\" \"]\"")
+  );
+}
+
+#[test]
+fn a_change_under_a_reversed_list_counts_its_items_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>li::before{{content:counter(list-item)}}</style><ol reversed id=o><li id=a>a</li><section style='counter-reset:list-item 3' id=s><li>b</li><li id=c>c</li></section><li id=d>d</li></ol>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let [s, a, c, d] = ["#s", "#a", "#c", "#d"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!([out.list_items[&a], out.list_items[&d]], [4, 1]);
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "li".into(),
+    parent: Some(s),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(s).unwrap().children.push(added);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!([out.list_items[&a], out.list_items[&d]], [5, 1]);
+  doc
+    .nodes
+    .edit(c)
+    .unwrap()
+    .attrs
+    .insert("style".into(), "display:none".into());
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!([out.list_items[&a], out.list_items[&d]], [4, 1]);
+}
+
+#[test]
+fn a_new_sheet_with_counter_rules_counts_again() {
+  let mut doc = Document::parse(&format!(
+    "<style>.c{{counter-reset:s}}.c p::before{{content:counter(s)}}</style><div class=c><p>a</p><p id=b>b</p></div>{}",
+    "<div><p>filler</p></div>".repeat(100)
+  ));
+  let b = element(&doc, "#b");
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"0\"")
+  );
+  let head = element(&doc, "head");
+  let added = doc.nodes.len();
+  doc.nodes.push(crate::dom::Node {
+    tag: "style".into(),
+    text: ".c p{counter-increment:s 2}".into(),
+    parent: Some(head),
+    ..Default::default()
+  });
+  doc.nodes.get_mut(head).unwrap().children.push(added);
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"4\"")
+  );
+  doc.nodes[added].text = ".c p{counter-increment:s 3}".into();
+  let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+  assert_eq!(
+    out.generated(b).unwrap()[0].get(Prop::CONTENT),
+    Some("\"6\"")
+  );
+}
