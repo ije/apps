@@ -458,8 +458,6 @@ pub(super) fn forget(
       .borrow_mut()
       .retain(|_, (node, _)| *node != id);
     dom.layout.containers.remove(&id);
-    dom.layout.flexed_grids.remove(&id);
-    dom.layout.grid_widest.remove(&id);
     dom.layout.tracks.remove(&id);
     dom.layout.areas.remove(&id);
   }
@@ -476,8 +474,6 @@ pub(super) fn forget(
       .borrow_mut()
       .retain(|_, (id, _)| cx.shown(*id));
     dom.layout.containers.retain(|&id, _| cx.shown(id));
-    dom.layout.flexed_grids.retain(|&id, _| cx.shown(id));
-    dom.layout.grid_widest.retain(|&id, _| cx.shown(id));
     dom.layout.tracks.retain(|&id, _| cx.shown(id));
     dom.layout.areas.retain(|&id, _| cx.shown(id));
   }

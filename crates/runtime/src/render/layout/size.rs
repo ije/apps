@@ -1,9 +1,9 @@
-// The intrinsic sizes of replaced elements and form controls, and the place of a child in its cell.
+// The intrinsic sizes of replaced elements and form controls.
 use crate::css;
 use crate::css::properties::Prop;
 use crate::dom::Document;
 use crate::style;
-use renderer::{Child, ControlKind, Rect, point, px, size};
+use renderer::{ControlKind, px};
 
 // Font units from the pseudo-element's own font, as the style pass gives them to an element.
 pub(crate) fn pseudo_lengths(
@@ -509,34 +509,6 @@ pub(crate) fn file_size(
 
 pub(crate) fn layout_ceil(size: f32, pixel_ratio: f32) -> f32 {
   (size * pixel_ratio * 64.).ceil() / 64. / pixel_ratio
-}
-
-pub(crate) fn place(
-  child: Child,
-  [top, right, bottom, left]: [f32; 4],
-  pixel_ratio: f32,
-  [x, y, cell_width, cell_height]: [f32; 4],
-) -> Child {
-  let place = Rect {
-    origin: point(px(x), px(y)),
-    size: size(
-      px(layout_ceil(
-        (cell_width - right - left).max(0.),
-        pixel_ratio,
-      )),
-      px((cell_height - top - bottom).max(0.)),
-    ),
-  };
-  match child {
-    Child::Node(mut node) => {
-      let style = node.style();
-      style.inset.left = place.origin.x.into();
-      style.inset.top = place.origin.y.into();
-      style.size = place.size.map(Into::into);
-      Child::Node(node)
-    }
-    Child::Kept(id) | Child::Placed(id, _) => Child::Placed(id, place),
-  }
 }
 
 /// The rendered legend of a fieldset: the legend, the room that its band at the top of the fieldset adds below the top

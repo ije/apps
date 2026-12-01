@@ -723,11 +723,6 @@ fn measure(
       .into_iter()
       .any(|name| style.get(name).is_some_and(|v| v.starts_with("subgrid")))
   {
-    #[cfg(debug_assertions)]
-    assert!(
-      cfg!(test) || std::env::var_os("APPS_GRID_ORACLE").is_some(),
-      "grid {id} measures at build time"
-    );
     // Without rows, only the columns are laid out, and the rows and captions are 0.
     let mut extent = |width: Option<f32>, height: Option<f32>, rows: bool| {
       let bits = if rows {
@@ -748,9 +743,6 @@ fn measure(
       let [columns, rows] = [0, 1].map(|axis| grid.extent(axis));
       let captions = grid.captions[0] + grid.captions[1];
       measured.set_size(key, [columns, rows, captions, 0.]);
-      if bits != COLUMNS {
-        measured.set_grid((id, key.1, bits), grid);
-      }
       [columns, rows, captions]
     };
     let sized = available.is_some() || vertical[0].is_some();

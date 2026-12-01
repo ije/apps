@@ -403,7 +403,7 @@ pub(super) fn overlay(build: &Build, backdrops: &[(usize, Rc<Style>)]) -> Vec<re
       layer()
         .stacking()
         .child(renderer::layers(true))
-        .child(element(build, id, build.port, build.port, None))
+        .child(element(build, id, build.port, build.port))
         .child(renderer::layers(false))
         .into(),
     );

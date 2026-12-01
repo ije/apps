@@ -759,8 +759,6 @@ pub(crate) struct DomBox {
   pub(crate) margin: [f32; 4],
   // What `bounded_end` gave the build, which layout checks.
   pub(crate) ends: Option<bool>,
-  pub(crate) cell: Option<usize>,
-  pub(crate) grid: Option<(usize, bool)>,
   pub(crate) parts: Option<Rc<Parts>>,
   pub(crate) shared: Option<[f32; 4]>,
   pub(crate) leading: Option<[f32; 3]>,
@@ -1191,7 +1189,7 @@ impl Hooks for DomBox {
 
   fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     let parts: Vec<_> = cx.fragments().collect();
-    let (exact, baselines, unscrolled, fits) = (cx.exact, cx.baselines, cx.unscroll, cx.fits);
+    let (exact, unscrolled, fits) = (cx.exact, cx.unscroll, cx.fits);
     let (tracks, area, laid, laid_margin) = (cx.tracks, cx.area, cx.inset, cx.margin);
     let anchored = cx.style.anchored.as_deref();
     let window = &mut *cx.window;
@@ -1428,18 +1426,6 @@ impl Hooks for DomBox {
           .flatten()
           .unwrap_or_default();
         let (doc, dom, _) = store.page_parts(view.id);
-        // Grid tracks are sized before transforms, so they compare with the untransformed box.
-        let regrid = dom.layout.flexed_grids.get(&self.id).is_some_and(|axes| {
-          axes
-            .iter()
-            .zip([bounds.size.width, bounds.size.height])
-            .any(|(axis, size)| {
-              axis.is_some_and(|(used, extent)| {
-                let gap = (f32::from(size) - extent - used).abs();
-                gap.is_nan() || gap > 0.5
-              })
-            })
-        });
         // An item builds again for a new area, and for a new height only when it reads one.
         let tall = (dom.layout.cull.info.get(self.id))
           .is_some_and(|info| info.flags & crate::render::layout::cull::READS_HEIGHT != 0);
@@ -1452,7 +1438,7 @@ impl Hooks for DomBox {
         if let Some(area) = area.filter(|_| !self.reads_area) {
           dom.layout.areas.insert(self.id, area);
         }
-        if regrid || reread {
+        if reread {
           // The boxes around must not become spacers before a build places the items at this size, and the boxes
           // in an item not before a build gives them its new area.
           let mut at = doc.and_then(|doc| doc.nodes[self.id].parent);
@@ -1474,18 +1460,10 @@ impl Hooks for DomBox {
           false => self.margin[side],
         });
         let [top, right, bottom, left] = margin;
-        let cell = self
-          .cell
-          .and_then(|grid| {
-            let cells = &dom.layout.grids.get(&grid)?.3.cells;
-            let index = cells.binary_search_by_key(&self.id, |cell| cell.0).ok()?;
-            let [_, _, width, height] = cells[index].2;
-            Some([width, height])
-          })
-          .unwrap_or([
-            (width + right + left).max(0.),
-            f32::from(bounds.size.height) + top + bottom,
-          ]);
+        let cell = [
+          (width + right + left).max(0.),
+          f32::from(bounds.size.height) + top + bottom,
+        ];
         let cull = &mut dom.layout.cull;
         if cull.placed.len() <= self.id {
           cull.placed.resize(self.id + 1, Default::default());
@@ -1527,15 +1505,6 @@ impl Hooks for DomBox {
           };
           dom.layout.containers.insert(self.id, inner);
           window.redraw();
-        }
-        if let Some((grid, aligned)) = self.grid {
-          let baselines = baselines.map(|value| value.map(f32::from));
-          if dom.layout.baselines.insert(self.id, baselines) != Some(baselines) {
-            dom.layout.grids.remove(&grid);
-            if aligned {
-              window.redraw();
-            }
-          }
         }
         flags
       };
@@ -1607,10 +1576,6 @@ impl Hooks for DomBox {
       None => prepaint(window),
     }
     self.placed.set((bounds, matrix));
-    #[cfg(debug_assertions)]
-    if tracks.is_some() {
-      crate::render::layout::grid::oracle(&self.view, self.id, window.text_system());
-    }
     self.offset.set(offset);
   }
   // A drawn box is a snapshot that the page reads, a composited box has layers that frames patch, and filters

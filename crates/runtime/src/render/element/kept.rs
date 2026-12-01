@@ -18,16 +18,12 @@ pub(crate) enum Query {
   // The state of the scroller walk when it reaches the box that holds the read.
   Scroller(u8),
   Editable,
-  Cell,
-  Shrunk,
   Uses(u32),
   Block(u32),
   Scroll(u32),
   Width(u32),
   // The grid area of an item in the last layout.
   Area(u32),
-  Track(u32, u8),
-  Baselines(u32),
   Atom(u32),
   Image(u32),
   Look(u32),
@@ -58,8 +54,6 @@ impl Query {
       Query::Width(node) => Query::Width(at(node)?),
       Query::Area(node) => Query::Area(at(node)?),
       Query::Backdrop(node) => Query::Backdrop(at(node)?),
-      Query::Track(node, axis) => Query::Track(at(node)?, axis),
-      Query::Baselines(node) => Query::Baselines(at(node)?),
       Query::Atom(node) => Query::Atom(at(node)?),
       Query::Image(node) => Query::Image(at(node)?),
       Query::Look(node) => Query::Look(at(node)?),
@@ -82,13 +76,10 @@ impl Query {
         | Query::Scroll(_)
         | Query::Width(_)
         | Query::Area(_)
-        | Query::Track(..)
-        | Query::Baselines(_)
         | Query::Atom(_)
         | Query::Image(_)
         | Query::Viewport
         | Query::Theme
-        | Query::Cell
     )
   }
 }
@@ -105,7 +96,6 @@ pub(crate) struct Patch {
   pub(crate) ancestors: super::Path,
   pub(crate) containing: [f32; 2],
   pub(crate) container: [f32; 2],
-  pub(crate) slot: Option<([f32; 4], super::super::layout::grid::Grid)>,
   pub(crate) flex_parent: bool,
   pub(crate) grid_parent: bool,
   pub(crate) area: bool,
@@ -132,8 +122,6 @@ pub(crate) struct Kept {
   // from the height. Then the container size.
   pub(super) containing: std::cell::Cell<[[f32; 2]; 2]>,
   pub(crate) culled: bool,
-  // The cell of a grid item, so it can build in place.
-  pub(super) slot: Option<([f32; 4], super::super::layout::grid::Grid)>,
   // Warning: the outer box of a turned box has another key than the element.
   pub(super) key: renderer::NodeKey,
   #[cfg(debug_assertions)]
@@ -147,7 +135,7 @@ pub(crate) struct Kept {
 
 impl Kept {
   pub(crate) fn in_place(&self) -> Option<&super::Path> {
-    (!self.culled && (self.call.cell.is_none() || self.slot.is_some())).then_some(&self.ancestors)
+    (!self.culled).then_some(&self.ancestors)
   }
 
   // The revision of the boxes that the record was built from.
@@ -168,14 +156,6 @@ pub(crate) struct Call {
   pub(super) sized_area: bool,
   pub(super) columned: bool,
   pub(super) space: bool,
-  pub(super) cell: Option<(bool, bool, u64)>,
-}
-
-#[derive(PartialEq)]
-pub(super) enum Replay {
-  Same,
-  Close,
-  Changed,
 }
 
 pub(crate) fn hashed(value: impl std::hash::Hash) -> u64 {

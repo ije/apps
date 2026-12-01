@@ -1,6 +1,6 @@
 use super::Build;
 use super::kept::{Query, hashed};
-use super::margin::{float_side, viewport_overflow};
+use super::margin::viewport_overflow;
 use crate::css;
 use crate::css::properties::Prop;
 use crate::{
@@ -232,56 +232,6 @@ pub(super) fn content_editable(doc: &Document, id: usize) -> Option<usize> {
     .find(|&node| doc.nodes[node].attrs.contains_key("contenteditable"))
 }
 
-pub(super) fn shrinks(
-  doc: &Document,
-  styles: &ComputedStyles,
-  id: usize,
-  first: bool,
-) -> (bool, usize) {
-  let mut child = id;
-  loop {
-    let own = &styles.values[child];
-    let inset = |prop| own.get(prop).is_some_and(|v| v != "auto");
-    if float_side(own).is_some()
-      || own
-        .get(Prop::POSITION)
-        .is_some_and(|v| matches!(v, "absolute" | "fixed"))
-        && !(inset(Prop::LEFT) && inset(Prop::RIGHT))
-    {
-      break (true, child);
-    }
-    let Some(parent) = box_parent(doc, styles, child) else {
-      break (false, child);
-    };
-    let style = &styles.values[parent];
-    let display = style.get(Prop::DISPLAY).unwrap_or("block");
-    if display.ends_with("flex")
-      && style
-        .get(Prop::FLEX_DIRECTION)
-        .is_none_or(|v| v.starts_with("row"))
-    {
-      break (
-        first && child == id
-          || own
-            .get(Prop::FLEX_GROW)
-            .is_none_or(|v| v.parse::<f32>().is_ok_and(|grow| grow == 0.)),
-        parent,
-      );
-    }
-    if !matches!(
-      display,
-      "block" | "list-item" | "flow-root" | "inline-block" | "flex" | "inline-flex"
-    ) || style.get(Prop::WIDTH).is_some_and(|v| v != "auto")
-    {
-      break (false, parent);
-    }
-    if display == "inline-block" {
-      break (true, parent);
-    }
-    child = parent;
-  }
-}
-
 pub(super) fn uses(
   doc: &Document,
   styles: &ComputedStyles,
@@ -347,22 +297,6 @@ pub(super) fn pictured(
     }),
     vector.map(|(_, natural)| natural.map(f32::to_bits)),
   ))
-}
-
-pub(super) fn baselines(
-  doc: &Document,
-  dom: Option<&crate::render::PageState>,
-  grid: usize,
-) -> u64 {
-  use std::hash::{Hash, Hasher};
-  let mut hasher = rustc_hash::FxHasher::default();
-  for child in &doc.nodes[grid].children {
-    dom
-      .and_then(|dom| dom.layout.baselines.get(child))
-      .map(|baselines| baselines.map(|value| value.map(f32::to_bits)))
-      .hash(&mut hasher);
-  }
-  hasher.finish()
 }
 
 // The axes, 1 for x and 2 for y, that the insets of an out-of-flow box set.

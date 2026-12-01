@@ -1,6 +1,5 @@
 use super::super::element::{self, Build, element};
-use super::super::layout::{self, cull};
-use crate::css;
+use super::super::layout::cull;
 use renderer::Window;
 #[cfg(debug_assertions)]
 use std::{cell::Cell, rc::Rc};
@@ -30,21 +29,7 @@ pub(super) fn patch(build: &Build, window: &mut Window) {
     };
     #[cfg(debug_assertions)]
     let printed = field.prints.borrow().len();
-    let bounds = patch.slot.as_ref().map(|(bounds, _)| *bounds);
-    let child = element(&field, id, patch.containing, patch.container, patch.slot);
-    let child = match bounds {
-      Some(bounds) => {
-        let mut units = build.styles.lengths[id];
-        units.container = Some(patch.container);
-        let margin = units.edges(
-          &build.styles.values[id],
-          css::properties::MARGIN,
-          patch.containing[0],
-        );
-        layout::size::place(child, margin, field.pixel_ratio, bounds)
-      }
-      None => child,
-    };
+    let child = element(&field, id, patch.containing, patch.container);
     #[cfg(debug_assertions)]
     field.prints.borrow_mut().truncate(printed);
     build.reads.borrow_mut().truncate(mark);
@@ -187,7 +172,7 @@ pub(super) fn place(
       plan: Default::default(),
       ..*build
     };
-    let fresh = renderer::muted!(element(&full, 0, size, size, None));
+    let fresh = renderer::muted!(element(&full, 0, size, size));
     build.prints.borrow_mut().truncate(printed);
     build.reads.borrow_mut().truncate(mark);
     element::oracle::same_in_place(&fresh, &placed, build.tree);

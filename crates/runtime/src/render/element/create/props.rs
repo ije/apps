@@ -27,7 +27,6 @@ pub(super) fn props(
     units,
     position,
     containing,
-    slot,
     parent,
     rtl,
     ref hit,
@@ -63,7 +62,7 @@ pub(super) fn props(
   };
   let viewport = || viewport(reader);
   let column_stretched = || {
-    (slot.is_some() || grid_parent)
+    grid_parent
       && style
         .get(Prop::JUSTIFY_SELF)
         .filter(|value| *value != "auto")
@@ -92,7 +91,7 @@ pub(super) fn props(
       "img" | "video" | "input" | "progress" | "meter"
     );
   // Layout gives the content heights of other boxes. The cells of a grid have the heights of their tracks.
-  let sizes_content = !replaced && slot.is_none() && fr.turn.is_none();
+  let sizes_content = !replaced && fr.turn.is_none();
   let mut content_sized = false;
   // A table of the renderer takes its content width there.
   let mut fit = false;
@@ -123,7 +122,6 @@ pub(super) fn props(
     let page_size = || match vertical && parent == Some(0) {
       true => Some(viewport()),
       false => (vertical && line_base == Some(true)
-        || slot.is_some() && !style::table_part(doc, styles, id)
         || vertical && value.contains('%') && limited_parent(cx))
       .then_some(containing),
     };
@@ -442,7 +440,6 @@ pub(super) fn props(
         // Like Chrome, a percent offset of a relative box against a parent of auto height is `auto`.
         let fraction = !(position == "relative"
           && vertical
-          && slot.is_none()
           && !grid_parent
           && reader.parent(id, Prop::HEIGHT).is_none_or(|height| {
             height == "auto"
@@ -1005,7 +1002,6 @@ pub(super) fn new_box(cx: &Cx<'_>) -> renderer::Node {
     parsed,
     display,
     position,
-    slot,
     ..
   } = *cx;
   let Build {
@@ -1024,7 +1020,7 @@ pub(super) fn new_box(cx: &Cx<'_>) -> renderer::Node {
     .line_height(px(line_height));
   el.style().flex_shrink = if flex_parent { 1. } else { 0. };
   el.style().baseline = match display {
-    "inline-block" if !flex_parent && slot.is_none() => renderer::Baseline::Last,
+    "inline-block" if !flex_parent => renderer::Baseline::Last,
     "flex" | "inline-flex" | "grid" | "inline-grid" => renderer::Baseline::First,
     _ => renderer::Baseline::Auto,
   };

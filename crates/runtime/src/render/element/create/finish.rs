@@ -40,7 +40,6 @@ pub(super) fn finish(
     display,
     position,
     containing,
-    slot,
     depth,
     parent,
     multicol,
@@ -151,8 +150,7 @@ pub(super) fn finish(
   });
   let mut follow = None;
   let unplaced = axes.map(|auto| auto && matches!(position, "absolute" | "fixed"));
-  if slot.is_none()
-    && unplaced.contains(&true)
+  if unplaced.contains(&true)
     && !matches!(
       parent_display,
       "flex" | "inline-flex" | "grid" | "inline-grid"
@@ -218,7 +216,6 @@ pub(super) fn finish(
   // Set alignment on replaced elements, controls and ratio-sized blocks to prevent flex-column stretching.
   if hit.is_none()
     && !flex_parent
-    && slot.is_none()
     && !grid_parent
     && !display.starts_with("inline")
     && el.style_ref().align_self.is_none()
@@ -464,11 +461,6 @@ pub(super) fn finish(
     },
     margin: placed_margin,
     ends,
-    cell: slot.as_ref().and(parent),
-    grid: slot
-      .as_ref()
-      .filter(|(_, grid)| grid.baseline || grid.first_item.is_some())
-      .and_then(|(_, grid)| Some((node.parent?, grid.baseline))),
     shared: (style::role(styles, id) == style::CELL && {
       let table = std::iter::successors(node.parent, |&parent| doc.nodes[parent].parent)
         .find(|&parent| style::table_box(style::role(styles, parent)));
@@ -573,8 +565,6 @@ pub(super) fn finish(
         hooks.space,
       ),
       (
-        hooks.cell,
-        hooks.grid,
         &hooks.parts,
         hooks.shared,
         hooks.leading,
@@ -587,10 +577,8 @@ pub(super) fn finish(
   )));
   if hit.is_none() {
     let mut flow = clear_bits(style);
-    let placed = !flex_parent
-      && slot.is_none()
-      && !grid_parent
-      && matches!(position, "static" | "relative" | "sticky");
+    let placed =
+      !flex_parent && !grid_parent && matches!(position, "static" | "relative" | "sticky");
     let root = node
       .parent
       .is_none_or(|parent| doc.nodes[parent].tag.starts_with('#'));
@@ -708,14 +696,7 @@ pub(super) fn finish(
         plan: Default::default(),
         ..*reader
       };
-      let fresh = renderer::muted!(super::create(
-        &shadow,
-        id,
-        containing,
-        cx.container,
-        None,
-        None
-      ));
+      let fresh = renderer::muted!(super::create(&shadow, id, containing, cx.container, None));
       reader.prints.borrow_mut().truncate(printed);
       let own = |reads: &[Read]| {
         let mut own: Vec<_> = reads

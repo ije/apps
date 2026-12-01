@@ -5,10 +5,8 @@ use super::super::margin::{adjoining, block, clear_bits, in_flow, inline_fade, m
 use super::super::{Build, element};
 use super::create;
 use super::cx::{Carry, Cx, Frame, spread};
-use super::grid::grid_container;
 use crate::css;
 use crate::css::properties::Prop;
-use crate::render::layout::size::place;
 use crate::render::{
   layout::cull,
   paint::{Reach, text::InlineText},
@@ -24,7 +22,7 @@ use std::rc::Rc;
 pub(super) fn children(
   cx: &Cx<'_>,
   fr: &Frame,
-  el: renderer::Node,
+  mut el: renderer::Node,
   carry: &mut Carry,
   own: Option<[f32; 2]>,
   preserve: bool,
@@ -35,7 +33,6 @@ pub(super) fn children(
     reader,
     build,
     id,
-    node,
     style,
     units,
     parsed,
@@ -43,7 +40,6 @@ pub(super) fn children(
     position: _,
     containing,
     container,
-    slot,
     flow,
     multicol,
     flat,
@@ -62,7 +58,6 @@ pub(super) fn children(
     doc,
     info,
     measured,
-    pixel_ratio,
     styles,
     text: _,
     top_layer,
@@ -82,37 +77,22 @@ pub(super) fn children(
   } = *fr;
   let content_box = || fr.content_box(cx);
   let (line_height, made) = (parsed.line_height, parsed.made);
-  let mut content = content_box();
+  let content = content_box();
   let container = own.unwrap_or(container);
-  // Content-sized heights size a grid like `auto`.
-  let auto_height = style
-    .get(Prop::HEIGHT)
-    .is_none_or(|v| v == "auto" || css::value::content_size(v));
-  let painted = el.kids().len();
-  let (mut el, grid) = match build.grid_parent {
-    true => (el, None),
-    false => grid_container(cx, fr, el, items, &mut content, auto_height),
-  };
   let table = style::table_box(style::role(styles, id));
   let captioned = build.grid_parent
     && table
     && (flat.iter()).any(|&child| {
       style::role(styles, child) == style::CAPTION && styles.flags[child] & style::DISPLAY_NONE == 0
     });
-  // The border box of a table, which paints, has its captions outside. A table of the renderer places it.
-  if let Some([above, below]) = (grid.as_ref())
-    .map(|grid| grid.captions)
-    .filter(|captions| *captions != [0.; 2])
-    .or(captioned.then_some([0.; 2]))
-  {
+  if captioned {
     let mut kids = el.take_children();
-    let sizer = kids.split_off(painted);
     let paints = kids.split_off(usize::from(cx.stacking).min(kids.len()));
     let mut frame = renderer::node()
       .absolute()
-      .top(px(above - fr.borders[0]))
+      .top(px(-fr.borders[0]))
       .right(px(-fr.borders[1]))
-      .bottom(px(below - fr.borders[2]))
+      .bottom(px(-fr.borders[2]))
       .left(px(-fr.borders[3]))
       .children(paints);
     let style = el.style();
@@ -126,39 +106,19 @@ pub(super) fn children(
     if style.overflow.x != renderer::Overflow::Visible {
       own.escape = renderer::Escape::OUTLINE;
     }
-    if captioned {
-      own.cell = Some(Rc::new(renderer::GridCell {
-        flags: renderer::GridItem::FRAME,
-        ..Default::default()
-      }));
-    }
-    let fixed = (!auto_height && slot.is_none() && !captioned).then_some(&mut style.size.height);
-    let limits = [&mut style.min_size.height, &mut style.max_size.height];
-    for height in fixed.into_iter().chain(limits) {
-      if let renderer::Length::Px(height) = height {
-        *height += px(above + below);
-      }
-    }
-    el = el.children(kids).child(frame).children(sizer);
+    own.cell = Some(Rc::new(renderer::GridCell {
+      flags: renderer::GridItem::FRAME,
+      ..Default::default()
+    }));
+    el = el.children(kids).child(frame);
   }
-  let mut children = if grid.is_some() && !flat.is_empty() {
-    node.children.clone()
-  } else {
-    flat.to_vec()
-  };
+  let mut children = flat.to_vec();
   // Each level of boxes takes the frames of create and its stages, so levels past the stack budget are not drawn.
   let marker = 0u8;
   if (&raw const marker as usize) < STACK_LIMIT.with(|limit| *limit) {
     children.clear();
   }
-  if grid.is_some() {
-    children.sort_by_key(|child| {
-      styles.values[*child]
-        .get(Prop::Z_INDEX)
-        .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(0)
-    });
-  } else if build.grid_parent && table {
+  if build.grid_parent && table {
     // Like Chrome, captions go first and last by their side, then the sections.
     let firsts = style::sections(doc, styles, id);
     let rank = |child: &usize| match style::role(styles, *child) {
@@ -216,16 +176,12 @@ pub(super) fn children(
   let [lead, tail] = std::mem::take(lines);
   let mut line = None;
   if let Some(lead) = lead {
-    if grid.is_some() {
-      el = el.child(lead);
-    } else {
-      line = Some(open_line(lead, &mut line_strut));
-    }
+    line = Some(open_line(lead, &mut line_strut));
   }
   let mut lone = (0, None);
   let mut joined = usize::MAX;
   let mut floating = Vec::new();
-  let columns = multicol.filter(|_| flow && grid.is_none() && !all_inline);
+  let columns = multicol.filter(|_| flow && !all_inline);
   let mut collected: Vec<(Option<usize>, Child)> = Vec::new();
   let shown = |index: usize| {
     // Columns only size and paint the cells of a table.
@@ -238,9 +194,7 @@ pub(super) fn children(
       return false;
     }
     let child = &doc.nodes[children[index]];
-    if (flexbox || build.grid_parent || grid.is_some())
-      && matches!(child.tag.as_str(), "#text" | "br")
-    {
+    if (flexbox || build.grid_parent) && matches!(child.tag.as_str(), "#text" | "br") {
       return measured.borrow().text_item(doc, children[index], preserve);
     }
     // A plain block is an element, and its flags are closer than its node.
@@ -250,7 +204,6 @@ pub(super) fn children(
     preserve
       || !(child.tag == "#text" && child.text.trim_ascii().is_empty())
       || flow
-        && grid.is_none()
         && inline_element(index.checked_sub(1).and_then(|index| children.get(index)))
         && inline_element(children.get(index + 1))
   };
@@ -271,10 +224,8 @@ pub(super) fn children(
           .is_none_or(|v| matches!(v, "auto" | "none" | "0" | "0px"))
       })
     && !flex_parent
-    && slot.is_none()
     && info[id].flags & cull::CHILDREN_CHANGED == 0;
-  let stacks = grid.is_none()
-    && columns.is_none()
+  let stacks = columns.is_none()
     && !all_inline
     && display != "inline"
     && if flexbox {
@@ -294,7 +245,7 @@ pub(super) fn children(
     };
   *reach = if info[id].flags & cull::MOVES_CONTENT != 0 {
     Reach::Moves
-  } else if grid.is_some() || stacks && (!flexbox || wrap) {
+  } else if stacks && (!flexbox || wrap) {
     Reach::Stacks
   } else if stacks {
     Reach::Column
@@ -852,74 +803,6 @@ pub(super) fn children(
       }
     }
   }
-  let mut culled = Vec::new();
-  if let (Some(grid), Some(zone)) = (&grid, &build.zone) {
-    if let Some(dom) = view.store.borrow().page_state(view.id) {
-      for &(child, _, [x, y, width, height], _) in &grid.cells {
-        if crate::render::layout::grid::intrinsic::pseudo_item(child).is_some() {
-          continue;
-        }
-        let placed = dom
-          .layout
-          .cull
-          .placed
-          .get(child)
-          .copied()
-          .unwrap_or_default();
-        let [top, right, bottom, left] = placed.2;
-        // Compare unsnapped cell sizes: layout snaps them later.
-        if placed.1 == [width, height]
-          && cull::member(
-            info[child],
-            placed,
-            dom.geometry.mirror.get(&child),
-            zone,
-            units.viewport[1],
-            false,
-          )
-          .is_some()
-        {
-          // Layout truncates each inset and margin to layout units, so the offsets from the anchor do too.
-          let snap = |value: f32| renderer::to_layout_unit(value, pixel_ratio) / pixel_ratio;
-          culled.push((
-            child,
-            [
-              snap(x + padding[3]) + snap(left),
-              snap(y + padding[0]) + snap(top),
-              width - left - right,
-              height - top - bottom,
-            ],
-          ));
-        }
-      }
-    }
-    if !culled.is_empty() {
-      culls.set(culls.get() + 1);
-      #[cfg(debug_assertions)]
-      culled_ids.extend(culled.iter().map(|&(child, _)| child));
-      el = el.child(crate::render::paint::spacer::anchor(
-        culled.clone(),
-        build.ancestors.clone(),
-        zone.clone(),
-        view.clone(),
-      ));
-    }
-    if let Some(baseline) = grid.first_baseline.filter(|_| {
-      grid
-        .first_item
-        .is_some_and(|item| culled.binary_search_by_key(&item, |&(id, _)| id).is_ok())
-    }) {
-      let baseline = baseline.max(0.);
-      let mut line = renderer::node()
-        .w(px(0.))
-        .h(px(baseline))
-        .mb(px(-baseline))
-        .flex_shrink_0()
-        .baseline(renderer::Baseline::Bottom);
-      line.style().baseline_source = true;
-      el = el.child(line);
-    }
-  }
   // Only a box that confines can hold boxes whose changes don't reach it.
   if build.zone.is_some() {
     let confines = |child: &usize| info[*child].flags & cull::CONFINES != 0;
@@ -927,12 +810,6 @@ pub(super) fn children(
     for child in children.iter().filter(|child| confines(child)) {
       set.remove(child);
     }
-    set.extend(
-      culled
-        .iter()
-        .map(|(child, _)| child)
-        .filter(|child| confines(child)),
-    );
     if let Some((_, runs, ..)) = &plan {
       set.extend(
         runs
@@ -974,8 +851,6 @@ pub(super) fn children(
       .get(Prop::TEXT_WRAP)
       .is_none_or(|value| !value.contains("nowrap"));
   el.reserve(children.len());
-  let mut item_margins =
-    rustc_hash::FxHashMap::<(*const css::properties::Style, u32), [f32; 4]>::default();
   let (mut scanned, mut last_flow, mut seen, mut flowed) = (0, None, 0, false);
   if children.len() == flat.len() {
     for &(cut, from, to) in cuts {
@@ -1040,13 +915,7 @@ pub(super) fn children(
       continue;
     }
     let child = children.get(index).copied();
-    let paragraphs = index >= tried
-      && flow
-      && !all_inline
-      && !flexbox
-      && grid.is_none()
-      && line.is_none()
-      && culled.is_empty();
+    let paragraphs = index >= tried && flow && !all_inline && !flexbox && line.is_none();
     // The edges of spliced boxes next to a block and no other line take a line of their own.
     let edges = if paragraphs
       && !cuts.is_empty()
@@ -1084,7 +953,7 @@ pub(super) fn children(
           .atoms
           .iter()
           .map(|atom| match atom.pseudo {
-            0 => element(build, atom.node, content, container, None),
+            0 => element(build, atom.node, content, container),
             pseudo => pseudo_atoms[usize::from(pseudo - 1)]
               .take()
               .unwrap_or_default()
@@ -1157,10 +1026,7 @@ pub(super) fn children(
         );
         // Floats of the line come first, so layout places them before it.
         for &kid in run.iter().filter(|&&kid| cx.floated(kid)) {
-          place!(
-            element(build, kid, content_box(), container, None),
-            Some(kid)
-          );
+          place!(element(build, kid, content_box(), container), Some(kid));
         }
         place!(
           block.children(super::paragraph::beside(cx, fr, &data, &marks, [0.; 4])),
@@ -1191,7 +1057,7 @@ pub(super) fn children(
         place!(open, None);
       }
       let part = cut_pseudos[found].1;
-      let decoration = create(build, child, content_box(), container, None, Some(part));
+      let decoration = create(build, child, content_box(), container, Some(part));
       // The pseudo-element is in its box, which `faded` leaves out.
       let fade = crate::render::effects::opacity(&styles.values[child]);
       let decoration = match fade < 1. {
@@ -1311,7 +1177,7 @@ pub(super) fn children(
         place!(spacer, None);
         continue;
       }
-      if culled.binary_search_by_key(&child, |&(id, _)| id).is_ok() || top_layer.contains(&child) {
+      if top_layer.contains(&child) {
         continue;
       }
       #[cfg(debug_assertions)]
@@ -1321,60 +1187,6 @@ pub(super) fn children(
       {
         continue;
       }
-      let placement = grid.as_ref().and_then(|grid| {
-        let index = grid
-          .cells
-          .binary_search_by_key(&child, |(id, ..)| *id)
-          .ok()?;
-        let (item, [column, row, columns, rows], mut bounds, baseline) = *grid.cells.get(index)?;
-        bounds[0] += padding[3];
-        bounds[1] += padding[0];
-        let area = grid.area([column, row, columns, rows]);
-        let [columns, rows] = [
-          (
-            Prop::GRID_TEMPLATE_COLUMNS,
-            &grid.columns,
-            column..column + columns,
-          ),
-          (Prop::GRID_TEMPLATE_ROWS, &grid.rows, row..row + rows),
-        ]
-        .map(|(prop, tracks, range)| {
-          let subgrid = styles.values[child]
-            .get(prop)
-            .is_some_and(|v| v.starts_with("subgrid"));
-          tracks
-            .get(range)
-            .map(|tracks| if subgrid { tracks.to_vec() } else { Vec::new() })
-        });
-        Some((
-          bounds,
-          crate::render::layout::grid::Grid {
-            columns: columns?,
-            rows: rows?,
-            gap: grid.gap,
-            baseline,
-            first_item: grid.first_item.filter(|&first| first == item),
-            ..Default::default()
-          },
-          area,
-        ))
-      });
-      let (placement, area) = match placement {
-        Some((bounds, grid, area)) => (Some((bounds, grid)), Some(area)),
-        None => (None, None),
-      };
-      // The containing block of a grid item is its grid area. Table parts take it from their table.
-      let own = area.filter(|_| !style::table_part(doc, styles, child));
-      if let Some(own) = own {
-        let mut store = view.store.borrow_mut();
-        store.state(view.id).layout.areas.insert(child, own);
-      }
-      let bounds = placement.as_ref().map(|(bounds, _)| *bounds);
-      // A kept text field builds again from its patch, which must hold its new place.
-      let field = placement
-        .as_ref()
-        .filter(|_| view.patches.borrow().contains_key(&child))
-        .cloned();
       // The containing block of a positioned child is the padding box.
       let positioned = match styles.values[child].get(Prop::POSITION) {
         Some("absolute") => made.absolute,
@@ -1386,8 +1198,6 @@ pub(super) fn children(
           content[0] + padding[1] + padding[3],
           content[1] + padding[0] + padding[2],
         ]
-      } else if let Some(own) = own {
-        own
       } else if (build.grid_parent || build.sized_parent)
         && info[child].flags & cull::READS_BLOCK != 0
       {
@@ -1414,63 +1224,13 @@ pub(super) fn children(
       } else {
         content
       };
-      let child_element = element(build, child, containing, container, placement);
+      let child_element = element(build, child, containing, container);
       let child_element = match cx.inline_level(child)
         || cx.floated(child)
         || info[child].flags & cull::OUT_OF_FLOW != 0
       {
         true => child_element,
         false => faded(child, child_element),
-      };
-      if bounds.is_some()
-        && let Child::Kept(_) = child_element
-        && let Some(patch) = view.patches.borrow_mut().get_mut(&child)
-      {
-        patch.slot = field;
-      }
-      // A kept grid item can take another place, which a build in place must keep.
-      if let (Some(bounds), Child::Kept(_)) = (bounds, &child_element)
-        && let Some(record) = view.kept.borrow_mut().get_mut(&child)
-        && let Some(slot) = &mut record.slot
-      {
-        slot.0 = bounds;
-      }
-      let child_element = match bounds {
-        Some(mut bounds) => {
-          let style = &styles.values[child];
-          // Like Chrome, the offsets of a relative grid item take percentages of its grid area.
-          if style.get(Prop::POSITION) == Some("relative")
-            && let Some(area) = area
-          {
-            let units = &styles.lengths[child];
-            for (axis, [start, end]) in [[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]]
-              .into_iter()
-              .enumerate()
-            {
-              let inset = |prop| {
-                style
-                  .get(prop)
-                  .and_then(|value| units.resolve(value, area[axis]))
-              };
-              // With both offsets, `left` wins, and `right` in right-to-left text.
-              let end = inset(end).map(|value| -value);
-              bounds[axis] += match end {
-                Some(end) if axis == 0 && style.get(Prop::DIRECTION) == Some("rtl") => Some(end),
-                _ => inset(start).or(end),
-              }
-              .unwrap_or(0.);
-            }
-          }
-          let base = own.map_or(content[0], |area| area[0]);
-          let key = (Rc::as_ptr(style), base.to_bits());
-          let margin = *item_margins.entry(key).or_insert_with(|| {
-            let mut units = styles.lengths[child];
-            units.container = Some(container);
-            units.edges(style, css::properties::MARGIN, base)
-          });
-          place(child_element, margin, pixel_ratio, bounds)
-        }
-        None => child_element,
       };
       let out_of_flow = styles.values[child]
         .get(Prop::POSITION)
@@ -1479,7 +1239,6 @@ pub(super) fn children(
       let child_element = match children.get(index + 1) {
         Some(&next)
           if hangs
-            && grid.is_none()
             && !out_of_flow
             && !cx.floated(child)
             && cx.percent_width(&child_element).is_none()
@@ -1489,7 +1248,7 @@ pub(super) fn children(
         {
           joined = index + 1;
           let mut child_element = child_element;
-          let mut space = element(build, next, content, container, None);
+          let mut space = element(build, next, content, container);
           if let renderer::Child::Node(node) = &mut space {
             node.style().flex_shrink = 1e6;
           }
@@ -1501,7 +1260,6 @@ pub(super) fn children(
         }
         // A space of its own also hangs at the end of a line.
         _ if hangs
-          && grid.is_none()
           && doc.nodes[child].tag == "#text"
           && doc.nodes[child].text.trim_ascii().is_empty() =>
         {
@@ -1522,7 +1280,6 @@ pub(super) fn children(
         continue;
       }
       if flow
-        && grid.is_none()
         && child_style
           .get(Prop::POSITION)
           .is_some_and(|value| matches!(value, "absolute" | "fixed"))
@@ -1591,7 +1348,6 @@ pub(super) fn children(
       }
       if flow
         && !all_inline
-        && grid.is_none()
         && line.is_none()
         && !out_of_flow
         && crate::render::inline::makes_no_line(doc, styles, child)
@@ -1600,7 +1356,7 @@ pub(super) fn children(
           renderer::node().flex().flex_row().child(child_element),
           None
         );
-      } else if flow && !all_inline && grid.is_none() && cx.inline_level(child) && !out_of_flow {
+      } else if flow && !all_inline && cx.inline_level(child) && !out_of_flow {
         let mut next = match line.take() {
           Some(open) if std::mem::take(&mut line_strut) => {
             open.child(cx.strut()).child(child_element)
@@ -1637,159 +1393,6 @@ pub(super) fn children(
           line = Some(next);
         }
       } else if out_of_flow {
-        // Like Chrome, an absolute box of a grid without insets takes its place in the padding box by
-        // its alignment, as the only item of a grid area. Grid lines make that area its containing
-        // block.
-        let child_element = if matches!(display, "grid" | "inline-grid")
-          && !build.grid_parent
-          && made.absolute
-          && child_style.get(Prop::POSITION) == Some("absolute")
-          && ([[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]]
-            .iter()
-            .any(|axis| {
-              axis
-                .iter()
-                .all(|prop| child_style.get(*prop).is_none_or(|value| value == "auto"))
-            })
-            || [
-              Prop::GRID_COLUMN_START,
-              Prop::GRID_COLUMN_END,
-              Prop::GRID_ROW_START,
-              Prop::GRID_ROW_END,
-            ]
-            .iter()
-            .any(|prop| child_style.get(*prop).is_some_and(|v| v != "auto")))
-        {
-          let align = |own: Prop, items: Prop| {
-            let value = child_style
-              .get(own)
-              .filter(|value| *value != "auto")
-              .or_else(|| style.get(items))
-              .unwrap_or("normal");
-            let justify = own == Prop::JUSTIFY_SELF;
-            let rtl = justify && style.get(Prop::DIRECTION) == Some("rtl");
-            match value
-              .trim_start_matches("unsafe ")
-              .trim_start_matches("safe ")
-            {
-              "center" => 1,
-              "left" if justify => 0,
-              "right" if justify => 2,
-              "end" | "flex-end" | "self-end" => 2 * usize::from(!rtl),
-              _ => 2 * usize::from(rtl),
-            }
-          };
-          let mut area = renderer::node()
-            .absolute()
-            .top(px(0.))
-            .right(px(0.))
-            .bottom(px(0.))
-            .left(px(0.))
-            .flex()
-            .flex_col();
-          // Grid lines of the box place its area on the tracks, and `auto` lines take the padding edges.
-          if let Some(grid) = &grid {
-            let rtl = style.get(Prop::DIRECTION) == Some("rtl");
-            for (axis, [start, end], tracks, content_prop) in [
-              (
-                0,
-                [Prop::GRID_COLUMN_START, Prop::GRID_COLUMN_END],
-                &grid.columns,
-                Prop::JUSTIFY_CONTENT,
-              ),
-              (
-                1,
-                [Prop::GRID_ROW_START, Prop::GRID_ROW_END],
-                &grid.rows,
-                Prop::ALIGN_CONTENT,
-              ),
-            ] {
-              let [start, end] = [start, end].map(|prop| child_style.get(prop).unwrap_or("auto"));
-              let gap = grid.gap[axis];
-              let total = tracks.iter().sum::<f32>() + gap * tracks.len().saturating_sub(1) as f32;
-              let free = if axis == 1 && auto_height {
-                0.
-              } else {
-                (content[axis] - total).max(0.)
-              };
-              let shift = free
-                * match style.get(content_prop).unwrap_or("normal") {
-                  "center" => 0.5,
-                  "end" | "flex-end" => 1.,
-                  _ => 0.,
-                };
-              // The distance of a grid line from the start padding edge.
-              let edge = |line: usize| {
-                [padding[3], padding[0]][axis]
-                  + shift
-                  + tracks[..line.min(tracks.len())].iter().sum::<f32>()
-                  + gap * line as f32
-              };
-              // Lines past the explicit grid are `auto`.
-              let (line, span) =
-                crate::render::layout::grid::track::placement(start, end, &[], tracks.len());
-              let line = line.filter(|line| line + span <= tracks.len());
-              let first = line.filter(|_| start != "auto").map(edge);
-              let last = match (line, end) {
-                (_, "auto") => None,
-                (Some(line), _) => Some(edge(line + span) - gap),
-                (None, _) => {
-                  crate::render::layout::grid::track::placement(end, "auto", &[], tracks.len())
-                    .0
-                    .map(|line| edge(line) - gap)
-                }
-              };
-              if first.is_none() && last.is_none() {
-                continue;
-              }
-              let at = first.unwrap_or(0.);
-              let size = last.map(|last| (last - at).max(0.));
-              let style = area.style();
-              let (near, far, length) = match axis {
-                0 if rtl => (
-                  &mut style.inset.right,
-                  &mut style.inset.left,
-                  &mut style.size.width,
-                ),
-                0 => (
-                  &mut style.inset.left,
-                  &mut style.inset.right,
-                  &mut style.size.width,
-                ),
-                _ => (
-                  &mut style.inset.top,
-                  &mut style.inset.bottom,
-                  &mut style.size.height,
-                ),
-              };
-              *near = px(at).into();
-              if let Some(size) = size {
-                (*far, *length) = (renderer::Length::Auto, px(size).into());
-              }
-            }
-          }
-          area.style().align_items = Some(
-            [
-              renderer::AlignItems::FlexStart,
-              renderer::AlignItems::Center,
-              renderer::AlignItems::FlexEnd,
-            ][align(Prop::JUSTIFY_SELF, Prop::JUSTIFY_ITEMS)],
-          );
-          area.style().justify_content = Some(
-            [
-              renderer::AlignContent::FlexStart,
-              renderer::AlignContent::Center,
-              renderer::AlignContent::FlexEnd,
-            ][align(Prop::ALIGN_SELF, Prop::ALIGN_ITEMS)],
-          );
-          area.style().contains = renderer::Escape::ABSOLUTE;
-          if style.get(Prop::DIRECTION) == Some("rtl") {
-            area.style().flow |= renderer::Flow::RTL_BLOCK;
-          }
-          area.child(child_element).into()
-        } else {
-          child_element
-        };
         // In place, out-of-flow boxes paint in tree order with the positioned boxes around them.
         if line.is_none() && columns.is_none() {
           el.push(child_element);
@@ -1883,7 +1486,7 @@ pub(super) fn children(
     }
   }
   match (line.take(), tail) {
-    (Some(open), Some(tail)) if grid.is_none() => {
+    (Some(open), Some(tail)) => {
       let (first, rest, _) = cx.with_strut(tail.into(), line_justify);
       place!(open.child(first).children(rest), None);
     }
@@ -1892,10 +1495,7 @@ pub(super) fn children(
         place!(open, None);
       }
       if let Some(tail) = tail {
-        match grid {
-          Some(_) => place!(tail, None),
-          None => place!(open_line(tail, &mut line_strut), None),
-        }
+        place!(open_line(tail, &mut line_strut), None);
       }
     }
   }

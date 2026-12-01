@@ -31,7 +31,7 @@ use self::svg::svg_box;
 use self::turn::{turn, turn_corners, turn_style};
 use super::border::{bands, border_canvas, inset_shadows, shade_border};
 use super::columns::columns;
-use super::kept::{Query, Read, Replay, hashed};
+use super::kept::{Query, Read, hashed};
 use super::margin::{definite_line, in_flow, margins, overscroll, viewport_overflow};
 use super::query::{
   backdrop, box_parent, content_editable, padding_start, positioner, row_fill, scrolled,
@@ -57,7 +57,6 @@ pub(super) fn create(
   id: usize,
   containing: [f32; 2],
   container: [f32; 2],
-  slot: Option<([f32; 4], crate::render::layout::grid::Grid)>,
   pseudo: Option<usize>,
 ) -> Child {
   renderer::count!(Creates);
@@ -148,7 +147,6 @@ pub(super) fn create(
   let plain = matches!(display, "grid" | "inline-grid")
     && (style::role(styles, id) == 0 || style::table_box(style::role(styles, id)));
   let sized = props::sized_width(&node.tag, style)
-    && slot.is_none()
     && crate::render::layout::size::turned(doc, styles, id).is_none();
   let child_build = Build {
     columned: columned || multicol,
@@ -527,7 +525,6 @@ pub(super) fn create(
     position,
     containing,
     container,
-    slot: &slot,
     pseudo,
     depth,
     multicol,
@@ -597,7 +594,6 @@ pub(super) fn create(
   let share = (parsed.shareable
     && !checking
     && info[id].flags & cull::SKIPS == 0
-    && slot.is_none()
     && parent_perspective.is_none()
     && natural.is_none()
     && id != 0
@@ -678,9 +674,10 @@ pub(super) fn create(
     };
     let found = shared.get(&key)?.iter().rev().find(|entry| {
       Rc::ptr_eq(&entry.plan, &parsed)
-        && entry.reads.iter().all(|read| {
-          reader.replay(id, containing, container, None, dom, &here(read)) == Replay::Same
-        })
+        && entry
+          .reads
+          .iter()
+          .all(|read| reader.replay(id, containing, container, dom, &here(read)))
     })?;
     reads
       .borrow_mut()
@@ -779,7 +776,6 @@ pub(super) fn create(
   let inline_box = display == "inline"
     && !node.tag.starts_with('#')
     && !flex_parent
-    && slot.is_none()
     && !grid_parent
     && !matches!(
       node.tag.as_str(),
@@ -965,24 +961,15 @@ pub(super) fn create(
       left: px(opposite),
     };
   }
-  let mut margin = margins(
-    build,
-    id,
-    &units,
-    containing[0],
-    flex_parent,
-    slot.is_some() || grid_parent,
+  let mut margin = margins(build, id, &units, containing[0], flex_parent, grid_parent);
+  // The style of a box of `bounded_end` differs.
+  let bounded = super::margin::bounded_end(build, id, containing[0], units.container).is_some();
+  // Margins collapse only on the block axis.
+  reader.log(
+    Query::Margins,
+    depth,
+    hashed(([margin[0], margin[2]].map(f32::to_bits), bounded)),
   );
-  if slot.is_none() {
-    // The style of a box of `bounded_end` differs.
-    let bounded = super::margin::bounded_end(build, id, containing[0], units.container).is_some();
-    // Margins collapse only on the block axis.
-    reader.log(
-      Query::Margins,
-      depth,
-      hashed(([margin[0], margin[2]].map(f32::to_bits), bounded)),
-    );
-  }
   if hit.is_none() {
     el = el
       .mt(px(margin[0]))
@@ -1064,8 +1051,7 @@ pub(super) fn create(
       .iter()
       .any(|side| matches!(side, renderer::Length::Calc(..)));
   }
-  let rtl_parent =
-    slot.is_none() && !grid_parent && reader.parent(id, Prop::DIRECTION) == Some("rtl");
+  let rtl_parent = !grid_parent && reader.parent(id, Prop::DIRECTION) == Some("rtl");
   if rtl_parent && hit.is_none() {
     el.style().flow |= renderer::Flow::RTL;
   }
@@ -1073,7 +1059,6 @@ pub(super) fn create(
     el.style().flow |= renderer::Flow::RTL_BLOCK;
   }
   let blockish = !flex_parent
-    && slot.is_none()
     && !grid_parent
     && style.get(Prop::DISPLAY).is_some_and(|value| {
       matches!(
@@ -1463,7 +1448,6 @@ pub(super) fn create(
       .iter()
       .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%')))
     && !flex_parent
-    && slot.is_none()
     && !grid_parent
     && !matches!(position, "absolute" | "fixed"))
   .then(|| {
@@ -1473,21 +1457,12 @@ pub(super) fn create(
   });
   // The content of a details box is in a slot of auto height, so its percent heights and offsets are `auto`.
   let in_details = !flex_parent
-    && slot.is_none()
     && !grid_parent
     && node.tag != "summary"
     && !matches!(position, "absolute" | "fixed")
     && parent.is_some_and(|parent| doc.nodes[parent].tag == "details");
   el = props(&cx, &mut fr, el, &mut inner_shadows, line_base, in_details);
   if plain {
-    // A grid that laid out at build time before must not ask for the size of its last build.
-    view
-      .store
-      .borrow_mut()
-      .state(view.id)
-      .layout
-      .flexed_grids
-      .remove(&id);
     // The tracks, placement and alignment of the grid.
     if hit.is_none() {
       let mut grid = renderer::GridStyle {
@@ -1927,7 +1902,6 @@ pub(super) fn create(
   if hit.is_none()
     && auto.contains(&true)
     && !flex_parent
-    && slot.is_none()
     && !grid_parent
     && matches!(
       display,
@@ -1967,7 +1941,6 @@ pub(super) fn create(
   }
   if hit.is_none()
     && !flex_parent
-    && slot.is_none()
     && !grid_parent
     && !matches!(position, "absolute" | "fixed")
     && display.starts_with("inline")
@@ -2331,7 +2304,7 @@ pub(super) fn create(
     || node.tag == "pre";
   if hit.is_none()
     && !grid_parent
-    && (node.tag == "#text" || display == "inline" && !flex_parent && slot.is_none())
+    && (node.tag == "#text" || display == "inline" && !flex_parent)
     && style
       .get(Prop::WHITE_SPACE)
       .is_none_or(|value| !matches!(value, "pre" | "nowrap"))
@@ -2386,7 +2359,7 @@ pub(super) fn create(
     el = el.cursor(renderer::Cursor::Text);
   }
   let mut reach = crate::render::paint::Reach::Plain;
-  let cell = (slot.is_some() || grid_parent) && style::role(styles, id) == style::CELL;
+  let cell = (grid_parent) && style::role(styles, id) == style::CELL;
   // As in browsers, a button centers its content in its height, and `align-content` aligns it in a block.
   // Content that overflows starts at the top, unless the value says `unsafe`.
   let content = match style.get(Prop::ALIGN_CONTENT) {
@@ -2416,7 +2389,7 @@ pub(super) fn create(
     }
     let boxes = flat
       .iter()
-      .map(|&child| element(build, child, content, container, None));
+      .map(|&child| element(build, child, content, container));
     let holder = renderer::node()
       .absolute()
       .flex()
@@ -2532,15 +2505,6 @@ pub(super) fn create(
     } else {
       el.style().justify_content = align;
     }
-  }
-  if let Some((_, grid)) = &slot {
-    el.style().baseline_source = grid.first_item.is_some();
-    el = el
-      .absolute()
-      .mt(px(margin[0]))
-      .mr(px(margin[1]))
-      .mb(px(margin[2]))
-      .ml(px(margin[3]));
   }
   if let Some(mut inner) = inner {
     let mut content = el.take_children();

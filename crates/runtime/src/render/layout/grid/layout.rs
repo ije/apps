@@ -46,12 +46,6 @@ pub(crate) fn layout(
   rows: bool,
 ) -> Grid {
   renderer::count!(Grids);
-  // Warning: only the debug oracle and its tests lay out grids at build time.
-  #[cfg(debug_assertions)]
-  assert!(
-    cfg!(test) || std::env::var_os("APPS_GRID_ORACLE").is_some(),
-    "grid {id} lays out at build time"
-  );
   use Sizing::*;
   let style = &styles.values[id];
   let units = &styles.lengths[id];
@@ -1387,25 +1381,7 @@ mod tests {
       measured.boxes.remove(&id);
       measured.texts.remove(&id);
     }
-    let key = (main, Some(300f32.to_bits()), None);
-    assert!(measured.grid(key).is_none());
     let after = sizes(&doc, &mut measured);
-    let fresh = |doc: &Document| {
-      let mut measured = Measurements::default();
-      layout(
-        doc,
-        main,
-        &styles,
-        Some(300.),
-        None,
-        None,
-        None,
-        &text,
-        &mut measured,
-        true,
-      )
-    };
-    assert_eq!(*measured.grid(key).unwrap(), fresh(&doc));
     assert!(
       after[0][0] > before[0][0] && after[0][1] > before[0][1],
       "{before:?} {after:?}"

@@ -29,7 +29,6 @@ pub(super) fn paragraph(
     position,
     containing,
     container,
-    slot,
     flow,
     multicol,
     flat,
@@ -64,7 +63,7 @@ pub(super) fn paragraph(
     .atoms
     .iter()
     .map(|atom| match atom.pseudo {
-      0 => element(build, atom.node, atom_containing, container, None),
+      0 => element(build, atom.node, atom_containing, container),
       pseudo => pseudo_atoms[usize::from(pseudo - 1)]
         .take()
         .unwrap_or_default()
@@ -131,7 +130,7 @@ pub(super) fn paragraph(
   let mut placed = Vec::new();
   for &child in flat {
     if cx.floated(child) {
-      let float = element(build, child, content_box(), container, None);
+      let float = element(build, child, content_box(), container);
       el = el.child(float);
     } else if doc.nodes[child].parent == Some(id)
       && styles.values[child].get(Prop::DISPLAY) != Some("none")
@@ -173,7 +172,6 @@ pub(super) fn paragraph(
     && trim_bottom == 0.
     && after.is_empty()
     && !stacking
-    && slot.is_none()
     // A cell aligns its lines in its row.
     && !(reader.grid_parent && crate::style::role(styles, id) == crate::style::CELL)
     && (flex_parent || display != "inline")
@@ -253,7 +251,7 @@ pub(super) fn paragraph(
         content[1] + padding[0] + padding[2],
       ],
     };
-    el = el.child(element(build, child, containing, container, None));
+    el = el.child(element(build, child, containing, container));
   }
   for child in beside(cx, fr, &data, &marks, padding) {
     el = el.child(child);
@@ -336,13 +334,12 @@ pub(super) fn beside(
     };
     let containing = if contains { padded } else { content };
     children.push(match pseudo {
-      0 => element(&lifted, node, containing, container, None),
+      0 => element(&lifted, node, containing, container),
       pseudo => create(
         &lifted,
         node,
         containing,
         container,
-        None,
         Some(usize::from(pseudo - 1)),
       ),
     });

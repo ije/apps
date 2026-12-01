@@ -1,5 +1,3 @@
-// Boxes that stand in for content that a frame doesn't build: spacers for runs of culled boxes, anchors of culled
-// absolute boxes, and the watcher of `content-visibility: auto` boxes.
 use super::super::layout::cull::{Run, SKIPS, Zone, shift};
 use crate::css::properties::Prop;
 use renderer::{Child, px};
@@ -182,58 +180,6 @@ pub(crate) fn spacer(
   // Like the blocks it stands for, floats don't move it, and only clearance does.
   spacer.style().flow = renderer::Flow::BLOCK | clear;
   spacer.into()
-}
-
-pub(crate) fn anchor(
-  items: Vec<(usize, [f32; 4])>,
-  path: crate::render::element::Path,
-  zone: Rc<Zone>,
-  view: Rc<super::super::ViewState>,
-) -> Child {
-  let first = Cell::new(None);
-  renderer::canvas_watching(
-    move |bounds, window| {
-      let view = &*view;
-      let mut store = view.store.borrow_mut();
-      let store = &mut *store;
-      let Some(page) = store.pages.get_mut(&view.id) else {
-        return;
-      };
-      let dom = &mut page.state;
-      let [low, high] = zone.visible(&dom.geometry.mirror, window);
-      let [left, top] = [f32::from(bounds.left()), f32::from(bounds.top())];
-      let moved = first.get().is_some_and(|first| first != [left, top]);
-      first.set(first.get().or(Some([left, top])));
-      let near = f32::from(window.viewport_size().height) / 2.;
-      let (mut shown, mut close) = (false, false);
-      for &(id, [x, y, _, height]) in &items {
-        let [x, y] = [left + x, top + y];
-        shown |= y < high && y + height > low;
-        close |= y < high + near && y + height > low - near;
-        if let Some(&[old_x, old_y, ..]) = dom.geometry.mirror.get(&id)
-          && [old_x, old_y] != [x, y]
-        {
-          shift(
-            &page.doc,
-            &dom.tree.shadows,
-            &mut dom.layout.cull.subtrees,
-            &mut dom.geometry.mirror,
-            &[id],
-            [x - old_x, y - old_y],
-          );
-        }
-      }
-      if shown || moved && close {
-        wake(view, &path, shown, window);
-      }
-    },
-    |_, _, _| {},
-  )
-  .absolute()
-  .left(px(0.))
-  .top(px(0.))
-  .size(px(0.))
-  .into()
 }
 
 // Builds a table taller than two views again after its layout, when its cells have the notes that far rows stand in
@@ -434,7 +380,6 @@ pub(crate) fn reskip(
   for node in nodes {
     measured.boxes.remove(node);
     measured.texts.remove(node);
-    dom.layout.grids.remove(node);
     kept.remove(node);
   }
 }

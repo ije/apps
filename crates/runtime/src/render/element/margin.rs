@@ -76,7 +76,7 @@ pub(super) fn margins(
   units: &css::value::units::Lengths,
   width: f32,
   flex_parent: bool,
-  slot: bool,
+  grid_parent: bool,
 ) -> [f32; 4] {
   let mut margin = units.edges(&build.styles.values[id], css::properties::MARGIN, width);
   // The blocks of a spliced inline box are in the flow of its block.
@@ -86,7 +86,7 @@ pub(super) fn margins(
       .flatten()
   })
   .find(|&up| !crate::render::inline::spliced(build.doc, build.styles, up));
-  let Some(parent) = parent.filter(|_| !flex_parent && !slot) else {
+  let Some(parent) = parent.filter(|_| !flex_parent && !grid_parent) else {
     return margin;
   };
   let walked = build.walks.borrow().get(&parent).cloned();

@@ -57,7 +57,6 @@ pub(super) fn check(
   id: usize,
   containing: [f32; 2],
   container: [f32; 2],
-  slot: Option<([f32; 4], super::super::layout::grid::Grid)>,
   mark: usize,
   printed: usize,
 ) {
@@ -73,7 +72,7 @@ pub(super) fn check(
     ..*build
   };
   let start = build.reads.borrow().len();
-  let fresh = renderer::muted!(create(&shadow, id, containing, container, slot, None));
+  let fresh = renderer::muted!(create(&shadow, id, containing, container, None));
   let depth = build.ancestors.len();
   let set = |reads: &[Read]| {
     let mut set: Vec<_> = reads

@@ -28,7 +28,6 @@ pub(super) struct Cx<'a> {
   pub(super) position: &'a str,
   pub(super) containing: [f32; 2],
   pub(super) container: [f32; 2],
-  pub(super) slot: &'a Option<([f32; 4], crate::render::layout::grid::Grid)>,
   pub(super) pseudo: Option<usize>,
   pub(super) depth: usize,
   pub(super) multicol: bool,
@@ -165,12 +164,9 @@ impl Frame {
       ..
     } = *self;
     let Cx {
-      reader,
       style,
       units,
       containing,
-      slot,
-      depth,
       ..
     } = *cx;
     // Layout gives a turned box the sizes that its style doesn't, so its content takes its room and no height.
@@ -229,19 +225,6 @@ impl Frame {
         - borders[1 - axis]
         - borders[3 - axis])
         .max(0.);
-    }
-    if let Some((bounds, _)) = &slot {
-      reader.log(
-        Query::Cell,
-        depth,
-        hashed(Some([bounds[2], bounds[3]].map(f32::to_bits))),
-      );
-      content[0] =
-        (bounds[2] - padding[1] - padding[3] - margin[1] - margin[3] - borders[1] - borders[3])
-          .max(0.);
-      content[1] =
-        (bounds[3] - padding[0] - padding[2] - margin[0] - margin[2] - borders[0] - borders[2])
-          .max(0.);
     }
     content
   }

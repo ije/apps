@@ -686,7 +686,6 @@ pub(super) fn remeasure(
   if last[2] != cx.frame[2] {
     dom.layout.measurements.boxes.clear();
     dom.layout.measurements.texts.clear();
-    dom.layout.grids.clear();
     cx.view.walked.borrow_mut().clear();
     cx.view.adjoined.borrow_mut().clear();
   } else if last[..2] != cx.frame[..2] {
@@ -698,7 +697,6 @@ pub(super) fn remeasure(
     {
       measured.boxes.remove(&id);
       measured.texts.remove(&id);
-      dom.layout.grids.remove(&id);
       walked.remove(&id);
       adjoined.remove(&id);
     }
@@ -723,13 +721,11 @@ pub(super) fn remeasure(
     for id in &nodes {
       measured.boxes.remove(id);
       measured.texts.remove(id);
-      dom.layout.grids.remove(id);
       walked.remove(id);
       adjoined.remove(id);
     }
   }
   let mut around = rustc_hash::FxHashSet::default();
-  let mut regridded = rustc_hash::FxHashSet::default();
   for &id in changed {
     dom.layout.measurements.texts.remove(&id);
     if dom.layout.layout_nodes[id]
@@ -742,14 +738,6 @@ pub(super) fn remeasure(
         dom.layout.measurements.boxes.remove(&id);
         fresh.iter_mut().for_each(|fresh| fresh.push(id));
         node = dom.tree.flat_parent(cx.doc, &styles.children, id);
-      }
-      // Grid tracks leave out absolutely positioned items, so the grids above one keep their layout.
-      let mut node = Some(id);
-      while let Some(id) = node.filter(|&id| regridded.insert(id)) {
-        dom.layout.grids.remove(&id);
-        node = (info[id].flags & cull::OUT_OF_FLOW == 0)
-          .then(|| dom.tree.flat_parent(cx.doc, &styles.children, id))
-          .flatten();
       }
     }
   }
