@@ -774,22 +774,23 @@ pub(super) fn children(
       }
       (!woke).then_some(missed)
     };
-    if let Some((slots, runs, ..)) = plan.as_mut() {
-      for (at, run) in runs.iter_mut().enumerate() {
-        match run
+    if let Some((slots, runs, _, zone)) = plan.as_mut() {
+      // Warning: a grid or shrink-to-fit box can need the widths of a fully clipped subtree.
+      // A spacer without those widths would wake and force another layout in the same frame.
+      let needs_widths = build.area && zone.top >= zone.bottom;
+      for run in &mut *runs {
+        let cell = run
           .as_ref()
-          .map(|run| missed(run.members[0], &run.contents))
-        {
-          Some(Some(cell)) => cells.push(Some(cell)),
-          Some(None) => {
-            *run = None;
-            slots
-              .iter_mut()
-              .filter(|slot| **slot == at + 1)
-              .for_each(|slot| *slot = 0);
-            cells.push(None);
-          }
-          None => cells.push(None),
+          .filter(|run| !needs_widths || run.contents[..2].iter().all(|width| !width.is_nan()))
+          .and_then(|run| missed(run.members[0], &run.contents));
+        if cell.is_none() {
+          *run = None;
+        }
+        cells.push(cell);
+      }
+      for slot in slots {
+        if *slot != 0 && cells[*slot - 1].is_none() {
+          *slot = 0;
         }
       }
     }
