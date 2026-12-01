@@ -3783,7 +3783,7 @@ fn zoom_scales_layout_and_reads_like_chrome() {
   let page = "<head><style>body{margin:0;font:16px Helvetica}\
          #a{zoom:2;width:100px;height:20px;padding:5px;border:3px solid red;margin:4px;font-size:10px}\
          #c{zoom:1.5;width:2rem;height:10px}#d{zoom:2;width:50px;height:30px;overflow:scroll}#e{height:100px;width:200px}</style></head>\
-         <body><div id=a><div id=c></div></div><div id=d><div id=e></div></div><script>\
+         <body><div id=a><div id=c></div></div><div id=d><div id=e></div></div><div id=g style='display:grid;width:200px;zoom:.8;grid-template-columns:30px 1fr 2fr;gap:4px'><i></i><i></i><i></i></div><script>\
          for (const el of document.querySelectorAll('[id]')) globalThis[el.id] = el;\
          globalThis.at = el => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(' '); };\
          </script></body>";
@@ -3796,6 +3796,7 @@ fn zoom_scales_layout_and_reads_like_chrome() {
         await step('style', "const s = getComputedStyle(a); [s.width, s.padding, s.fontSize, s.zoom].join()");
         await step('nested', "[at(c), getComputedStyle(c).width, getComputedStyle(c).height].join()");
         await step('scroll', "d.scrollTop = 20; [d.scrollTop, d.scrollHeight, d.clientHeight, at(e)].join()");
+        await step('tracks', "getComputedStyle(g).gridTemplateColumns.split(' ').every((v,i) => Math.abs(parseFloat(v) - g.children[i].getBoundingClientRect().width / .8) < .001)");
         await step('dynamic', "a.style.zoom = '1'; at(a)");
         "#,
     &[("zoom.html", page)],
@@ -3806,6 +3807,7 @@ fn zoom_scales_layout_and_reads_like_chrome() {
     "style 100px,5px,10px,2",
     "nested 24 24 96 30,32px,10px",
     "scroll 20,100,30,0 48 400 200",
+    "tracks true",
     "dynamic 4 4 116 36",
   ] {
     assert!(text.contains(&format!("ZOOM {line}\n")), "{line}: {text}");
