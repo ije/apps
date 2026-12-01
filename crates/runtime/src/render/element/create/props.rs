@@ -6,7 +6,7 @@ use super::cx::{Cx, Frame, percentage, viewport};
 use crate::css;
 use crate::css::properties::Prop;
 use crate::render::layout::grid::intrinsic;
-use crate::render::layout::size::{aspect_ratio, dimension, layout_ceil};
+use crate::render::layout::size::{aspect_ratio, dimension};
 use crate::style::{self};
 use renderer::{px, relative};
 
@@ -42,9 +42,6 @@ pub(super) fn props(
   let Build {
     doc,
     styles,
-    text,
-    pixel_ratio,
-    measured,
     flex_parent,
     grid_parent,
     ..
@@ -85,13 +82,7 @@ pub(super) fn props(
   {
     el = if rtl { el.text_right() } else { el.text_left() };
   }
-  let replaced = crate::render::layout::cull::replaced(&node.tag)
-    || matches!(
-      node.tag.as_str(),
-      "img" | "video" | "input" | "progress" | "meter"
-    );
-  // Layout gives the content heights of other boxes. The cells of a grid have the heights of their tracks.
-  let sizes_content = !replaced && fr.turn.is_none();
+  let sizes_content = fr.turn.is_none();
   let mut content_sized = false;
   // A table of the renderer takes its content width there.
   let mut fit = false;
@@ -193,30 +184,6 @@ pub(super) fn props(
         {
           (fit, content_sized) = (true, true);
           continue;
-        } else if prop == Prop::WIDTH
-          && style::table_box(style::role(styles, id))
-          && value == "fit-content"
-        {
-          // The grid's measure child gives the content sizes, and these bounds clamp a stretched width.
-          let [min, max, ..] = intrinsic::intrinsic(
-            doc,
-            id,
-            styles,
-            None,
-            None,
-            text,
-            &mut measured.borrow_mut(),
-          );
-          let [min, max] =
-            [min, max].map(|size| layout_ceil((size - margin[1] - margin[3]).max(0.), pixel_ratio));
-          fr.intrinsic_width = Some(max.min(min.max(containing[0] - margin[1] - margin[3])));
-          if style.get(Prop::MIN_WIDTH).is_none() && style::role(styles, id) != 3 {
-            el = el.min_w(px(min));
-          }
-          if style.get(Prop::MAX_WIDTH).is_none() {
-            el = el.max_w(px(max));
-          }
-          renderer::Length::Auto
         } else if matches!(value, "stretch" | "-webkit-fill-available") {
           if vertical && block_size.or_else(page_size).is_none() {
             let definite = definite_height(doc, styles, parent);
@@ -241,33 +208,13 @@ pub(super) fn props(
             None => renderer::Length::Calc(1., px(-sides)),
           }
         } else if sizes_content
-          && (value.starts_with("calc-size(") && !matches!(prop, Prop::MIN_WIDTH | Prop::MAX_WIDTH)
-            || prop == Prop::WIDTH && sized_width(&node.tag, style)
+          && (value.starts_with("calc-size(")
+            || matches!(prop, Prop::MIN_WIDTH | Prop::MAX_WIDTH) && css::value::content_size(value)
+            || prop == Prop::WIDTH && css::value::content_size(value)
             || vertical && css::value::content_size(value))
         {
           content_sized = true;
           continue;
-        } else if let Some(size) = intrinsic::keyword_size(
-          doc,
-          id,
-          styles,
-          prop,
-          [
-            containing[0] - inset_x.iter().flatten().sum::<f32>(),
-            containing[1],
-          ],
-          cx.fills(),
-          text,
-          &mut measured.borrow_mut(),
-        ) {
-          let size = layout_ceil(size.max(0.), pixel_ratio);
-          if prop == Prop::WIDTH {
-            fr.intrinsic_width = Some(size);
-            if value == "fit-content" && style.get(Prop::MAX_WIDTH).is_none() {
-              el = el.max_w(renderer::Length::Calc(1., px(-margin[1] - margin[3])));
-            }
-          }
-          px(size).into()
         } else {
           continue;
         };
@@ -548,7 +495,11 @@ pub(super) fn sized_width(tag: &str, style: &css::properties::Style) -> bool {
   matches!(
     style.get(Prop::WIDTH),
     Some("min-content" | "max-content" | "fit-content")
-  ) && !matches!(tag, "textarea" | "svg" | "audio")
+  ) && !crate::render::layout::cull::replaced(tag)
+    && !matches!(
+      tag,
+      "input" | "textarea" | "svg" | "audio" | "img" | "meter" | "progress"
+    )
 }
 
 fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> renderer::Node {
@@ -570,7 +521,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
   let mut parts = [0f32; 12];
   parts[..2].copy_from_slice(&extra);
   parts[2..4].copy_from_slice(&sums);
-  let mut values = [None; 4];
+  let mut values = [None; 6];
   let mut width = None;
   let mut loose = false;
   if let Some(value) = style
@@ -691,7 +642,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
     });
     let outer = space.filter(|_| calculates);
     let space = outer.map(|space| (space - sums[1] - side).max(0.));
-    values[1..].copy_from_slice(&[height, min, max]);
+    values[1..4].copy_from_slice(&[height, min, max]);
     let rows = match el.style().min_size.height {
       renderer::Length::Px(rows) if editable => f32::from(rows),
       _ => 0.,
@@ -762,10 +713,42 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
       }
     }
   }
+  let limits = [Prop::MIN_WIDTH, Prop::MAX_WIDTH].map(|prop| {
+    style
+      .get(prop)
+      .filter(|v| css::value::content_size(v) || v.starts_with("calc-size("))
+  });
+  values[4..].copy_from_slice(&limits);
+  let width_limits = (limits != [None; 2]).then(|| {
+    let limits = limits.map(|value| value.map(str::to_owned));
+    let side = extra[0];
+    let base = containing[0];
+    let room = (base - sums[0] - side).max(0.);
+    let outer = if el.style_ref().content_box { 0. } else { side };
+    let border = if style.get(Prop::BOX_SIZING) == Some("border-box") {
+      side
+    } else {
+      0.
+    };
+    if limits
+      .iter()
+      .flatten()
+      .any(|v| v.contains('(') || v == "fit-content")
+    {
+      parts[4] = base;
+    }
+    Box::new(move |ends: [f32; 2]| {
+      let ends = ends.map(|size| (size - side).max(0.));
+      limits.each_ref().map(|v| {
+        intrinsic::keyword_content(v.as_deref()?, &units, ends, Some(room), 0., base, border)
+          .map(|size| size + outer)
+      })
+    }) as renderer::WidthLimits
+  });
   if loose {
     el.style().align_self = Some(renderer::AlignItems::FlexStart);
   }
-  if width.is_some() || tall.is_some() {
+  if width.is_some() || tall.is_some() || width_limits.is_some() {
     // Warning: a box that reads no viewport keeps its record over a new window size, so its key must not hold it.
     let mut keyed = units;
     if reader.info[id].flags & crate::render::layout::cull::READS_VIEWPORT == 0 {
@@ -783,6 +766,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
       )),
       width,
       height: tall,
+      width_limits,
       ratio,
       definite,
     }));
@@ -855,7 +839,10 @@ pub(super) fn natural_box(
   let set = [0, 1].map(|axis| {
     hint[axis].is_some()
       || style.get(props[axis]).is_some_and(|value| {
-        value != "auto" && !(axis == 1 && line_base == Some(false) && value.contains('%'))
+        !matches!(
+          value,
+          "auto" | "min-content" | "max-content" | "fit-content"
+        ) && !(axis == 1 && line_base == Some(false) && value.contains('%'))
       })
   });
   let [content_width, content_height] = [0, 1].map(|axis| {

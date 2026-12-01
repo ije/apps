@@ -45,6 +45,71 @@ impl Tree {
       viewport: [viewport.width.0 * scale, viewport.height.0 * scale],
       roomed: Vec::new(),
     };
+    if !self.limits.is_empty() {
+      let mut limits: Vec<_> = self
+        .limits
+        .drain()
+        .filter(|&i| tree.slots[i as usize].live)
+        .collect();
+      // A parent's content widths include the limits of its children.
+      limits.sort_by_cached_key(|&i| {
+        std::cmp::Reverse(
+          std::iter::successors(Some(i), |&at| {
+            Some(tree.slots[at as usize].parent).filter(|&at| at != NONE)
+          })
+          .count(),
+        )
+      });
+      for index in limits {
+        let slot = &mut tree.slots[index as usize];
+        let Some(sizing) = slot.style.sizing.clone() else {
+          continue;
+        };
+        let Some(limits) = &sizing.width_limits else {
+          continue;
+        };
+        let old = mem::take(&mut slot.cache);
+        tree.contributing = true;
+        let widths = [
+          taffy::AvailableSpace::MinContent,
+          taffy::AvailableSpace::MaxContent,
+        ]
+        .map(|width| {
+          let inputs = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::ContentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            available_space: taffy::Size {
+              width,
+              height: taffy::AvailableSpace::MaxContent,
+            },
+            ..LayoutInput::HIDDEN
+          };
+          tree.natural = true;
+          tree
+            .compute(NodeId::from(index as usize), inputs, None)
+            .size
+            .width
+            / scale
+        });
+        tree.contributing = false;
+        let slot = &mut tree.slots[index as usize];
+        slot.cache = old;
+        let mut style = slot.taffy().clone();
+        let [min, max] = limits(widths).map(|size| {
+          size.map(|size| {
+            taffy::LengthPercentageAuto::length(crate::geometry::to_layout_unit(size, scale))
+          })
+        });
+        if let Some(min) = min {
+          style.min_size.width = min;
+        }
+        if let Some(max) = max {
+          style.max_size.width = max;
+        }
+        slot.cold_mut().limited = Some(Box::new(style));
+      }
+    }
     taffy::compute_root_layout(&mut tree, root, space);
     // A layout boundary that the layout of its parents didn't reach lays out alone, as its parents placed it.
     for index in mem::take(&mut self.bounded) {

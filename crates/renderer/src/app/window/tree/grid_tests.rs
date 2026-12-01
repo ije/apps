@@ -883,6 +883,7 @@ fn aspect_ratio_children_give_rows_their_height() {
   clipped.style().aspect_ratio = Some(10.);
   let mut grown = node().id(3usize).child(node().h(px(90.)));
   grown.style().sizing = Some(Rc::new(crate::Sizing {
+    width_limits: None,
     key: 1,
     width: None,
     height: Some(Box::new(|height| height)),
@@ -930,6 +931,7 @@ fn stretch_heights_and_area_heights_fill_the_row() {
   let mut sized = node().id(2usize);
   grid_cell(&mut sized).flags = GridItem::AREA_HEIGHT;
   sized.style().sizing = Some(Rc::new(crate::Sizing {
+    width_limits: None,
     key: 7,
     width: None,
     height: Some(Box::new(|auto| auto / 2.)),
@@ -2038,6 +2040,7 @@ fn tables_measure_again_only_the_cells_that_changed() {
     });
     let mut table = grid(style).children(cells);
     table.style().sizing = Some(Rc::new(crate::Sizing {
+      width_limits: None,
       key: 0,
       width: Some((crate::ContentWidth::Fit, Box::new(|found| found))),
       height: None,

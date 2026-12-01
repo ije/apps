@@ -112,7 +112,6 @@ pub(super) struct Frame {
   pub(super) borders: [f32; 4],
   pub(super) margin: [f32; 4],
   pub(super) extra: [f32; 2],
-  pub(super) intrinsic_width: Option<f32>,
   pub(super) turn: Option<Turn>,
   pub(super) inset_x: [Option<f32>; 2],
   pub(super) natural_ratio: Option<f32>,
@@ -158,7 +157,6 @@ impl Frame {
       borders,
       margin,
       extra,
-      intrinsic_width,
       inset_x,
       natural_ratio,
       ..
@@ -190,7 +188,6 @@ impl Frame {
         .get(prop)
         .and_then(|v| units.resolve(v, containing[axis]))
         .map(|value| value + extra[axis])
-        .or(intrinsic_width.filter(|_| axis == 0))
       {
         content[axis] = value;
       } else if axis == 0 {
@@ -594,15 +591,9 @@ impl Cx<'_> {
     atom: &crate::render::inline::Atom,
     child: &mut renderer::Child,
     containing: f32,
-    pseudo: &dyn Fn() -> [f32; 3],
   ) -> AtomSlot {
     let Build {
-      doc,
-      styles,
-      text,
-      view,
-      measured,
-      ..
+      doc, styles, view, ..
     } = *self.build;
     let reader = self.reader;
     let last = view
@@ -620,43 +611,22 @@ impl Cx<'_> {
       matches!(tag, "img" | "svg" | "input" | "select" | "textarea") || cull::replaced(tag)
     };
     let line = styles.lengths[atom.node].font.lh;
-    let size = match last {
-      Some(size) => size,
-      None if atom.pseudo != 0 => pseudo(),
-      // Grids and tables lay out in the renderer only, so the first layout of a box with one gives its size, in the
-      // same frame.
-      None
-        if !replaced && {
-          let mut pending = vec![atom.node];
-          let mut grid = false;
-          while let Some(node) = pending.pop().filter(|_| !grid) {
-            match styles.values[node].get(Prop::DISPLAY) {
-              Some(display) if display.ends_with("grid") => grid = true,
-              Some("none") => {}
-              _ => pending.extend(&doc.nodes[node].children),
-            }
-          }
-          grid
-        } =>
-      {
-        [0., line, line * 0.8]
-      }
-      None => {
-        let [_, max, _, height] = crate::render::layout::grid::intrinsic::intrinsic(
-          doc,
-          atom.node,
-          styles,
-          Some(containing),
-          None,
-          text,
-          &mut measured.borrow_mut(),
-        );
-        [max, height.max(line), line * 0.8]
-      }
-    };
-    // As in Chrome, an atom gives a box that shrinks to fit the contributions where its percent sizes count as `auto`:
-    // a non-replaced one from layout, and a replaced one from its natural size, with no min-content contribution for
-    // a percent `width` or `max-width`. Other replaced atoms give their used size.
+    let size = last.unwrap_or_else(|| {
+      let renderer::Child::Node(node) = child else {
+        return [0., line, line * 0.8];
+      };
+      let style = node.style_ref();
+      let pixels = |length| match length {
+        renderer::Length::Px(px) => f32::from(px),
+        renderer::Length::Fraction(share) => share * containing,
+        renderer::Length::Calc(share, px) => share * containing + f32::from(px),
+        _ => 0.,
+      };
+      let width = pixels(style.size.width) + pixels(style.margin.left) + pixels(style.margin.right);
+      let height =
+        pixels(style.size.height) + pixels(style.margin.top) + pixels(style.margin.bottom);
+      [width, height.max(line), line * 0.8]
+    });
     let style = match atom.pseudo {
       0 => &*styles.values[atom.node],
       pseudo => &styles.generated(self.id).unwrap()[usize::from(pseudo - 1)],
@@ -666,21 +636,9 @@ impl Cx<'_> {
       .into_iter()
       .any(percent)
       .then(|| percent(Prop::WIDTH) || percent(Prop::MAX_WIDTH));
-    let fit = percent.filter(|_| replaced).map(|compressible| {
-      let [min, max, ..] = crate::render::layout::grid::intrinsic::intrinsic(
-        doc,
-        atom.node,
-        styles,
-        None,
-        None,
-        text,
-        &mut measured.borrow_mut(),
-      );
-      [if compressible { 0. } else { min }, max]
-    });
     crate::render::paint::text::AtomSlot {
       size,
-      fit,
+      fit: percent.filter(|_| replaced),
       percent: percent.is_some(),
       bound: !replaced,
       align: self.align_of(child),
@@ -716,7 +674,7 @@ impl Cx<'_> {
     } else if slot.bound {
       wrapper = wrapper.max_w(renderer::Length::Calc(1., px(-padding[1] - padding[3])));
     }
-    wrapper.style().atom = slot.bound;
+    wrapper.style().atom = slot.bound || slot.fit.is_some();
     wrapper = wrapper
       .hooks(crate::render::paint::text::AtomBox {
         slots: slots.clone(),

@@ -619,6 +619,7 @@ pub enum ContentWidth {
 }
 
 type SizeOf = Box<dyn Fn(f32) -> f32>;
+pub type WidthLimits = Box<dyn Fn([f32; 2]) -> [Option<f32>; 2]>;
 
 /// Sizes of a border box from its content sizes, in CSS pixels. The layout uses them where the box has no other size.
 pub struct Sizing {
@@ -626,6 +627,7 @@ pub struct Sizing {
   pub key: u64,
   pub width: Option<(ContentWidth, SizeOf)>,
   pub height: Option<SizeOf>,
+  pub width_limits: Option<WidthLimits>,
   /// The aspect ratio, whose height is the least content height.
   pub ratio: Option<f32>,
   /// Percent heights inside resolve against the height.

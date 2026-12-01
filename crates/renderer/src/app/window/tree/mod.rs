@@ -160,6 +160,7 @@ type Contents = (taffy::Size<Option<f32>>, [f32; 10]);
 
 #[derive(Default)]
 struct Cold {
+  limited: Option<Box<taffy::Style>>,
   escaped: Option<Clip<Pixels>>,
   // The place of the containing block of an escaped box in `blocks` plus one, 0 for the viewport, `u32::MAX` for none.
   block: u32,
@@ -371,7 +372,10 @@ impl Slot {
   }
 
   fn taffy(&self) -> &taffy::Style {
-    self.stretched.as_deref().unwrap_or(&self.style.taffy)
+    (self.cold.as_ref())
+      .and_then(|cold| cold.limited.as_deref())
+      .or(self.stretched.as_deref())
+      .unwrap_or(&self.style.taffy)
   }
 
   fn cold_mut(&mut self) -> &mut Cold {
@@ -466,6 +470,7 @@ pub struct Tree {
   orphans: Vec<u32>,
   // Layout boundaries whose content changed, which lay out again alone when their parents keep their layout.
   bounded: Vec<u32>,
+  limits: FxHashSet<u32>,
   // Absolute boxes that escape their parent, which layout places again in their containing blocks.
   escaping: FxHashSet<u32>,
   // The boxes at the static places that out-of-flow boxes follow.
@@ -601,6 +606,7 @@ impl Tree {
       self.roomed.clear();
       self.orphans.clear();
       self.bounded.clear();
+      self.limits.clear();
       self.root = None;
       self.styles = Interned::default();
       self.shared.clear();
@@ -916,7 +922,8 @@ impl Tree {
     // The box itself changed, not only what is in it.
     let mut outer = kept.is_none()
       || (restyled || stretched.is_some())
-        && *slot.taffy() != *stretched.as_deref().unwrap_or(&styled.taffy)
+        && *slot.stretched.as_deref().unwrap_or(&slot.style.taffy)
+          != *stretched.as_deref().unwrap_or(&styled.taffy)
       || restyled
         && (slot.style.display != styled.display
           || slot.style.baseline != styled.baseline
@@ -1089,6 +1096,10 @@ impl Tree {
       slot.contents = false;
       if let Some(cold) = &mut slot.cold {
         cold.naturals = None;
+        cold.limited = None;
+      }
+      if (slot.style.sizing.as_ref()).is_some_and(|sizing| sizing.width_limits.is_some()) {
+        self.limits.insert(index);
       }
       // Warning: a text measures with the content widths of its atoms, so a change of an atom makes its text stale.
       if slot.style.atom && parent != NONE {
@@ -1175,7 +1186,7 @@ impl Tree {
       *index = moved[*index as usize];
     }
     self.root = self.root.map(|root| moved[root as usize]);
-    for set in [&mut self.escaping, &mut self.roomed] {
+    for set in [&mut self.escaping, &mut self.roomed, &mut self.limits] {
       *set = (set.iter())
         .map(|&index| moved[index as usize])
         .filter(|&index| index != NONE)

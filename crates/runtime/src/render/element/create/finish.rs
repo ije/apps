@@ -323,6 +323,7 @@ pub(super) fn finish(
       });
       if !fill {
         own.sizing = Some(std::rc::Rc::new(renderer::Sizing {
+          width_limits: None,
           key: hashed("turn"),
           width: Some((renderer::ContentWidth::Max, Box::new(|width| width))),
           height: None,

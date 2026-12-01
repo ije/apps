@@ -181,7 +181,13 @@ pub(super) fn replaced(
     if image.is_none() && natural_ratio.is_some() {
       let mut sized = renderer::node().size_full();
       sized.style().aspect_ratio = *natural_ratio;
-      if let Some(natural) = natural.filter(|_| reader.grid_parent || reader.flex_parent) {
+      if let Some(natural) = natural.filter(|_| {
+        reader.grid_parent
+          || reader.flex_parent
+          || style
+            .get(Prop::WIDTH)
+            .is_some_and(|value| value.contains('%'))
+      }) {
         sized = natural_measure(sized, natural, style);
       }
       el = el.child(sized);

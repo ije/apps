@@ -1005,7 +1005,7 @@ pub(super) fn children(
           .atoms
           .iter()
           .zip(&mut atom_elements)
-          .map(|(atom, child)| cx.atom_slot(atom, child, content[0], &|| [0.; 3]))
+          .map(|(atom, child)| cx.atom_slot(atom, child, content[0]))
           .collect();
         let marks: Rc<[_]> = data.marks.iter().map(|_| Default::default()).collect();
         let (justify, last) = crate::style::row_aligns(style, rtl);

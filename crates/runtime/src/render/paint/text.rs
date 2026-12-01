@@ -1082,8 +1082,8 @@ pub(crate) struct Prepainted {
 
 pub(crate) struct AtomSlot {
   pub(crate) size: [f32; 3],
-  // The min-content and max-content contributions of a replaced atom with percent sizes.
-  pub(crate) fit: Option<[f32; 2]>,
+  // A replaced atom with percent sizes contributes its layout width, or zero when compressible at min-content.
+  pub(crate) fit: Option<bool>,
   // Percent sizes resolve against the block.
   pub(crate) percent: bool,
   // The atom is not replaced, so it wraps in the room of its line, and its layout gives its contributions.
@@ -1217,7 +1217,7 @@ fn with_atoms(
 type MeasuredSize = ((bool, Option<Pixels>), renderer::Size<Pixels>);
 
 // The used size, alignment and contributions of an atom, and whether layout gives its contributions.
-type AtomSize = ([f32; 3], Option<AlignItems>, Option<[f32; 2]>, bool);
+type AtomSize = ([f32; 3], Option<AlignItems>, Option<bool>, bool);
 
 struct Measured {
   data: Rc<crate::render::inline::InlineText>,
@@ -1304,7 +1304,7 @@ impl From<InlineText> for renderer::Node {
           }
           let kept = *kept_floats.borrow() == floats;
           // Without a room, the widths of atoms from layout can change.
-          let fresh = room.is_none() && atoms.iter().any(|atom| atom.3);
+          let fresh = room.is_none() && atoms.iter().any(|atom| atom.2.is_some() || atom.3);
           if let Some((_, size)) = cached
             .get()
             .filter(|(cached, _): &(_, renderer::Size<Pixels>)| kept && *cached == key && !fresh)
@@ -1319,8 +1319,14 @@ impl From<InlineText> for renderer::Node {
           with_atoms(
             data,
             |index| match (atoms[index], room) {
-              ((.., Some(fit), _), None) => fit[usize::from(!min_content)],
-              ((.., true), None) => laid.next().copied().unwrap_or(atoms[index].0[0]),
+              ((.., fit, bound), None) if fit.is_some() || bound => {
+                let width = laid.next().copied().unwrap_or(atoms[index].0[0]);
+                if min_content && fit == Some(true) {
+                  0.
+                } else {
+                  width
+                }
+              }
               _ => atoms[index].0[0],
             },
             &mut runs,

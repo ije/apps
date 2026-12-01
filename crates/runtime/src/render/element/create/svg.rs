@@ -57,7 +57,10 @@ pub(super) fn svg_box(
     .into_iter()
     .enumerate()
     .map(|(axis, (prop, attr))| {
-      match style.get(prop) {
+      match style
+        .get(prop)
+        .filter(|v| !matches!(*v, "min-content" | "max-content" | "fit-content"))
+      {
         Some(value) => units.resolve(value, containing[axis]),
         None => {
           (node.attrs.get(attr).and_then(|v| dimension(v, false))).map(|v| v * units.font.zoom)

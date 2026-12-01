@@ -40,9 +40,7 @@ pub(super) fn paragraph(
   } = *cx;
   let Build {
     doc,
-    pixel_ratio,
     styles,
-    text,
     top_layer,
     view,
     flex_parent,
@@ -74,21 +72,7 @@ pub(super) fn paragraph(
     .atoms
     .iter()
     .zip(&mut atom_elements)
-    .map(|(atom, child)| {
-      cx.atom_slot(atom, child, containing[0], &|| {
-        crate::render::layout::grid::intrinsic::pseudo_atom(
-          doc,
-          id,
-          usize::from(atom.pseudo - 1),
-          styles,
-          content_box()[0],
-          Some(containing[0]),
-          text,
-          pixel_ratio,
-        )
-        .unwrap_or_default()
-      })
-    })
+    .map(|(atom, child)| cx.atom_slot(atom, child, containing[0]))
     .collect();
   let marks: Rc<[_]> = data.marks.iter().map(|_| Default::default()).collect();
   let text_box = style.get(Prop::TEXT_BOX).unwrap_or("");

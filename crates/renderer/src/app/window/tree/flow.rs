@@ -1964,6 +1964,7 @@ impl LayoutTree<'_> {
     let banded = (window.as_ref()).is_some_and(|window| window.text_system().has_floats());
     let Slot {
       stretched,
+      cold,
       measure,
       style,
       text,
@@ -1971,7 +1972,11 @@ impl LayoutTree<'_> {
       banded: was,
       ..
     } = &mut self.slots[index];
-    let mut taffy = stretched.as_deref().unwrap_or(&style.taffy);
+    let mut taffy = cold
+      .as_ref()
+      .and_then(|cold| cold.limited.as_deref())
+      .or(stretched.as_deref())
+      .unwrap_or(&style.taffy);
     // Taffy takes the ratio of the border box for a leaf, so `compute()` gives a content box its sizes.
     let unratioed;
     if taffy.aspect_ratio.is_some() && taffy.box_sizing == taffy::BoxSizing::ContentBox {

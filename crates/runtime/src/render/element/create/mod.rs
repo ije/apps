@@ -1350,7 +1350,6 @@ pub(super) fn create(
     borders,
     margin,
     extra,
-    intrinsic_width: None,
     turn,
     inset_x,
     natural_ratio,
@@ -1361,9 +1360,11 @@ pub(super) fn create(
       padding[0] + padding[2] + borders[0] + borders[2],
     ];
     let auto = [Prop::WIDTH, Prop::HEIGHT].map(|prop| {
-      style
-        .get(prop)
-        .is_none_or(|v| v == "auto" || prop == Prop::HEIGHT && css::value::content_size(v))
+      style.get(prop).is_none_or(|v| {
+        v == "auto"
+          || matches!(v, "min-content" | "max-content" | "fit-content")
+          || prop == Prop::HEIGHT && css::value::content_size(v)
+      })
     });
     let percent = style.get(Prop::WIDTH).is_some_and(|v| v.ends_with('%'));
     // Layout adds the padding and borders to the width of a content box.
@@ -1772,7 +1773,10 @@ pub(super) fn create(
         && style
           .get(Prop::OVERFLOW_Y)
           .is_none_or(|value| value == "visible"))
-    && own.sizing.is_none()
+    && own
+      .sizing
+      .as_ref()
+      .is_none_or(|sizing| sizing.width.is_none() && sizing.height.is_none())
     && own.size.height == renderer::Length::Auto
     && own.min_size.height == renderer::Length::Auto
     && let Some(ratio) = own.aspect_ratio
@@ -1787,8 +1791,14 @@ pub(super) fn create(
     {
       own.inset.bottom = auto;
     }
+    let (limits_key, width_limits) = own
+      .sizing
+      .take()
+      .and_then(std::rc::Rc::into_inner)
+      .map_or((0, None), |sizing| (sizing.key, sizing.width_limits));
     own.sizing = Some(std::rc::Rc::new(renderer::Sizing {
-      key: hashed(("ratio", ratio.to_bits())),
+      width_limits,
+      key: hashed(("ratio", ratio.to_bits(), limits_key)),
       width: None,
       height: Some(Box::new(|height| height)),
       ratio: Some(ratio),
@@ -2132,7 +2142,13 @@ pub(super) fn create(
         ),
       });
     image.style().aspect_ratio = natural_ratio;
-    if let Some(natural) = natural.filter(|_| grid_parent || flex_parent) {
+    if let Some(natural) = natural.filter(|_| {
+      grid_parent
+        || flex_parent
+        || style
+          .get(Prop::WIDTH)
+          .is_some_and(|value| value.contains('%'))
+    }) {
       image = natural_measure(image, natural, style);
     }
     if !cropped {

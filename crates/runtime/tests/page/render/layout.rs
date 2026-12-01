@@ -687,33 +687,24 @@ fn content_keyword_flex_bases_take_the_content_size_over_the_width_like_chrome()
 
 #[test]
 #[ignore = "requires the macOS window server"]
-fn new_inline_grids_and_keyword_flex_bases_lay_out_no_grid_at_build_time() {
-  // A new inline grid, inline table or inline box with a grid in it, also with a percent width, and an item with a
-  // content keyword basis, take their sizes from layout, so debug builds count no grid layout of the build.
-  let text = run_hidden(
+fn inline_grids_tables_and_flex_items_take_their_content_widths_like_chrome() {
+  run_hidden(
     r#"await load('page.html');
-            console.log('LAYOUT_COUNTS');
-            "#,
+       const sizes = await run(`['g','f','n','t','p','x','m'].map(id => {
+         const r = document.getElementById(id).getBoundingClientRect();
+         return [r.width, r.height].map(v => Math.round(v * 100) / 100).join();
+       }).join('|')`);
+       if (sizes !== '18.67,20|47.14,20|8,20|24.01,20|200,20|19.55,20|25.78,20') fail(sizes);"#,
     &[(
       "page.html",
-      "<body style='margin:0;font:16px/20px Helvetica'><p>text <span style='display:inline-grid;\
-           grid-template-columns:auto auto'><b>a</b><b>b</b></span> <span style='display:inline-flex'>token \
-           <span style='display:grid'>x</span></span> <span style='display:inline-table'><span \
-           style='display:table-cell'>cell</span></span> <span style='display:inline-grid;width:50%'><b>c</b></span></p><div style='display:flex'><div style='flex:0 0 max-content;\
+      "<body style='margin:0;font:16px/20px Helvetica'><p>text <span id=g style='display:inline-grid;\
+           grid-template-columns:auto auto'><b>a</b><b>b</b></span> <span id=f style='display:inline-flex'>token \
+           <span id=n style='display:grid'>x</span></span> <span id=t style='display:inline-table'><span \
+           style='display:table-cell'>cell</span></span> <span id=p style='display:inline-grid;width:50%'><b>c</b></span></p><div style='display:flex'><div id=x style='flex:0 0 max-content;\
            width:50px'><div style='display:grid;grid-template-columns:auto auto'><i>w</i><i>x</i></div></div>\
-           <div style='flex:0 0 min-content'><div style='display:grid'><i>min</i></div></div></div></body>",
+           <div id=m style='flex:0 0 min-content'><div style='display:grid'><i>min</i></div></div></div></body>",
     )],
   );
-  if cfg!(debug_assertions) {
-    let lines: Vec<_> = text
-      .lines()
-      .filter(|line| line.starts_with("LAYOUT "))
-      .collect();
-    assert!(!lines.is_empty(), "{text}");
-    for line in lines {
-      assert!(line.contains(" Grids=0 "), "{line}");
-    }
-  }
 }
 
 #[test]
@@ -1601,10 +1592,7 @@ fn absolute_boxes_in_fieldsets_take_the_box_below_the_legend_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
-fn subgrids_and_grids_that_lay_out_at_build_time_mix_like_chrome() {
-  // A subgrid with a table item lays out at build time with its parent, a grid with a table item in an `auto`
-  // column takes its content width, a subgrid fills its area also with a `max-width`, and a size container is no
-  // subgrid.
+fn subgrids_share_tracks_with_nested_tables_like_chrome() {
   let text = run_hidden(
     &format!(
       r#"{RECTS}
@@ -4432,4 +4420,27 @@ fn turned_boxes_take_the_sizes_that_layout_gives_their_frame_like_chrome() {
     ("h", [19.59, 310., 50., 28.8]),
   ];
   assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_width_limits_follow_changes_to_grid_tracks_like_chrome() {
+  let text = run_hidden(
+    r#"await load('limits.html');
+       const widths = () => run("['direct','flex','pad','tail'].map(id=>document.getElementById(id).getBoundingClientRect().width).join(',')");
+       console.log('BEFORE ' + await widths());
+       await run("document.querySelectorAll('.grid').forEach(e=>e.style.gridTemplateColumns='112px 88px')");
+       console.log('AFTER ' + await widths());"#,
+    &[(
+      "limits.html",
+      r#"<!doctype html><style>
+      body{margin:0;width:140px}.grid{display:grid;grid-template-columns:81px 59px;gap:7px}
+      </style><div id=direct class=grid style="width:50px;min-width:max-content"></div>
+      <div style="display:flex;width:250px"><div id=flex style="flex:0 1 230px;max-width:max-content">
+      <div class=grid></div></div><div id=tail style="flex:1"></div></div>
+      <div id=pad style="width:10px;min-width:calc-size(max-content,size + 13px);padding:0 5px"><div class=grid></div></div>"#,
+    )],
+  );
+  assert!(text.contains("BEFORE 147,147,170,103"), "{text}");
+  assert!(text.contains("AFTER 207,207,230,43"), "{text}");
 }
