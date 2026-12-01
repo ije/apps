@@ -2140,6 +2140,21 @@ fn fixed_floats_lay_out_their_content_alone() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn mixed_baselines_size_wrapped_and_single_flex_lines_like_chrome() {
+  let cells = "<i style='align-self:last baseline'>a<br>b</i><b style='align-self:last baseline'>C</b><u></u><i style='align-self:first baseline'>q<br>r</i><b style='align-self:baseline'>C</b>";
+  let (text, rects) = picture_rects(
+    "baselines.html",
+    &format!(
+      "<style>body{{margin:0;font:13px/1.3 Helvetica}}.w{{display:grid}}.row{{display:flex;border:1px solid}}i{{display:block;min-height:14px}}b{{display:block;font-size:24px;font-weight:400}}u{{display:block;height:40px;width:20px}}</style>\
+        <div class=w><div class=row id=a style='width:250px'>{cells}</div></div><div class=w><div class=row id=b style='flex-wrap:wrap;width:52px'>{cells}</div></div>"
+    ),
+  );
+  assert_eq!(rects["a"], "0,0,252,46.8", "{text}");
+  assert_eq!(rects["b"], "0,0,54,73.2", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn image_width_keywords_use_the_natural_size_and_definite_height_like_chrome() {
   let (text, rects) = picture_rects(
     "images.html",

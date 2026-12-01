@@ -41,6 +41,7 @@ impl Tree {
       active: false,
       joined: false,
       hung: Vec::new(),
+      baseline_items: Default::default(),
       rows: Default::default(),
       viewport: [viewport.width.0 * scale, viewport.height.0 * scale],
       roomed: Vec::new(),

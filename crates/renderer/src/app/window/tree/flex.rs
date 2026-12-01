@@ -1,6 +1,51 @@
 use super::*;
 use taffy::{MaybeMath, MaybeResolve, ResolveOrZero};
 
+fn baseline_group(slot: &Slot, items: Option<AlignItems>) -> Option<AlignItems> {
+  let align = slot.style.align_self.or(items)?;
+  let style = slot.taffy();
+  (matches!(align, AlignItems::Baseline | AlignItems::LastBaseline)
+    && style.position != taffy::Position::Absolute
+    && style.display != taffy::Display::None
+    && !style.margin.top.is_auto()
+    && !style.margin.bottom.is_auto())
+  .then_some(align)
+}
+
+fn row_baseline(slot: &Slot, last: bool) -> f32 {
+  let height = slot.layout.size.height;
+  let base = if last {
+    slot.baselines.last
+  } else {
+    slot.baselines.first
+  }
+  .unwrap_or(height);
+  if slot.taffy().overflow.y.is_scroll_container() {
+    base.clamp(0., height)
+  } else {
+    base
+  }
+}
+
+fn group_extents(
+  slots: &[Slot],
+  line: &[usize],
+  items: Option<AlignItems>,
+) -> [Option<[f32; 2]>; 2] {
+  let mut extents: [Option<[f32; 2]>; 2] = [None; 2];
+  for &child in line {
+    let slot = &slots[child];
+    if let Some(group) = baseline_group(slot, items) {
+      let last = group == AlignItems::LastBaseline;
+      let base = row_baseline(slot, last);
+      let [above, below] = extents[usize::from(last)].get_or_insert([0.; 2]);
+      *above = above.max(base + slot.layout.margin.top);
+      *below = below.max(slot.layout.size.height - base + slot.layout.margin.bottom);
+    }
+  }
+  extents
+}
+
 impl LayoutTree<'_> {
   pub(super) fn flexbox(&mut self, node: NodeId, mut inputs: LayoutInput) -> LayoutOutput {
     // Like Chrome, the min-content width of a box that wraps its items is the widest min-content contribution of an
@@ -89,7 +134,7 @@ impl LayoutTree<'_> {
       inputs.available_space.height = taffy::AvailableSpace::MaxContent;
     }
     let start = self.hung.len();
-    let mut output = self.lines(node, inputs, start);
+    let mut output = self.baseline_lines(node, inputs, start);
     let index = usize::from(node);
     let style = self.slots[index].taffy();
     if inputs.known_dimensions.width.is_none()
@@ -100,7 +145,7 @@ impl LayoutTree<'_> {
       && let taffy::AvailableSpace::Definite(available) = inputs.available_space.width
       && output.size.width > available
     {
-      let min = self.lines(
+      let min = self.baseline_lines(
         node,
         LayoutInput {
           run_mode: RunMode::ComputeSize,
@@ -114,7 +159,7 @@ impl LayoutTree<'_> {
       );
       let width = available.max(min.size.width);
       if width < output.size.width {
-        output = self.lines(
+        output = self.baseline_lines(
           node,
           LayoutInput {
             known_dimensions: taffy::Size {
@@ -283,40 +328,130 @@ impl LayoutTree<'_> {
     output
   }
 
+  fn flex_lines(&self, index: usize) -> Vec<(f32, f32, Vec<usize>)> {
+    let slot = &self.slots[index];
+    let style = slot.taffy();
+    let wraps = style.flex_wrap != taffy::FlexWrap::NoWrap;
+    let row =
+      (style.flex_direction == FlexDirection::Row) != (style.direction == taffy::Direction::Rtl);
+    let mut lines: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    let mut reached = f32::NEG_INFINITY;
+    for &id in &slot.children {
+      let child = usize::from(id);
+      let slot = &self.slots[child];
+      if slot.taffy().position == taffy::Position::Absolute
+        || slot.taffy().display == taffy::Display::None
+      {
+        continue;
+      }
+      let layout = &slot.layout;
+      let x = match row {
+        true => layout.location.x - layout.margin.left,
+        false => -layout.location.x - layout.size.width - layout.margin.right,
+      };
+      let top = layout.location.y - layout.margin.top;
+      let bottom = layout.location.y + layout.size.height + layout.margin.bottom;
+      match lines.last_mut() {
+        Some(line) if !wraps || x > reached - 0.5 => {
+          (line.0, line.1) = (line.0.min(top), line.1.max(bottom));
+          line.2.push(child);
+        }
+        _ => lines.push((top, bottom, vec![child])),
+      }
+      reached = x + layout.size.width + layout.margin.left + layout.margin.right;
+    }
+    lines
+  }
+
+  fn baseline_lines(&mut self, node: NodeId, inputs: LayoutInput, start: usize) -> LayoutOutput {
+    let index = usize::from(node);
+    let slot = &self.slots[index];
+    let items = slot.style.align_items;
+    let mixed = slot.children.len() > 1
+      && slot.style.inline == Inline::None
+      && !(slot.taffy().flex_wrap == taffy::FlexWrap::NoWrap
+        && inputs.known_dimensions.height.is_some())
+      && matches!(
+        slot.taffy().flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+      )
+      && !(inputs.run_mode == RunMode::ComputeSize
+        && inputs.axis == taffy::RequestedAxis::Horizontal)
+      && {
+        let mut seen = [false; 2];
+        slot.children.iter().any(|&child| {
+          if let Some(group) = baseline_group(&self.slots[usize::from(child)], items) {
+            seen[usize::from(group == AlignItems::LastBaseline)] = true;
+          }
+          seen == [true; 2]
+        })
+      };
+    if !mixed {
+      return self.lines(node, inputs, start);
+    }
+    // Warning: Taffy shares one baseline for all items. Only the larger group's ascent and descent
+    // size each line. Both groups get their own alignment in row_baselines.
+    let measured = self.lines(
+      node,
+      LayoutInput {
+        run_mode: RunMode::PerformLayout,
+        ..inputs
+      },
+      start,
+    );
+    let mut overrides = rustc_hash::FxHashMap::default();
+    for (_, _, line) in self.flex_lines(index) {
+      let [Some(first), Some(last)] = group_extents(self.slots, &line, items) else {
+        continue;
+      };
+      let span = |[above, below]: [f32; 2]| above + below;
+      if first[0].max(last[0]) + first[1].max(last[1]) <= span(first).max(span(last)) {
+        continue;
+      }
+      let smaller = if span(last) > span(first) {
+        AlignItems::Baseline
+      } else {
+        AlignItems::LastBaseline
+      };
+      for child in line {
+        let slot = &self.slots[child];
+        if baseline_group(slot, items) == Some(smaller) {
+          let mut style = slot.taffy().clone();
+          style.align_self = Some(taffy::AlignItems::START);
+          overrides.insert(child, style);
+        }
+      }
+    }
+    if overrides.is_empty() {
+      return measured;
+    }
+    let old = mem::replace(&mut self.baseline_items, overrides);
+    let output = self.lines(node, inputs, start);
+    self.baseline_items = old;
+    output
+  }
+
   /// Taffy puts the items that align on their baselines at the top of their line. Like Chrome, those that align on
   /// their last baselines go to its end, and `wrap-reverse` swaps the start and the end.
   fn row_baselines(&mut self, index: usize, parent_width: Option<f32>, output: &mut LayoutOutput) {
     let style = self.slots[index].taffy();
     let reverse = style.flex_wrap == taffy::FlexWrap::WrapReverse;
     let items = self.slots[index].style.align_items;
-    let kind = |slot: &Slot| {
-      let margin = slot.taffy().margin;
-      slot.style.align_self.or(items).filter(|align| {
-        matches!(align, AlignItems::Baseline | AlignItems::LastBaseline)
-          && !margin.top.is_auto()
-          && !margin.bottom.is_auto()
-      })
-    };
-    let flows = |slot: &Slot| {
-      slot.taffy().position != taffy::Position::Absolute
-        && slot.taffy().display != taffy::Display::None
-    };
-    let members: Vec<usize> = (self.slots[index].children.iter())
-      .map(|&child| usize::from(child))
-      .filter(|&child| flows(&self.slots[child]))
-      .collect();
-    if !(members.iter()).any(|&child| match kind(&self.slots[child]) {
-      Some(AlignItems::LastBaseline) => true,
-      align => reverse && align.is_some(),
+    let kind = |slot: &Slot| baseline_group(slot, items);
+    if !self.slots[index].children.iter().any(|&child| {
+      match kind(&self.slots[usize::from(child)]) {
+        Some(AlignItems::LastBaseline) => true,
+        align => reverse && align.is_some(),
+      }
     }) {
       return;
     }
+    let mut lines = self.flex_lines(index);
     use taffy::ResolveOrZero;
     let calc = |value, basis| crate::style::resolve_calc(value, basis);
     let edges = style.padding.resolve_or_zero(parent_width, calc)
       + style.border.resolve_or_zero(parent_width, calc);
     let wraps = style.flex_wrap != taffy::FlexWrap::NoWrap;
-    let row = style.flex_direction == FlexDirection::Row;
     let gap = style
       .gap
       .height
@@ -325,32 +460,6 @@ impl LayoutTree<'_> {
       style.align_content.keyword,
       taffy::AlignContentKeyword::Normal | taffy::AlignContentKeyword::Stretch
     );
-    let span = |slots: &[Slot], child: usize| {
-      let layout = &slots[child].layout;
-      [
-        layout.location.y - layout.margin.top,
-        layout.location.y + layout.size.height + layout.margin.bottom,
-      ]
-    };
-    // The lines from the top: their top, bottom and items.
-    let mut lines: Vec<(f32, f32, Vec<usize>)> = Vec::new();
-    let mut reached = f32::NEG_INFINITY;
-    for &child in &members {
-      let layout = &self.slots[child].layout;
-      let [start, end] = match row {
-        true => [layout.location.x, layout.location.x + layout.size.width],
-        false => [-layout.location.x - layout.size.width, -layout.location.x],
-      };
-      let [top, bottom] = span(self.slots, child);
-      match lines.last_mut() {
-        Some(line) if !wraps || start > reached - 0.5 => {
-          (line.0, line.1) = (line.0.min(top), line.1.max(bottom));
-          line.2.push(child);
-        }
-        _ => lines.push((top, bottom, vec![child])),
-      }
-      reached = end;
-    }
     // `wrap-reverse` lines go up.
     if lines.len() > 1 && lines[0].0 > lines[1].0 {
       lines.reverse();
@@ -368,40 +477,33 @@ impl LayoutTree<'_> {
     // Lines that stretch share the free space. Without it, a stretched item tells no size of its line.
     let natural = |line: &[usize]| {
       let mut tallest = 0f32;
-      let mut groups = [[0f32; 2]; 2];
       for &child in line {
         let slot = &self.slots[child];
-        let [top, bottom] = span(self.slots, child);
-        let last = match kind(slot) {
-          Some(align) => align == AlignItems::LastBaseline,
-          None => {
-            if matches!(
-              slot.style.align_self.or(items),
-              None | Some(AlignItems::Stretch)
-            ) && slot.taffy().size.height.is_auto()
-            {
-              return None;
-            }
-            tallest = tallest.max(bottom - top);
-            continue;
+        if kind(slot).is_none() {
+          if matches!(
+            slot.style.align_self.or(items),
+            None | Some(AlignItems::Stretch)
+          ) && slot.taffy().size.height.is_auto()
+          {
+            return None;
           }
-        };
-        let base = match last {
-          true => slot.baselines.last,
-          false => slot.baselines.first,
-        };
-        let above = base.unwrap_or(slot.layout.size.height) + slot.layout.margin.top;
-        let group = &mut groups[usize::from(last)];
-        *group = [group[0].max(above), group[1].max(bottom - top - above)];
+          tallest = tallest
+            .max(slot.layout.size.height + slot.layout.margin.top + slot.layout.margin.bottom);
+        }
       }
       Some(
-        tallest
-          .max(groups[0][0] + groups[0][1])
-          .max(groups[1][0] + groups[1][1]),
+        group_extents(self.slots, line, items)
+          .into_iter()
+          .flatten()
+          .fold(tallest, |span, [a, b]| span.max(a + b)),
       )
     };
-    let sizes: Option<Vec<f32>> = lines.iter().map(|(.., line)| natural(line)).collect();
-    if wraps && let Some(sizes) = sizes {
+    if wraps
+      && let Some(sizes) = lines
+        .iter()
+        .map(|(.., line)| natural(line))
+        .collect::<Option<Vec<_>>>()
+    {
       let inner = output.size.height - edges.top - edges.bottom;
       let used = sizes.iter().sum::<f32>() + gap * (count - 1) as f32;
       let extra = match stretch {
@@ -418,36 +520,23 @@ impl LayoutTree<'_> {
       }
     }
     for (top, bottom, line) in &lines {
-      for last in [false, true] {
-        let group = match last {
-          true => AlignItems::LastBaseline,
-          false => AlignItems::Baseline,
+      let groups = group_extents(self.slots, line, items);
+      for (index, group) in [AlignItems::Baseline, AlignItems::LastBaseline]
+        .into_iter()
+        .enumerate()
+      {
+        let Some([above, below]) = groups[index] else {
+          continue;
         };
-        let base = |slot: &Slot| {
-          let baselines = slot.baselines;
-          let base = if last {
-            baselines.last
-          } else {
-            baselines.first
-          };
-          base.unwrap_or(slot.layout.size.height)
-        };
-        let (mut above, mut below) = (0f32, 0f32);
-        for &child in line {
-          let slot = &self.slots[child];
-          if kind(slot) == Some(group) {
-            let layout = &slot.layout;
-            above = above.max(base(slot) + layout.margin.top);
-            below = below.max(layout.size.height + layout.margin.bottom - base(slot));
-          }
-        }
+        let last = index == 1;
         let shared = match last != reverse {
           true => bottom - below,
           false => top + above,
         };
         for &child in line {
           if kind(&self.slots[child]) == Some(group) {
-            let base = base(&self.slots[child]);
+            let slot = &self.slots[child];
+            let base = row_baseline(slot, last);
             self.slots[child].layout.location.y = shared - base;
           }
         }

@@ -1561,6 +1561,7 @@ struct LayoutTree<'a> {
   // Line boxes that keep their line in this Taffy pass: the box, its overflow and its style with that much less
   // right margin.
   hung: Vec<(NodeId, f32, taffy::Style)>,
+  baseline_items: rustc_hash::FxHashMap<usize, taffy::Style>,
   // The inner width of the last layout of each flex row in this pass.
   rows: rustc_hash::FxHashMap<u32, f32>,
   // The size of the viewport, the initial containing block.
@@ -2637,9 +2638,13 @@ impl LayoutFlexboxContainer for LayoutTree<'_> {
   }
 
   fn get_flexbox_child_style(&self, node: NodeId) -> &taffy::Style {
+    let id = usize::from(node);
     match self.hung.iter().rfind(|(hung, ..)| *hung == node) {
       Some((_, _, style)) => style,
-      None => self.slots[usize::from(node)].taffy(),
+      None => self
+        .baseline_items
+        .get(&id)
+        .unwrap_or_else(|| self.slots[id].taffy()),
     }
   }
 }
