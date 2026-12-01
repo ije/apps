@@ -496,6 +496,38 @@ fn boxes_that_read_no_viewport_keep_their_sizes_over_a_new_window_height() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn vertical_grid_text_edits_rebuild_only_the_changed_item() {
+  let items: String = (0..100)
+    .map(|id| format!("<div id=v{id}>x</div>"))
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:16px/20px Helvetica}}main{{width:400px;display:grid;grid-template-columns:repeat(4,1fr)}}main div{{writing-mode:vertical-rl}}</style><body><main id=g>{items}</main>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+      await load('grid.html');
+      for (const [name, count] of [['grow',10],['shrink',4]]) {{
+        const sizes = await step(name, () => run(`{{const item=document.getElementById('v5'), next=document.getElementById('v6'); item.textContent='x'.repeat(${{count}}); const r=item.getBoundingClientRect(); [r.width,r.height,next.getBoundingClientRect().height].join(',')}}`));
+        console.log(name + ' ' + sizes);
+      }}
+    "#
+    ),
+    &[("grid.html", &page)],
+  );
+  for (step, sizes) in [("grow", "100,80,80"), ("shrink", "100,32,32")] {
+    assert!(
+      text.lines().any(|line| line == format!("{step} {sizes}")),
+      "{text}"
+    );
+    if cfg!(debug_assertions) {
+      assert_eq!(built(&text, step), ["v5"], "{text}");
+    }
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn nested_grids_relayout_their_tracks_when_a_text_item_builds_in_place() {
   let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=outer style='display:inline-grid;grid-template-columns:max-content 20px'>\
        <div id=inner style='display:grid;grid-template-columns:max-content 12px'><div id=item>x</div><div id=a></div></div><div id=b></div></div></body>";

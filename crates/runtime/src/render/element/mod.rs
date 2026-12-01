@@ -334,16 +334,14 @@ pub(crate) fn element(
   #[cfg(debug_assertions)]
   let printed = build.prints.borrow().len();
   let text = id != 0 && build.doc.nodes[id].tag.starts_with('#');
+  let turned =
+    build.grid_parent && super::layout::size::turned(build.doc, build.styles, id).is_some();
   let storable = !text
     && build.perspective.is_none()
     && depth < 256
-    && info.flags
-      & (cull::ANIMATED
-        | cull::HIDDEN
-        | cull::MOVES_CONTENT
-        | cull::COMPOSITED
-        | cull::TRANSFORMED)
-      == 0;
+    && (info.flags & cull::MOVES_CONTENT == 0
+      || turned && !super::effects::establishes(&build.styles.values[id]).transformed)
+    && info.flags & (cull::ANIMATED | cull::HIDDEN | cull::COMPOSITED | cull::TRANSFORMED) == 0;
   let call = Call {
     subtree: info.subtree,
     // Warning: a read of the containing block or the viewport at build that no flag marks keeps a stale value.
@@ -353,8 +351,8 @@ pub(crate) fn element(
         !(build.grid_parent || build.area),
       ];
       let reads = [
-        id == 0 || block || outside && info.flags & cull::READS_EDGES != 0,
-        id == 0 || (block || outside) && info.flags & cull::READS_HEIGHT != 0,
+        id == 0 || turned || block || outside && info.flags & cull::READS_EDGES != 0,
+        id == 0 || turned || (block || outside) && info.flags & cull::READS_HEIGHT != 0,
       ];
       [0, 1].map(|axis| if reads[axis] { containing[axis] } else { 0. })
     },
