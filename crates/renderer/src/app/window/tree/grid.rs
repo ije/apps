@@ -1283,11 +1283,13 @@ impl LayoutTree<'_> {
       if taffy.display == taffy::Display::None || taffy.position == taffy::Position::Absolute {
         continue;
       }
-      let flags = own.grid_cell().flags;
+      let cell = own.grid_cell();
+      let flags = cell.flags;
       let sizing = own.sizing.as_deref();
       let auto = [
         own.size.width == Length::Auto && sizing.is_none_or(|sizing| sizing.width.is_none()),
         own.size.height == Length::Auto
+          && !cell.content_height
           && sizing.is_none_or(|sizing| sizing.height.is_none() || sizing.ratio.is_some()),
       ];
       let ratio = own.aspect_ratio.is_some() || sizing.is_some_and(|sizing| sizing.ratio.is_some());

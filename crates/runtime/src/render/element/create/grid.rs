@@ -271,6 +271,7 @@ pub(super) fn grid_item(
       flags: flags | own,
       table: keys,
       width,
+      ..Default::default()
     },
     None => renderer::GridCell {
       lines: [
@@ -279,6 +280,7 @@ pub(super) fn grid_item(
       ]
       .map(|[start, end]| [line(style.get(start), false), line(style.get(end), true)]),
       flags,
+      content_height: matches!(height, Some("min-content" | "max-content" | "fit-content")),
       ..Default::default()
     },
   };

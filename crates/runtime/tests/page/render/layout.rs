@@ -2994,6 +2994,41 @@ fn flex_items_behind_contents_boxes_size_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn grid_items_with_content_heights_keep_their_alignment() {
+  let heights = [
+    "min-content",
+    "max-content",
+    "fit-content",
+    "auto",
+    "stretch",
+    "50%",
+    "min-content;align-self:end",
+    "fit-content;align-self:center",
+    "min-content;align-self:stretch",
+    "max-content;margin:4px",
+    "auto;max-height:25px",
+    "max-content;min-height:30px",
+    "30px;max-height:fit-content",
+  ];
+  let items: String = heights
+    .iter()
+    .map(|height| format!("<i style='height:{height}'><b></b></i>"))
+    .collect();
+  let page = format!(
+    "<style>*{{box-sizing:border-box}}body{{margin:0}}main{{display:grid;grid-template-columns:repeat(13,30px);grid-template-rows:60px}}i{{display:block;border:1px solid;padding:2px}}b{{display:block;height:12px}}</style><body><main>{items}</main>"
+  );
+  run_hidden(
+    r#"
+      await load('grid.html');
+      const boxes = await run("[...document.querySelectorAll('i')].map(i => {const r = i.getBoundingClientRect(); return r.y + ',' + r.height}).join(' ')");
+      if (boxes !== '0,18 0,18 0,18 0,60 0,60 0,30 42,18 21,18 0,18 4,18 0,25 0,30 0,18') fail(boxes);
+    "#,
+    &[("grid.html", &page)],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn grids_with_content_sized_heights_fit_their_rows_like_chrome() {
   let text = run_hidden(
     r#"

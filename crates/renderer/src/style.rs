@@ -451,6 +451,8 @@ pub enum GridLine {
 pub struct GridCell {
   pub lines: [[GridLine; 2]; 2],
   pub flags: u8,
+  /// A preferred height of min-content, max-content or fit-content.
+  pub content_height: bool,
   /// In a table: the node of its row and of its row group. The items of one row are a row of the grid, and a cell
   /// spans rows only to the end of its group. The spans are in `lines`.
   pub table: [u32; 2],
@@ -778,6 +780,7 @@ impl Style {
     const AUTO: GridCell = GridCell {
       lines: [[GridLine::Auto; 2]; 2],
       flags: 0,
+      content_height: false,
       table: [0; 2],
       width: CellWidth::Auto,
     };

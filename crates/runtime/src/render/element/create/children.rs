@@ -700,9 +700,8 @@ pub(super) fn children(
             renderer::GridLine::Span(run.len() as u16),
           ],
         ],
-        flags: 0,
         table: order[run[0].0].0,
-        width: renderer::CellWidth::Auto,
+        ..Default::default()
       };
       let record = renderer::TableRun {
         columns,
