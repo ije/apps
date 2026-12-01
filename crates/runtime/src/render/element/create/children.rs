@@ -1180,7 +1180,7 @@ pub(super) fn children(
             break;
           }
           run_end = at + 1;
-          let item = element(&flow, kid, content, container, None);
+          let item = element(&flow, kid, content, container);
           if cx.inline_level(kid) {
             let line = inline.get_or_insert_with(|| {
               let mut line = renderer::node().flex().flex_row().flex_wrap();
