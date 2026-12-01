@@ -54,7 +54,6 @@ pub(super) fn children(
   } = *cx;
   let Build {
     blocks: _,
-    culls,
     doc,
     info,
     measured,
@@ -561,7 +560,7 @@ pub(super) fn children(
           placed,
           dom.geometry.mirror.get(&child),
           zone,
-          units.viewport[1],
+          units.viewport[1] * 2.,
           false,
         )
         .is_some()
@@ -1150,7 +1149,7 @@ pub(super) fn children(
           && let Some(missed) = cells[slot - 1].take()
         {
           let (x, parent, wrap) = *then;
-          culls.set(culls.get() + 1);
+          build.note_spacers([true, false]);
           #[cfg(debug_assertions)]
           culled_ids.extend(&run.members);
           if let Some(open) = line.take() {
@@ -1176,7 +1175,7 @@ pub(super) fn children(
         if let Some((run, x, table, missed)) = row_runs[slot - 1].take()
           && let Some(zone) = &build.zone
         {
-          culls.set(culls.get() + 1);
+          build.note_spacers([false, true]);
           #[cfg(debug_assertions)]
           culled_ids.extend(&run.members);
           place!(
@@ -1199,7 +1198,7 @@ pub(super) fn children(
         && let Some((run, item, x, missed, same)) = far[at].1.take()
         && let Some(zone) = &build.zone
       {
-        culls.set(culls.get() + 1);
+        build.note_spacers([true, false]);
         #[cfg(debug_assertions)]
         culled_ids.push(child);
         let spacer = match same {

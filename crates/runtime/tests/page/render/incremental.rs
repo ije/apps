@@ -817,6 +817,8 @@ fn far_table_rows_stand_in_for_their_cells_and_keep_the_columns_and_rows() {
             await load('start.html');
             await step('settle', () => {{}});
             console.log('LAYOUT_COUNTS');
+            await step('short-scroll', () => run("scrollBy(0, 180);0"));
+            await step('return', () => run("scrollTo(0, 0);0"));
             await step('near', () => run("document.getElementById('c1_1').textContent = 'near'"));
             await step('resize', () => run("document.getElementById('w').style.width='1100px';0"));
             await step('far', () => run({wide:?}));
@@ -871,6 +873,7 @@ fn far_table_rows_stand_in_for_their_cells_and_keep_the_columns_and_rows() {
       })
       .sum();
     assert!(spacers > 0, "{text}");
+    assert_eq!(sum("short-scroll", "Spacers"), 0, "{text}");
     for step in ["near", "resize"] {
       let elements = sum(step, "Elements");
       assert!(

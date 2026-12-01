@@ -434,6 +434,24 @@ pub(super) fn size<'a>(
     inflexible,
   } = scratch;
   let count = tracks.len();
+  if rows
+    && available.is_none()
+    && tracks.iter().all(|track| *track == (Auto, Auto))
+    && items
+      .iter()
+      .all(|&(_, span, [least, min, max])| span == 1 && least == min && min == max)
+  {
+    base.clear();
+    base.resize(count, 0.);
+    for &(row, _, [height, ..]) in items {
+      if let Some(size) = base.get_mut(row)
+        && height > 1e-3
+      {
+        *size = size.max(height);
+      }
+    }
+    return base;
+  }
   let gaps = |span: usize| span.saturating_sub(1) as f32 * gap;
   let (min, max) = (|i: usize| tracks[i].0, |i: usize| tracks[i].1);
   let factor = |i: usize| match max(i) {

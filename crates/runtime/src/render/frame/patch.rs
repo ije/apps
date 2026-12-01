@@ -161,7 +161,7 @@ pub(super) fn place(
   if !placed.is_empty() {
     let records = std::mem::take(&mut *view.kept.borrow_mut());
     let (printed, mark) = (build.prints.borrow().len(), build.reads.borrow().len());
-    let culls = Cell::new(0);
+    let culls = Cell::new([0; 2]);
     let full = Build {
       ancestors: build.ancestors.clone(),
       perspective: build.perspective.clone(),

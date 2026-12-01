@@ -60,7 +60,7 @@ pub(super) fn check(
   mark: usize,
   printed: usize,
 ) {
-  let culls = std::cell::Cell::new(0);
+  let culls = std::cell::Cell::new([0; 2]);
   let shadow = Build {
     ancestors: build.ancestors.clone(),
     perspective: build.perspective.clone(),

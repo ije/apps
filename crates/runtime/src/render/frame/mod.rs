@@ -505,7 +505,12 @@ impl ViewState {
         dom.layout.cull.woke.clear();
       }
       if moved >= height / 2. {
-        self.kept.borrow_mut().retain(|_, kept| !kept.culled);
+        // Row runs keep two view heights of cells on either side. Their watchers wake them as they approach.
+        let jump = moved >= height * 2.;
+        self
+          .kept
+          .borrow_mut()
+          .retain(|_, kept| !kept.culled[0] && !(jump && kept.culled[1]));
       }
       dom.layout.cull.frame = frame;
     }
@@ -618,7 +623,7 @@ impl ViewState {
       space: false,
       top_layer: &top_layer,
       tree,
-      culls: &Cell::new(0),
+      culls: &Cell::new([0; 2]),
       port: [width - viewport.space[1], height - viewport.space[0]],
       resized: false,
       settled: false,

@@ -121,7 +121,7 @@ pub(crate) struct Kept {
   // The call drops what the style doesn't read, but a build in place needs it: a stretched image takes its width
   // from the height. Then the container size.
   pub(super) containing: std::cell::Cell<[[f32; 2]; 2]>,
-  pub(crate) culled: bool,
+  pub(crate) culled: [bool; 2],
   // Warning: the outer box of a turned box has another key than the element.
   pub(super) key: renderer::NodeKey,
   #[cfg(debug_assertions)]
@@ -135,7 +135,7 @@ pub(crate) struct Kept {
 
 impl Kept {
   pub(crate) fn in_place(&self) -> Option<&super::Path> {
-    (!self.culled).then_some(&self.ancestors)
+    (self.culled == [false; 2]).then_some(&self.ancestors)
   }
 
   // The revision of the boxes that the record was built from.

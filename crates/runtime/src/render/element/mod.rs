@@ -96,7 +96,7 @@ pub(crate) struct Build<'a> {
   pub(super) space: bool,
   pub(super) top_layer: &'a [usize],
   pub(super) tree: &'a renderer::Tree,
-  pub(super) culls: &'a std::cell::Cell<usize>,
+  pub(super) culls: &'a std::cell::Cell<[usize; 2]>,
   // The viewport without the scroll bars of the page.
   pub(super) port: [f32; 2],
   pub(super) resized: bool,
@@ -114,6 +114,13 @@ pub(crate) struct Build<'a> {
 }
 
 impl<'a> Build<'a> {
+  fn note_spacers(&self, kinds: [bool; 2]) {
+    let counts = self.culls.get();
+    self
+      .culls
+      .set([0, 1].map(|i| counts[i] + usize::from(kinds[i])));
+  }
+
   #[inline(never)]
   fn log(&self, query: Query, scope: usize, value: u64) {
     self.reads.borrow_mut().push(Read {
@@ -386,7 +393,7 @@ pub(crate) fn element(
       break 'keep None;
     };
     // A float is never culled, so it stays kept far from the view, and so is an item of a grid of the renderer.
-    if !record.culled
+    if record.culled == [false; 2]
       && !build.grid_parent
       && float_side(&build.styles.values[id]).is_none()
       && let Some(zone) = build.zone.as_ref().filter(|zone| !zone.reshaped)
@@ -444,9 +451,7 @@ pub(crate) fn element(
     }
     record.epoch.set(build.epoch);
     record.containing.set([containing, container]);
-    if record.culled {
-      build.culls.set(build.culls.get() + 1);
-    }
+    build.note_spacers(record.culled);
     build
       .reads
       .borrow_mut()
@@ -475,7 +480,7 @@ pub(crate) fn element(
     ));
     // A record with culled boxes can come from a debug build in a zone, which a check without a zone can't
     // repeat. The zone checks of `plan` cover such boxes.
-    Some((inside || record.culled, record.key))
+    Some((inside || record.culled != [false; 2], record.key))
   };
   if let Some((_close, key)) = keep {
     #[cfg(debug_assertions)]
@@ -577,7 +582,7 @@ pub(crate) fn element(
             ancestors: build.ancestors.clone(),
             epoch: build.epoch.into(),
             containing: [containing, container].into(),
-            culled: build.culls.get() != culls,
+            culled: [0, 1].map(|i| build.culls.get()[i] != culls[i]),
             key,
             #[cfg(debug_assertions)]
             print,

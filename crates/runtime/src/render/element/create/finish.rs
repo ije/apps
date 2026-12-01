@@ -686,7 +686,7 @@ pub(super) fn finish(
       );
       let start = reads.borrow().len();
       let printed = reader.prints.borrow().len();
-      let culls = std::cell::Cell::new(0);
+      let culls = std::cell::Cell::new([0; 2]);
       let shadow = Build {
         ancestors: ancestors.clone(),
         perspective: None,
