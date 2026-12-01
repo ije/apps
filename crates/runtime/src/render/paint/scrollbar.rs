@@ -1,6 +1,5 @@
 use crate::css;
-use crate::css::properties::Prop;
-use crate::css::properties::Style;
+use crate::css::properties::{Display, Overflow, Prop, Style};
 use renderer::{
   Button, Color, Corners, Edges, Event, Hit, Pixels, Point, Rect, Region, ScrollRef, Timer, Window,
   point, px, size,
@@ -136,24 +135,18 @@ impl Look {
         Some([thumb?, track?].map(crate::css::value::color::rgba))
       }),
       custom: None,
-      forced: [
-        style
-          .get(Prop::OVERFLOW_X)
-          .is_some_and(|value| value == "scroll"),
-        style
-          .get(Prop::OVERFLOW_Y)
-          .is_some_and(|value| value == "scroll"),
-      ],
+      forced: style.overflow().map(|axis| axis == Some(Overflow::Scroll)),
       gutter: (style.get(Prop::SCROLLBAR_GUTTER)).is_some_and(|value| value.starts_with("stable"))
-        && (style.get(Prop::OVERFLOW_Y))
-          .is_some_and(|value| matches!(value, "auto" | "scroll" | "hidden")),
+        && style.overflow_y().is_some_and(|value| {
+          matches!(value, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
+        }),
     };
     if let Some(parts) = parts
       && let Some(bar) = &parts[0]
       && width == "auto"
       && look.colors.is_none()
     {
-      if bar.get(Prop::DISPLAY).is_some_and(|value| value == "none") {
+      if bar.display() == Some(Display::None) {
         return None;
       }
       let size = [Prop::HEIGHT, Prop::WIDTH].map(|name| {
@@ -226,8 +219,9 @@ pub(crate) fn room(
   let Some(mut look) = Look::new(style, extras.scrollbars.as_deref(), units, None) else {
     return [0.; 4];
   };
-  let scrolls = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
-    .map(|prop| (style.get(prop)).is_some_and(|value| matches!(value, "auto" | "scroll")));
+  let scrolls = style
+    .overflow()
+    .map(|axis| axis.is_some_and(|value| matches!(value, Overflow::Auto | Overflow::Scroll)));
   look.gutter &= gutters;
   let [bottom, right] = look.space(look.shown(scrolls, handle));
   let both = gutters

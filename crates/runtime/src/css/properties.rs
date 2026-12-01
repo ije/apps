@@ -672,8 +672,115 @@ impl PropSet {
   }
 }
 
+macro_rules! keywords {
+  ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum $name {
+      $($variant,)+
+      Other,
+    }
+
+    impl $name {
+      fn parse(text: &str) -> Self {
+        match text {
+          $($text => Self::$variant,)+
+          _ => Self::Other,
+        }
+      }
+
+      pub(crate) fn as_str(self) -> &'static str {
+        match self {
+          $(Self::$variant => $text,)+
+          Self::Other => "",
+        }
+      }
+    }
+  };
+}
+
+keywords!(Display {
+  None => "none", Contents => "contents", Block => "block", Inline => "inline",
+  InlineBlock => "inline-block", Flex => "flex", InlineFlex => "inline-flex",
+  Grid => "grid", InlineGrid => "inline-grid", ListItem => "list-item", FlowRoot => "flow-root",
+  Table => "table", InlineTable => "inline-table", TableRowGroup => "table-row-group",
+  TableHeaderGroup => "table-header-group", TableFooterGroup => "table-footer-group",
+  TableRow => "table-row", TableCell => "table-cell", TableColumnGroup => "table-column-group",
+  TableColumn => "table-column", TableCaption => "table-caption", Ruby => "ruby", RubyText => "ruby-text",
+  WebkitBox => "-webkit-box", WebkitInlineBox => "-webkit-inline-box",
+});
+
+impl Display {
+  pub(crate) fn is_inline(self) -> bool {
+    self == Self::Inline || self.is_inline_box()
+  }
+
+  pub(crate) fn is_inline_box(self) -> bool {
+    matches!(
+      self,
+      Self::InlineBlock | Self::InlineFlex | Self::InlineGrid | Self::InlineTable
+    )
+  }
+
+  pub(crate) fn is_flex(self) -> bool {
+    matches!(self, Self::Flex | Self::InlineFlex)
+  }
+
+  pub(crate) fn is_grid(self) -> bool {
+    matches!(self, Self::Grid | Self::InlineGrid)
+  }
+
+  pub(crate) fn is_table(self) -> bool {
+    matches!(
+      self,
+      Self::Table
+        | Self::TableRowGroup
+        | Self::TableHeaderGroup
+        | Self::TableFooterGroup
+        | Self::TableRow
+        | Self::TableCell
+        | Self::TableColumnGroup
+        | Self::TableColumn
+        | Self::TableCaption
+    )
+  }
+}
+
+keywords!(Position {
+  Static => "static", Relative => "relative", Absolute => "absolute", Fixed => "fixed", Sticky => "sticky",
+});
+
+impl Position {
+  pub(crate) fn is_absolute(self) -> bool {
+    matches!(self, Self::Absolute | Self::Fixed)
+  }
+}
+
+keywords!(Overflow {
+  Visible => "visible", Hidden => "hidden", Clip => "clip", Scroll => "scroll", Auto => "auto", Overlay => "overlay",
+});
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Keywords {
+  display: Option<Display>,
+  position: Option<Position>,
+  overflow: [Option<Overflow>; 2],
+}
+
+impl Keywords {
+  fn set(&mut self, prop: Prop, value: Option<&str>) {
+    match prop {
+      Prop::DISPLAY => self.display = value.map(Display::parse),
+      Prop::POSITION => self.position = value.map(Position::parse),
+      Prop::OVERFLOW_X => self.overflow[0] = value.map(Overflow::parse),
+      Prop::OVERFLOW_Y => self.overflow[1] = value.map(Overflow::parse),
+      _ => {}
+    }
+  }
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Style {
+  keywords: Keywords,
   entries: Vec<(Prop, Rc<str>)>,
   vars: Vars,
   known: [u64; WORDS],
@@ -709,7 +816,27 @@ impl Style {
     Self::default()
   }
 
-  fn position(&self, prop: Prop) -> Result<usize, usize> {
+  pub(crate) fn display(&self) -> Option<Display> {
+    self.keywords.display
+  }
+
+  pub(crate) fn position(&self) -> Option<Position> {
+    self.keywords.position
+  }
+
+  pub(crate) fn overflow_x(&self) -> Option<Overflow> {
+    self.keywords.overflow[0]
+  }
+
+  pub(crate) fn overflow_y(&self) -> Option<Overflow> {
+    self.keywords.overflow[1]
+  }
+
+  pub(crate) fn overflow(&self) -> [Option<Overflow>; 2] {
+    self.keywords.overflow
+  }
+
+  fn entry_index(&self, prop: Prop) -> Result<usize, usize> {
     let id = prop.0 as usize;
     if prop.is_custom() {
       return self.vars.binary_search_by_key(&prop, |entry| entry.0);
@@ -758,7 +885,7 @@ impl Style {
   }
 
   pub(crate) fn value(&self, prop: Prop) -> Option<&Rc<str>> {
-    let index = self.position(prop).ok()?;
+    let index = self.entry_index(prop).ok()?;
     Some(if prop.is_custom() {
       &self.vars[index].1
     } else {
@@ -801,7 +928,7 @@ impl Style {
   }
 
   pub(crate) fn contains(&self, prop: Prop) -> bool {
-    self.position(prop).is_ok()
+    self.entry_index(prop).is_ok()
   }
 
   pub(crate) fn current(&self, prop: Prop) -> bool {
@@ -819,7 +946,8 @@ impl Style {
       self.current &= !current_bit(prop);
     }
     let value = value.into();
-    match (self.position(prop), prop.is_custom()) {
+    self.keywords.set(prop, Some(&value));
+    match (self.entry_index(prop), prop.is_custom()) {
       (Ok(index), true) => Rc::make_mut(&mut self.vars)[index].1 = value,
       (Err(index), true) => Rc::make_mut(&mut self.vars).insert(index, (prop, value)),
       (Ok(index), false) => self.entries[index].1 = value,
@@ -834,10 +962,11 @@ impl Style {
     if self.current != 0 {
       self.current &= !current_bit(prop);
     }
-    let index = self.position(prop).ok()?;
+    let index = self.entry_index(prop).ok()?;
     if prop.is_custom() {
       return Some(Rc::make_mut(&mut self.vars).remove(index).1);
     }
+    self.keywords.set(prop, None);
     self.count(prop, -1);
     Some(self.entries.remove(index).1)
   }
@@ -860,7 +989,11 @@ impl Style {
 
   pub(crate) fn retain(&mut self, mut keep: impl FnMut(Prop, &mut Rc<str>) -> bool) {
     let len = self.entries.len();
-    self.entries.retain_mut(|(prop, value)| keep(*prop, value));
+    self.entries.retain_mut(|(prop, value)| {
+      let kept = keep(*prop, value);
+      self.keywords.set(*prop, kept.then_some(value));
+      kept
+    });
     if self.entries.len() != len {
       self.index();
     }
@@ -907,6 +1040,7 @@ impl Extend<(Prop, Rc<str>)> for Style {
       if entry.0.is_custom() {
         custom.push(entry);
       } else {
+        self.keywords.set(entry.0, Some(&entry.1));
         self.entries.push(entry);
       }
     }
@@ -1265,7 +1399,42 @@ pub(crate) const LOGICAL: [(Prop, Prop, Prop); 46] = [
 
 #[cfg(test)]
 mod tests {
-  use super::{Prop, PropSet, Style};
+  use super::{Display, Overflow, Position, Prop, PropSet, Style};
+  use std::rc::Rc;
+
+  #[test]
+  fn typed_keywords_follow_every_style_mutation() {
+    let mut style = Style::new();
+    assert_eq!(
+      (style.display(), style.position(), style.overflow()),
+      (None, None, [None; 2])
+    );
+    style.extend([
+      (Prop::DISPLAY, Rc::from("grid")),
+      (Prop::OVERFLOW_X, Rc::from("overlay")),
+      (Prop::DISPLAY, Rc::from("inline-table")),
+      (Prop::POSITION, Rc::from("var(--position)")),
+    ]);
+    assert_eq!(style.display(), Some(Display::InlineTable));
+    assert_eq!(style.position(), Some(Position::Other));
+    assert_eq!(style.get(Prop::POSITION), Some("var(--position)"));
+    assert_eq!(style.overflow_x(), Some(Overflow::Overlay));
+    let original = style.clone();
+    style.insert(Prop::OVERFLOW_Y, "scroll");
+    style.insert(Prop::POSITION, "absolute");
+    assert_eq!(style.position(), Some(Position::Absolute));
+    style.retain(|prop, value| {
+      if prop == Prop::DISPLAY {
+        *value = Rc::from("contents");
+      }
+      prop != Prop::OVERFLOW_X
+    });
+    assert_eq!(style.display(), Some(Display::Contents));
+    assert_eq!(style.overflow(), [None, Some(Overflow::Scroll)]);
+    assert_eq!(original.display(), Some(Display::InlineTable));
+    style.remove(Prop::POSITION);
+    assert_eq!(style.position(), None);
+  }
 
   #[test]
   fn styles_differ_only_in_the_properties_of_a_set() {

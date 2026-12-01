@@ -39,7 +39,7 @@ use super::query::{
 };
 use super::{Build, element};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::render::layout::size::{
   broken_image, field_size, legend, natural_size, text_field, turn_sides,
 };
@@ -87,14 +87,13 @@ pub(super) fn create(
   let node = &doc.nodes[id];
   let style = &styles.values[id];
   let extras = styles.extras(id);
-  let display =
-    style
-      .get(Prop::DISPLAY)
-      .unwrap_or(if node.tag.starts_with('#') && node.tag != "#text" {
-        "block"
-      } else {
-        "inline"
-      });
+  let display = style
+    .display()
+    .unwrap_or(if node.tag.starts_with('#') && node.tag != "#text" {
+      Display::Block
+    } else {
+      Display::Inline
+    });
   // Like Chrome, an inline broken image with alt text ignores its size, also when only the UA sheet made it
   // an inline block.
   let broken = broken_image(node);
@@ -102,12 +101,12 @@ pub(super) fn create(
     .then(|| node.attrs.get("alt").filter(|alt| !alt.is_empty()))
     .flatten();
   let sizeless = alt.is_some()
-    && (display == "inline"
-      || display == "inline-block" && styles.flags[id] & style::AGENT_DISPLAY != 0);
+    && (display == Display::Inline
+      || display == Display::InlineBlock && styles.flags[id] & style::AGENT_DISPLAY != 0);
   let display = if sizeless {
-    "inline-block"
-  } else if display == "inline" && crate::render::inline::holds_block_box(doc, styles, id) {
-    "block"
+    Display::InlineBlock
+  } else if display == Display::Inline && crate::render::inline::holds_block_box(doc, styles, id) {
+    Display::Block
   } else {
     display
   };
@@ -115,22 +114,19 @@ pub(super) fn create(
   units.container = Some(container);
   let parsed = view.plans.borrow_mut().get(style, &units, pixel_ratio);
   let order = parsed.order;
+  let parent = box_parent(doc, styles, id);
+  let parent_display = parent.and_then(|parent| styles.values[parent].display());
   let positioned = style
-    .get(Prop::POSITION)
-    .is_some_and(|value| value != "static");
-  let layered = order.is_some()
-    && (positioned
-      || flex_parent
-      || matches!(
-        reader.parent(id, Prop::DISPLAY),
-        Some("grid" | "inline-grid")
-      ));
+    .position()
+    .is_some_and(|value| value != Position::Static);
+  let layered =
+    order.is_some() && (positioned || flex_parent || parent_display.is_some_and(Display::is_grid));
   // Keep one stacking context and layer throughout opacity animations so frames only patch opacity.
   let composited = info[id].flags & cull::COMPOSITED != 0;
   let made = parsed.made;
   // A box in a 3D rendering context draws in a plane of its own.
   let joins = space
-    && display != "inline"
+    && display != Display::Inline
     && (made.transformed
       || made.preserves
       || parent_perspective.is_some()
@@ -144,7 +140,7 @@ pub(super) fn create(
     || style
       .get(Prop::COLUMN_WIDTH)
       .is_some_and(|value| value != "auto");
-  let plain = matches!(display, "grid" | "inline-grid")
+  let plain = display.is_grid()
     && (style::role(styles, id) == 0 || style::table_box(style::role(styles, id)));
   let sized = props::sized_width(&node.tag, style)
     && crate::render::layout::size::turned(doc, styles, id).is_none();
@@ -159,7 +155,9 @@ pub(super) fn create(
     zone: zone
       .as_ref()
       .filter(|_| info[id].flags & cull::MOVES_CONTENT == 0)
-      .filter(|_| info[id].flags & cull::CHANGED == 0 || matches!(display, "block" | "flow-root"))
+      .filter(|_| {
+        info[id].flags & cull::CHANGED == 0 || matches!(display, Display::Block | Display::FlowRoot)
+      })
       .filter(|_| !multicol)
       // The contents of a box that skips them at times keep no spacers: their records could outlive a skip.
       .filter(|_| {
@@ -171,8 +169,8 @@ pub(super) fn create(
       .and_then(|zone| {
         let reshaped = zone.reshaped || info[id].flags & cull::CHANGED != 0;
         if style
-          .get(Prop::OVERFLOW_Y)
-          .is_none_or(|value| value == "visible")
+          .overflow_y()
+          .is_none_or(|value| value == Overflow::Visible)
         {
           return Some(if reshaped == zone.reshaped {
             zone.clone()
@@ -197,7 +195,7 @@ pub(super) fn create(
         }))
       }),
     ancestors: chain.clone(),
-    flex_parent: matches!(display, "flex" | "inline-flex"),
+    flex_parent: display.is_flex(),
     grid_parent: plain,
     // Layout gives a content keyword width, so the boxes in it take their percent edges from layout too.
     area: reader.area || reader.grid_parent || sized,
@@ -219,42 +217,37 @@ pub(super) fn create(
     ..*reader
   };
   let build = &child_build;
-  let position = style.get(Prop::POSITION).unwrap_or("static");
-  let parent = box_parent(doc, styles, id);
+  let position = style.position().unwrap_or(Position::Static);
   let positioner = positioner(position, ancestors.iter(), |ancestor| {
     crate::render::effects::establishes(&styles.values[ancestor])
   });
-  if matches!(position, "absolute" | "fixed") {
+  if position.is_absolute() {
     let scope = positioner
       .and_then(|block| ancestors.place(block))
       .map_or(1, |index| index + 1);
     reader.log(
-      Query::Positioner(position == "fixed"),
+      Query::Positioner(position == Position::Fixed),
       scope,
       hashed(positioner),
     );
   }
   // The margins of the boxes in a block collapse through it by the display of its parent.
-  if matches!(position, "absolute" | "fixed") || matches!(display, "block" | "list-item") {
-    reader.log(
-      Query::FlatParent,
-      depth,
-      hashed((
-        parent,
-        parent.and_then(|parent| styles.values[parent].get(Prop::DISPLAY)),
-      )),
-    );
+  if position.is_absolute()
+    || matches!(display, Display::Block | Display::ListItem)
+    || order.is_some() && !positioned && !flex_parent
+  {
+    reader.log(Query::FlatParent, depth, hashed((parent, parent_display)));
   }
   let positioner = positioner.filter(|_| id != 0);
   // An inline box can be a part of the text of its block, so its out-of-flow boxes follow the containing block it
   // gives them even when it is their parent. When it has a box of its own, that is the same place.
   let parent_box = parent.filter(|&parent| {
-    !matches!(position, "absolute" | "fixed")
+    !position.is_absolute()
       || doc.nodes[parent].tag.starts_with('#')
-      || styles.values[parent].get(Prop::DISPLAY).unwrap_or("inline") != "inline"
+      || parent_display.is_some_and(|display| display != Display::Inline)
   });
   let viewport = || viewport(reader);
-  let block_size = if position == "fixed" && positioner.is_none() {
+  let block_size = if position == Position::Fixed && positioner.is_none() {
     Some(viewport())
   } else {
     positioner
@@ -276,7 +269,7 @@ pub(super) fn create(
   };
   let containing = block_size.unwrap_or(containing);
   // Element building and layout recurse per level, so deep pages must not overflow the stack.
-  if chain.len() > 256 || style.get(Prop::DISPLAY).is_some_and(|s| s == "none") {
+  if chain.len() > 256 || style.display() == Some(Display::None) {
     return renderer::node().hidden().into();
   }
   let opacity = parsed.opacity;
@@ -320,7 +313,7 @@ pub(super) fn create(
           pseudo
             .get(Prop::CONTENT)
             .is_some_and(|value| !matches!(value, "none" | "normal"))
-            && pseudo.get(Prop::DISPLAY) != Some("none")
+            && pseudo.display() != Some(Display::None)
         })
       });
     let inside = shadows(true)
@@ -411,7 +404,7 @@ pub(super) fn create(
     br = if empty { br.w_full() } else { br.w(px(0.)) };
     return br.into();
   }
-  let flow = !matches!(display, "flex" | "inline-flex" | "grid" | "inline-grid");
+  let flow = !(display.is_flex() || display.is_grid());
   // A box that skips its contents sizes as if empty, or as its `contain-intrinsic-size`. For a script that reads
   // the geometry of the contents, it builds them but keeps the size it had without them.
   let (skipped, forced, intrinsic, last) = if info[id].flags & cull::SKIPS != 0 {
@@ -482,10 +475,7 @@ pub(super) fn create(
     // A plain block is an element with a box, and its flags are closer than its node.
     } else if info[child].flags & cull::PLAIN_BLOCK != 0 {
       flat.push(child);
-    } else if styles.values[child]
-      .get(Prop::DISPLAY)
-      .is_some_and(|value| value == "contents")
-    {
+    } else if styles.values[child].display() == Some(Display::Contents) {
       pending.extend(doc.nodes[child].children.iter().rev());
     } else if flow && !drawable && crate::render::inline::holds_block_box(doc, styles, child) && {
       let spliced = crate::render::inline::spliced(doc, styles, child);
@@ -500,7 +490,7 @@ pub(super) fn create(
         flat.push(child);
       }
     } else if !matches!(doc.nodes[child].tag.as_str(), "#comment" | "#doctype")
-      && !(doc.nodes[child].tag == "br" && styles.values[child].get(Prop::DISPLAY) == Some("none"))
+      && !(doc.nodes[child].tag == "br" && styles.values[child].display() == Some(Display::None))
       && !(doc.nodes[child].tag == "#text"
         && (matches!(node.tag.as_str(), "select" | "optgroup")
                     // A closed <details> shows only its summary.
@@ -509,7 +499,7 @@ pub(super) fn create(
       flat.push(child);
     }
   }
-  if matches!(display, "flex" | "inline-flex" | "grid" | "inline-grid") {
+  if display.is_flex() || display.is_grid() {
     measured.borrow_mut().note_runs(doc, styles, &flat);
   }
   let cut_ids: rustc_hash::FxHashSet<usize> = cuts.iter().map(|&(cut, ..)| cut).collect();
@@ -541,7 +531,7 @@ pub(super) fn create(
     cuts: &cuts,
     cut_ids: &cut_ids,
     cut_pseudos: &cut_pseudos,
-    flexbox: matches!(display, "flex" | "inline-flex"),
+    flexbox: display.is_flex(),
     editable: text_field(node, style),
     stacking,
     composited,
@@ -573,7 +563,7 @@ pub(super) fn create(
   };
   cx.first_content = flat.iter().position(|&child| cx.content(child));
   cx.last_content = flat.iter().rposition(|&child| cx.content(child));
-  let breaks = display != "inline"
+  let breaks = display != Display::Inline
     && flat.iter().any(|&child| doc.nodes[child].tag == "br")
     && cx.inline_text().is_none();
   // A multi-column box puts its lines into the columns, so its children never make the lines of the box itself.
@@ -582,7 +572,7 @@ pub(super) fn create(
     && !flat.is_empty()
     && !breaks
     && flat.iter().all(|&child| {
-      cx.inline_level(child) || styles.values[child].get(Prop::DISPLAY) == Some("none")
+      cx.inline_level(child) || styles.values[child].display() == Some(Display::None)
     });
   cx.all_inline = all_inline;
   // Use the in-flow image's ratio for auto height: Taffy drops a flex-row item's ratio with percentage
@@ -711,7 +701,7 @@ pub(super) fn create(
     }
     el = el.child(renderer::layers(true));
   }
-  if all_inline || display == "inline" {
+  if all_inline || display == Display::Inline {
     if hit.is_none() {
       el = el.flex_row().flex_wrap();
       el.style().justify_content = line_justify;
@@ -727,12 +717,12 @@ pub(super) fn create(
       && flat.iter().any(|&child| {
         !doc.nodes[child].tag.starts_with('#')
           && doc.nodes[child].tag != "br"
-          && styles.values[child].get(Prop::DISPLAY) != Some("inline")
+          && styles.values[child].display() != Some(Display::Inline)
           && in_flow(doc, info, child)
           && !crate::render::inline::makes_no_line(doc, styles, child)
       })
     {
-      (carry.strut_due, carry.struts) = (display != "inline", true);
+      (carry.strut_due, carry.struts) = (display != Display::Inline, true);
     }
   }
   // The content of replaced elements paints above the background layers, which are built later.
@@ -781,7 +771,7 @@ pub(super) fn create(
   {
     el = el.text_color(ink);
   }
-  let inline_box = display == "inline"
+  let inline_box = display == Display::Inline
     && !node.tag.starts_with('#')
     && !flex_parent
     && !grid_parent
@@ -789,7 +779,7 @@ pub(super) fn create(
       node.tag.as_str(),
       "img" | "svg" | "canvas" | "input" | "button" | "select" | "textarea" | "iframe"
     )
-    && !matches!(position, "absolute" | "fixed");
+    && !position.is_absolute();
   let mut inline_fill = renderer::Color::TRANSPARENT;
   let mut clipped_fill = None;
   // With `background-clip: text`, the background paints in one layer that shows through the text.
@@ -846,20 +836,18 @@ pub(super) fn create(
       el = el.bg(color);
     }
   }
-  let overflow = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y].map(|prop| {
-    style.get(prop).unwrap_or(if node.tag == "textarea" {
-      "auto"
-    } else {
-      "visible"
-    })
-  });
+  let fallback = if node.tag == "textarea" {
+    Overflow::Auto
+  } else {
+    Overflow::Visible
+  };
+  let overflow = style.overflow().map(|axis| axis.unwrap_or(fallback));
+  let at_viewport = viewport_overflow(doc, styles, id);
   if node.tag == "body" {
-    for prop in [Prop::OVERFLOW_X, Prop::OVERFLOW_Y] {
-      reader.parent(id, prop);
-    }
+    reader.log(Query::BodyOverflow, depth, hashed(at_viewport));
   }
-  let overflow = match viewport_overflow(doc, styles, id) {
-    true => ["visible"; 2],
+  let overflow = match at_viewport {
+    true => [Overflow::Visible; 2],
     false => overflow,
   };
   // `content-visibility` and `contain` contain the paint of the contents, like `overflow: clip`.
@@ -875,18 +863,24 @@ pub(super) fn create(
             .iter()
             .any(|kind| value.contains(kind))
         })) {
-    overflow.map(|value| if value == "visible" { "clip" } else { value })
+    overflow.map(|value| {
+      if value == Overflow::Visible {
+        Overflow::Clip
+      } else {
+        value
+      }
+    })
   } else {
     overflow
   };
   let boxed = overflow
     .iter()
-    .any(|value| !matches!(*value, "visible" | "clip"));
+    .any(|value| !matches!(*value, Overflow::Visible | Overflow::Clip));
   let overflow = overflow.map(|value| match value {
-    "auto" | "scroll" => renderer::Overflow::Scroll,
-    "hidden" => renderer::Overflow::Hidden,
-    "clip" if boxed => renderer::Overflow::Hidden,
-    "clip" => renderer::Overflow::Clip,
+    Overflow::Auto | Overflow::Scroll => renderer::Overflow::Scroll,
+    Overflow::Hidden => renderer::Overflow::Hidden,
+    Overflow::Clip if boxed => renderer::Overflow::Hidden,
+    Overflow::Clip => renderer::Overflow::Clip,
     _ if boxed => renderer::Overflow::Scroll,
     _ => renderer::Overflow::Visible,
   });
@@ -1068,14 +1062,19 @@ pub(super) fn create(
   }
   let blockish = !flex_parent
     && !grid_parent
-    && style.get(Prop::DISPLAY).is_some_and(|value| {
+    && style.display().is_some_and(|value| {
       matches!(
         value,
-        "block" | "list-item" | "table" | "flex" | "grid" | "flow-root"
+        Display::Block
+          | Display::ListItem
+          | Display::Table
+          | Display::Flex
+          | Display::Grid
+          | Display::FlowRoot
       )
     })
     && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
-    && !matches!(position, "absolute" | "fixed")
+    && !position.is_absolute()
     && (style.get(Prop::WIDTH).is_some_and(|value| value != "auto") || natural.is_some())
     && [Prop::MARGIN_LEFT, Prop::MARGIN_RIGHT]
       .into_iter()
@@ -1340,7 +1339,7 @@ pub(super) fn create(
   let inset_x = [Prop::LEFT, Prop::RIGHT].map(|prop| {
     style
       .get(prop)
-      .filter(|_| matches!(position, "absolute" | "fixed"))
+      .filter(|_| position.is_absolute())
       .and_then(|v| units.resolve(v, containing[0]))
   });
   let mut fr = Frame {
@@ -1382,7 +1381,7 @@ pub(super) fn create(
     );
     if auto[0] {
       if !cx.stretched(0)
-        && !(matches!(position, "absolute" | "fixed")
+        && !(position.is_absolute()
           && [Prop::LEFT, Prop::RIGHT]
             .iter()
             .all(|&prop| style.get(prop).is_some_and(|value| value != "auto")))
@@ -1451,13 +1450,13 @@ pub(super) fn create(
     inner_shadows = css::value::box_shadows(&units, value, true);
   }
   // A stretched auto grid track gets its height from layout, so keep the percentage until then.
-  let line_base = if display.starts_with("inline-")
+  let line_base = if display.is_inline_box()
     && [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT]
       .iter()
       .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%')))
     && !flex_parent
     && !grid_parent
-    && !matches!(position, "absolute" | "fixed")
+    && !position.is_absolute()
   {
     let definite = definite_line(doc, styles, id);
     reader.log(Query::LineBase(id as u32), 0, hashed(definite));
@@ -1473,7 +1472,7 @@ pub(super) fn create(
   let in_details = !flex_parent
     && !grid_parent
     && node.tag != "summary"
-    && !matches!(position, "absolute" | "fixed")
+    && !position.is_absolute()
     && parent.is_some_and(|parent| doc.nodes[parent].tag == "details");
   el = props(&cx, &mut fr, el, &mut inner_shadows, line_base, in_details);
   if plain {
@@ -1521,19 +1520,22 @@ pub(super) fn create(
           grid::length(&styles.lengths[node], value, el.style()).filter(|_| value != "auto")
         };
         let kind = |node: usize| match doc.nodes[node].tag.as_str() {
-          "colgroup" => "table-column-group",
-          "col" => "table-column",
-          _ => styles.values[node].get(Prop::DISPLAY).unwrap_or_default(),
+          "colgroup" => Display::TableColumnGroup,
+          "col" => Display::TableColumn,
+          _ => styles.values[node].display().unwrap_or(Display::Other),
         };
         let mut columns = Vec::new();
         for &group in &node.children {
           let cols = match kind(group) {
-            "table-column-group" => &doc.nodes[group].children[..],
-            "table-column" => std::slice::from_ref(&group),
+            Display::TableColumnGroup => &doc.nodes[group].children[..],
+            Display::TableColumn => std::slice::from_ref(&group),
             _ => continue,
           };
           let start = columns.len();
-          for &col in cols.iter().filter(|&&col| kind(col) == "table-column") {
+          for &col in cols
+            .iter()
+            .filter(|&&col| kind(col) == Display::TableColumn)
+          {
             let size = width(col).unwrap_or(renderer::Length::Auto);
             columns.extend(std::iter::repeat_n(
               size,
@@ -1617,7 +1619,7 @@ pub(super) fn create(
           // and a grid with a formatting context of its own are no subgrids, and their template is `none`.
           Some(value)
             if grid_parent
-              && !matches!(position, "absolute" | "fixed")
+              && !position.is_absolute()
               && !style.get(Prop::CONTAIN).is_some_and(|value| {
                 ["layout", "paint", "strict", "content"]
                   .iter()
@@ -1774,8 +1776,8 @@ pub(super) fn create(
         && natural.is_none()
         && !editable
         && style
-          .get(Prop::OVERFLOW_Y)
-          .is_none_or(|value| value == "visible"))
+          .overflow_y()
+          .is_none_or(|value| value == Overflow::Visible))
     && own
       .sizing
       .as_ref()
@@ -1928,10 +1930,10 @@ pub(super) fn create(
     && !grid_parent
     && matches!(
       display,
-      "block" | "flex" | "grid" | "list-item" | "flow-root"
+      Display::Block | Display::Flex | Display::Grid | Display::ListItem | Display::FlowRoot
     )
     && style.get(Prop::WIDTH).is_none_or(|value| value == "auto")
-    && !matches!(position, "absolute" | "fixed")
+    && !position.is_absolute()
     && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
     && !replaced
   {
@@ -1965,8 +1967,8 @@ pub(super) fn create(
   if hit.is_none()
     && !flex_parent
     && !grid_parent
-    && !matches!(position, "absolute" | "fixed")
-    && display.starts_with("inline")
+    && !position.is_absolute()
+    && display.is_inline()
     && let Some(parent) = node.parent
   {
     el = vertical_align(&cx, &fr, el, parent, replaced, check, input, &native);
@@ -2174,7 +2176,7 @@ pub(super) fn create(
   {
     el.text_style().set_text_overflow(Some("…".into()));
   }
-  if position == "fixed" && positioner.is_none() {
+  if position == Position::Fixed && positioner.is_none() {
     let viewport = viewport();
     let inset = [Prop::LEFT, Prop::RIGHT, Prop::TOP, Prop::BOTTOM].map(|prop| {
       style.get(prop).and_then(|v| {
@@ -2288,7 +2290,7 @@ pub(super) fn create(
   }
   let mut bars = grid_bar.or(bars);
   let decorations = el.kids().len();
-  if display == "list-item" {
+  if display == Display::ListItem {
     el = list_marker(&cx, &fr, el);
   }
   let content_box = || fr.content_box(&cx);
@@ -2327,7 +2329,7 @@ pub(super) fn create(
     || node.tag == "pre";
   if hit.is_none()
     && !grid_parent
-    && (node.tag == "#text" || display == "inline" && !flex_parent)
+    && (node.tag == "#text" || display == Display::Inline && !flex_parent)
     && style
       .get(Prop::WHITE_SPACE)
       .is_none_or(|value| !matches!(value, "pre" | "nowrap"))
@@ -2388,7 +2390,7 @@ pub(super) fn create(
   let content = match style.get(Prop::ALIGN_CONTENT) {
     _ if !flow || cell => None,
     _ if node.tag == "button" => Some(renderer::AlignContent::Center),
-    _ if display == "inline" => None,
+    _ if display == Display::Inline => None,
     Some(value) if value.ends_with("center") || value.starts_with("space-") => {
       (value != "space-between").then_some(renderer::AlignContent::Center)
     }
@@ -2477,13 +2479,10 @@ pub(super) fn create(
       .iter()
       .filter(|&ancestor| {
         !viewport_overflow(doc, styles, ancestor)
-          && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+          && styles.values[ancestor]
+            .overflow()
             .into_iter()
-            .any(|prop| {
-              styles.values[ancestor]
-                .get(prop)
-                .is_some_and(|value| value != "visible")
-            })
+            .any(|axis| axis.is_some_and(|value| value != Overflow::Visible))
       })
       .collect();
     clips.reverse();

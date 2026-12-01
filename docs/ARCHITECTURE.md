@@ -187,7 +187,7 @@ For a content-box aspect ratio, layout applies the ratio to the content and adds
 
 ### Incremental work
 
-DOM revisions and selector dependencies limit style updates to affected nodes. Computed styles use chunks with copy-on-write storage. A viewport change can require a full style pass.
+DOM revisions and selector dependencies limit style updates to affected nodes. Computed styles use chunks with copy-on-write storage. Nodes that share a style also share its display, position, and overflow values. The cascade stores those keywords as enums for layout and keeps the property text for CSSOM and inheritance. A viewport change can require a full style pass.
 
 A selector match records the node data that it read: tag and attributes, classes, state, children, or the place among siblings. A change marks only the nodes with a match that read this data. For example, a new last child gives a new style to the old last child, not to all its siblings. The result of each `:has()` is kept for its node and checked again when something changes below that node. The nodes that depend on the result get a new style only when it changes.
 

@@ -4,7 +4,7 @@ use super::super::paint::{background, spacer};
 use super::super::{PageState, ViewState, layout};
 use super::Cx;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::dom::Document;
 use crate::style;
 use crate::style::ComputedStyles;
@@ -38,20 +38,20 @@ pub(super) fn clips<'a>(
     loop {
       let child = node?;
       node = doc.nodes[child].parent.filter(|_| {
-        !matches!(
-          styles.values[child].get(Prop::POSITION),
-          Some("absolute" | "fixed")
-        )
+        !styles.values[child]
+          .position()
+          .is_some_and(Position::is_absolute)
       });
       let parent = node?;
       let style = &styles.values[parent];
-      let axes = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
-        .map(|prop| style.get(prop).is_some_and(|value| value != "visible"));
+      let axes = style
+        .overflow()
+        .map(|axis| axis.is_some_and(|value| value != Overflow::Visible));
       if axes != [false; 2]
         && !viewport_overflow(doc, styles, parent)
         && style
-          .get(Prop::DISPLAY)
-          .is_some_and(|value| !matches!(value, "inline" | "contents"))
+          .display()
+          .is_some_and(|value| !matches!(value, Display::Inline | Display::Contents))
       {
         return Some((parent, axes));
       }
@@ -154,9 +154,7 @@ fn visibility(
     let style = &styles.values[node];
     visible[node] = !match dom.layout.layout_nodes.get(node).and_then(Option::as_ref) {
       Some(old) if Rc::ptr_eq(&old.style, style) => old.flags & cull::HIDDEN != 0,
-      _ => style
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| value == "none"),
+      _ => style.display() == Some(Display::None),
     };
   }
   for &node in &dom.layout.cull.cells {
@@ -324,7 +322,7 @@ pub(super) fn update(
   let mut visible = std::mem::take(&mut dom.layout.cull.visible);
   let mut previous = None;
   let patched = !same && walk(doc, dom, styles);
-  let none = |style: &Rc<css::properties::Style>| style.get(Prop::DISPLAY) == Some("none");
+  let none = |style: &Rc<css::properties::Style>| style.display() == Some(Display::None);
   let skips = |id: usize, style: &Rc<css::properties::Style>| {
     let value = style.get(Prop::CONTENT_VISIBILITY);
     let tag = doc.nodes.get(id).map_or("", |node| node.tag.as_str());
@@ -514,13 +512,11 @@ pub(super) fn forget(
           && id != 0
           && !layout::size::text_field(&cx.doc.nodes[id], &styles.values[id])
           && (viewport_overflow(cx.doc, styles, id)
-            || [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+            || styles.values[id]
+              .overflow()
               .into_iter()
-              .all(|prop| {
-                styles.values[id]
-                  .get(prop)
-                  .is_none_or(|value| matches!(value, "visible" | "clip"))
-              }))
+              .flatten()
+              .all(|value| matches!(value, Overflow::Visible | Overflow::Clip)))
       })
       .collect();
     // Pages read offsets from the layout mirror, which only handles write.

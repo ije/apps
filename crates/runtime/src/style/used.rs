@@ -1,3 +1,4 @@
+use crate::css::properties::{Display, Position};
 use crate::css::{
   properties::Prop, properties::Style, value::resolved::percent_sum, value::resolved::percent_text,
   value::tokens::components, value::units::Lengths,
@@ -44,29 +45,27 @@ pub(crate) fn drawable_canvas(node: &crate::dom::Node, style: &Style) -> bool {
 }
 
 pub(crate) fn blockify(style: &mut Style, item: bool, table_item: bool) {
-  let positioned = style
-    .get(Prop::POSITION)
-    .is_some_and(|value| matches!(value, "absolute" | "fixed"));
+  let positioned = style.position().is_some_and(Position::is_absolute);
   if positioned {
     style.remove(Prop::FLOAT);
   }
   if !(item || positioned || style.get(Prop::FLOAT).is_some_and(|value| value != "none")) {
     return;
   }
-  if positioned
-    && style
-      .get(Prop::DISPLAY)
-      .is_none_or(|display| display.starts_with("inline"))
-  {
+  if positioned && style.display().is_none_or(Display::is_inline) {
     style.insert(Prop::INTERNAL_STATIC_INLINE, "1");
   }
-  let display = match style.get(Prop::DISPLAY).unwrap_or("inline") {
-    "inline" | "inline-block" => "block",
-    "inline-flex" => "flex",
-    "inline-grid" => "grid",
-    "inline-table" => "table",
-    "table-row" | "table-row-group" | "table-header-group" | "table-footer-group"
-    | "table-cell" | "table-caption"
+  let display = match style.display().unwrap_or(Display::Inline) {
+    Display::Inline | Display::InlineBlock => "block",
+    Display::InlineFlex => "flex",
+    Display::InlineGrid => "grid",
+    Display::InlineTable => "table",
+    Display::TableRow
+    | Display::TableRowGroup
+    | Display::TableHeaderGroup
+    | Display::TableFooterGroup
+    | Display::TableCell
+    | Display::TableCaption
       if !table_item =>
     {
       "block"

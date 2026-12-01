@@ -1,5 +1,6 @@
 use super::super::effects::{self, Establishes};
 use crate::css;
+use crate::css::properties::{Display, Position};
 use crate::css::{properties::Prop, properties::Style, value::units::Lengths};
 use crate::style;
 use renderer::{Color, Pixels, Radii};
@@ -83,11 +84,19 @@ impl Plan {
       }),
       radii: (!relative(&corners)).then(|| effects::clip::radii(style, units, || [0.; 2])),
       shareable: matches!(
-        style.get(Prop::DISPLAY),
-        None | Some("block" | "inline" | "inline-block" | "flex" | "inline-flex" | "flow-root")
+        style.display(),
+        None
+          | Some(
+            Display::Block
+              | Display::Inline
+              | Display::InlineBlock
+              | Display::Flex
+              | Display::InlineFlex
+              | Display::FlowRoot
+          )
       ) && matches!(
-        style.get(Prop::POSITION),
-        None | Some("static" | "relative")
+        style.position(),
+        None | Some(Position::Static | Position::Relative)
       ) && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
         && style
           .get(Prop::WRITING_MODE)

@@ -1,3 +1,4 @@
+use crate::css::properties::{Display, Position};
 use crate::css::{properties::BORDERS, properties::Prop, properties::Style};
 use crate::dom::Document;
 use crate::style::cascade::TreeWalk;
@@ -170,8 +171,8 @@ impl StyleCache {
         .get(Prop::BORDER_COLLAPSE)
         .is_none_or(|value| value != "collapse")
         || table_style
-          .get(Prop::DISPLAY)
-          .is_none_or(|value| value != "grid")
+          .display()
+          .is_none_or(|value| value != Display::Grid)
       {
         continue;
       }
@@ -209,7 +210,7 @@ impl StyleCache {
             .iter()
             .filter(|&&cell| {
               matches!(doc.nodes[cell].tag.as_str(), "td" | "th")
-                && styles[cell].get(Prop::DISPLAY) != Some("none")
+                && styles[cell].display() != Some(Display::None)
             })
             .map(|&cell| {
               let node = &doc.nodes[cell];
@@ -657,9 +658,9 @@ pub(crate) fn anonymous_tables(
     {
       return false;
     }
-    let role = match styles[host].get(Prop::DISPLAY) {
-      Some("block") => 13,
-      Some("inline-block") => 14,
+    let role = match styles[host].display() {
+      Some(Display::Block) => 13,
+      Some(Display::InlineBlock) => 14,
       _ => return true,
     };
     if style_flags[host] >> 8 != 0
@@ -672,12 +673,10 @@ pub(crate) fn anonymous_tables(
           _ => {
             part(child)
               || style_flags[child] & DISPLAY_NONE != 0
-              || style
-                .get(Prop::DISPLAY)
-                .is_some_and(|value| value.starts_with("table-column"))
-              || style
-                .get(Prop::POSITION)
-                .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+              || style.display().is_some_and(|value| {
+                matches!(value, Display::TableColumn | Display::TableColumnGroup)
+              })
+              || style.position().is_some_and(Position::is_absolute)
           }
         }
       })

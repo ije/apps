@@ -4,7 +4,7 @@ use super::super::margin::{float_side, in_flow};
 use super::super::query::parent_font;
 use super::cx::{Cx, Frame};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::style::{self};
 use renderer::px;
 
@@ -47,7 +47,7 @@ pub(super) fn vertical_align(
     margin,
     ..
   } = *fr;
-  if display != "inline"
+  if display != Display::Inline
     && el.style().size.width == renderer::Length::Auto
     && (!replaced || node.tag == "button")
     && float_side(style).is_none()
@@ -67,7 +67,7 @@ pub(super) fn vertical_align(
   };
   let middle = match el.style().size.height {
     _ if align != "middle" => None,
-    _ if display == "inline" => Some(units.font.lh),
+    _ if display == Display::Inline => Some(units.font.lh),
     renderer::Length::Px(height) => Some(f32::from(height) + margin[0] - margin[2]),
     _ => None,
   };
@@ -76,7 +76,7 @@ pub(super) fn vertical_align(
   let centered = align == "middle" && middle.is_none();
   el.style().align_self = match align {
     "top" => Some(renderer::AlignItems::FlexStart),
-    "text-top" if !sized && display != "inline" => Some(renderer::AlignItems::FlexStart),
+    "text-top" if !sized && display != Display::Inline => Some(renderer::AlignItems::FlexStart),
     "bottom" => Some(renderer::AlignItems::FlexEnd),
     _ => None,
   };
@@ -99,11 +99,12 @@ pub(super) fn vertical_align(
       | "meter"
       | "textarea"
   ) || check
-    || display == "inline-block"
-      && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+    || display == Display::InlineBlock
+      && style
+        .overflow()
         .into_iter()
-        .any(|prop| style.get(prop).is_some_and(|value| value != "visible"))
-    || display != "inline"
+        .any(|axis| axis.is_some_and(|value| value != Overflow::Visible))
+    || display != Display::Inline
       && !node.tag.starts_with('#')
       && !input.is_some_and(|kind| {
         ["button", "submit", "reset", "file"]
@@ -124,7 +125,8 @@ pub(super) fn vertical_align(
       || middle.is_some()
       || swatch
       || replaced && !field
-      || display == "inline-grid" && !node.children.iter().any(|&child| in_flow(doc, info, child)));
+      || display == Display::InlineGrid
+        && !node.children.iter().any(|&child| in_flow(doc, info, child)));
   if centered {
     el.style().baseline = renderer::Baseline::Middle;
   } else if edge {
@@ -166,7 +168,7 @@ pub(super) fn vertical_align(
   };
   let inset = |prop| style.get(prop).filter(|value| *value != "auto");
   let offset = match (inset(Prop::TOP), inset(Prop::BOTTOM)) {
-    _ if position != "relative" => Some(0.),
+    _ if position != Position::Relative => Some(0.),
     (Some(top), _) => units.resolve(top, f32::NAN),
     (None, Some(bottom)) => units.resolve(bottom, f32::NAN).map(|bottom| -bottom),
     (None, None) => Some(0.),
@@ -180,7 +182,7 @@ pub(super) fn vertical_align(
   };
   // A box with a line of text has its baseline there, also when the text overflows its height.
   let reserve = match (el.style().size.height, el.style().align_self) {
-    (renderer::Length::Px(height), None) if display != "inline" && replaced => {
+    (renderer::Length::Px(height), None) if display != Display::Inline && replaced => {
       line.lh - parent - f32::from(height)
     }
     (renderer::Length::Auto, None) if field => {
@@ -191,7 +193,10 @@ pub(super) fn vertical_align(
   let floor = margin[2].min(0.) + parent
     - match () {
       _ if centered
-        || matches!(display, "inline-block" | "inline-flex" | "inline-grid") && !replaced =>
+        || matches!(
+          display,
+          Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+        ) && !replaced =>
       {
         f32::INFINITY
       }
@@ -204,7 +209,7 @@ pub(super) fn vertical_align(
         f32::INFINITY
       }
       _ if edge => 0.,
-      _ if display == "inline" => below(style, units.font),
+      _ if display == Display::Inline => below(style, units.font),
       _ => padding[2] + borders[2] + below(style, units.font),
     };
   if !crate::render::inline::makes_no_line(doc, styles, id)

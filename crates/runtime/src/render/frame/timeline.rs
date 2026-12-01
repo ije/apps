@@ -1,5 +1,5 @@
 // The progress of scroll and view timelines, from the scroll offsets and the layout mirror.
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Prop};
 use crate::css::value::timeline::{AXES, Scroll, Timeline, insets};
 use crate::css::value::tokens::components;
 use crate::dom::{Document, Geometry, Tree, geometry::scroll_offset};
@@ -79,7 +79,7 @@ impl<'a> Timelines<'a> {
       };
       let axis = item(&lists[names + 1], index);
       let axis = AXES.iter().position(|word| *word == axis).unwrap_or(0) as u8;
-      if style.get(Prop::DISPLAY) == Some("none") {
+      if style.display() == Some(Display::None) {
         return Some(inactive);
       }
       if names == 0 {

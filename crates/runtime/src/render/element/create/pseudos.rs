@@ -5,7 +5,7 @@ use super::super::margin::{clear_bits, float_side, percent_bound, percent_calc};
 use super::super::query::{inset_axes, only_auto_ratio, positioner, static_mark};
 use super::cx::{Carry, Cx, Frame, percentage, viewport};
 use crate::css;
-use crate::css::properties::{Prop, Style};
+use crate::css::properties::{Display, Overflow, Position, Prop, Style};
 use crate::render::layout::size::{aspect_ratio, pseudo_lengths};
 use crate::render::{layout::cull, paint::background::css_background};
 use crate::style::{self};
@@ -96,7 +96,7 @@ pub(super) fn pseudo_elements(
     let words = style::pseudo_content(doc, id, pseudo, content);
     let pseudo_units = pseudo_lengths(&units, style, pseudo, text, pixel_ratio);
     let face = style::font(pseudo);
-    let own = pseudo.get(Prop::DISPLAY).unwrap_or("inline");
+    let own = pseudo.display().unwrap_or(Display::Inline);
     let mut decoration = renderer::node()
       .flex()
       .flex_col()
@@ -116,7 +116,7 @@ pub(super) fn pseudo_elements(
         .set_font_size_adjust(face.size_adjust);
     }
     match own {
-      "flex" | "inline-flex" => {
+      Display::Flex | Display::InlineFlex => {
         decoration = decoration.flex_row();
         if pseudo
           .get(Prop::FLEX_DIRECTION)
@@ -126,7 +126,7 @@ pub(super) fn pseudo_elements(
         }
       }
       // The text of a grid pseudo-element is its only item, so a column places it like one cell.
-      "grid" | "inline-grid" => {
+      Display::Grid | Display::InlineGrid => {
         for (prop, axis) in [
           (Prop::JUSTIFY_ITEMS, Prop::ALIGN_ITEMS),
           (Prop::ALIGN_ITEMS, Prop::JUSTIFY_CONTENT),
@@ -162,18 +162,15 @@ pub(super) fn pseudo_elements(
     if let Some(ink) = pseudo.get(Prop::COLOR).and_then(css::value::color::color) {
       decoration = decoration.text_color(css::value::color::rgba(ink));
     }
-    let absolute = pseudo
-      .get(Prop::POSITION)
-      .is_some_and(|v| matches!(v, "absolute" | "fixed"));
+    let absolute = pseudo.position().is_some_and(Position::is_absolute);
     // A float goes to its side of the first line. Text doesn't flow around it.
-    let floated = float_side(pseudo)
-      .filter(|_| !absolute && !flexbox && !matches!(display, "grid" | "inline-grid"));
+    let floated = float_side(pseudo).filter(|_| !absolute && !flexbox && !display.is_grid());
     let own_line = !absolute
       && floated.is_none()
-      && !own.starts_with("inline")
-      && (all_inline || display == "inline");
+      && !own.is_inline()
+      && (all_inline || display == Display::Inline);
     // In a column, layout places the float. In a line, it goes to its side of the first line.
-    let column = !all_inline && display != "inline" && !flexbox;
+    let column = !all_inline && display != Display::Inline && !flexbox;
     if !absolute {
       decoration.style().flow = clear_bits(pseudo)
         | match floated {
@@ -193,7 +190,7 @@ pub(super) fn pseudo_elements(
         .top(px(padding[0]))
         .right(px(padding[1]));
     }
-    let grid_item = !absolute && matches!(display, "grid" | "inline-grid") && !cx.build.grid_parent;
+    let grid_item = !absolute && display.is_grid() && !cx.build.grid_parent;
     if absolute || grid_item {
       decoration = decoration.absolute();
     }
@@ -280,10 +277,10 @@ pub(super) fn pseudo_elements(
       }
     }
     let mut pseudo_shadows = Vec::new();
-    let placed = absolute || pseudo.get(Prop::POSITION) == Some("relative");
+    let placed = absolute || pseudo.position() == Some(Position::Relative);
     // An out-of-flow pseudo-element whose element makes no containing block for it goes to the one of an
     // ancestor: the viewport (`usize::MAX`), the initial block (0) or a box, with its padding box size.
-    let fixed = pseudo.get(Prop::POSITION) == Some("fixed");
+    let fixed = pseudo.position() == Some(Position::Fixed);
     let gives = if fixed { made.fixed } else { made.absolute };
     // Built alone, an out-of-flow pseudo-element is beside the text that holds its inline box, so it
     // follows its containing block from there, also when its element gives it.
@@ -292,7 +289,11 @@ pub(super) fn pseudo_elements(
       let block = match gives {
         true => Some(id),
         false => self::positioner(
-          if fixed { "fixed" } else { "absolute" },
+          if fixed {
+            Position::Fixed
+          } else {
+            Position::Absolute
+          },
           ancestors.iter(),
           |ancestor| crate::render::effects::establishes(&styles.values[ancestor]),
         ),
@@ -316,7 +317,7 @@ pub(super) fn pseudo_elements(
         }
       }
     });
-    let own_flex = matches!(own, "flex" | "inline-flex");
+    let own_flex = own.is_flex();
     for (prop, value) in pseudo.iter() {
       let value: &str = value;
       let vertical = matches!(
@@ -450,13 +451,11 @@ pub(super) fn pseudo_elements(
         Prop::WHITE_SPACE if matches!(value, "nowrap" | "pre") => {
           decoration = decoration.whitespace_nowrap().flex_nowrap()
         }
-        Prop::OVERFLOW_X | Prop::OVERFLOW_Y if value != "visible" => {
-          let overflow = renderer::Overflow::Hidden;
-          if prop == Prop::OVERFLOW_X {
-            decoration.style().overflow.x = overflow;
-          } else {
-            decoration.style().overflow.y = overflow;
-          }
+        Prop::OVERFLOW_X if pseudo.overflow_x() != Some(Overflow::Visible) => {
+          decoration.style().overflow.x = renderer::Overflow::Hidden;
+        }
+        Prop::OVERFLOW_Y if pseudo.overflow_y() != Some(Overflow::Visible) => {
+          decoration.style().overflow.y = renderer::Overflow::Hidden;
         }
         Prop::VISIBILITY if matches!(value, "hidden" | "collapse") => {
           decoration.style().visibility = renderer::Visibility::Hidden;
@@ -511,9 +510,7 @@ pub(super) fn pseudo_elements(
     decoration = decoration.children(border_image);
     let blank = words.trim_ascii().is_empty();
     let collapsed = blank
-      && pseudo
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| !value.starts_with("inline"))
+      && pseudo.display().is_some_and(|value| !value.is_inline())
       && pseudo
         .get(Prop::WHITE_SPACE)
         .is_none_or(|value| !matches!(value, "pre" | "pre-wrap" | "pre-line" | "break-spaces"));
@@ -522,21 +519,21 @@ pub(super) fn pseudo_elements(
     }
     // Vertical alignment in a line. A line aligns text baselines, or the bottom border edge of a box
     // without one, so a relative offset moves the box and margins make room for it in the line.
-    if !absolute && own.starts_with("inline") && (all_inline || display == "inline" || atom) {
+    if !absolute && own.is_inline() && (all_inline || display == Display::Inline || atom) {
       let align = pseudo.get(Prop::VERTICAL_ALIGN).unwrap_or("baseline");
       let height = match decoration.style().size.height {
         renderer::Length::Px(height) => Some(f32::from(height)),
         _ => None,
       };
       let line = units.font;
-      let [ascent, descent, _] = if own == "inline" {
+      let [ascent, descent, _] = if own == Display::Inline {
         text
           .line_metrics(text.face(&face), px(pseudo_units.font.em * pixel_ratio))
           .map(f32::from)
       } else {
         [0.; 3]
       };
-      let centered = align == "middle" && height.is_none() && own != "inline";
+      let centered = align == "middle" && height.is_none() && own != Display::Inline;
       decoration.style().align_self = match align {
         "top" => Some(renderer::AlignItems::FlexStart),
         "text-top" if height.is_none() => Some(renderer::AlignItems::FlexStart),
@@ -544,7 +541,7 @@ pub(super) fn pseudo_elements(
         _ => None,
       };
       let edge = decoration.style().align_self.is_none()
-        && own != "inline"
+        && own != Display::Inline
         && !centered
         && (matches!(align, "text-top" | "text-bottom" | "middle") || blank);
       if centered {
@@ -555,7 +552,9 @@ pub(super) fn pseudo_elements(
       let lift = match (align, height) {
         _ if decoration.style().align_self.is_some() => 0.,
         _ if centered => line.ex / 2. + (pseudo_margin[2] - pseudo_margin[0]) / 2.,
-        ("middle", _) if own == "inline" => line.ex / 2. - (ascent - descent) / pixel_ratio / 2.,
+        ("middle", _) if own == Display::Inline => {
+          line.ex / 2. - (ascent - descent) / pixel_ratio / 2.
+        }
         _ if !edge => 0.,
         ("text-top" | "text-bottom", _) => {
           let [above, below, _] = text
@@ -582,7 +581,7 @@ pub(super) fn pseudo_elements(
       };
       // Like browsers, an inline box paints its content area, and its leading, padding and borders
       // hang outside its line.
-      let [top, bottom] = if own == "inline" {
+      let [top, bottom] = if own == Display::Inline {
         let leading = pseudo_units.font.lh * pixel_ratio - ascent - descent;
         let above = (leading / 2.).floor();
         decoration = decoration.line_height(px((ascent + descent) / pixel_ratio));
@@ -593,7 +592,7 @@ pub(super) fn pseudo_elements(
       } else {
         [pseudo_margin[0], pseudo_margin[2]]
       };
-      if raise != 0. || own == "inline" {
+      if raise != 0. || own == Display::Inline {
         decoration = decoration.mt(px(top + raise)).mb(px(bottom - raise));
       }
       if raise != 0. && !placed {
@@ -746,7 +745,7 @@ pub(super) fn pseudo_elements(
       let key = crate::render::inline::atom_key(id, 2);
       if flow
         && !flexbox
-        && !matches!(display, "grid" | "inline-grid")
+        && !display.is_grid()
         && !node.children.is_empty()
         && cx.inline_text().is_none()
       {
@@ -774,8 +773,8 @@ pub(super) fn pseudo_elements(
     // Like positioned elements, positioned pseudo-elements with `z-index: auto` or 0 paint after the in-flow
     // boxes of their stacking context.
     let decoration = if pseudo
-      .get(Prop::POSITION)
-      .is_some_and(|value| value != "static")
+      .position()
+      .is_some_and(|value| value != Position::Static)
       || order != 0 && (grid_item || cx.build.grid_parent && !absolute)
     {
       decoration.z_index(order)
@@ -783,7 +782,7 @@ pub(super) fn pseudo_elements(
       decoration
     };
     // Only boxes that `getComputedStyle()` reads keep their place.
-    let decoration = if matches!(own, "inline" | "none" | "contents") {
+    let decoration = if matches!(own, Display::Inline | Display::None | Display::Contents) {
       decoration
     } else {
       decoration.hooks(crate::render::paint::PseudoBox {
@@ -842,9 +841,9 @@ pub(super) fn pseudo_elements(
       items[index] = Some((flex_order, decoration, pseudo_margin));
     } else if flow
       && !all_inline
-      && display != "inline"
+      && display != Display::Inline
       && !absolute
-      && own.starts_with("inline")
+      && own.is_inline()
       && float_side(pseudo).is_none()
       && !node.children.is_empty()
       && !editable

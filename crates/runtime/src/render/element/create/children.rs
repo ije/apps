@@ -6,7 +6,7 @@ use super::super::{Build, element};
 use super::create;
 use super::cx::{Carry, Cx, Frame, spread};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::render::{
   layout::cull,
   paint::{Reach, text::InlineText},
@@ -188,8 +188,8 @@ pub(super) fn children(
     if table
       && (matches!(doc.nodes[children[index]].tag.as_str(), "col" | "colgroup")
         || styles.values[children[index]]
-          .get(Prop::DISPLAY)
-          .is_some_and(|v| v.starts_with("table-column")))
+          .display()
+          .is_some_and(|v| matches!(v, Display::TableColumn | Display::TableColumnGroup)))
     {
       return false;
     }
@@ -207,7 +207,7 @@ pub(super) fn children(
         && inline_element(index.checked_sub(1).and_then(|index| children.get(index)))
         && inline_element(children.get(index + 1))
   };
-  let wrap = display == "flex"
+  let wrap = display == Display::Flex
     && style.get(Prop::FLEX_DIRECTION).is_none_or(|v| v == "row")
     && style.get(Prop::FLEX_WRAP).is_some_and(|v| v == "wrap")
     && style
@@ -227,7 +227,7 @@ pub(super) fn children(
     && info[id].flags & cull::CHILDREN_CHANGED == 0;
   let stacks = columns.is_none()
     && !all_inline
-    && display != "inline"
+    && display != Display::Inline
     && if flexbox {
       // An ordered pseudo-element goes between the children, maybe inside a run.
       items.iter().flatten().all(|(order, ..)| *order == 0)
@@ -551,7 +551,7 @@ pub(super) fn children(
       }
       if rows.last().is_none_or(|last| last.0 != at) {
         let far = !rows.is_empty()
-          && (styles.values[row as usize].get(Prop::POSITION)).is_none_or(|v| v == "static");
+          && (styles.values[row as usize].position()).is_none_or(|v| v == Position::Static);
         rows.push((at, group, Vec::new(), far));
       }
       let value = &styles.values[child];
@@ -572,7 +572,7 @@ pub(super) fn children(
         && !cull.woke.contains(&child)
         && value.get(Prop::WIDTH).is_none_or(|v| !v.contains('%'))
         && value.get(Prop::MIN_WIDTH).is_none_or(|v| v == "auto")
-        && (value.get(Prop::OVERFLOW_X)).is_none_or(|v| matches!(v, "visible" | "clip"));
+        && (value.overflow_x()).is_none_or(|v| matches!(v, Overflow::Visible | Overflow::Clip));
       if !fits {
         rows.last_mut().unwrap().3 = false;
         continue;
@@ -1289,9 +1289,9 @@ pub(super) fn children(
         continue;
       }
       // The containing block of a positioned child is the padding box.
-      let positioned = match styles.values[child].get(Prop::POSITION) {
-        Some("absolute") => made.absolute,
-        Some("fixed") => made.fixed,
+      let positioned = match styles.values[child].position() {
+        Some(Position::Absolute) => made.absolute,
+        Some(Position::Fixed) => made.fixed,
         _ => false,
       };
       let containing = if positioned {
@@ -1334,8 +1334,8 @@ pub(super) fn children(
         false => faded(child, child_element),
       };
       let out_of_flow = styles.values[child]
-        .get(Prop::POSITION)
-        .is_some_and(|value| matches!(value, "absolute" | "fixed"));
+        .position()
+        .is_some_and(Position::is_absolute);
       let child_style = &styles.values[child];
       let child_element = match children.get(index + 1) {
         Some(&next)
@@ -1381,12 +1381,8 @@ pub(super) fn children(
         continue;
       }
       if flow
-        && child_style
-          .get(Prop::POSITION)
-          .is_some_and(|value| matches!(value, "absolute" | "fixed"))
-        && child_style
-          .get(Prop::DISPLAY)
-          .is_none_or(|value| value != "none")
+        && child_style.position().is_some_and(Position::is_absolute)
+        && child_style.display() != Some(Display::None)
         && [[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]]
           .iter()
           .any(|axis| {
@@ -1396,8 +1392,8 @@ pub(super) fn children(
           })
       {
         let block = child_style
-          .get(Prop::DISPLAY)
-          .is_some_and(|value| !value.starts_with("inline"))
+          .display()
+          .is_some_and(|value| !value.is_inline())
           && !child_style.contains(Prop::INTERNAL_STATIC_INLINE);
         // Outside a line, a box that was inline starts where a new line would.
         let pending = if line.is_none() && !all_inline {
@@ -1520,16 +1516,16 @@ pub(super) fn children(
             renderer::Length::Fraction(fraction) => fraction < 0.,
             renderer::Length::Auto | renderer::Length::Bound(_) => false,
           };
-          own.get(Prop::DISPLAY) == Some("inline-block")
+          own.display() == Some(Display::InlineBlock)
             && own
               .get(Prop::VERTICAL_ALIGN)
               .is_none_or(|value| value == "baseline")
             && own
-              .get(Prop::OVERFLOW_X)
-              .is_none_or(|value| value == "visible")
+              .overflow_x()
+              .is_none_or(|value| value == Overflow::Visible)
             && own
-              .get(Prop::OVERFLOW_Y)
-              .is_none_or(|value| value == "visible")
+              .overflow_y()
+              .is_none_or(|value| value == Overflow::Visible)
             && own.get(Prop::CONTAIN).is_none_or(|value| value == "none")
             && own
               .get(Prop::CONTENT_VISIBILITY)
@@ -1551,7 +1547,7 @@ pub(super) fn children(
             && all_inline
             && joined != index + 1
             && !doc.nodes[child].tag.starts_with('#')
-            && (display != "inline" || cx.percent_width(&child_element).is_none())
+            && (display != Display::Inline || cx.percent_width(&child_element).is_none())
             && !covers())
           && doc.nodes[child].tag != "br"
         {
@@ -1568,7 +1564,7 @@ pub(super) fn children(
           (child_element, false)
         };
         let direct = columns.is_none();
-        if display == "inline" && !doc.nodes[child].tag.starts_with('#') {
+        if display == Display::Inline && !doc.nodes[child].tag.starts_with('#') {
           lone = (lone.0 + 1, cx.percent_width(&child_element).flatten());
         }
         place!(child_element, Some(child));

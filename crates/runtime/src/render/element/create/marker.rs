@@ -3,7 +3,7 @@ use super::super::margin::marker_line;
 use super::super::query::text_indent;
 use super::cx::{Cx, Frame};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Prop};
 use crate::style::{self};
 use renderer::{Color, px, relative};
 use std::rc::Rc;
@@ -43,7 +43,7 @@ pub(super) fn list_marker(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> re
   let content = marker_style
     .and_then(|marker| marker.get(Prop::CONTENT))
     .filter(|value| *value != "normal");
-  if display == "list-item"
+  if display == Display::ListItem
     && content.is_none_or(|value| value != "none")
     && let Some(kind) = style
       .get(Prop::LIST_STYLE_TYPE)
@@ -55,11 +55,11 @@ pub(super) fn list_marker(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> re
         .borrow_mut()
         .entry(parent)
         .or_insert_with(|| {
-          let items = doc.nodes[parent].children.iter().copied().filter(|&child| {
-            styles.values[child]
-              .get(Prop::DISPLAY)
-              .is_some_and(|value| value == "list-item")
-          });
+          let items = doc.nodes[parent]
+            .children
+            .iter()
+            .copied()
+            .filter(|&child| styles.values[child].display() == Some(Display::ListItem));
           Rc::new(
             items
               .enumerate()

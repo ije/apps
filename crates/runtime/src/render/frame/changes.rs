@@ -2,7 +2,7 @@ use super::super::{LAYOUT_REVISION, PageState, effects};
 use super::Cx;
 use super::visibility::walk;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Position, Prop};
 use crate::render::layout::cull;
 use crate::style;
 use crate::style::ComputedStyles;
@@ -233,11 +233,8 @@ pub(super) fn detect(
       let (Some(before), Some(now)) = (&old.pseudos, pseudos) else {
         return Some(true);
       };
-      let positioned = |style: &css::properties::Style| {
-        style
-          .get(Prop::POSITION)
-          .is_some_and(|value| matches!(value, "absolute" | "fixed"))
-      };
+      let positioned =
+        |style: &css::properties::Style| style.position().is_some_and(Position::is_absolute);
       (before.iter().zip(now.iter()))
         .filter(|(old, new)| !cull::cosmetic(old, new))
         .map(|(old, new)| !positioned(old) || !positioned(new))
@@ -330,8 +327,7 @@ pub(super) fn detect(
               || !cull::plain_tag(&node.tag)
               || (node.parent).is_some_and(|parent| {
                 styles.values[parent]
-                  .get(Prop::DISPLAY)
-                  .is_some_and(|value| value.ends_with("flex"))
+                  .display().is_some_and(Display::is_flex)
               }))
           // The build gives the percent edges of pseudo-elements in pixels, also in grid areas.
           || generated & cull::READS_BLOCK != 0;
@@ -423,8 +419,8 @@ pub(super) fn detect(
           !kid.tag.starts_with('#')
             && info[child].flags & cull::OUT_OF_FLOW == 0
             && styles.values[child]
-              .get(Prop::DISPLAY)
-              .is_none_or(|v| v.starts_with("inline"))
+              .display()
+              .is_none_or(Display::is_inline)
         }
       })
     {
@@ -681,8 +677,8 @@ pub(super) fn animate(
       dom.layout.measurements.texts.remove(&id);
       node = cx.doc.nodes[id].parent.filter(|_| {
         styles.values[id]
-          .get(Prop::DISPLAY)
-          .is_none_or(|value| matches!(value, "inline" | "contents"))
+          .display()
+          .is_none_or(|value| matches!(value, Display::Inline | Display::Contents))
       });
     }
   }

@@ -1,5 +1,5 @@
 // One style pass over the nodes of a walk: matching, cascade, used values, pseudo-elements and the store.
-use crate::css::properties::{Prop, Registry, Style, Vars};
+use crate::css::properties::{Display, Overflow, Prop, Registry, Style, Vars};
 use crate::css::value::units::{FontUnits, Lengths};
 use crate::css::value::{anchor, color::color};
 use crate::dom::Document;
@@ -364,21 +364,18 @@ impl NodePass<'_> {
       // Children of a `display: contents` box are items of the nearest ancestor that has a box.
       let parent_role = up.map_or(0, |up| style_flags[up] >> 8);
       let (item, table_item) = {
-        let (mut at, mut display) = (
-          up,
-          parent_style.and_then(|parent| parent.get(Prop::DISPLAY)),
-        );
-        while display == Some("contents") {
+        let (mut at, mut display) = (up, parent_style.and_then(|parent| parent.display()));
+        while display == Some(Display::Contents) {
           at = at
             .and_then(|at| walk.walk.parent(at))
             .filter(|&at| at != u32::MAX)
             .map(|at| at as usize);
-          display = at.and_then(|at| styles[at].get(Prop::DISPLAY));
+          display = at.and_then(|at| styles[at].display());
         }
         (
           matches!(
             display,
-            Some("flex" | "inline-flex" | "grid" | "inline-grid")
+            Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
           ) || at.is_some_and(|at| drawable_canvas(&doc.nodes[at], &styles[at])),
           at.is_some_and(|at| table_box(style_flags[at] >> 8)),
         )
@@ -650,8 +647,9 @@ impl NodePass<'_> {
                                                     .collect::<Vec<_>>()
                                             };
                                             // A `contents` box hands down the display of its ancestors.
-                                            old.0.get(Prop::DISPLAY) == new.get(Prop::DISPLAY)
-                                                && new.get(Prop::DISPLAY) != Some("contents")
+                                            old.0.display() == new.display()
+                                                && (new.display() != Some(Display::Other) || old.0.get(Prop::DISPLAY) == new.get(Prop::DISPLAY))
+                                                && new.display() != Some(Display::Contents)
                                                 && own(&old.0) == own(new)
                                         })
                         }
@@ -896,7 +894,7 @@ impl NodePass<'_> {
                                     .collect();
                                 // Children of table parts take their roles from the parent's role.
                                 if parent_role != 0 {
-                                    passed.insert(Prop::DISPLAY, TABLE_DISPLAYS[parent_role as usize]);
+                                    passed.insert(Prop::DISPLAY, TABLE_DISPLAYS[parent_role as usize].as_str());
                                 } else if item {
                                     passed.insert(Prop::DISPLAY, "flex");
                                 }
@@ -1135,8 +1133,8 @@ impl NodePass<'_> {
         style.insert(Prop::TEXT_ALIGN, "start");
       }
       if style
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| matches!(value, "-webkit-box" | "-webkit-inline-box"))
+        .display()
+        .is_some_and(|value| matches!(value, Display::WebkitBox | Display::WebkitInlineBox))
         && style
           .get(Prop::WEBKIT_BOX_ORIENT)
           .is_some_and(|value| value == "vertical")
@@ -1144,7 +1142,7 @@ impl NodePass<'_> {
           .get(Prop::WEBKIT_LINE_CLAMP)
           .is_some_and(|value| value != "none")
       {
-        let display = if style.get(Prop::DISPLAY) == Some("-webkit-box") {
+        let display = if style.display() == Some(Display::WebkitBox) {
           "flow-root"
         } else {
           "inline-block"
@@ -1426,14 +1424,12 @@ impl NodePass<'_> {
             && ["range", "file"]
               .iter()
               .any(|kind| node.input_type().eq_ignore_ascii_case(kind))
-          || [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+          || style
+            .overflow()
             .into_iter()
-            .any(|prop| {
-              style
-                .get(prop)
-                .is_some_and(|value| matches!(value, "auto" | "scroll"))
-            })
-          || style.get(Prop::OVERFLOW_Y) == Some("hidden")
+            .flatten()
+            .any(|value| matches!(value, Overflow::Auto | Overflow::Scroll))
+          || style.overflow_y() == Some(Overflow::Hidden)
             && (style.get(Prop::SCROLLBAR_GUTTER)).is_some_and(|value| value.starts_with("stable")))
       {
         if !hovered.is_empty() {
@@ -1534,14 +1530,14 @@ impl NodePass<'_> {
         extra.generated = Some(Rc::new([before, after].map(|cascade| {
           let mut values = derive(cascade).unwrap_or_default();
           if values.contains(Prop::CONTENT) {
-            let display = style.get(Prop::DISPLAY);
+            let display = style.display();
             let flex = matches!(
               display,
-              Some("flex" | "inline-flex" | "grid" | "inline-grid")
+              Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
             );
             blockify(
               &mut values,
-              flex || item && display == Some("contents"),
+              flex || item && display == Some(Display::Contents),
               false,
             );
           }
@@ -1630,8 +1626,8 @@ impl NodePass<'_> {
               || COUNTERS.into_iter().any(|prop| pseudo.contains(prop))
           })
         });
-      let bits = flag(get(Prop::DISPLAY) == "none", DISPLAY_NONE)
-        | flag(get(Prop::DISPLAY) == "contents", DISPLAY_CONTENTS)
+      let bits = flag(style.display() == Some(Display::None), DISPLAY_NONE)
+        | flag(style.display() == Some(Display::Contents), DISPLAY_CONTENTS)
         | flag(
           matches!(get(Prop::VISIBILITY), "hidden" | "collapse"),
           INVISIBLE,

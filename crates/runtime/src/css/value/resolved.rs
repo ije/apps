@@ -1,3 +1,4 @@
+use crate::css::properties::{Display, Overflow, Position as CssPosition};
 use crate::css::value::grammar::{computed, grammar};
 use crate::css::value::specified::math_sum;
 use crate::css::{
@@ -24,6 +25,43 @@ pub(crate) fn resolved(
   let cell = std::cell::OnceCell::new();
   let container = &|| *cell.get_or_init(container);
   let name = &*physical_name(style, name);
+  match name {
+    "display" if style.display() != Some(Display::Other) => {
+      return style
+        .display()
+        .unwrap_or(Display::Inline)
+        .as_str()
+        .to_owned();
+    }
+    "position" if style.position() != Some(CssPosition::Other) => {
+      return style
+        .position()
+        .unwrap_or(CssPosition::Static)
+        .as_str()
+        .to_owned();
+    }
+    "overflow-x" | "overflow-y" => {
+      let [x, y] = style.overflow();
+      let (axis, other) = if name == "overflow-x" { (x, y) } else { (y, x) };
+      let axis = axis.unwrap_or(Overflow::Visible);
+      if axis != Overflow::Other {
+        let axis = match axis {
+          Overflow::Visible | Overflow::Clip
+            if other.is_some_and(|value| !matches!(value, Overflow::Visible | Overflow::Clip)) =>
+          {
+            if axis == Overflow::Visible {
+              Overflow::Auto
+            } else {
+              Overflow::Hidden
+            }
+          }
+          value => value,
+        };
+        return axis.as_str().to_owned();
+      }
+    }
+    _ => {}
+  }
   if name.starts_with("--") {
     return Prop::find(name)
       .and_then(|prop| {
@@ -578,12 +616,7 @@ pub(crate) fn resolved(
     "border-right-width" if none(Prop::BORDER_RIGHT_STYLE) => "0px".into(),
     "border-bottom-width" if none(Prop::BORDER_BOTTOM_STYLE) => "0px".into(),
     "border-left-width" if none(Prop::BORDER_LEFT_STYLE) => "0px".into(),
-    "width" | "height"
-      if size.is_some()
-        && !style
-          .get(Prop::DISPLAY)
-          .is_some_and(|display| display == "inline") =>
-    {
+    "width" | "height" if size.is_some() && style.display() != Some(Display::Inline) => {
       let [width, height] = size.unwrap_or_default();
       let border_box = style.get(Prop::BOX_SIZING) == Some("border-box");
       let [padding, border] = [
@@ -670,7 +703,7 @@ pub(crate) fn resolved(
       }
     }
     // Like Chrome, a box with `display: none` has no transform.
-    "transform" if style.get(Prop::DISPLAY) == Some("none") => "none".into(),
+    "transform" if style.display() == Some(Display::None) => "none".into(),
     // Like Chrome, SVG lengths compute to `px` and a dash list is separated by commas.
     "stroke-width" | "stroke-dashoffset" | "stroke-dasharray" | "r" | "cx" | "cy" | "rx" | "ry"
     | "x" | "y"
@@ -791,12 +824,12 @@ pub(crate) fn resolved(
       .join(", "),
     "overflow-x" | "overflow-y" if matches!(value.as_str(), "visible" | "clip") => {
       let other = if name == "overflow-x" {
-        Prop::OVERFLOW_Y
+        style.overflow_y()
       } else {
-        Prop::OVERFLOW_X
+        style.overflow_x()
       };
-      match style.get(other) {
-        Some(other) if !matches!(other, "visible" | "clip") => {
+      match other {
+        Some(other) if !matches!(other, Overflow::Visible | Overflow::Clip) => {
           if value == "visible" { "auto" } else { "hidden" }.to_owned()
         }
         _ => value,
@@ -1141,8 +1174,8 @@ pub(crate) fn resolved(
         || matches!(name, "width" | "height")
         || matches!(name, "top" | "right" | "bottom" | "left")
           && style
-            .get(Prop::POSITION)
-            .is_some_and(|position| position != "static");
+            .position()
+            .is_some_and(|position| position != CssPosition::Static);
       let mut parts = components(&value, ' ')
         .into_iter()
         .map(|part| {

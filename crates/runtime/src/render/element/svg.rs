@@ -1,6 +1,6 @@
 use super::query::href;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Prop};
 use crate::{
   dom::Document,
   style::{self, ComputedStyles},
@@ -153,7 +153,7 @@ impl SvgSource<'_> {
         continue;
       }
       let value = match prop {
-        Prop::DISPLAY if value != "none" => continue,
+        Prop::DISPLAY if own.display() != Some(Display::None) => continue,
         Prop::CLIP_PATH | Prop::MASK | Prop::FILTER if !value.starts_with("url(") => {
           continue;
         }

@@ -1,6 +1,6 @@
 use super::PageState;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::dom::Document;
 use crate::dom::{LEAVING, TOP_LAYER};
 use crate::style;
@@ -111,7 +111,7 @@ pub(crate) fn hit_test(
           computed
             .values
             .get(id)
-            .is_none_or(|style| style.get(Prop::DISPLAY) != Some("none"))
+            .is_none_or(|style| style.display() != Some(Display::None))
         })
         && std::iter::successors(Some(id), |&id| up(id)).last() == Some(0)
     })
@@ -165,11 +165,7 @@ pub(crate) fn hit_test(
     let Some(style) = computed.values.get(id) else {
       continue;
     };
-    if state.styles.inert(id)
-      || style
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| value == "none")
-    {
+    if state.styles.inert(id) || style.display() == Some(Display::None) {
       continue;
     }
     path.truncate(depth);
@@ -206,9 +202,7 @@ pub(crate) fn hit_test(
     // An out-of-flow box gets only the clip of its containing block, as the renderer draws it. That clip
     // holds the clip of each box between, so a box without a clip keeps it.
     if (clip != screen || ring)
-      && let Some(escape) = style
-        .get(Prop::POSITION)
-        .filter(|&value| matches!(value, "absolute" | "fixed"))
+      && let Some(escape) = style.position().filter(|position| position.is_absolute())
     {
       (clip, ring) = path
         .iter_mut()
@@ -216,7 +210,7 @@ pub(crate) fn hit_test(
         .find_map(|(id, clip, made, ring, _)| {
           let made =
             made.get_or_insert_with(|| crate::render::effects::establishes(&computed.values[*id]));
-          (if escape == "fixed" {
+          (if escape == Position::Fixed {
             made.fixed
           } else {
             made.absolute
@@ -241,20 +235,23 @@ pub(crate) fn hit_test(
           .iter()
           .any(|kind| value.contains(kind))
       }) && !matches!(
-        style.get(Prop::DISPLAY).unwrap_or("inline"),
-        "inline" | "contents"
+        style.display().unwrap_or(Display::Inline),
+        Display::Inline | Display::Contents
       ) || style
         .get(Prop::CONTENT_VISIBILITY)
         .is_some_and(|value| value != "visible")
         && (state.layout.cull.info.get(id))
           .is_some_and(|info| info.flags & crate::render::layout::cull::SKIPS != 0);
-      let axes = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y].map(|prop| {
+      let axes = style.overflow().map(|value| {
         canvas
           || contained
           || drawn != Drawn::Hidden
-            && style
-              .get(prop)
-              .is_some_and(|value| matches!(value, "hidden" | "clip" | "auto" | "scroll"))
+            && value.is_some_and(|value| {
+              matches!(
+                value,
+                Overflow::Hidden | Overflow::Clip | Overflow::Auto | Overflow::Scroll
+              )
+            })
       });
       let clips = canvas
         || drawn != Drawn::Hidden
@@ -311,7 +308,7 @@ pub(crate) fn hit_test(
       // A node without a shape of its own is hidden with the box around it.
       let shapes = &state.geometry.shapes;
       let shape_of = |id: usize| {
-        (shapes.get(&id)).filter(|_| computed.values[id].get(Prop::DISPLAY) != Some("contents"))
+        (shapes.get(&id)).filter(|_| computed.values[id].display() != Some(Display::Contents))
       };
       let shape = shape_of(id).filter(|_| !shapes.is_empty());
       let shown = shapes.is_empty()
@@ -373,9 +370,9 @@ pub(crate) fn hit_test(
         let borders = units.borders(style, size[0]);
         let mut edges = borders;
         let clipped = margin
-          && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y].iter().all(|&prop| {
-            matches!(style.get(prop), Some("clip"))
-              || contained && matches!(style.get(prop), None | Some("visible"))
+          && style.overflow().into_iter().all(|value| {
+            value == Some(Overflow::Clip)
+              || contained && value.is_none_or(|value| value == Overflow::Visible)
           });
         if let Some(value) = style.get(Prop::OVERFLOW_CLIP_MARGIN).filter(|_| clipped)
           && let Some(renderer::ClipMargin { sides, reach }) =
@@ -478,7 +475,7 @@ pub(crate) fn hit_test(
             && backdrop
               .get(Prop::VISIBILITY)
               .is_none_or(|value| value == "visible")
-            && backdrop.get(Prop::DISPLAY) != Some("none")
+            && backdrop.display() != Some(Display::None)
         })
       && x >= 0.
       && y >= 0.
@@ -566,8 +563,8 @@ fn layered(
       .get(Prop::Z_INDEX)
       .is_some_and(|value| value.parse::<i32>().is_ok())
       && parent
-        .and_then(|parent| computed.values.get(parent)?.get(Prop::DISPLAY))
-        .is_some_and(|display| display.ends_with("flex") || display.ends_with("grid"))
+        .and_then(|parent| computed.values.get(parent)?.display())
+        .is_some_and(|display| display.is_flex() || display.is_grid())
 }
 
 // The size of the last box of a path without its transforms, and the point in its space. The center of a box stays

@@ -1,6 +1,6 @@
 // The intrinsic sizes of replaced elements and form controls.
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::dom::Document;
 use crate::style;
 use renderer::{ControlKind, px};
@@ -370,7 +370,7 @@ pub(crate) fn field_size(
     };
     if textarea {
       let bar = match style.get(Prop::SCROLLBAR_WIDTH) {
-        _ if style.get(Prop::OVERFLOW_Y).is_some_and(|v| v == "hidden") => 0.,
+        _ if style.overflow_y() == Some(Overflow::Hidden) => 0.,
         Some("none") => 0.,
         Some("thin") => 14.,
         _ => 16.,
@@ -408,8 +408,8 @@ pub(crate) fn turned(doc: &Document, styles: &style::ComputedStyles, id: usize) 
   (turn.abs() == 1
     && !doc.nodes[id].tag.starts_with('#')
     && !matches!(
-      style.get(Prop::DISPLAY),
-      None | Some("inline" | "none" | "contents")
+      style.display(),
+      None | Some(Display::Inline | Display::None | Display::Contents)
     ))
   .then_some(turn > 0)
 }
@@ -578,7 +578,7 @@ pub(crate) fn legend(
   fieldset: usize,
 ) -> Option<(usize, f32, f32, f32)> {
   // A fieldset without a box of its own has no rendered legend.
-  if styles.values[fieldset].get(Prop::DISPLAY) == Some("contents") {
+  if styles.values[fieldset].display() == Some(Display::Contents) {
     return None;
   }
   // Like Chrome, the first legend that is not floated or absolute, and its top margin doesn't count.
@@ -589,9 +589,9 @@ pub(crate) fn legend(
     .find(|&child| {
       let style = &styles.values[child];
       doc.nodes[child].tag == "legend"
-        && style.get(Prop::DISPLAY) != Some("none")
+        && style.display() != Some(Display::None)
         && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
-        && !matches!(style.get(Prop::POSITION), Some("absolute" | "fixed"))
+        && !style.position().is_some_and(Position::is_absolute)
     })?;
   let (style, units) = (&styles.values[legend], &styles.lengths[legend]);
   let padding = units.edges(style, css::properties::PADDING, 0.);
@@ -636,7 +636,7 @@ pub(crate) fn native_size(kind: ControlKind) -> [f32; 2] {
 pub(crate) fn inside_marker(styles: &style::ComputedStyles, id: usize) -> bool {
   let style = &styles.values[id];
   style.get(Prop::LIST_STYLE_POSITION) == Some("inside")
-    && style.get(Prop::DISPLAY) == Some("list-item")
+    && style.display() == Some(Display::ListItem)
     && style.get(Prop::LIST_STYLE_TYPE) != Some("none")
     && (styles.generated(id))
       .is_none_or(|pseudos| crate::render::inline::drawn(&pseudos[0], style).is_none())

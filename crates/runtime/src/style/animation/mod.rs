@@ -1,3 +1,4 @@
+use crate::css::properties::Display;
 use crate::css::value::timeline::{Scroll, Timeline};
 use crate::css::{properties::Prop, properties::Style};
 use crate::dom::Document;
@@ -678,7 +679,7 @@ impl Motion {
       }) {
         animation.sample(id, styles, now, || &mut out, 1.);
       }
-      if out.get(Prop::DISPLAY).is_some_and(|value| value != "none") {
+      if out.display().is_some_and(|value| value != Display::None) {
         revealed.push(id);
       }
     }
@@ -701,7 +702,7 @@ impl Motion {
       }
     }
     let hiding = |painted: &[bool], id: usize, style: &Style| {
-      style.get(Prop::DISPLAY) == Some("none")
+      style.display() == Some(Display::None)
         && doc
           .nodes
           .get(id)
@@ -723,8 +724,7 @@ impl Motion {
       if Rc::ptr_eq(&self.previous[id], new) {
         continue;
       }
-      if TRANSITIONS.iter().any(|&prop| new.contains(prop))
-        && new.get(Prop::DISPLAY) == Some("none")
+      if TRANSITIONS.iter().any(|&prop| new.contains(prop)) && new.display() == Some(Display::None)
       {
         exits.push(id);
       } else {
@@ -750,10 +750,7 @@ impl Motion {
         .iter()
         .any(|transition| transition.property == Prop::DISPLAY);
       let old = match styles.extras(id).starting.as_ref() {
-        Some(starting)
-          if old.is_empty()
-            || !exiting && old.get(Prop::DISPLAY).is_some_and(|value| value == "none") =>
-        {
+        Some(starting) if old.is_empty() || !exiting && old.display() == Some(Display::None) => {
           starting.clone()
         }
         _ => old,
@@ -761,7 +758,7 @@ impl Motion {
       let shown = painted.get(id) == Some(&true);
       if old.is_empty()
         || !shown && !hiding(&painted, id, new)
-        || !exiting && old.get(Prop::DISPLAY).is_some_and(|value| value == "none")
+        || !exiting && old.display() == Some(Display::None)
         || !TRANSITIONS.iter().any(|&prop| new.contains(prop))
       {
         cancel(&[], events);
@@ -1064,7 +1061,7 @@ impl Motion {
       !values.is_empty()
     });
     for (&id, values) in &animated {
-      if values.get(Prop::DISPLAY) == Some("none") && painted.get(id) == Some(&true) {
+      if values.display() == Some(Display::None) && painted.get(id) == Some(&true) {
         let painted = painted.to_mut();
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
@@ -1121,8 +1118,8 @@ impl Motion {
           !PAINT.contains(&key)
             || key != Prop::COLOR
               && styles.values[**id]
-                .get(Prop::DISPLAY)
-                .is_none_or(|value| matches!(value, "inline" | "contents"))
+                .display()
+                .is_none_or(|value| matches!(value, Display::Inline | Display::Contents))
         })
       })
       .map(|(id, _)| *id)
@@ -1134,7 +1131,7 @@ impl Motion {
       let unseen = painted.get(id) != Some(&true)
         && animated
           .get(&id)
-          .is_none_or(|values| values.get(Prop::DISPLAY) != Some("none"))
+          .is_none_or(|values| values.display() != Some(Display::None))
         || paint && {
           let mut faded = false;
           let mut chain = Some(id);

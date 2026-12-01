@@ -103,6 +103,7 @@ const PLACES: PropSet = PropSet::new(&[
 
 /// Whether anchors or position options place a box with this style.
 pub(crate) fn positions(style: &Style) -> bool {
+  use crate::css::properties::Position;
   let set = |prop: Prop| {
     style
       .get(prop)
@@ -113,7 +114,7 @@ pub(crate) fn positions(style: &Style) -> bool {
     Prop::POSITION_ANCHOR,
     Prop::POSITION_TRY_FALLBACKS,
   ];
-  set(Prop::POSITION).is_some_and(|value| matches!(value, "absolute" | "fixed"))
+  style.position().is_some_and(Position::is_absolute)
     && (placed.into_iter().any(|prop| set(prop).is_some())
       || [Prop::ALIGN_SELF, Prop::JUSTIFY_SELF]
         .into_iter()

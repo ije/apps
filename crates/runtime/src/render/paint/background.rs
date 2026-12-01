@@ -1,6 +1,6 @@
 use super::Effected;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Overflow, Prop};
 use crate::style;
 use renderer::{Child, px};
 use std::{
@@ -935,9 +935,11 @@ pub(crate) fn border_image(
     Some("pixelated" | "crisp-edges")
   );
   // The overflow clip of the box doesn't clip its border image, as for an outline.
-  let clipped = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+  let clipped = style
+    .overflow()
     .into_iter()
-    .any(|prop| style.get(prop).is_some_and(|value| value != "visible"));
+    .flatten()
+    .any(|value| value != Overflow::Visible);
   let view = view.clone();
   // The decoded file, held so that new sizes don't decode it again.
   let held = std::cell::RefCell::new(None);

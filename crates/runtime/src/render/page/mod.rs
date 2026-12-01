@@ -1,6 +1,6 @@
 mod fonts;
 
-use crate::css::properties::Prop;
+use crate::css::properties::{Position, Prop};
 use crate::dom::{ABSENT, Document, Node};
 use crate::style;
 use anyhow::{Context, Result, bail, ensure};
@@ -98,11 +98,10 @@ impl PageState {
               let position = computed
                 .values
                 .get(node as usize)
-                .map_or("static", |style| {
-                  style.get(Prop::POSITION).unwrap_or("static")
-                });
-              !matches!(position, "fixed" | "sticky")
-                && (contains || position != "absolute")
+                .and_then(|style| style.position())
+                .unwrap_or(Position::Static);
+              !matches!(position, Position::Fixed | Position::Sticky)
+                && (contains || position != Position::Absolute)
                 && flat(node as usize)
             }),
         )

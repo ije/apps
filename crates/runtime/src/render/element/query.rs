@@ -2,7 +2,7 @@ use super::Build;
 use super::kept::{Query, hashed};
 use super::margin::viewport_overflow;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::{
   dom::Document,
   style::{self, ComputedStyles},
@@ -136,9 +136,7 @@ pub(super) fn parent_font(
 pub(crate) fn box_parent(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<usize> {
   let mut parent = doc.nodes[id].parent;
   while let Some(ancestor) = parent
-    && styles.values[ancestor]
-      .get(Prop::DISPLAY)
-      .is_some_and(|value| value == "contents")
+    && styles.values[ancestor].display() == Some(Display::Contents)
   {
     parent = doc.nodes[ancestor].parent;
   }
@@ -324,13 +322,13 @@ pub(super) fn static_mark(key: usize, drop: f32, inline: bool) -> renderer::Node
 }
 
 pub(crate) fn positioner(
-  position: &str,
+  position: Position,
   mut ancestors: impl Iterator<Item = usize>,
   mut made: impl FnMut(usize) -> super::super::effects::Establishes,
 ) -> Option<usize> {
   let fixed = match position {
-    "absolute" => false,
-    "fixed" => true,
+    Position::Absolute => false,
+    Position::Fixed => true,
     _ => return None,
   };
   ancestors
@@ -360,13 +358,11 @@ pub(crate) fn scroller(
       };
       escape = next;
       ancestor != 0
-        && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
-          .into_iter()
-          .any(|prop| {
-            styles.values[ancestor]
-              .get(prop)
-              .is_some_and(|value| matches!(value, "auto" | "scroll" | "hidden"))
+        && styles.values[ancestor].overflow().into_iter().any(|axis| {
+          axis.is_some_and(|value| {
+            matches!(value, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
           })
+        })
         && !viewport_overflow(doc, styles, ancestor)
     })
     .unwrap_or(0)
@@ -389,9 +385,9 @@ pub(crate) fn escape_step(styles: &ComputedStyles, node: usize, escape: u8) -> O
       return None;
     }
   }
-  Some(match style.get(Prop::POSITION) {
-    Some("absolute") => 1,
-    Some("fixed") => 2,
+  Some(match style.position() {
+    Some(Position::Absolute) => 1,
+    Some(Position::Fixed) => 2,
     _ => 0,
   })
 }

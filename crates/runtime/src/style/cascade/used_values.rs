@@ -1,4 +1,4 @@
-use crate::css::properties::{Prop, Style};
+use crate::css::properties::{Display, Prop, Style};
 use crate::css::value::tokens::number;
 use crate::css::value::units::{FontUnits, Lengths};
 use crate::dom::Node;
@@ -62,26 +62,26 @@ impl NodePass<'_> {
     let mut role = 0;
     if !node.tag.starts_with('#') {
       let root = node.parent == Some(0);
-      if root && style.get(Prop::DISPLAY) == Some("contents") {
+      if root && style.display() == Some(Display::Contents) {
         style.insert(Prop::DISPLAY, "block");
       }
       blockify(style, item && !table_item || root, table_item);
       let grouped = table_box(parent_role) || matches!(parent_role, 5..=7);
       let display;
-      (role, display) = match style.get(Prop::DISPLAY).unwrap_or("inline") {
-        "table" => (1, "grid"),
-        "inline-table" => (2, "inline-grid"),
+      (role, display) = match style.display().unwrap_or(Display::Inline) {
+        Display::Table => (1, "grid"),
+        Display::InlineTable => (2, "inline-grid"),
         // A `<table>` box holds the anonymous table of its rows.
-        "block" if node.tag == "table" => (3, "grid"),
-        "table-row" if grouped => (ROW, "contents"),
-        "table-row-group" if table_box(parent_role) => (5, "contents"),
-        "table-header-group" if table_box(parent_role) => (HEADER, "contents"),
-        "table-footer-group" if table_box(parent_role) => (FOOTER, "contents"),
-        "table-row" => (10, "grid"),
-        "table-row-group" | "table-footer-group" => (11, "grid"),
-        "table-header-group" => (12, "grid"),
-        "table-cell" => (CELL, "block"),
-        "table-caption" => (CAPTION, "block"),
+        Display::Block if node.tag == "table" => (3, "grid"),
+        Display::TableRow if grouped => (ROW, "contents"),
+        Display::TableRowGroup if table_box(parent_role) => (5, "contents"),
+        Display::TableHeaderGroup if table_box(parent_role) => (HEADER, "contents"),
+        Display::TableFooterGroup if table_box(parent_role) => (FOOTER, "contents"),
+        Display::TableRow => (10, "grid"),
+        Display::TableRowGroup | Display::TableFooterGroup => (11, "grid"),
+        Display::TableHeaderGroup => (12, "grid"),
+        Display::TableCell => (CELL, "block"),
+        Display::TableCaption => (CAPTION, "block"),
         _ => (0, ""),
       };
       if role != 0 {

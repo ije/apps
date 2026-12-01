@@ -16,7 +16,7 @@ pub mod raster;
 mod store;
 pub(crate) mod transition;
 
-use crate::css::properties::Prop;
+use crate::css::properties::Display;
 use crate::style;
 pub(crate) use hud::Hud;
 pub(crate) use inspect::Inspect;
@@ -166,8 +166,8 @@ impl ViewState {
       let inline = doc.nodes[node].tag != "svg"
         && (doc.nodes[node].tag.starts_with('#')
           || styles.values[node]
-            .get(Prop::DISPLAY)
-            .is_none_or(|value| matches!(value, "inline" | "contents")));
+            .display()
+            .is_none_or(|value| matches!(value, Display::Inline | Display::Contents)));
       match doc.nodes[node].parent {
         Some(parent) if inline => node = parent,
         _ => break (!tree.contains(node) && doc.nodes[node].tag != "svg").then_some(None),

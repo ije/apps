@@ -1,6 +1,6 @@
 use crate::render::viewport_overflow;
 use crate::{
-  css::properties::{Prop, Style},
+  css::properties::{Overflow, Prop, Style},
   dom::Document,
   render::{PageState, paint::scrollbar},
 };
@@ -100,9 +100,11 @@ pub(super) fn update(doc: &Document, dom: &mut PageState) -> bool {
     let shown = geometry.mirror_offset(id);
     let at = [-shown.x.0, -shown.y.0];
     let scrolls = |style: &Style| {
-      [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+      style
+        .overflow()
         .into_iter()
-        .any(|prop| (style.get(prop)).is_some_and(|value| !matches!(value, "visible" | "clip")))
+        .flatten()
+        .any(|value| !matches!(value, Overflow::Visible | Overflow::Clip))
     };
     let mut areas = Vec::new();
     let mut stack: Vec<usize> = styles

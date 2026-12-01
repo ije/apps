@@ -23,7 +23,7 @@ use self::query::{
 };
 use super::layout::size::{broken_image, text_field};
 use super::{ViewState, layout::cull};
-use crate::css::properties::Prop;
+use crate::css::properties::{Position, Prop};
 use crate::{dom::Document, style::ComputedStyles};
 use renderer::Child;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -179,11 +179,12 @@ impl<'a> Build<'a> {
       }
       Query::Parent(prop) => hashed(parent_style(doc, styles, id, prop)),
       Query::ParentFont => hashed(parent_font(doc, styles, id)),
+      Query::BodyOverflow => hashed(margin::viewport_overflow(doc, styles, id)),
       Query::FlatParent => {
         let parent = box_parent(doc, styles, id);
         hashed((
           parent,
-          parent.and_then(|parent| styles.values[parent].get(Prop::DISPLAY)),
+          parent.and_then(|parent| styles.values[parent].display()),
         ))
       }
       Query::FlatParentPadding => hashed(box_parent(doc, styles, id).map(|parent| {
@@ -197,7 +198,11 @@ impl<'a> Build<'a> {
       Query::Break => hashed(starts_line(self, id)),
       Query::UserSelect => hashed(styles.user_select[id].0 as u8),
       Query::Positioner(fixed) => hashed(positioner(
-        if fixed { "fixed" } else { "absolute" },
+        if fixed {
+          Position::Fixed
+        } else {
+          Position::Absolute
+        },
         self.ancestors.iter(),
         |ancestor| super::effects::establishes(&styles.values[ancestor]),
       )),

@@ -1,5 +1,5 @@
 use crate::css::{
-  properties::{INSETS, MARGIN, PADDING, Prop, PropSet, Style, Vars},
+  properties::{Display, INSETS, MARGIN, Overflow, PADDING, Position, Prop, PropSet, Style, Vars},
   value::{anchor, units::Lengths},
 };
 use crate::dom::{Document, Geometry};
@@ -483,12 +483,11 @@ impl Cx<'_> {
   }
 
   fn scrolls(&self, id: usize) -> bool {
-    [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+    self.styles.values[id]
+      .overflow()
       .into_iter()
-      .any(|prop| {
-        (self.styles.values[id].get(prop))
-          .is_some_and(|value| matches!(value, "auto" | "scroll" | "hidden"))
-      })
+      .flatten()
+      .any(|value| matches!(value, Overflow::Auto | Overflow::Scroll | Overflow::Hidden))
       && !viewport_overflow(self.doc, self.styles, id)
   }
 
@@ -502,8 +501,8 @@ impl Cx<'_> {
   // The containing block of an out-of-flow box: `None` for the viewport, 0 for the initial containing block.
   fn positioner(&self, id: usize) -> Option<usize> {
     let position = self.styles.values[id]
-      .get(Prop::POSITION)
-      .unwrap_or("static");
+      .position()
+      .unwrap_or(Position::Static);
     let top = self.layer(id).is_some();
     let up = self.up(id).skip(1).filter(|_| !top);
     positioner(position, up, |at| establishes(&self.styles.values[at]))
@@ -602,15 +601,15 @@ impl Cx<'_> {
       let Some(&[x, y, width, height]) = self.dom.geometry.mirror.get(&node) else {
         continue;
       };
-      let position = style.get(Prop::POSITION).unwrap_or("static");
-      if matches!(position, "absolute" | "fixed") || !self.dom.layout.shown(node) {
+      let position = style.position().unwrap_or(Position::Static);
+      if position.is_absolute() || !self.dom.layout.shown(node) {
         continue;
       }
       let units = &self.styles.lengths[node];
       let length = |prop: Prop| style.get(prop).and_then(|value| units.resolve(value, 0.));
       // A relative offset moves the box but not its place in the flow.
       let offset = |start: Prop, end: Prop| match position {
-        "relative" => length(start)
+        Position::Relative => length(start)
           .or_else(|| length(end).map(|end| -end))
           .unwrap_or(0.),
         _ => 0.,
@@ -628,22 +627,21 @@ impl Cx<'_> {
   fn walk(&self, node: usize, block: Option<usize>) -> Option<Chain> {
     let mut scrollers = Vec::new();
     // The last box on the chain, and how it looks for the next one.
-    let (mut inner, mut seek, mut sticky) = (node, "", false);
+    let (mut inner, mut seek, mut sticky) = (node, None, false);
     let mut at = Some(node);
     let found = loop {
       let Some(next) = at else {
-        break block.is_none_or(|outer| outer == 0 && seek != "fixed");
+        break block.is_none_or(|outer| outer == 0 && seek != Some(Position::Fixed));
       };
       let style = &self.styles.values[next];
       // The shapes of an SVG image are no boxes.
-      if next != node && self.doc.nodes[next].tag == "svg"
-        || style.get(Prop::DISPLAY) == Some("none")
+      if next != node && self.doc.nodes[next].tag == "svg" || style.display() == Some(Display::None)
       {
         return None;
       }
       let chain = match seek {
-        "" => true,
-        "fixed" => establishes(style).fixed,
+        None => true,
+        Some(Position::Fixed) => establishes(style).fixed,
         _ => establishes(style).absolute,
       };
       if chain && next != 0 {
@@ -654,16 +652,13 @@ impl Cx<'_> {
           scrollers.push(next);
         }
         inner = next;
-        let position = style.get(Prop::POSITION).unwrap_or("static");
-        sticky |= position == "sticky";
-        seek = match position {
-          "absolute" | "fixed" => position,
-          _ => "",
-        };
+        let position = style.position().unwrap_or(Position::Static);
+        sticky |= position == Position::Sticky;
+        seek = position.is_absolute().then_some(position);
       }
       if self.layer(next).is_some() {
         break match block {
-          Some(0) => seek == "absolute",
+          Some(0) => seek == Some(Position::Absolute),
           block => block.is_none(),
         };
       }
@@ -672,11 +667,11 @@ impl Cx<'_> {
     if !found {
       return None;
     }
-    if block.is_none() && seek != "fixed" && self.layer(inner).is_none() {
+    if block.is_none() && seek != Some(Position::Fixed) && self.layer(inner).is_none() {
       scrollers.push(0);
     }
     Some(Chain {
-      out: (!seek.is_empty()).then_some(inner),
+      out: seek.map(|_| inner),
       scrollers: scrollers.into(),
       top: self
         .up(node)
@@ -1225,8 +1220,7 @@ pub(super) fn update(
       if state.epoch != graph.epoch {
         graph.watch(&cx, id);
       }
-      let flows =
-        !(base.get(Prop::POSITION)).is_some_and(|value| matches!(value, "absolute" | "fixed"));
+      let flows = !base.position().is_some_and(Position::is_absolute);
       if flows {
         // Functions outside out-of-flow boxes give their fallbacks.
         if state.base.as_ref().is_none_or(|old| !Rc::ptr_eq(old, base)) {

@@ -2,7 +2,7 @@ use super::super::Build;
 use super::super::kept::{Query, hashed};
 use super::super::margin::{edge, float_side, run_cuts};
 use super::super::plan::Plan;
-use crate::css::properties::{Prop, Style};
+use crate::css::properties::{Display, Position, Prop, Style};
 use crate::css::value::units::Lengths;
 use crate::dom::Node;
 use crate::render::inline::InlineText;
@@ -24,8 +24,8 @@ pub(super) struct Cx<'a> {
   pub(super) style: &'a Rc<Style>,
   pub(super) units: Lengths,
   pub(super) parsed: &'a Rc<Plan>,
-  pub(super) display: &'a str,
-  pub(super) position: &'a str,
+  pub(super) display: Display,
+  pub(super) position: Position,
   pub(super) containing: [f32; 2],
   pub(super) container: [f32; 2],
   pub(super) pseudo: Option<usize>,
@@ -390,8 +390,8 @@ impl Cx<'_> {
     flow
       && float_side(&styles.values[child]).is_some()
       && styles.values[child]
-        .get(Prop::POSITION)
-        .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+        .position()
+        .is_none_or(|value| !value.is_absolute())
   }
 
   pub(super) fn inline_level(&self, child: usize) -> bool {
@@ -401,12 +401,12 @@ impl Cx<'_> {
       || doc.nodes[child].tag == "br"
       || !floated(child)
         && styles.values[child]
-          .get(Prop::DISPLAY)
-          .is_none_or(|value| value.starts_with("inline"))
+          .display()
+          .is_none_or(Display::is_inline)
         && !crate::render::inline::holds_block_box(doc, styles, child)
       || styles.values[child]
-        .get(Prop::POSITION)
-        .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+        .position()
+        .is_some_and(Position::is_absolute)
   }
 
   fn line_sizes(&self, data: &InlineText) -> bool {
@@ -478,12 +478,12 @@ impl Cx<'_> {
       "#text" | "#comment" => true,
       _ => {
         let own = &styles.values[child];
-        own.get(Prop::DISPLAY) == Some("none")
+        own.display() == Some(Display::None)
                     || inline_level(child)
                         && !floated(child)
                         && own
-                            .get(Prop::POSITION)
-                            .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+                            .position()
+                            .is_none_or(|value| !value.is_absolute())
                     // The text marks the static place of an out-of-flow box.
                     || !self.multicol
                         && crate::render::inline::static_place(own)
@@ -594,7 +594,7 @@ impl Cx<'_> {
   pub(super) fn empty_inline(&self) -> bool {
     let Build { doc, styles, .. } = *self.build;
     let Self { display, node, .. } = *self;
-    display == "inline"
+    display == Display::Inline
       && node.children.iter().all(|&child| {
         doc.nodes[child].tag.starts_with('#')
           && crate::render::inline::makes_no_line(doc, styles, child)
@@ -610,7 +610,7 @@ impl Cx<'_> {
       match kid.tag.as_str() {
         "#text" => kid.text.trim_ascii().is_empty(),
         "#comment" => true,
-        _ => styles.values[child].get(Prop::DISPLAY) == Some("none"),
+        _ => styles.values[child].display() == Some(Display::None),
       }
     })
   }
@@ -728,8 +728,8 @@ impl Cx<'_> {
   /// Whether an `auto` width fills the containing block.
   pub(super) fn fills(&self) -> bool {
     !self.reader.flex_parent
-      && !matches!(self.position, "absolute" | "fixed")
-      && !self.display.starts_with("inline")
+      && !self.position.is_absolute()
+      && !self.display.is_inline()
       && (self.style.get(Prop::FLOAT)).is_none_or(|value| value == "none")
   }
 
@@ -765,7 +765,7 @@ impl Cx<'_> {
         .unwrap_or("normal");
       let tag = self.node.tag.as_str();
       let replaced = cull::replaced(tag) || matches!(tag, "img" | "svg");
-      return !matches!(position, "absolute" | "fixed")
+      return !position.is_absolute()
         && [start, end]
           .iter()
           .all(|&prop| style.get(prop) != Some("auto"))
@@ -776,7 +776,7 @@ impl Cx<'_> {
         .parent(id, Prop::FLEX_DIRECTION)
         .is_some_and(|value| value.starts_with("column"))
         == (axis == 0)
-      && !matches!(position, "absolute" | "fixed")
+      && !position.is_absolute()
       && [start, end]
         .iter()
         .all(|&prop| style.get(prop) != Some("auto"))

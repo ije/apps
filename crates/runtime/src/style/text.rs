@@ -1,6 +1,9 @@
 use super::{FONT_NAMES, Lengths, Style, color, components};
 use crate::css::{
-  properties::Prop, value::color::paint, value::color::rgba, value::font::size_adjust,
+  properties::{Display, Prop},
+  value::color::paint,
+  value::color::rgba,
+  value::font::size_adjust,
 };
 use crate::dom::Document;
 use std::rc::Rc;
@@ -397,8 +400,9 @@ pub(crate) fn text_run(style: &Style, units: &Lengths, len: usize) -> renderer::
 pub(crate) fn plaintext(doc: &Document, styles: &super::ComputedStyles, id: usize) -> bool {
   let block = std::iter::successors(Some(id), |&up| doc.nodes[up].parent).find(|&up| {
     doc.nodes[up].tag != "#text"
-      && (styles.values[up].get(Prop::DISPLAY))
-        .is_some_and(|value| !matches!(value, "inline" | "contents"))
+      && styles.values[up]
+        .display()
+        .is_some_and(|value| !matches!(value, Display::Inline | Display::Contents))
   });
   block.is_some_and(|block| styles.values[block].get(Prop::UNICODE_BIDI) == Some("plaintext"))
 }

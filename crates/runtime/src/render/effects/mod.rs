@@ -5,7 +5,7 @@ pub(crate) mod offset;
 pub(crate) mod transform;
 
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::{css::properties::Style, dom::Document};
 use rustc_hash::FxHashMap;
 
@@ -78,12 +78,12 @@ pub(crate) fn establishes(style: &Style) -> Establishes {
       .any(|&prop| style.get(prop).is_some_and(|value| value != "none"))
   };
   if style
-    .get(Prop::DISPLAY)
-    .is_some_and(|value| matches!(value, "contents" | "none"))
+    .display()
+    .is_some_and(|value| matches!(value, Display::Contents | Display::None))
   {
     return Establishes::default();
   }
-  let position = style.get(Prop::POSITION).unwrap_or("static");
+  let position = style.position().unwrap_or(Position::Static);
   let transformed = set(&TRANSFORM_PROPS);
   let layer = set(&[
     Prop::FILTER,
@@ -110,9 +110,11 @@ pub(crate) fn establishes(style: &Style) -> Establishes {
   let mut preserves = style.get(Prop::TRANSFORM_STYLE) == Some("preserve-3d")
     && !layer
     && opacity(style) >= 1.
-    && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+    && style
+      .overflow()
       .into_iter()
-      .all(|prop| style.get(prop).is_none_or(|value| value == "visible"))
+      .flatten()
+      .all(|value| value == Overflow::Visible)
     && style.get(Prop::CONTAIN).is_none_or(|value| {
       (value.split(' ')).all(|kind| !matches!(kind, "paint" | "strict" | "content"))
     })
@@ -192,14 +194,14 @@ pub(crate) fn establishes(style: &Style) -> Establishes {
       || layer
       || will_stack
       || will_position
-      || matches!(position, "fixed" | "sticky")
-      || position != "static"
+      || matches!(position, Position::Fixed | Position::Sticky)
+      || position != Position::Static
         && style
           .get(Prop::Z_INDEX)
           .is_some_and(|value| value.parse::<i32>().is_ok())
       || masked
       || opacity(style) < 1.,
-    absolute: fixed || will_position || position != "static",
+    absolute: fixed || will_position || position != Position::Static,
     fixed,
     layer,
     transformed,

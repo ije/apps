@@ -6,7 +6,7 @@ use super::super::query::{
 };
 use super::cx::{Cx, Frame};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Position, Prop};
 use crate::render::{
   layout::cull,
   paint::{self, DomBox, Turned, scrollbar},
@@ -141,22 +141,22 @@ pub(super) fn finish(
     });
   }
   let parent_display = parent
-    .and_then(|parent| styles.values[parent].get(Prop::DISPLAY))
-    .unwrap_or("block");
+    .and_then(|parent| styles.values[parent].display())
+    .unwrap_or(Display::Block);
   let axes = [[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]].map(|axis| {
     axis
       .iter()
       .all(|prop| style.get(*prop).is_none_or(|v| v == "auto"))
   });
   let mut follow = None;
-  let unplaced = axes.map(|auto| auto && matches!(position, "absolute" | "fixed"));
+  let unplaced = axes.map(|auto| auto && position.is_absolute());
   if unplaced.contains(&true)
     && !matches!(
       parent_display,
-      "flex" | "inline-flex" | "grid" | "inline-grid"
+      Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
     )
   {
-    let block = !display.starts_with("inline") && !style.contains(Prop::INTERNAL_STATIC_INLINE);
+    let block = !display.is_inline() && !style.contains(Prop::INTERNAL_STATIC_INLINE);
     if block
       && axes[0]
       && let Some(parent) = parent
@@ -185,7 +185,7 @@ pub(super) fn finish(
     el = el.child(renderer::layers(false));
   }
   el = el.children(bars);
-  let sticky = (position == "sticky")
+  let sticky = (position == Position::Sticky)
     .then(|| {
       let store = view.store.borrow();
       let scrolls = &store.page_state(view.id)?.geometry.scroll;
@@ -217,7 +217,7 @@ pub(super) fn finish(
   if hit.is_none()
     && !flex_parent
     && !grid_parent
-    && !display.starts_with("inline")
+    && !display.is_inline()
     && el.style_ref().align_self.is_none()
     && (replaced
       || el.style().aspect_ratio.is_some()
@@ -232,9 +232,9 @@ pub(super) fn finish(
   }
   // An absolute box with both insets of an axis aligns in its inset-modified containing block. Start and end
   // follow the direction of the containing block, and `auto` is `normal`.
-  let rtl_block = matches!(position, "absolute" | "fixed")
-    && super::super::query::rtl(doc, styles, positioner.unwrap_or(0));
-  if hit.is_none() && matches!(position, "absolute" | "fixed") {
+  let rtl_block =
+    position.is_absolute() && super::super::query::rtl(doc, styles, positioner.unwrap_or(0));
+  if hit.is_none() && position.is_absolute() {
     let own = style.get(Prop::DIRECTION) == Some("rtl");
     for (prop, insets, inline) in [
       (Prop::JUSTIFY_SELF, [Prop::LEFT, Prop::RIGHT], true),
@@ -292,7 +292,7 @@ pub(super) fn finish(
   };
   let laid = relative(&el.style_ref().padding).contains(&true);
   let laid_margin = relative(&el.style_ref().margin);
-  let out = matches!(position, "absolute" | "fixed");
+  let out = position.is_absolute();
   let placed_margin = std::array::from_fn(|side| match laid_margin[side] && !out {
     true => f32::NAN,
     false => margin[side],
@@ -315,7 +315,7 @@ pub(super) fn finish(
       // size of the frame, which takes the height of the box in it as its width.
       let fill = reader.flex_parent
         || reader.grid_parent
-        || matches!(style.get(Prop::POSITION), Some("absolute" | "fixed"));
+        || matches!(style.position(), Some(Position::Absolute | Position::Fixed));
       let own = outer.style();
       own.turn = Some(renderer::Turn {
         room: turn.room,
@@ -372,8 +372,8 @@ pub(super) fn finish(
     .get(Prop::Z_INDEX)
     .is_some_and(|value| value != "auto")
     && style
-      .get(Prop::POSITION)
-      .is_some_and(|value| value != "static");
+      .position()
+      .is_some_and(|value| value != Position::Static);
   let flag = |on: bool, flag: u8| if on { flag } else { 0 };
   let style_flags = flag(transformed, paint::STYLE_TRANSFORM)
     | flag(transformed || z_index, paint::STYLE_STACKED)
@@ -397,10 +397,11 @@ pub(super) fn finish(
       paint::STYLE_FILTER,
     )
     | flag(
-      style.get(Prop::POSITION) == Some("fixed"),
+      style.position() == Some(Position::Fixed),
       paint::STYLE_FIXED,
     );
-  let container = positioner.filter(|&block| position == "fixed" || Some(block) != parent_box);
+  let container =
+    positioner.filter(|&block| position == Position::Fixed || Some(block) != parent_box);
   let hooks = DomBox {
     text_clip,
     drawn: node.attrs.contains_key("drawable")
@@ -483,7 +484,7 @@ pub(super) fn finish(
       );
       found.is_some_and(|select| select.1)
     },
-    text: (display == "inline" && !node.tag.starts_with('#'))
+    text: (display == Display::Inline && !node.tag.starts_with('#'))
       .then(|| {
         let mut texts = node.children.iter().copied().filter(|&child| {
           doc.nodes[child].tag == "#text" && !doc.nodes[child].text.trim_ascii().is_empty()
@@ -495,7 +496,7 @@ pub(super) fn finish(
         ))
       })
       .flatten(),
-    leading: (display == "inline" && !node.tag.starts_with('#')).then(|| {
+    leading: (display == Display::Inline && !node.tag.starts_with('#')).then(|| {
       let face = text.face(&parsed.face);
       let [ascent, descent, _] = text
         .line_metrics(face, px(units.font.em * pixel_ratio))
@@ -535,14 +536,14 @@ pub(super) fn finish(
     ids: ids.clone(),
     view: view.clone(),
     sticky,
-    fixed: position == "fixed" && positioner.is_none(),
+    fixed: position == Position::Fixed && positioner.is_none(),
     // Layout places a box in its parent by its insets, so only fixed and sticky boxes and boxes in another
     // containing block keep them.
     inset: [Prop::TOP, Prop::RIGHT, Prop::BOTTOM, Prop::LEFT].map(|prop| {
       let axis = usize::from(matches!(prop, Prop::TOP | Prop::BOTTOM));
       style
         .get(prop)
-        .filter(|_| matches!(position, "sticky" | "fixed") || container.is_some())
+        .filter(|_| matches!(position, Position::Sticky | Position::Fixed) || container.is_some())
         .and_then(|v| units.resolve(v, containing[axis]))
     }),
   };
@@ -578,8 +579,12 @@ pub(super) fn finish(
   )));
   if hit.is_none() {
     let mut flow = clear_bits(style);
-    let placed =
-      !flex_parent && !grid_parent && matches!(position, "static" | "relative" | "sticky");
+    let placed = !flex_parent
+      && !grid_parent
+      && matches!(
+        position,
+        Position::Static | Position::Relative | Position::Sticky
+      );
     let root = node
       .parent
       .is_none_or(|parent| doc.nodes[parent].tag.starts_with('#'));
@@ -600,7 +605,7 @@ pub(super) fn finish(
           && !root
           && (!replaced || matches!(node.tag.as_str(), "progress" | "meter"))
           && !matches!(node.tag.as_str(), "fieldset" | "output")
-          && matches!(display, "block" | "list-item")
+          && matches!(display, Display::Block | Display::ListItem)
           && el.style_ref().overflow.x == renderer::Overflow::Visible
           && el.style_ref().overflow.y == renderer::Overflow::Visible
           && (el.style_ref().flex_direction == renderer::FlexDirection::Column

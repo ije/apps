@@ -1,7 +1,9 @@
 use super::{Ids, clip, establishes, index};
 use crate::css::{
-  properties::Prop, properties::Style, value::shape, value::shape::Op, value::shape::Shape,
-  value::shape::Shaped, value::shape::Track, value::tokens::components, value::units::Lengths,
+  properties::{Display, Position, Prop, Style},
+  value::shape::{self, Op, Shape, Shaped, Track},
+  value::tokens::components,
+  value::units::Lengths,
 };
 use crate::dom::Document;
 use crate::render::PageState;
@@ -145,16 +147,16 @@ fn container(
 ) -> Option<([f32; 2], [f32; 2], Option<usize>)> {
   let styles = state.styles.last()?;
   let mut up = state.styles.walk.parent(id).map(|node| node as usize);
-  let position = style.get(Prop::POSITION).unwrap_or("static");
+  let position = style.position().unwrap_or(Position::Static);
   while let Some(node) = up {
     let style = styles.values.get(node)?;
     let found = !doc.nodes[node].tag.starts_with('#')
       && match position {
-        "fixed" => establishes(style).fixed,
-        "absolute" => establishes(style).absolute,
+        Position::Fixed => establishes(style).fixed,
+        Position::Absolute => establishes(style).absolute,
         _ => !matches!(
-          style.get(Prop::DISPLAY).unwrap_or("inline"),
-          "inline" | "contents"
+          style.display().unwrap_or(Display::Inline),
+          Display::Inline | Display::Contents
         ),
       };
     if found {

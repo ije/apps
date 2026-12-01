@@ -4,7 +4,7 @@ use super::super::query::{href, uses};
 use super::super::svg::{SVG_SOURCE, SvgSource, svg_layer};
 use super::cx::Cx;
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Overflow, Prop};
 use crate::render::layout::size::dimension;
 use crate::style::{self};
 use renderer::{Child, px};
@@ -87,7 +87,7 @@ pub(super) fn svg_box(
   // 300 by 150.
   let available = || {
     let margins = units.edges(style, css::properties::MARGIN, containing[0]);
-    let insets = if matches!(position, "absolute" | "fixed") {
+    let insets = if position.is_absolute() {
       [Prop::LEFT, Prop::RIGHT].map(|prop| {
         style
           .get(prop)
@@ -325,9 +325,10 @@ pub(super) fn svg_box(
     false => el.w(px(width)).h(px(height)),
   };
   // As in Chrome, an `<svg>` with `overflow: visible` paints outside its box.
-  let spill = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+  let spill = style
+    .overflow()
     .into_iter()
-    .all(|prop| style.get(prop).is_none_or(|value| value == "visible"));
+    .all(|axis| axis.is_none_or(|value| value == Overflow::Visible));
   content_layers.push(svg_layer(
     id,
     true,

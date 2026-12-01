@@ -1,4 +1,5 @@
 use super::display;
+use crate::css::properties::Display;
 use crate::css::properties::Prop;
 use crate::dom::Document;
 use crate::render::PageState;
@@ -229,15 +230,16 @@ fn caret_text(
     if current.tag.starts_with('#') && node != root {
       continue;
     }
-    let display = display(computed, node, style.get(Prop::DISPLAY).unwrap_or("inline"));
+    let display =
+      display(computed, node).unwrap_or_else(|| style.display().unwrap_or(Display::Inline));
     let host = current.content_editable();
     if node != root && !editable && host == Some(true) {
       caret.skip_editable();
     }
-    if node != root && (display == "none" || !editable && host == Some(true)) {
+    if node != root && (display == Display::None || !editable && host == Some(true)) {
       continue;
     }
-    let block = node != root && !display.starts_with("inline") && display != "contents";
+    let block = node != root && !display.is_inline() && display != Display::Contents;
     let atom = node != root
       && (editable && host == Some(false)
         || matches!(
@@ -343,20 +345,21 @@ fn rendered_text(
     };
     let current = &doc.nodes[node];
     let style = &computed.values[node];
-    let display = display(computed, node, style.get(Prop::DISPLAY).unwrap_or("inline"));
+    let display =
+      display(computed, node).unwrap_or_else(|| style.display().unwrap_or(Display::Inline));
     // The UA sheet hides the options of a drop-down select that are not chosen, but innerText lists them.
-    let display = if display == "none"
+    let display = if display == Display::None
       && matches!(current.tag.as_str(), "option" | "optgroup")
       && computed.flags[node] & style::AGENT_DISPLAY != 0
       && !current.attrs.contains_key("hidden")
     {
-      "block"
+      Display::Block
     } else {
       display
     };
     // Replaced elements draw no children, so their text is not rendered.
     if node != root
-      && (display == "none"
+      && (display == Display::None
         || matches!(
           current.tag.as_str(),
           "textarea" | "canvas" | "video" | "audio" | "iframe" | "terminal"
@@ -424,14 +427,20 @@ fn rendered_text(
       }
       continue;
     }
-    let required = if display == "contents" {
+    let required = if display == Display::Contents {
       0
     } else if current.tag == "p" {
       2
     } else if blockified
       || matches!(
         display,
-        "block" | "list-item" | "flex" | "grid" | "table" | "flow-root" | "table-caption"
+        Display::Block
+          | Display::ListItem
+          | Display::Flex
+          | Display::Grid
+          | Display::Table
+          | Display::FlowRoot
+          | Display::TableCaption
       )
     {
       1
@@ -447,13 +456,13 @@ fn rendered_text(
       (rows, cells) = (false, false);
     }
     match display {
-      "table-row" => {
+      Display::TableRow => {
         if rows && inside {
           push(&mut text, &mut breaks, &mut space, '\n');
         }
         (rows, cells) = (true, false);
       }
-      "table-cell" => {
+      Display::TableCell => {
         if cells && inside {
           push(&mut text, &mut breaks, &mut space, '\t');
         }
@@ -465,7 +474,7 @@ fn rendered_text(
       continue;
     }
     let blockify =
-      display.ends_with("flex") || display.ends_with("grid") || display == "contents" && blockified;
+      display.is_flex() || display.is_grid() || display == Display::Contents && blockified;
     pending.extend(
       state
         .styles

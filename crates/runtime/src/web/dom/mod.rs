@@ -1,3 +1,4 @@
+use crate::css::properties::Display;
 mod css;
 pub(crate) mod geometry;
 mod media;
@@ -162,11 +163,9 @@ pub fn call(
   }
 }
 
-fn display<'a>(computed: &style::ComputedStyles, id: usize, value: &'a str) -> &'a str {
-  match style::role(computed, id) {
-    0 => value,
-    role => style::TABLE_DISPLAYS[role as usize],
-  }
+fn display(computed: &style::ComputedStyles, id: usize) -> Option<Display> {
+  let role = style::role(computed, id);
+  (role != 0).then(|| style::TABLE_DISPLAYS[role as usize])
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use super::display;
 use crate::css;
 use crate::css::properties::Prop;
+use crate::css::properties::{Display, Position};
 use crate::dom::Document;
 use crate::render::PageState;
 use crate::style;
@@ -634,7 +635,7 @@ pub(super) fn computed(
       }
       edges
     };
-  let position = style.get(Prop::POSITION).unwrap_or("static");
+  let position = style.position().unwrap_or(Position::Static);
   // The containing block: the parent's content box, or for positioned boxes the padding box of the
   // nearest positioned or transformed ancestor. `None` is the viewport.
   // `::before` and `::after` are children of their element.
@@ -645,15 +646,17 @@ pub(super) fn computed(
     doc.nodes[id].parent
   };
   let block = match position {
-    "fixed" => None,
-    "absolute" => std::iter::successors(start, |&node| doc.nodes[node].parent).find(|&node| {
-      styles.values[node]
-        .get(Prop::POSITION)
-        .is_some_and(|value| value != "static")
-        || styles.values[node]
-          .get(Prop::TRANSFORM)
-          .is_some_and(|value| value != "none")
-    }),
+    Position::Fixed => None,
+    Position::Absolute => {
+      std::iter::successors(start, |&node| doc.nodes[node].parent).find(|&node| {
+        styles.values[node]
+          .position()
+          .is_some_and(|value| value != Position::Static)
+          || styles.values[node]
+            .get(Prop::TRANSFORM)
+            .is_some_and(|value| value != "none")
+      })
+    }
     _ => start,
   }
   .and_then(|node| {
@@ -664,7 +667,7 @@ pub(super) fn computed(
       .layout
       .content_size(node)
       .unwrap_or([rect[2] - outer[1] - outer[3], rect[3] - outer[0] - outer[2]]);
-    let padding = if position == "absolute" {
+    let padding = if position == Position::Absolute {
       edges(style, units, inner[0], false)
     } else {
       [0.; 4]
@@ -678,24 +681,22 @@ pub(super) fn computed(
   })
   .unwrap_or([0., 0., viewport[0], viewport[1]]);
   // A grid item takes percentages from its grid area.
-  let area = (!generated
-    && !matches!(position, "absolute" | "fixed")
-    && !style::table_part(doc, &styles, id))
-  .then(|| {
-    // The box parent, past `display: contents` boxes.
-    std::iter::successors(
-      state.tree.flat_parent(doc, &styles.children, id),
-      |&parent| state.tree.flat_parent(doc, &styles.children, parent),
-    )
-    .find(|&parent| styles.values[parent].get(Prop::DISPLAY) != Some("contents"))
-  })
-  .flatten()
-  .and_then(|grid| state.layout.grid_area(grid, id));
+  let area = (!generated && !position.is_absolute() && !style::table_part(doc, &styles, id))
+    .then(|| {
+      // The box parent, past `display: contents` boxes.
+      std::iter::successors(
+        state.tree.flat_parent(doc, &styles.children, id),
+        |&parent| state.tree.flat_parent(doc, &styles.children, parent),
+      )
+      .find(|&parent| styles.values[parent].display() != Some(Display::Contents))
+    })
+    .flatten()
+    .and_then(|grid| state.layout.grid_area(grid, id));
   let mut block = area.map_or(block, |[width, height]| [block[0], block[1], width, height]);
   let inline = !doc.nodes[id].tag.starts_with('#')
     && style
-      .get(Prop::DISPLAY)
-      .is_none_or(|display| display == "inline")
+      .display()
+      .is_none_or(|display| display == Display::Inline)
     && !matches!(
       doc.nodes[id].tag.as_str(),
       "img"
@@ -717,7 +718,7 @@ pub(super) fn computed(
   let mut pseudo_box = (generated
     && !inline
     && shown(id)
-    && !matches!(style.get(Prop::DISPLAY), Some("none" | "contents"))
+    && !matches!(style.display(), Some(Display::None | Display::Contents))
     && style
       .get(Prop::CONTENT)
       .is_some_and(|content| !matches!(content, "none" | "normal")))
@@ -772,8 +773,8 @@ pub(super) fn computed(
   let flow = start.is_some_and(|parent| style::table_box(style::role(&styles, parent)))
     || parent.is_none_or(|parent| {
       parent
-        .get(Prop::DISPLAY)
-        .is_none_or(|display| !display.ends_with("flex") && !display.ends_with("grid"))
+        .display()
+        .is_none_or(|display| !display.is_flex() && !display.is_grid())
     });
   let value = |name: &str| -> String {
     if name.starts_with("-internal-") {
@@ -799,8 +800,8 @@ pub(super) fn computed(
       };
     }
     match (&*name, value.as_str()) {
-      ("display", display_value) if pseudo.is_empty() => {
-        display(&styles, id, display_value).to_owned()
+      ("display", _) if pseudo.is_empty() => {
+        display(&styles, id).map_or(value, |display| display.as_str().to_owned())
       }
       ("gap" | "row-gap" | "column-gap", _) if style::table_box(style::role(&styles, id)) => {
         "normal".to_owned()
@@ -810,12 +811,12 @@ pub(super) fn computed(
       ("transform", transform)
         if transform != "none"
           && size.is_none()
-          && (style.get(Prop::DISPLAY) == Some("contents")
+          && (style.display() == Some(Display::Contents)
             || std::iter::successors(
               state.tree.flat_parent(doc, &styles.children, id),
               |&node| state.tree.flat_parent(doc, &styles.children, node),
             )
-            .any(|node| styles.values[node].get(Prop::DISPLAY) == Some("none"))) =>
+            .any(|node| styles.values[node].display() == Some(Display::None))) =>
       {
         "none".to_owned()
       }
@@ -847,7 +848,7 @@ pub(super) fn computed(
       }
       ("min-width" | "min-height", "auto") if flow => "0px".to_owned(),
       ("top" | "right" | "bottom" | "left", "auto")
-        if position != "static" && position != "sticky" =>
+        if position != Position::Static && position != Position::Sticky =>
       {
         let (opposite, axis) = match &*name {
           "top" => ("bottom", 1),
@@ -855,7 +856,7 @@ pub(super) fn computed(
           "left" => ("right", 0),
           _ => ("left", 0),
         };
-        if position == "relative" {
+        if position == Position::Relative {
           let other = get(opposite);
           return match other
             .strip_suffix("px")
@@ -907,7 +908,7 @@ pub(super) fn computed(
         )
       }
       ("margin-left" | "margin-right", "auto") if size.is_some() => {
-        if !flow || position == "absolute" || position == "fixed" {
+        if !flow || position.is_absolute() {
           return "0px".to_owned();
         }
         let left = name == "margin-left";
@@ -1021,17 +1022,14 @@ pub(super) fn computed(
       ("grid-template-columns" | "grid-template-rows", _)
         if value.starts_with("subgrid")
           && size.is_some()
-          && style
-            .get(Prop::DISPLAY)
-            .is_some_and(|display| display.ends_with("grid")) =>
+          && style.display().is_some_and(Display::is_grid) =>
       {
         let box_parent = std::iter::successors(start, |&node| doc.nodes[node].parent)
-          .find(|&node| styles.values[node].get(Prop::DISPLAY) != Some("contents"));
+          .find(|&node| styles.values[node].display() != Some(Display::Contents));
         let subgrid = box_parent.is_some_and(|parent| {
           style::role(&styles, parent) == 0
-            && (styles.values[parent].get(Prop::DISPLAY))
-              .is_some_and(|display| display.ends_with("grid"))
-        }) && !matches!(position, "absolute" | "fixed")
+            && (styles.values[parent].display()).is_some_and(Display::is_grid)
+        }) && !position.is_absolute()
           && style.get(Prop::CONTAIN).is_none_or(|value| {
             !["layout", "paint", "strict", "content"]
               .iter()
@@ -1063,9 +1061,7 @@ pub(super) fn computed(
       ("grid-template-columns" | "grid-template-rows", _)
         if size.is_some()
           && value != "subgrid"
-          && style
-            .get(Prop::DISPLAY)
-            .is_some_and(|display| display.ends_with("grid")) =>
+          && style.display().is_some_and(Display::is_grid) =>
       {
         let Some(tracks) = state.layout.tracks(id) else {
           return value;

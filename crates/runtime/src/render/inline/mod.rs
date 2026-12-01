@@ -1,3 +1,4 @@
+use crate::css::properties::{Display, Overflow, Position};
 use crate::css::{
   properties::BORDERS, properties::MARGIN, properties::PADDING, properties::Prop,
   properties::Style, value::color::color, value::color::paint, value::color::rgba,
@@ -125,9 +126,7 @@ pub(crate) struct InlineBox {
 
 /// An absolute or fixed box with an inset on both axes, which needs no static place in a line.
 pub(crate) fn placed_out_of_flow(style: &Style) -> bool {
-  style
-    .get(Prop::POSITION)
-    .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+  style.position().is_some_and(Position::is_absolute)
     && [[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]]
       .iter()
       .all(|axis| {
@@ -139,14 +138,14 @@ pub(crate) fn placed_out_of_flow(style: &Style) -> bool {
 
 /// Whether an out-of-flow box takes a static place. Its text has a mark there, which the box follows.
 pub(crate) fn static_place(style: &Style) -> bool {
-  matches!(style.get(Prop::POSITION), Some("absolute" | "fixed")) && !placed_out_of_flow(style)
+  style.position().is_some_and(Position::is_absolute) && !placed_out_of_flow(style)
 }
 
 /// The content of a `::before` or `::after` that takes part in layout. Like Chrome, a plain inline one with an empty
 /// string makes no line and leaves the boxes beside it as they are.
 pub(crate) fn drawn<'a>(pseudo: &'a Style, parent: &Style) -> Option<&'a str> {
   let content = pseudo.get(Prop::CONTENT)?;
-  if matches!(content, "none" | "normal") || pseudo.get(Prop::DISPLAY) == Some("none") {
+  if matches!(content, "none" | "normal") || pseudo.display() == Some(Display::None) {
     return None;
   }
   let same = |prop: Prop| {
@@ -156,16 +155,16 @@ pub(crate) fn drawn<'a>(pseudo: &'a Style, parent: &Style) -> Option<&'a str> {
   };
   let unset = |prop: Prop, initial: &str| pseudo.get(prop).is_none_or(|value| value == initial);
   let hollow = matches!(content, "\"\"" | "''")
-    && unset(Prop::DISPLAY, "inline")
+    && pseudo
+      .display()
+      .is_none_or(|display| display == Display::Inline)
     && unset(Prop::FLOAT, "none")
     && unset(Prop::VERTICAL_ALIGN, "baseline")
     && unset(Prop::BOX_SHADOW, "none")
     && pseudo
       .get(Prop::OUTLINE_STYLE)
       .is_none_or(|value| value == "none")
-    && pseudo
-      .get(Prop::POSITION)
-      .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+    && pseudo.position().is_none_or(|value| !value.is_absolute())
     && [Prop::FONT_FAMILY, Prop::FONT_SIZE, Prop::LINE_HEIGHT]
       .into_iter()
       .all(same)
@@ -220,7 +219,7 @@ pub(crate) fn static_after(styles: &ComputedStyles, id: usize) -> bool {
       && after
         .get(Prop::CONTENT)
         .is_some_and(|value| !matches!(value, "none" | "normal"))
-      && after.get(Prop::DISPLAY) != Some("none")
+      && after.display() != Some(Display::None)
   })
 }
 
@@ -275,14 +274,14 @@ fn layered(doc: &Document, styles: &ComputedStyles, node: usize) -> bool {
   while let Some(node) = pending.pop() {
     let style = &styles.values[node];
     if doc.nodes[node].tag.starts_with('#')
-      || style.get(Prop::DISPLAY) == Some("none")
+      || style.display() == Some(Display::None)
       || placed_out_of_flow(style)
     {
       continue;
     }
     if style
-      .get(Prop::POSITION)
-      .is_some_and(|value| value != "static")
+      .position()
+      .is_some_and(|value| value != Position::Static)
       || style.get(Prop::OPACITY).is_some_and(|value| value != "1")
       || style.get(Prop::ISOLATION) == Some("isolate")
       || style
@@ -324,17 +323,11 @@ pub(crate) fn makes_no_line(doc: &Document, styles: &ComputedStyles, id: usize) 
     }
     _ => {}
   }
-  if style.get(Prop::DISPLAY) == Some("none")
-    || style
-      .get(Prop::POSITION)
-      .is_some_and(|value| matches!(value, "absolute" | "fixed"))
-  {
+  if style.display() == Some(Display::None) || style.position().is_some_and(Position::is_absolute) {
     return true;
   }
   let units = &styles.lengths[id];
-  style
-    .get(Prop::DISPLAY)
-    .is_none_or(|value| value == "inline")
+  style.display().is_none_or(|value| value == Display::Inline)
     && !generates(styles, id)
     && [PADDING, MARGIN].into_iter().all(|edges| {
       let [_, right, _, left] = units.edges(style, edges, 0.);
@@ -378,8 +371,8 @@ pub(crate) fn holds_block_box(doc: &Document, styles: &ComputedStyles, id: usize
     let tag = doc.nodes[id].tag.as_str();
     !tag.starts_with('#')
       && styles.values[id]
-        .get(Prop::DISPLAY)
-        .is_none_or(|value| value == "inline")
+        .display()
+        .is_none_or(|value| value == Display::Inline)
       && !matches!(
         tag,
         "svg"
@@ -411,25 +404,23 @@ pub(crate) fn holds_block_box(doc: &Document, styles: &ComputedStyles, id: usize
     let style = &styles.values[child];
     if doc.nodes[child].tag.starts_with('#')
       || doc.nodes[child].tag == "br"
-      || style
-        .get(Prop::POSITION)
-        .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+      || style.position().is_some_and(Position::is_absolute)
       || style.get(Prop::FLOAT).is_some_and(|value| value != "none")
     {
       continue;
     }
-    match style.get(Prop::DISPLAY) {
-      Some("none") => {}
+    match style.display() {
+      Some(Display::None) => {}
       _ if inline(child)
         && pseudo_blocks(styles, child).is_some_and(|blocks| blocks != [false; 2]) =>
       {
         return true;
       }
-      value if value == Some("contents") || inline(child) => stack.push(std::mem::replace(
+      value if value == Some(Display::Contents) || inline(child) => stack.push(std::mem::replace(
         &mut children,
         doc.nodes[child].children.iter(),
       )),
-      Some(value) if !value.starts_with("inline") => return true,
+      Some(value) if !value.is_inline() => return true,
       _ => {}
     }
   }
@@ -442,10 +433,10 @@ pub(crate) fn spliced(doc: &Document, styles: &ComputedStyles, id: usize) -> boo
   holds_block_box(doc, styles, id)
     && pseudo_blocks(styles, id).is_some()
     && line_block(doc, styles, id).is_some_and(|block| {
-      let display = styles.values[block].get(Prop::DISPLAY).unwrap_or("block");
-      !display.contains("flex")
-        && !display.contains("grid")
-        && (!display.starts_with("table") || matches!(display, "table-cell" | "table-caption"))
+      let display = styles.values[block].display().unwrap_or(Display::Block);
+      !display.is_flex()
+        && !display.is_grid()
+        && (!display.is_table() || matches!(display, Display::TableCell | Display::TableCaption))
     })
 }
 
@@ -505,16 +496,14 @@ pub(crate) fn pseudo_blocks(styles: &ComputedStyles, id: usize) -> Option<[bool;
   };
   let mut blocks = [false; 2];
   for (block, pseudo) in blocks.iter_mut().zip(pseudos.iter()) {
-    let display = pseudo.get(Prop::DISPLAY).unwrap_or("inline");
+    let display = pseudo.display().unwrap_or(Display::Inline);
     if drawn(pseudo, &styles.values[id]).is_none() {
       continue;
     }
-    if display.starts_with("inline")
-      || display == "contents"
+    if display.is_inline()
+      || display == Display::Contents
       || pseudo.get(Prop::FLOAT).is_some_and(|value| value != "none")
-      || pseudo
-        .get(Prop::POSITION)
-        .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+      || pseudo.position().is_some_and(Position::is_absolute)
     {
       return None;
     }
@@ -526,7 +515,7 @@ pub(crate) fn pseudo_blocks(styles: &ComputedStyles, id: usize) -> Option<[bool;
 /// The box that holds the lines of `id`, past `display: contents` and spliced inline boxes.
 pub(crate) fn line_block(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<usize> {
   let mut up = doc.nodes[id].parent?;
-  while styles.values[up].get(Prop::DISPLAY) == Some("contents") || spliced(doc, styles, up) {
+  while styles.values[up].display() == Some(Display::Contents) || spliced(doc, styles, up) {
     up = doc.nodes[up].parent?;
   }
   Some(up)
@@ -539,8 +528,8 @@ pub(crate) fn own_box(doc: &Document, styles: &ComputedStyles, id: usize) -> boo
   let style = &styles.values[id];
   if node.tag.starts_with('#')
     || style
-      .get(Prop::DISPLAY)
-      .is_some_and(|value| value != "inline")
+      .display()
+      .is_some_and(|value| value != Display::Inline)
     || matches!(
       node.tag.as_str(),
       "img"
@@ -568,8 +557,8 @@ pub(crate) fn own_box(doc: &Document, styles: &ComputedStyles, id: usize) -> boo
   std::iter::successors(node.parent, |&up| doc.nodes[up].parent)
     .find(|&up| {
       styles.values[up]
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| !matches!(value, "inline" | "contents"))
+        .display()
+        .is_some_and(|value| !matches!(value, Display::Inline | Display::Contents))
         && !spliced(doc, styles, up)
     })
     .is_none_or(|block| splits(style, &styles.values[block]))
@@ -596,7 +585,7 @@ pub(crate) fn splits(style: &Rc<Style>, parent: &Rc<Style>) -> bool {
         && parent.value(key) != Some(value)
         && !(key == Prop::OPACITY && groups(style))
         && !(key == Prop::POSITION
-          && &**value == "relative"
+          && style.position() == Some(Position::Relative)
           && [
             Prop::TOP,
             Prop::RIGHT,
@@ -781,8 +770,8 @@ pub(crate) fn around(
 pub(crate) fn inline_parent(doc: &Document, styles: &ComputedStyles, id: usize) -> bool {
   !doc.nodes[id].tag.starts_with('#')
     && styles.values[id]
-      .get(Prop::DISPLAY)
-      .is_none_or(|value| matches!(value, "inline" | "contents"))
+      .display()
+      .is_none_or(|value| matches!(value, Display::Inline | Display::Contents))
     && !holds_block_box(doc, styles, id)
 }
 
@@ -800,19 +789,11 @@ pub(crate) fn ends_with_space(doc: &Document, styles: &ComputedStyles, id: usize
     }
     _ => {}
   }
-  if style.get(Prop::DISPLAY) == Some("none")
-    || style
-      .get(Prop::POSITION)
-      .is_some_and(|value| matches!(value, "absolute" | "fixed"))
-  {
+  if style.display() == Some(Display::None) || style.position().is_some_and(Position::is_absolute) {
     return None;
   }
   if !inline_parent(doc, styles, id) {
-    return Some(
-      style
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| !value.starts_with("inline")),
-    );
+    return Some(style.display().is_some_and(|value| !value.is_inline()));
   }
   (node.children.iter().rev()).find_map(|&child| ends_with_space(doc, styles, child))
 }
@@ -840,9 +821,7 @@ pub(crate) fn inline_after(doc: &Document, styles: &ComputedStyles, mut id: usiz
       return node.tag == "#text"
         || !node.tag.starts_with('#')
           && node.tag != "br"
-          && styles.values[next]
-            .get(Prop::DISPLAY)
-            .is_none_or(|value| value.starts_with("inline"))
+          && styles.values[next].display().is_none_or(Display::is_inline)
           && !holds_block_box(doc, styles, next);
     }
     match parent.filter(|&parent| inline_parent(doc, styles, parent)) {
@@ -869,8 +848,8 @@ fn embedding(
   for up in ups {
     let style = &styles.values[up];
     let inline = style
-      .get(Prop::DISPLAY)
-      .is_none_or(|value| matches!(value, "inline" | "contents"));
+      .display()
+      .is_none_or(|value| matches!(value, Display::Inline | Display::Contents));
     if let Some(value) = style.get(Prop::UNICODE_BIDI) {
       let rtl = style.get(Prop::DIRECTION) == Some("rtl");
       let pick = |ltr, other| if rtl { other } else { ltr };
@@ -928,13 +907,9 @@ pub(crate) fn inline_text(
     styles.generated(id).is_some_and(|pseudos| {
       pseudos.iter().any(|pseudo| {
         drawn(pseudo, parent).is_some()
-          && pseudo
-            .get(Prop::DISPLAY)
-            .is_none_or(|value| value.starts_with("inline"))
+          && pseudo.display().is_none_or(Display::is_inline)
           && pseudo.get(Prop::FLOAT).is_none_or(|value| value == "none")
-          && !pseudo
-            .get(Prop::POSITION)
-            .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+          && !pseudo.position().is_some_and(Position::is_absolute)
       })
     })
   };
@@ -944,21 +919,21 @@ pub(crate) fn inline_text(
       "select" | "optgroup" | "progress" | "meter"
     )
     || parent
-      .get(Prop::DISPLAY)
-      .is_some_and(|value| matches!(value, "grid" | "flex" | "inline-flex" | "inline-grid"))
+      .display()
+      .is_some_and(|value| value.is_grid() || value.is_flex())
   {
     return None;
   }
   // The parent box, past `display: contents` elements.
   let item = std::iter::successors(doc.nodes[id].parent, |&up| doc.nodes[up].parent)
-    .map(|up| styles.values[up].get(Prop::DISPLAY).unwrap_or("inline"))
-    .find(|value| *value != "contents")
-    .is_some_and(|value| value.ends_with("flex") || value.ends_with("grid"));
+    .map(|up| styles.values[up].display().unwrap_or(Display::Inline))
+    .find(|value| *value != Display::Contents)
+    .is_some_and(|value| value.is_flex() || value.is_grid());
   // A text node or an inline box built alone shares its line with the inline siblings around it.
   let shares = own
     || parent
-      .get(Prop::DISPLAY)
-      .is_none_or(|value| value == "inline");
+      .display()
+      .is_none_or(|value| value == Display::Inline);
   let alone = shares && !item;
   // Like CSS, a space at the end stays when inline content follows in the line, and the next part drops its own.
   let trailing = alone && inline_after(doc, styles, id);
@@ -973,8 +948,8 @@ pub(crate) fn inline_text(
   let mut atoms: Vec<Atom> = Vec::new();
   let atomic_allowed = !own
     && !parent
-      .get(Prop::DISPLAY)
-      .is_some_and(|value| value.ends_with("flex") || value.ends_with("grid"));
+      .display()
+      .is_some_and(|value| value.is_flex() || value.is_grid());
   let mut opening = 0f32;
   let mut leads: Vec<(f32, Option<(usize, f32)>)> = Vec::new();
   // The static places, with the run that comes next and the edges that are open before it.
@@ -1005,17 +980,15 @@ pub(crate) fn inline_text(
   let parts: [Option<(String, bool)>; 2] = [0, 1].map(|index| {
     let pseudo = &styles.generated(id).filter(|_| atomic_allowed)?[index];
     let content = drawn(pseudo, parent)?;
-    let display = pseudo.get(Prop::DISPLAY).unwrap_or("inline");
-    if !display.starts_with("inline")
+    let display = pseudo.display().unwrap_or(Display::Inline);
+    if !display.is_inline()
       || pseudo.get(Prop::FLOAT).is_some_and(|value| value != "none")
-      || pseudo
-        .get(Prop::POSITION)
-        .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+      || pseudo.position().is_some_and(Position::is_absolute)
     {
       return None;
     }
     let units = &styles.lengths[id];
-    let boxed = display != "inline"
+    let boxed = display != Display::Inline
       || [PADDING, MARGIN]
         .iter()
         .any(|edges| units.edges(pseudo, *edges, 0.) != [0.; 4])
@@ -1029,8 +1002,8 @@ pub(crate) fn inline_text(
         .is_some_and(|value| value != "baseline")
       || pseudo.get(Prop::OPACITY).is_some_and(|value| value != "1")
       || pseudo
-        .get(Prop::POSITION)
-        .is_some_and(|value| value != "static")
+        .position()
+        .is_some_and(|value| value != Position::Static)
       || [
         Prop::BACKGROUND_IMAGE,
         Prop::BOX_SHADOW,
@@ -1154,7 +1127,7 @@ pub(crate) fn inline_text(
     .filter(|&up| {
       up != node
         && !doc.nodes[up].tag.starts_with('#')
-        && styles.values[up].get(Prop::DISPLAY) != Some("contents")
+        && styles.values[up].display() != Some(Display::Contents)
         && fades(&styles.values[up])
         || cuts.iter().any(|(cut, _)| *cut == up)
     })
@@ -1227,16 +1200,14 @@ pub(crate) fn inline_text(
       let style = &styles.values[child];
       let units = styles.lengths[child];
       if node.tag == "#comment"
-        || !node.tag.starts_with('#') && style.get(Prop::DISPLAY) == Some("none")
+        || !node.tag.starts_with('#') && style.display() == Some(Display::None)
       {
         continue 'nodes;
       }
       // A float of the block is a box beside the paragraph, not a part of it.
       if atomic_allowed
         && style.get(Prop::FLOAT).is_some_and(|value| value != "none")
-        && style
-          .get(Prop::POSITION)
-          .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+        && style.position().is_none_or(|value| !value.is_absolute())
       {
         if node.parent == Some(id) || run.contains(&child) {
           continue 'nodes;
@@ -1297,10 +1268,10 @@ pub(crate) fn inline_text(
         space = true;
         continue 'nodes;
       }
-      let display = style.get(Prop::DISPLAY);
+      let display = style.display();
       if atomic_allowed
-        && (display.is_some_and(|value| value.starts_with("inline-"))
-                    || display.is_none_or(|value| value == "inline")
+        && (display.is_some_and(Display::is_inline_box)
+                    || display.is_none_or(|value| value == Display::Inline)
                         && matches!(
                             node.tag.as_str(),
                             "img"
@@ -1323,22 +1294,20 @@ pub(crate) fn inline_text(
                     || !cuts.is_empty()
                         && part.is_none()
                         && node.tag != "#text"
-                        && display.is_none_or(|value| value == "inline")
+                        && display.is_none_or(|value| value == Display::Inline)
                         && ({
                             let extras = styles.extras(child);
                             extras.generated.is_some() || extras.animations.is_some()
                         } || splits(style, parent)))
-        && style
-          .get(Prop::POSITION)
-          .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+        && style.position().is_none_or(|value| !value.is_absolute())
         && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
       {
         break 'source ("", &**style, None, units, Some(child));
       }
       if node.tag != "#text"
                 && (style
-                    .get(Prop::DISPLAY)
-                    .is_some_and(|value| value != "inline")
+                    .display()
+                    .is_some_and(|value| value != Display::Inline)
                     || matches!(
                         node.tag.as_str(),
                         "img"
@@ -1718,8 +1687,8 @@ pub(crate) fn inline_text(
     !own
       && ends[0]
       && parent
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| value != "inline")
+        .display()
+        .is_some_and(|value| value != Display::Inline)
   });
   if let Some(letter) = pseudos.and_then(|pseudos| pseudos[1].as_ref()) {
     let start = text.len() - text.trim_start().len();
@@ -1823,15 +1792,13 @@ pub(crate) fn margin_room(doc: &Document, styles: &ComputedStyles, id: usize) ->
   let flows = |at: usize| {
     let style = &styles.values[at];
     let parent = doc.nodes[at].parent.map(|up| &styles.values[up]);
-    matches!(style.get(Prop::DISPLAY), Some("block" | "list-item"))
+    matches!(style.display(), Some(Display::Block | Display::ListItem))
       && style
-        .get(Prop::OVERFLOW_X)
-        .is_none_or(|value| value == "visible")
+        .overflow_x()
+        .is_none_or(|value| value == Overflow::Visible)
       && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
       && style.get(Prop::CLEAR).is_none_or(|value| value == "none")
-      && !style
-        .get(Prop::POSITION)
-        .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+      && !style.position().is_some_and(Position::is_absolute)
       && parent.is_none_or(|parent| {
         parent
           .get(Prop::COLUMN_COUNT)
@@ -1840,8 +1807,8 @@ pub(crate) fn margin_room(doc: &Document, styles: &ComputedStyles, id: usize) ->
             .get(Prop::COLUMN_WIDTH)
             .is_none_or(|value| value == "auto")
           && !parent
-            .get(Prop::DISPLAY)
-            .is_some_and(|value| value.contains("flex") || value.contains("grid"))
+            .display()
+            .is_some_and(|value| value.is_flex() || value.is_grid())
       })
   };
   let length = |at: usize, prop: Prop| {
@@ -1872,11 +1839,9 @@ pub(crate) fn margin_room(doc: &Document, styles: &ComputedStyles, id: usize) ->
       .find(|&&kid| {
         let style = &styles.values[kid];
         !doc.nodes[kid].tag.starts_with('#')
-          && style.get(Prop::DISPLAY) != Some("none")
+          && style.display() != Some(Display::None)
           && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
-          && !style
-            .get(Prop::POSITION)
-            .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+          && !style.position().is_some_and(Position::is_absolute)
       });
     if let Some(&before) = before {
       add(length(before, Prop::MARGIN_BOTTOM));

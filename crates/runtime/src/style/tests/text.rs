@@ -401,7 +401,7 @@ fn inherited_lengths_blockification_and_counters_compute_like_browsers() {
   // A table lays out as a grid, and its role keeps the display that APIs report.
   assert_eq!(get("#x", Prop::DISPLAY).as_deref(), Some("grid"));
   assert_eq!(
-    TABLE_DISPLAYS[role(&out, element(&doc, "#x")) as usize],
+    TABLE_DISPLAYS[role(&out, element(&doc, "#x")) as usize].as_str(),
     "table"
   );
   assert_eq!(get("#x", Prop::FLOAT), None);

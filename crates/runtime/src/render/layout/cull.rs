@@ -1,5 +1,5 @@
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::dom::Document;
 use std::rc::Rc;
 
@@ -63,18 +63,18 @@ pub(crate) fn skippable(tag: &str, style: &css::properties::Style) -> bool {
     && tag != "table"
     && !replaced(tag)
     && matches!(
-      style.get(Prop::DISPLAY),
+      style.display(),
       Some(
-        "block"
-          | "inline-block"
-          | "flex"
-          | "inline-flex"
-          | "grid"
-          | "inline-grid"
-          | "flow-root"
-          | "list-item"
-          | "-webkit-box"
-          | "-webkit-inline-box"
+        Display::Block
+          | Display::InlineBlock
+          | Display::Flex
+          | Display::InlineFlex
+          | Display::Grid
+          | Display::InlineGrid
+          | Display::FlowRoot
+          | Display::ListItem
+          | Display::WebkitBox
+          | Display::WebkitInlineBox
       )
     )
 }
@@ -127,10 +127,9 @@ pub(crate) fn viewed(style: &css::properties::Style) -> bool {
 // The tag and pseudo-elements of the box must allow it too (`plain_tag`).
 pub(crate) fn relative_edges(style: &css::properties::Style) -> bool {
   let is = |prop, values: &[&str]| style.get(prop).is_none_or(|value| values.contains(&value));
-  is(Prop::DISPLAY, &["block", "flow-root", "flex", "grid"])
-    && is(Prop::POSITION, &["static", "relative"])
-    && is(Prop::OVERFLOW_X, &["visible"])
-    && is(Prop::OVERFLOW_Y, &["visible"])
+  matches!(style.display(), None | Some(Display::Block | Display::FlowRoot | Display::Flex | Display::Grid))
+    && matches!(style.position(), None | Some(Position::Static | Position::Relative))
+    && style.overflow().into_iter().flatten().all(|value| value == Overflow::Visible)
     && is(Prop::CONTAINER_TYPE, &["normal"])
     && is(Prop::CONTENT_VISIBILITY, &["visible"])
     && is(Prop::WRITING_MODE, &["horizontal-tb"])
@@ -194,11 +193,11 @@ pub(crate) fn plain_tag(tag: &str) -> bool {
 }
 
 pub(crate) fn reads_block(style: &css::properties::Style) -> bool {
-  let display = style.get(Prop::DISPLAY).unwrap_or("inline");
+  let display = style.display().unwrap_or(Display::Inline);
   let edges = std::cell::OnceCell::new();
   // A sticky box takes its insets in pixels. Layout resolves the insets of other boxes against their parent, and
   // the build against the last layout of another containing block.
-  let positioned = style.get(Prop::POSITION) == Some("sticky");
+  let positioned = style.position() == Some(Position::Sticky);
   let corners = [
     Prop::BORDER_TOP_LEFT_RADIUS,
     Prop::BORDER_TOP_RIGHT_RADIUS,
@@ -212,7 +211,7 @@ pub(crate) fn reads_block(style: &css::properties::Style) -> bool {
     // Layout resolves percent widths, and the percent heights of blocks. Plain percentages of a radius are of the
     // box itself, and the ones of a basis are for layout.
     let percent = match prop {
-      Prop::HEIGHT | Prop::MIN_HEIGHT | Prop::MAX_HEIGHT => display.starts_with("inline"),
+      Prop::HEIGHT | Prop::MIN_HEIGHT | Prop::MAX_HEIGHT => display.is_inline(),
       Prop::MARGIN_TOP
       | Prop::MARGIN_BOTTOM
       | Prop::TEXT_INDENT
@@ -277,7 +276,7 @@ pub(crate) fn reads_block(style: &css::properties::Style) -> bool {
           && (value.split('(').rev().skip(1))
             .any(|head| !names.iter().any(|name| head.ends_with(name)))
       }
-  }) || display.ends_with("grid")
+  }) || display.is_grid()
     && style
       .get(Prop::ASPECT_RATIO)
       .is_some_and(|value| value != "auto")
@@ -315,8 +314,8 @@ pub(crate) fn reads_height(style: &css::properties::Style) -> bool {
             .get(Prop::WRITING_MODE)
             .is_some_and(|value| !value.starts_with("horizontal"))
         || style
-            .get(Prop::POSITION)
-            .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+            .position()
+            .is_some_and(Position::is_absolute)
             && [Prop::TOP, Prop::BOTTOM]
                 .into_iter()
                 .all(|prop| style.get(prop).is_some_and(|value| value != "auto"))
@@ -602,8 +601,8 @@ pub(crate) fn flags(
   units: &css::value::units::Lengths,
   margin: f32,
 ) -> u32 {
-  let display = style.get(Prop::DISPLAY).unwrap_or("inline");
-  let position = style.get(Prop::POSITION).unwrap_or("static");
+  let display = style.display().unwrap_or(Display::Inline);
+  let position = style.position().unwrap_or(Position::Static);
   let auto = |prop| style.get(prop).is_none_or(|value| value == "auto");
   let turned = style
     .get(Prop::WRITING_MODE)
@@ -612,8 +611,8 @@ pub(crate) fn flags(
   let pinned = replaced(tag)
         // The page can draw all of a drawable element, also the parts far from the view.
         || style.get(Prop::CANVAS_CONTENT) == Some("drawable")
-        || matches!(position, "fixed" | "sticky")
-        || position == "absolute"
+        || matches!(position, Position::Fixed | Position::Sticky)
+        || position == Position::Absolute
             && (style.contains(Prop::POSITION_ANCHOR)
                 || style.contains(Prop::POSITION_AREA)
                 || [Prop::TOP, Prop::RIGHT, Prop::BOTTOM, Prop::LEFT]
@@ -624,7 +623,7 @@ pub(crate) fn flags(
             .is_some_and(|value| value != "normal");
   let blocked = moved
         || pinned
-        || position == "absolute"
+        || position == Position::Absolute
         // A float can hang out of its block into the boxes after it, so no block around it becomes a spacer.
         || style.get(Prop::FLOAT).is_some_and(|value| value != "none")
         || style.get(Prop::BOX_SHADOW).is_some_and(|value| {
@@ -634,11 +633,11 @@ pub(crate) fn flags(
             })
         });
   let solid = !tag.starts_with('#')
-    && !display.starts_with("inline")
-    && !matches!(display, "contents" | "none")
+    && !display.is_inline()
+    && !matches!(display, Display::Contents | Display::None)
     && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
-    && (position == "static"
-      || position == "relative"
+    && (position == Position::Static
+      || position == Position::Relative
         && [Prop::TOP, Prop::RIGHT, Prop::BOTTOM, Prop::LEFT]
           .into_iter()
           .all(auto))
@@ -661,16 +660,16 @@ pub(crate) fn flags(
     .any(|name| style.get(name).is_some_and(|value| value.contains('%')));
   let framed = !matches!(
     display,
-    "block"
-      | "inline"
-      | "inline-block"
-      | "flex"
-      | "inline-flex"
-      | "grid"
-      | "inline-grid"
-      | "flow-root"
-      | "contents"
-      | "none"
+    Display::Block
+      | Display::Inline
+      | Display::InlineBlock
+      | Display::Flex
+      | Display::InlineFlex
+      | Display::Grid
+      | Display::InlineGrid
+      | Display::FlowRoot
+      | Display::Contents
+      | Display::None
   ) || [
     Prop::FILTER,
     Prop::WEBKIT_FILTER,
@@ -695,10 +694,10 @@ pub(crate) fn flags(
     (pinned, PINNED),
     (framed, READS_LAST_FRAME),
     (
-      display == "none" || matches!(position, "absolute" | "fixed"),
+      display == Display::None || position.is_absolute(),
       OUT_OF_FLOW,
     ),
-    (display == "none", HIDDEN),
+    (display == Display::None, HIDDEN),
     (solid, PLAIN_BLOCK),
     (
       !auto(Prop::HEIGHT) || !auto(Prop::FLEX_BASIS),
@@ -733,18 +732,25 @@ pub(crate) fn flags(
 pub(crate) fn confines(tag: &str, style: &css::properties::Style) -> bool {
   !matches!(tag, "html" | "body")
     && matches!(
-      style.get(Prop::DISPLAY),
+      style.display(),
       Some(
-        "block" | "inline-block" | "flex" | "inline-flex" | "grid" | "inline-grid" | "flow-root"
+        Display::Block
+          | Display::InlineBlock
+          | Display::Flex
+          | Display::InlineFlex
+          | Display::Grid
+          | Display::InlineGrid
+          | Display::FlowRoot
       )
     )
     && matches!(
-      style.get(Prop::POSITION),
-      Some("relative" | "absolute" | "sticky")
+      style.position(),
+      Some(Position::Relative | Position::Absolute | Position::Sticky)
     )
-    && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+    && style
+      .overflow()
       .into_iter()
-      .all(|prop| style.get(prop).is_some_and(|value| value != "visible"))
+      .all(|axis| axis.is_some_and(|value| value != Overflow::Visible))
     && !style.contains(Prop::OVERFLOW_CLIP_MARGIN)
 }
 

@@ -4,7 +4,7 @@ use super::super::margin::{definite_height, percent_bound, percent_calc, shrinks
 use super::super::query::{inset_axes, only_auto_ratio, text_indent};
 use super::cx::{Cx, Frame, percentage, viewport};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Position, Prop};
 use crate::render::layout::size::{aspect_ratio, dimension, keyword_content};
 use crate::style::{self};
 use renderer::{px, relative};
@@ -132,7 +132,7 @@ pub(super) fn props(
         // that is not definite, where they are `auto`.
         if vertical
           && value.contains('%')
-          && (flexbox || display.ends_with("grid"))
+          && (flexbox || display.is_grid())
           && block_size.or_else(page_size).is_none()
           && {
             let definite = definite_height(doc, styles, parent);
@@ -172,7 +172,7 @@ pub(super) fn props(
             && column_stretched()
           || prop == Prop::WIDTH
             && value == "fit-content"
-            && matches!(position, "absolute" | "fixed")
+            && position.is_absolute()
             && inset_x.contains(&None)
         {
           renderer::Length::Auto
@@ -193,7 +193,7 @@ pub(super) fn props(
           }
           let [start, end] = if vertical { [0, 2] } else { [3, 1] };
           let mut sides = margin[start] + margin[end];
-          if matches!(position, "absolute" | "fixed") {
+          if position.is_absolute() {
             sides += [start, end]
               .iter()
               .filter_map(|&side| {
@@ -254,8 +254,8 @@ pub(super) fn props(
           el = only_auto_ratio(el, style);
         }
       }
-      Prop::DISPLAY if matches!(value, "grid" | "inline-grid") => el = el.grid(),
-      Prop::DISPLAY if matches!(value, "flex" | "inline-flex") => {
+      Prop::DISPLAY if display.is_grid() => el = el.grid(),
+      Prop::DISPLAY if display.is_flex() => {
         el = el.flex().flex_row();
         if rtl {
           el.style().flex_direction = renderer::FlexDirection::RowReverse;
@@ -378,13 +378,13 @@ pub(super) fn props(
           _ => el.text_left(),
         }
       }
-      Prop::POSITION if matches!(value, "absolute" | "fixed") => el = el.absolute(),
+      Prop::POSITION if position.is_absolute() => el = el.absolute(),
       Prop::LEFT | Prop::RIGHT | Prop::TOP | Prop::BOTTOM
-        if matches!(position, "relative" | "absolute")
-          || position == "fixed" && cx.positioner.is_some() =>
+        if matches!(position, Position::Relative | Position::Absolute)
+          || position == Position::Fixed && cx.positioner.is_some() =>
       {
         // Like Chrome, a percent offset of a relative box against a parent of auto height is `auto`.
-        let fraction = !(position == "relative"
+        let fraction = !(position == Position::Relative
           && vertical
           && !grid_parent
           && reader.parent(id, Prop::HEIGHT).is_none_or(|height| {
@@ -621,7 +621,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
   });
   let (mut definite, mut ratio) = (false, None);
   let mut tall = None;
-  let grid = display.ends_with("grid");
+  let grid = display.is_grid();
   if height.or(min).or(max).is_some() {
     // A control can have a height of its own.
     let fixed = match el.style().size.height {
@@ -905,12 +905,7 @@ pub(super) fn natural_box(
     }
   };
   // Like Chrome, a video without a frame has no natural size when CSS gives it a ratio, so it fills the line.
-  if sized
-    && css
-    && natural_ratio.is_none()
-    && node.tag == "video"
-    && !matches!(position, "absolute" | "fixed")
-  {
+  if sized && css && natural_ratio.is_none() && node.tag == "video" && !position.is_absolute() {
     match el.style().aspect_ratio {
       Some(ratio) => {
         // A box around it that shrinks to its content makes it as narrow as its frame.
@@ -957,7 +952,7 @@ pub(super) fn natural_box(
   if let Some(height) = match natural_ratio {
     _ if set[1] || line.is_some() || css => None,
     None => Some(natural[1]),
-    Some(ratio) if matches!(position, "absolute" | "fixed") => width.map(|width| width / ratio),
+    Some(ratio) if position.is_absolute() => width.map(|width| width / ratio),
     Some(_) => None,
   } {
     let height = height + chrome[1] - inner[1];
@@ -1006,19 +1001,21 @@ pub(super) fn new_box(cx: &Cx<'_>) -> renderer::Node {
     .line_height(px(line_height));
   el.style().flex_shrink = if flex_parent { 1. } else { 0. };
   el.style().baseline = match display {
-    "inline-block" if !flex_parent => renderer::Baseline::Last,
-    "flex" | "inline-flex" | "grid" | "inline-grid" => renderer::Baseline::First,
+    Display::InlineBlock if !flex_parent => renderer::Baseline::Last,
+    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => {
+      renderer::Baseline::First
+    }
     _ => renderer::Baseline::Auto,
   };
   el.style().block = matches!(
     display,
-    "block" | "inline-block" | "list-item" | "flow-root"
+    Display::Block | Display::InlineBlock | Display::ListItem | Display::FlowRoot
   );
   el.style().contains = (u8::from(made.absolute) * renderer::Escape::ABSOLUTE)
     | (u8::from(made.fixed) * renderer::Escape::FIXED);
   el.style().escape = match position {
-    "absolute" => renderer::Escape::ABSOLUTE,
-    "fixed" => renderer::Escape::FIXED,
+    Position::Absolute => renderer::Escape::ABSOLUTE,
+    Position::Fixed => renderer::Escape::FIXED,
     _ => 0,
   };
   if el.style().escape != 0 {
@@ -1026,7 +1023,7 @@ pub(super) fn new_box(cx: &Cx<'_>) -> renderer::Node {
   }
   el.style().scroll_anchor = (u8::from(style.get(Prop::OVERFLOW_ANCHOR) == Some("none"))
     * renderer::ScrollAnchor::NONE)
-    | (u8::from(position == "sticky") * renderer::ScrollAnchor::STICKY);
+    | (u8::from(position == Position::Sticky) * renderer::ScrollAnchor::STICKY);
   // Only boxes in columns break, so others skip these reads.
   if columned {
     use renderer::Break;
@@ -1070,7 +1067,7 @@ pub(super) fn new_box(cx: &Cx<'_>) -> renderer::Node {
         | "meter"
         | "progress"
         | "webview"
-    ) || display.starts_with("inline-")
+    ) || display.is_inline_box()
     {
       // Like Chrome, atomic inline boxes are monolithic.
       el.style().breaks |= Break::WHOLE;

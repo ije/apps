@@ -1,4 +1,4 @@
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Prop};
 use crate::dom::Document;
 use crate::render::{PageState, ViewState};
 use anyhow::{Context, Result, bail};
@@ -71,9 +71,9 @@ pub(crate) fn call(
         let (mut at, mut own) = (id, true);
         loop {
           let (style, tag) = (&styles.values[at], &doc.nodes[at].tag);
-          let display = style.get(Prop::DISPLAY);
-          if display == Some("none")
-            || own && display == Some("contents")
+          let display = style.display();
+          if display == Some(Display::None)
+            || own && display == Some(Display::Contents)
             || !own && (tag == "svg" || style.get(Prop::CONTENT_VISIBILITY) == Some("hidden"))
           {
             return false;

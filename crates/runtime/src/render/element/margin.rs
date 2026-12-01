@@ -2,7 +2,7 @@ use super::super::layout::cull;
 use super::STACK_LIMIT;
 use super::{Build, Sets};
 use crate::css;
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position, Prop};
 use crate::{
   dom::Document,
   style::{self, ComputedStyles},
@@ -31,8 +31,8 @@ pub(super) fn run_cuts(
     !in_run(child)
       && float_side(&build.styles.values[child]).is_none()
       && build.styles.values[child]
-        .get(Prop::POSITION)
-        .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+        .position()
+        .is_none_or(|value| !value.is_absolute())
   };
   // An empty run is a line of its own, only for the edges of the boxes next to it.
   let edge = |cut: usize, side: usize| start < end || edge(build, cut, side);
@@ -225,7 +225,7 @@ pub(super) fn inline_fade(
   })
   .take_while(|&up| up != id)
   .filter(|&up| {
-    !doc.nodes[up].tag.starts_with('#') && styles.values[up].get(Prop::DISPLAY) != Some("contents")
+    !doc.nodes[up].tag.starts_with('#') && styles.values[up].display() != Some(Display::Contents)
   })
   .map(|up| super::super::effects::opacity(&styles.values[up]))
   .product()
@@ -266,16 +266,16 @@ pub(super) fn block(build: &Build<'_>, id: usize) -> bool {
   !build.doc.nodes[id].tag.starts_with('#')
     && build.doc.nodes[id].tag != "br"
     && build.styles.values[id]
-      .get(Prop::DISPLAY)
-      .is_some_and(|value| !value.starts_with("inline") && value != "contents")
+      .display()
+      .is_some_and(|value| !value.is_inline() && value != Display::Contents)
     || crate::render::inline::holds_block_box(build.doc, build.styles, id)
       && !crate::render::inline::spliced(build.doc, build.styles, id)
 }
 
 pub(super) fn container(build: &Build<'_>, id: usize) -> bool {
   build.styles.values[id]
-    .get(Prop::DISPLAY)
-    .is_none_or(|value| !value.contains("flex") && !value.contains("grid") && value != "contents")
+    .display()
+    .is_none_or(|value| !value.is_flex() && !value.is_grid() && value != Display::Contents)
 }
 
 // The overflow of the body goes to the viewport when the html box has none, so the body itself doesn't clip.
@@ -289,13 +289,10 @@ pub(super) fn body_overflow_moves(doc: &Document, styles: &ComputedStyles, id: u
   doc.nodes[id].tag == "body"
     && doc.nodes[id].parent.is_some_and(|parent| {
       doc.nodes[parent].tag == "html"
-        && [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+        && styles.values[parent]
+          .overflow()
           .into_iter()
-          .all(|prop| {
-            styles.values[parent]
-              .get(prop)
-              .is_none_or(|value| value == "visible")
-          })
+          .all(|axis| axis.is_none_or(|value| value == Overflow::Visible))
     })
 }
 
@@ -424,8 +421,8 @@ fn open(build: &Build<'_>, id: usize, side: usize, width: f32) -> bool {
             .parent
             .is_none_or(|parent| container(build, parent))
         && style
-            .get(Prop::DISPLAY)
-            .is_some_and(|value| matches!(value, "block" | "list-item"))
+            .display()
+            .is_some_and(|value| matches!(value, Display::Block | Display::ListItem))
         && float_side(style).is_none()
         && !(side == 0 && marker_line(build, id))
         && !trims(style, side)
@@ -434,13 +431,11 @@ fn open(build: &Build<'_>, id: usize, side: usize, width: f32) -> bool {
             let pseudo = &pseudos[side / 2];
             crate::render::inline::drawn(pseudo, style).is_none()
                 || pseudo
-                    .get(Prop::POSITION)
-                    .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+                    .position()
+                    .is_some_and(Position::is_absolute)
         })
         && (body_overflow_moves(doc, styles, id)
-            || [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
-                .into_iter()
-                .all(|key| style.get(key).is_none_or(|value| value == "visible")))
+            || style.overflow().into_iter().all(|axis| axis.is_none_or(|value| value == Overflow::Visible)))
         // A multi-column box and a `content-visibility` box hold the margins of their content.
         && style
             .get(Prop::CONTENT_VISIBILITY)
@@ -456,8 +451,8 @@ fn open(build: &Build<'_>, id: usize, side: usize, width: f32) -> bool {
             .get(Prop::CONTAINER_TYPE)
             .is_none_or(|value| value == "normal")
         && style
-            .get(Prop::POSITION)
-            .is_none_or(|value| !matches!(value, "absolute" | "fixed"))
+            .position()
+            .is_none_or(|value| !value.is_absolute())
         && edge(padding) == 0.
         && (edge(border) == 0.
             || style
@@ -470,8 +465,8 @@ pub(super) fn definite_line(doc: &Document, styles: &ComputedStyles, id: usize) 
   let block =
     std::iter::successors(doc.nodes[id].parent, |&node| doc.nodes[node].parent).find(|&node| {
       styles.values[node]
-        .get(Prop::DISPLAY)
-        .is_some_and(|value| !matches!(value, "inline" | "contents"))
+        .display()
+        .is_some_and(|value| !matches!(value, Display::Inline | Display::Contents))
     });
   definite_height(doc, styles, block)
 }
@@ -501,25 +496,22 @@ pub(super) fn definite_height(
       parent => definite_height(doc, styles, parent),
     },
     Some(height) if height != "auto" => styles.lengths[id].resolve(height, 0.).map(|_| true),
-    _ if style
-      .get(Prop::POSITION)
-      .is_some_and(|value| matches!(value, "absolute" | "fixed")) =>
-    {
+    _ if style.position().is_some_and(Position::is_absolute) => {
       (set(Prop::TOP) && set(Prop::BOTTOM)).then_some(true)
     }
     // A cell takes the height of its table.
-    _ if style.get(Prop::DISPLAY) == Some("table-cell") => definite_height(
+    _ if style.display() == Some(Display::TableCell) => definite_height(
       doc,
       styles,
       std::iter::successors(parent, |&node| doc.nodes[node].parent)
-        .find(|&node| styles.values[node].get(Prop::DISPLAY) == Some("table")),
+        .find(|&node| styles.values[node].display() == Some(Display::Table)),
     ),
     // Stretched grid items, and stretched items of a flex row or growing items of a flex column of a definite
     // height.
-    _ => match parent_style(Prop::DISPLAY) {
+    _ => match parent.and_then(|parent| styles.values[parent].display()) {
       // Like Chrome, a stretched grid item is definite. The renderer sizes the rows of a grid after the build, so
       // the build knows only rows of a length.
-      Some("grid" | "inline-grid") => stretched().then(|| {
+      Some(Display::Grid | Display::InlineGrid) => stretched().then(|| {
         parent.is_none_or(|grid| {
           let (style, units) = (&styles.values[grid], &styles.lengths[grid]);
           let fixed = |value: &str| {
@@ -539,17 +531,19 @@ pub(super) fn definite_height(
             || definite_height(doc, styles, Some(grid)) == Some(true)
         })
       }),
-      Some("flex" | "inline-flex")
+      Some(Display::Flex | Display::InlineFlex)
         if parent_style(Prop::FLEX_DIRECTION).is_none_or(|value| value.starts_with("row")) =>
       {
         definite_height(doc, styles, parent).filter(|_| stretched())
       }
-      Some("flex" | "inline-flex") => definite_height(doc, styles, parent).filter(|_| {
-        style
-          .get(Prop::FLEX_GROW)
-          .and_then(|value| value.parse::<f32>().ok())
-          .is_some_and(|grow| grow > 0.)
-      }),
+      Some(Display::Flex | Display::InlineFlex) => {
+        definite_height(doc, styles, parent).filter(|_| {
+          style
+            .get(Prop::FLEX_GROW)
+            .and_then(|value| value.parse::<f32>().ok())
+            .is_some_and(|grow| grow > 0.)
+        })
+      }
       _ => None,
     },
   }
@@ -566,12 +560,8 @@ pub(super) fn shrinks_around(doc: &Document, styles: &ComputedStyles, id: usize)
         return Some(false);
       }
       (float_side(style).is_some()
-        || style
-          .get(Prop::DISPLAY)
-          .is_some_and(|value| value.starts_with("inline-"))
-        || style
-          .get(Prop::POSITION)
-          .is_some_and(|value| matches!(value, "absolute" | "fixed"))
+        || style.display().is_some_and(Display::is_inline_box)
+        || style.position().is_some_and(Position::is_absolute)
         || matches!(width, "max-content" | "min-content" | "fit-content"))
       .then_some(true)
     })

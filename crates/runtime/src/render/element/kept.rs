@@ -9,6 +9,7 @@ pub(crate) enum Query {
   Parent(Prop),
   ParentFont,
   FlatParent,
+  BodyOverflow,
   FlatParentPadding,
   StickyParent,
   Break,

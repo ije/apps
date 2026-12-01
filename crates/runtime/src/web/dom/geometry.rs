@@ -1,5 +1,6 @@
 use crate::css;
 use crate::css::properties::Prop;
+use crate::css::properties::{Display, Overflow, Position};
 use crate::dom::Document;
 use crate::render::PageState;
 use crate::style;
@@ -11,16 +12,15 @@ pub(crate) fn layout_flags(doc: &mut Document, state: &mut PageState, viewport: 
   state
     .geometry
     .style_flags(computed.values.iter(), state.styles.epoch, |style| {
-      let clip = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
-        .into_iter()
-        .any(|prop| {
-          style
-            .get(prop)
-            .is_some_and(|value| matches!(value, "hidden" | "clip" | "auto" | "scroll"))
-        });
-      let position = style.get(Prop::POSITION).unwrap_or("static");
+      let clip = style.overflow().into_iter().flatten().any(|value| {
+        matches!(
+          value,
+          Overflow::Hidden | Overflow::Clip | Overflow::Auto | Overflow::Scroll
+        )
+      });
+      let position = style.position().unwrap_or(Position::Static);
       let positioned = crate::render::effects::establishes(style).absolute;
-      [clip, positioned, position == "fixed"]
+      [clip, positioned, position == Position::Fixed]
     });
 }
 
@@ -90,16 +90,16 @@ pub(super) fn scroll(
   if !page && !state.geometry.scroll.contains_key(&id) {
     let computed = state.restyle(doc, viewport);
     let style = computed.values.get(id);
-    let scrolls = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
-      .into_iter()
-      .any(|prop| {
-        style
-          .and_then(|style| style.get(prop))
-          .is_some_and(|value| !matches!(value, "visible" | "clip"))
-      });
+    let scrolls = style.is_some_and(|style| {
+      style
+        .overflow()
+        .into_iter()
+        .flatten()
+        .any(|value| !matches!(value, Overflow::Visible | Overflow::Clip))
+    });
     let boxed = style
-      .and_then(|style| style.get(Prop::DISPLAY))
-      .is_some_and(|value| !matches!(value, "inline" | "contents" | "none"));
+      .and_then(|style| style.display())
+      .is_some_and(|value| !matches!(value, Display::Inline | Display::Contents | Display::None));
     if doc.nodes[id].tag.starts_with('#')
       || !scrolls
       || !boxed
@@ -209,25 +209,27 @@ pub(super) fn overflow(
       true => 0,
       false => *kinds.entry(std::rc::Rc::as_ptr(style)).or_insert_with(|| {
         let made = crate::render::effects::establishes(style);
-        let clips = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+        let clips = style
+          .overflow()
           .into_iter()
-          .any(|prop| style.get(prop).is_some_and(|value| value != "visible"))
+          .flatten()
+          .any(|value| value != Overflow::Visible)
           || style.get(Prop::CONTAIN).is_some_and(|value| {
             ["paint", "strict", "content"]
               .iter()
               .any(|kind| value.contains(kind))
           });
-        let display = style.get(Prop::DISPLAY);
-        let position = match style.get(Prop::POSITION) {
-          Some("absolute") => 1,
-          Some("fixed") => 2,
-          _ => u8::from(display == Some("none")) * 4,
+        let display = style.display();
+        let position = match style.position() {
+          Some(Position::Absolute) => 1,
+          Some(Position::Fixed) => 2,
+          _ => u8::from(display == Some(Display::None)) * 4,
         };
         [
           clips,
           made.absolute,
           made.fixed,
-          display.is_none_or(|v| v == "inline"),
+          display.is_none_or(|v| v == Display::Inline),
         ]
         .into_iter()
         .enumerate()
@@ -308,8 +310,8 @@ pub(super) fn client(
   }
   if tag.starts_with('#')
     || style
-      .get(Prop::DISPLAY)
-      .is_none_or(|value| matches!(value, "inline" | "contents"))
+      .display()
+      .is_none_or(|value| matches!(value, Display::Inline | Display::Contents))
   {
     // The last value says that the box is inline, so it has no client box.
     return Ok(json!([
@@ -424,7 +426,7 @@ pub(super) fn skipped(
   let mut node = Some(id);
   while let Some(at) = node {
     let style = &computed.values[at];
-    if style.get(Prop::DISPLAY) == Some("none") {
+    if style.display() == Some(Display::None) {
       return Ok(json!(-1));
     }
     if at != id

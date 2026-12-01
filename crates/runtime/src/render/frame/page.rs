@@ -1,7 +1,7 @@
 use super::super::element::{self, Build, element};
 use super::{Cx, anchor, snap, timeline};
 use crate::css;
-use crate::css::properties::{Prop, Style};
+use crate::css::properties::{Display, Overflow, Prop, Style};
 use crate::dom::Document;
 use crate::render::paint::{background, scrollbar, spacer};
 use crate::render::{PageState, ViewState, inspect};
@@ -103,22 +103,22 @@ pub(super) fn viewport(
   let page_scroll = dom.geometry.scroll.entry(0).or_default().clone();
   let source = html
     .filter(|&id| {
-      [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
+      let style = &styles.values[id];
+      style
+        .overflow()
         .into_iter()
-        .any(|name| {
-          styles.values[id]
-            .get(name)
-            .is_some_and(|value| value != "visible")
-        })
+        .flatten()
+        .any(|value| value != Overflow::Visible)
     })
     .or(body);
-  let [overflow_x, overflow] = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y].map(|prop| {
-    source
-      .and_then(|id| styles.values[id].get(prop))
-      .unwrap_or("visible")
+  let [overflow_x, overflow] = source.map_or([Overflow::Visible; 2], |id| {
+    let style = &styles.values[id];
+    style
+      .overflow()
+      .map(|value| value.unwrap_or(Overflow::Visible))
   });
   let [page_scrolls_x, page_scrolls] =
-    [overflow_x, overflow].map(|value| !matches!(value, "hidden" | "clip"));
+    [overflow_x, overflow].map(|value| !matches!(value, Overflow::Hidden | Overflow::Clip));
   // An RTL page scrolls from its right.
   let page_rtl = element::query::page_direction(doc, styles) == Some("rtl");
   let page_overscroll = html.map_or_else(Default::default, |html| {
@@ -138,8 +138,8 @@ pub(super) fn viewport(
         (background.1 >= 128).then_some(background.0),
       )?;
       look.forced = [
-        overflow_x == "scroll" || look.forced[0],
-        overflow == "scroll" || look.forced[1],
+        overflow_x == Overflow::Scroll || look.forced[0],
+        overflow == Overflow::Scroll || look.forced[1],
       ];
       look.gutter = false;
       Some(look)
@@ -343,7 +343,7 @@ pub(super) fn overlay(build: &Build, backdrops: &[(usize, Rc<Style>)]) -> Vec<re
       .iter()
       .find_map(|(node, style)| (*node == id).then_some(style))
       .or_else(|| build.styles.extras(id).backdrop.as_ref())
-      .filter(|style| style.get(Prop::DISPLAY) != Some("none"))
+      .filter(|style| style.display() != Some(Display::None))
     {
       let units = build.styles.lengths[id];
       let mut el = layer().top_0().left_0();

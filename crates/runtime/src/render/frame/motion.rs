@@ -590,6 +590,7 @@ pub(super) fn restore(
 mod tests {
   use super::super::visibility::drop_hidden_images;
   use super::*;
+  use crate::css::properties::Display;
   use std::sync::Arc;
 
   #[test]
@@ -697,7 +698,7 @@ mod tests {
         let mut visible = vec![false; doc.nodes.len()];
         for id in 0..doc.nodes.len() {
           visible[id] = doc.nodes[id].parent.is_none_or(|parent| visible[parent])
-            && styles.values[id].get(Prop::DISPLAY) != Some("none");
+            && styles.values[id].display() != Some(Display::None);
         }
         let at = start + std::time::Duration::from_secs_f64(seconds);
         let frame = dom.styles.motion.update(

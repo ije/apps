@@ -1,3 +1,4 @@
+use crate::css::properties::Display;
 use crate::css::{
   properties::Prop,
   properties::Registry,
@@ -29,22 +30,22 @@ pub(crate) const AGENT_DISPLAY: u16 = 128;
 // the index of their display here, is in the high byte of the style flags. Rows and row groups outside a table
 // make a table of their own, like the anonymous table around them in browsers. The last two roles are blocks whose
 // children are all table parts, so they lay out as the anonymous table around those parts.
-pub(crate) const TABLE_DISPLAYS: [&str; 15] = [
-  "",
-  "table",
-  "inline-table",
-  "block",
-  "table-row",
-  "table-row-group",
-  "table-header-group",
-  "table-footer-group",
-  "table-cell",
-  "table-caption",
-  "table-row",
-  "table-row-group",
-  "table-header-group",
-  "block",
-  "inline-block",
+pub(crate) const TABLE_DISPLAYS: [Display; 15] = [
+  Display::Other,
+  Display::Table,
+  Display::InlineTable,
+  Display::Block,
+  Display::TableRow,
+  Display::TableRowGroup,
+  Display::TableHeaderGroup,
+  Display::TableFooterGroup,
+  Display::TableCell,
+  Display::TableCaption,
+  Display::TableRow,
+  Display::TableRowGroup,
+  Display::TableHeaderGroup,
+  Display::Block,
+  Display::InlineBlock,
 ];
 pub(crate) const ROW: u16 = 4;
 pub(crate) const HEADER: u16 = 6;
@@ -65,8 +66,8 @@ pub(crate) fn table_part(doc: &crate::dom::Document, styles: &ComputedStyles, id
   matches!(role(styles, id), CELL | CAPTION)
     && doc.nodes[id].parent.is_none_or(|parent| {
       styles.values[parent]
-        .get(Prop::DISPLAY)
-        .is_none_or(|display| !display.ends_with("grid"))
+        .display()
+        .is_none_or(|display| !display.is_grid())
     })
 }
 

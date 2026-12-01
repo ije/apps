@@ -509,7 +509,7 @@ fn table_parts_take_roles_and_stay_cached() {
       .get(Prop::DISPLAY)
       .unwrap_or("inline")
       .to_owned();
-    (TABLE_DISPLAYS[role(styles, id) as usize], display)
+    (TABLE_DISPLAYS[role(styles, id) as usize].as_str(), display)
   };
   for (selector, reported, used) in [
     ("#t", "table", "grid"),
@@ -554,5 +554,8 @@ fn table_parts_take_roles_and_stay_cached() {
   );
   assert_eq!(cached.values, fresh.values);
   assert_eq!(cached.flags[cell], fresh.flags[cell]);
-  assert_eq!(TABLE_DISPLAYS[role(&cached, cell) as usize], "table-cell");
+  assert_eq!(
+    TABLE_DISPLAYS[role(&cached, cell) as usize].as_str(),
+    "table-cell"
+  );
 }

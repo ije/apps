@@ -1713,13 +1713,8 @@ impl renderer::Hooks for InlineText {
         })
         .find_map(|up| Some((up, dom.layout.cull.widths.get(&up)?)))?;
         // The text of a flex or grid container is an anonymous item that fits its content.
-        let display = dom
-          .styles
-          .last()?
-          .values
-          .get(up)?
-          .get(crate::css::properties::Prop::DISPLAY);
-        (!display.is_some_and(|display| display.ends_with("flex") || display.ends_with("grid")))
+        let display = dom.styles.last()?.values.get(up)?.display();
+        (!display.is_some_and(|display| display.is_flex() || display.is_grid()))
           .then(|| px(inner[0]))
       })
       .flatten()

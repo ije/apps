@@ -4,7 +4,7 @@ use super::super::query::static_mark;
 use super::super::{Build, element};
 use super::create;
 use super::cx::{Carry, Cx, Frame};
-use crate::css::properties::Prop;
+use crate::css::properties::{Display, Position, Prop};
 use crate::render::paint::text::{AtomSlot, InlineText, MarkBox};
 use renderer::{px, relative};
 use std::rc::Rc;
@@ -117,7 +117,7 @@ pub(super) fn paragraph(
       let float = element(build, child, content_box(), container);
       el = el.child(float);
     } else if doc.nodes[child].parent == Some(id)
-      && styles.values[child].get(Prop::DISPLAY) != Some("none")
+      && styles.values[child].display() != Some(Display::None)
       && crate::render::inline::placed_out_of_flow(&styles.values[child])
       && !top_layer.contains(&child)
     {
@@ -159,11 +159,11 @@ pub(super) fn paragraph(
     && !stacking
     // A cell aligns its lines in its row.
     && !(reader.grid_parent && crate::style::role(styles, id) == crate::style::CELL)
-    && (flex_parent || display != "inline")
+    && (flex_parent || display != Display::Inline)
     && !rtl
     && line_justify.is_none()
     && content.is_none()
-    && matches!(position, "static" | "relative")
+    && matches!(position, Position::Static | Position::Relative)
     && el.style_ref().overflow.x == renderer::Overflow::Visible
     && el.style_ref().overflow.y == renderer::Overflow::Visible
     && crate::render::effects::TRANSFORM_PROPS
@@ -228,9 +228,9 @@ pub(super) fn paragraph(
   for child in placed {
     // The containing block of a positioned child is the padding box.
     let content = content_box();
-    let containing = match styles.values[child].get(Prop::POSITION) {
-      Some("fixed") if !made.fixed => content,
-      Some("absolute") if !made.absolute => content,
+    let containing = match styles.values[child].position() {
+      Some(Position::Fixed) if !made.fixed => content,
+      Some(Position::Absolute) if !made.absolute => content,
       _ => [
         content[0] + padding[1] + padding[3],
         content[1] + padding[0] + padding[2],
@@ -313,8 +313,8 @@ pub(super) fn beside(
       content[0] + padding[1] + padding[3],
       content[1] + padding[0] + padding[2],
     ];
-    let contains = match (pseudo, styles.values[node].get(Prop::POSITION)) {
-      (0, Some("fixed")) => made.fixed,
+    let contains = match (pseudo, styles.values[node].position()) {
+      (0, Some(Position::Fixed)) => made.fixed,
       _ => made.absolute,
     };
     let containing = if contains { padded } else { content };

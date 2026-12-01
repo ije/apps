@@ -1,3 +1,4 @@
+use crate::css::properties::Display;
 use crate::css::{
   properties::Prop, properties::Registry, properties::Style, value::easing::Easing,
   value::shorthand::expand,
@@ -108,7 +109,7 @@ pub(crate) fn show(
     painted[id] = true;
     for &child in styles.flat_children(doc, id) {
       if painted.get(child) == Some(&false)
-        && (styles.values[child].get(Prop::DISPLAY) != Some("none") || shows(child))
+        && (styles.values[child].display() != Some(Display::None) || shows(child))
       {
         pending.push(child);
       }
