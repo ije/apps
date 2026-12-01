@@ -495,6 +495,19 @@ fn placement_resolves_numbers_names_and_spans() {
     placement([name(a, 0), GridLine::SpanName(c, 1)], &names, 3),
     (Some(0), 2)
   );
+  let repeated = [(a, 0), (a, 1), (a, 3)];
+  assert_eq!(
+    placement([line(1), GridLine::SpanName(a, 2)], &repeated, 3),
+    (Some(0), 3)
+  );
+  assert_eq!(
+    placement([line(2), GridLine::SpanName(a, 2)], &repeated, 3),
+    (Some(1), 3)
+  );
+  assert_eq!(
+    placement([GridLine::SpanName(a, 2), line(4)], &repeated, 3),
+    (Some(0), 3)
+  );
   // Like Chrome, a name that no line has is the first line after the explicit grid.
   assert_eq!(
     placement([name(9, 0), GridLine::Auto], &names, 3),

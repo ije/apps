@@ -384,18 +384,21 @@ pub(super) fn placement(
     (Some(first), None) => (
       Some(first),
       end.2.map_or(end.1.max(1), |name| {
-        (found(name).iter())
-          .find(|line| line.1 > first)
-          .map_or((explicit + 1).saturating_sub(first).max(1), |line| {
-            line.1 - first
-          })
+        let lines = found(name);
+        let after = &lines[lines.partition_point(|line| line.1 <= first)..];
+        after.get(end.1 - 1).map_or_else(
+          || explicit.max(first) - first + end.1 - after.len(),
+          |line| line.1 - first,
+        )
       }),
     ),
     (None, Some(last)) => {
       let span = start.2.map_or(start.1.max(1), |name| {
-        (found(name).iter())
-          .rfind(|line| line.1 < last)
-          .map_or(1, |line| last - line.1)
+        let lines = found(name);
+        let before = lines.partition_point(|line| line.1 < last);
+        before
+          .checked_sub(start.1)
+          .map_or(last.max(1), |at| last - lines[at].1)
       });
       (Some(last.saturating_sub(span)), span.min(last).max(1))
     }
