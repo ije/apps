@@ -2186,6 +2186,31 @@ fn percent_sized_images_keep_their_natural_size_out_of_scroll_extents() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn calc_size_image_widths_follow_their_units_on_resize() {
+  let text = run_hidden(
+    r#"
+      await load('images.html');
+      for (const [width, height] of [[800, 600], [400, 300]]) {
+        win.setContentSize(width, height);
+        while (await run('innerWidth') !== width) await win.webContents.capturePage();
+        await win.webContents.capturePage();
+        console.log('WIDTHS ' + width + ' ' + await run("Array.from(document.images, image => image.getBoundingClientRect().width).join()"));
+      }
+    "#,
+    &[(
+      "images.html",
+      "<!doctype html><body style='margin:0'><div style='width:200px'>\
+       <img width=40 height=20 style='width:calc-size(auto,size * 2)'>\
+       <img width=40 height=20 style='width:calc-size(auto,size + 10cqw + 10cqh)'>\
+       <img width=40 height=20 style='width:calc-size(auto,size + 10vw)'></div>",
+    )],
+  );
+  assert!(text.contains("WIDTHS 800 80,180,120"), "{text}");
+  assert!(text.contains("WIDTHS 400 80,110,80"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn image_width_keywords_use_the_natural_size_and_definite_height_like_chrome() {
   let (text, rects) = picture_rects(
     "images.html",

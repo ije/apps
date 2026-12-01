@@ -752,7 +752,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
     let mut keyed = units;
     if reader.info[id].flags & crate::render::layout::cull::READS_VIEWPORT == 0 {
       keyed.viewport = [0.; 2];
-      keyed.container = keyed.container.map(|[width, _]| [width, 0.]);
+      keyed.container = None;
     }
     el.style().sizing = Some(std::rc::Rc::new(renderer::Sizing {
       // Only functions like `calc-size()` read the units.

@@ -118,7 +118,8 @@ pub(crate) fn viewed(style: &css::properties::Style) -> bool {
     let bytes = value.as_bytes();
     !prop.is_custom()
       && (css::value::units::reads_viewport(value)
-        || memchr::memchr_iter(b'q', bytes).any(|at| at > 0 && bytes[at - 1] == b'c'))
+        || memchr::memchr2_iter(b'q', b'Q', bytes)
+          .any(|at| at > 0 && bytes[at - 1].eq_ignore_ascii_case(&b'c')))
   })
 }
 
@@ -944,9 +945,16 @@ mod tests {
   fn viewport_units_read_the_viewport_in_any_case() {
     let (doc, styles, id) = page(
       "<div id=a style='width:10VW'></div><div id=b style='height:10Vh'></div>\
-       <div id=c style='margin:1Dvmin'></div><div id=d style='width:10px'></div>",
+       <div id=c style='margin:1Dvmin'></div><div id=d style='width:10px'></div>\
+       <div id=e style='width:calc-size(auto,size + 1CQMin)'></div>",
     );
-    for (name, reads) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+    for (name, reads) in [
+      ("a", true),
+      ("b", true),
+      ("c", true),
+      ("d", false),
+      ("e", true),
+    ] {
       let node = id(name);
       let flags = super::flags(
         &doc.nodes[node].tag,
