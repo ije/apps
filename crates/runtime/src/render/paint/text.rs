@@ -1216,12 +1216,13 @@ fn with_atoms(
 }
 
 type MeasuredSize = ((bool, Option<Pixels>), renderer::Size<Pixels>);
+type RowEnds = Rc<[Pixels]>;
 
 // The used size, alignment and contributions of an atom, and whether layout gives its contributions.
 type AtomSize = ([f32; 3], Option<AlignItems>, Option<bool>, bool);
 
 struct Measured {
-  row_ends: Option<std::cell::RefCell<Option<Rc<[Pixels]>>>>,
+  row_ends: Option<Box<std::cell::RefCell<Option<RowEnds>>>>,
   data: Rc<crate::render::inline::InlineText>,
   margins: f32,
   atoms: Box<[AtomSize]>,
@@ -1395,12 +1396,13 @@ impl From<InlineText> for renderer::Node {
             *margins,
           );
           if let Some(rows) = row_ends {
-            let ends = (room.is_some() && floats.is_none() && extents.len() > 1).then(|| {
-              Rc::<[Pixels]>::from_iter(extents.iter().scan(px(0.), |bottom, [above, below]| {
-                *bottom += line_height + *above + *below;
-                Some(*bottom)
-              }))
-            });
+            let ends =
+              ((room.is_some() || !wraps) && floats.is_none() && extents.len() > 1).then(|| {
+                RowEnds::from_iter(extents.iter().scan(px(0.), |bottom, [above, below]| {
+                  *bottom += line_height + *above + *below;
+                  Some(*bottom)
+                }))
+              });
             if let Some(ends) = &ends {
               window.set_row_ends(Rc::clone(ends));
             }

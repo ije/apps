@@ -418,7 +418,9 @@ fn mixed_text_balances_across_grid_item_columns_like_chrome() {
     "columns.html",
     "<body class=w><style>body{margin:0;display:grid;font:18px Helvetica;grid-template-columns:220px}p{margin:0;columns:2}</style>\
      <p id=mixed>one two <span style='text-emphasis:dot'>three</span> four five six seven <span id=last>eight</span></p>\
-     <p id=marked style='text-emphasis:dot'>one two three four five six seven eight</p>",
+     <p id=marked style='text-emphasis:dot'>one two three four five six seven eight</p>\
+     <div style='display:grid;grid-template-columns:minmax(min-content,1fr);font:16px/20px Helvetica'>\
+     <p style='white-space:pre;column-gap:12px;widows:1;orphans:1'>word 0\n<span style='text-emphasis:dot'>word 1</span>\n<span style='font-size:23px'>word 2</span>\n<span id=hard style='font-size:25px'>word 3</span>\nword 4\n<span style='text-emphasis:dot'>word 5</span>\nword 6</p></div>",
   );
   for (id, expected) in [
     ("mixed", [0., 0., 220., 48.]),
@@ -431,6 +433,7 @@ fn mixed_text_balances_across_grid_item_columns_like_chrome() {
       "{id}: {text}"
     );
   }
+  assert_eq!(rects["hard"].split(',').next(), Some("116"), "{text}");
 }
 
 #[test]
