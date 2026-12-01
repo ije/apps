@@ -78,7 +78,8 @@ pub(super) fn children(
   let (line_height, made) = (parsed.line_height, parsed.made);
   let content = content_box();
   let container = own.unwrap_or(container);
-  let table = style::table_box(style::role(styles, id));
+  let role = style::role(styles, id);
+  let table = style::table_box(role);
   let captioned = build.grid_parent
     && table
     && (flat.iter()).any(|&child| {
@@ -312,7 +313,10 @@ pub(super) fn children(
           &children,
           shown,
           |child| {
-            if dom.layout.cull.woke.contains(&child) {
+            // Warning: a block spacer loses a nested table's intrinsic widths when its outer row moves.
+            if dom.layout.cull.woke.contains(&child)
+              || role == style::CELL && style::table_box(style::role(styles, child))
+            {
               return None;
             }
             cull::member(

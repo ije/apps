@@ -959,6 +959,56 @@ fn far_table_rows_keep_rtl_columns_and_distribute_table_height() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn reversing_rows_keeps_the_widths_of_nested_tables() {
+  let words = [
+    "lorem",
+    "lorem ipsum",
+    "lorem ipsum dolor",
+    "lorem ipsum dolor sit",
+  ];
+  let mut page = String::from(
+    "<style>body{margin:0;font:14px Helvetica}td{padding:2px 4px}.big td{font-size:24px}</style><body><table id=t><tbody id=b>",
+  );
+  for row in 0..150 {
+    page.push_str("<tr>");
+    for col in 0..4 {
+      let content = if row % 4 == 1 && col == 3 {
+        "<table><tr><td>lorem ipsum</td><td>3</td></tr></table>"
+      } else {
+        words[(row + col) % 4]
+      };
+      page.push_str(&format!("<td>{content}</td>"));
+    }
+    page.push_str("</tr>");
+  }
+  page.push_str("</tbody></table>");
+  run_hidden(
+    r#"
+        const window = new BrowserWindow({width:500,height:300,useContentSize:true,show:false,focusable:false});
+        const read = code => window.webContents.executeJavaScript(code);
+        const frame = () => window.webContents.capturePage({x:0,y:0,width:1,height:1});
+        await window.loadFile('apps:///nested.html');
+        await frame();
+        await read('document.fonts.ready.then(()=>1)');
+        await frame();
+        const size = () => read("[document.getElementById('t').getBoundingClientRect().height, document.getElementById('b').rows[0].cells[3].getBoundingClientRect().width].join(',')");
+        await size();
+        await frame();
+        await read("document.getElementById('b').rows[90].className='big'; 0");
+        await frame();
+        const before = await size();
+        await frame();
+        await read("{const b = document.getElementById('b'); [...b.rows].reverse().forEach(row => b.appendChild(row)); 0}");
+        await frame();
+        const after = await size();
+        if (before !== after) fail('table height and column width changed from ' + before + ' to ' + after);
+    "#,
+    &[("nested.html", &page)],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn far_table_rows_that_moved_take_the_heights_of_their_own_cells() {
   // Far texts that widen and then narrow a column, rows that join, leave, grow and move, and a narrower window: the
   // far rows keep the heights of their own cells, as in a fresh load.
