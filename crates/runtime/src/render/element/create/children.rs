@@ -1016,6 +1016,7 @@ pub(super) fn children(
         let mut paragraph = renderer::Node::from(InlineText {
           data: data.clone(),
           mixed: data.mixed(build.text),
+          columned: build.columned || multicol.is_some(),
           atoms: atom_slots.clone(),
           marks: Rc::clone(&marks),
           view: view.clone(),

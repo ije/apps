@@ -413,6 +413,28 @@ fn paragraphs_with_inline_boxes_shrink_to_fit_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn mixed_text_balances_across_grid_item_columns_like_chrome() {
+  let (text, rects) = picture_rects(
+    "columns.html",
+    "<style>body{margin:0;display:grid;font:18px Helvetica;grid-template-columns:220px}p{margin:0;columns:2}</style>\
+     <p id=mixed>one two <span style='text-emphasis:dot'>three</span> four five six seven <span id=last>eight</span></p>\
+     <p id=marked style='text-emphasis:dot'>one two three four five six seven eight</p>",
+  );
+  for (id, expected) in [
+    ("mixed", [0., 0., 220., 48.]),
+    ("last", [172.04, 20.5, 39.04, 20.5]),
+    ("marked", [0., 48., 220., 55.5]),
+  ] {
+    let rect = rects[id].split(',').map(|n| n.parse::<f32>().unwrap());
+    assert!(
+      rect.zip(expected).all(|(a, b)| (a - b).abs() < 0.05),
+      "{id}: {text}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn top_aligned_spans_keep_fixed_line_heights_like_chrome() {
   let (text, rects) = picture_rects(
     "top.html",

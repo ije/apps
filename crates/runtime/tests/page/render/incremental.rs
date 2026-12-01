@@ -288,7 +288,10 @@ fn grid_items_build_again_only_when_they_read_a_new_area_or_window_height() {
   if cfg!(debug_assertions) {
     let width = built(&text, "width");
     assert!(
-      width.contains(&"dc") && !width.iter().any(|id| ["p", "pc", "pi", "r", "rc"].contains(id)),
+      width.contains(&"dc")
+        && !width
+          .iter()
+          .any(|id| ["p", "pc", "pi", "r", "rc"].contains(id)),
       "width builds {width:?}"
     );
     let height = built(&text, "height");

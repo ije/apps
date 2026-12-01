@@ -136,6 +136,7 @@ pub(super) fn paragraph(
   let mut paragraph = renderer::Node::from(InlineText {
     data: data.clone(),
     mixed: data.mixed(build.text),
+    columned: build.columned || multicol,
     atoms: atom_slots.clone(),
     marks: marks.clone(),
     view: view.clone(),

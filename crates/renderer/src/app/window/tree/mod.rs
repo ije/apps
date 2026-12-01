@@ -160,6 +160,7 @@ type Contents = (taffy::Size<Option<f32>>, [f32; 10]);
 
 #[derive(Default)]
 struct Cold {
+  row_ends: Option<Rc<[Pixels]>>,
   limited: Option<Box<taffy::Style>>,
   escaped: Option<Clip<Pixels>>,
   // The place of the containing block of an escaped box in `blocks` plus one, 0 for the viewport, `u32::MAX` for none.
@@ -376,6 +377,10 @@ impl Slot {
       .and_then(|cold| cold.limited.as_deref())
       .or(self.stretched.as_deref())
       .unwrap_or(&self.style.taffy)
+  }
+
+  fn row_ends(&self) -> Option<&[Pixels]> {
+    self.cold.as_ref()?.row_ends.as_deref()
   }
 
   fn cold_mut(&mut self) -> &mut Cold {
@@ -1239,6 +1244,7 @@ fn splits(slots: &[Slot], index: usize) -> bool {
   let (style, taffy) = (&slot.style, slot.taffy());
   match slot.kind {
     Kind::Text(_) => slot.children.is_empty(),
+    Kind::Measured => slot.children.is_empty() && slot.row_ends().is_some(),
     Kind::Box => {
       style.display == Display::Flex
         && (taffy.flex_direction == FlexDirection::Column
@@ -1271,7 +1277,7 @@ fn chances_in(
 ) -> f32 {
   let slot = &slots[index];
   let avoid = avoid || slot.style.breaks & crate::Break::AVOID_INSIDE != 0;
-  if let Kind::Text(_) = slot.kind {
+  if matches!(slot.kind, Kind::Text(_) | Kind::Measured) {
     let Layout {
       size,
       border,
@@ -1281,18 +1287,24 @@ fn chances_in(
     let line = slot.text.line_height.0 * scale;
     let start = top + border.top + padding.top;
     let height = slot.measured.height;
-    let rows = (height / line).round();
-    // Rows of other heights make no even grid of lines.
-    if line > 0. && (rows * line - height).abs() <= 0.5 {
-      let rows = rows as u32;
-      let [orphans, widows] = slot.text.lines_kept.map(u32::from);
-      // Like Chrome, text with fewer rows than both keep needs only `orphans`.
-      let widows = if rows < orphans + widows { 0 } else { widows };
-      for row in 1..rows {
-        let y = start + row as f32 * line;
-        let kept = avoid || row < orphans || rows - row < widows;
-        out.push((y, y, if kept { AVOID } else { 0 }));
-      }
+    let ends = slot.row_ends();
+    let even = (height / line).round();
+    let count = ends.map_or_else(
+      || {
+        if line > 0. && (even * line - height).abs() <= 0.5 {
+          even as usize
+        } else {
+          0
+        }
+      },
+      <[Pixels]>::len,
+    );
+    let [orphans, widows] = slot.text.lines_kept.map(usize::from);
+    let widows = if count < orphans + widows { 0 } else { widows };
+    for row in 1..count {
+      let y = start + ends.map_or(row as f32 * line, |ends| ends[row - 1].0 * scale);
+      let kept = avoid || row < orphans || count - row < widows;
+      out.push((y, y, if kept { AVOID } else { 0 }));
     }
     let (content, bottom) = (
       start + height,

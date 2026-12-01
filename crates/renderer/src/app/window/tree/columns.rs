@@ -232,12 +232,16 @@ impl LayoutTree<'_> {
             )
           })
           .collect();
-        if let Kind::Text(_) = slot.kind {
+        if matches!(slot.kind, Kind::Text(_) | Kind::Measured) {
           let line = slot.text.line_height.0 * self.scale;
           let start = at + slot.layout.border.top + slot.layout.padding.top;
           split.rows = (first + 1..=last)
             .map(|column| {
-              let row = ((cuts[column] - start) / line).round().max(0.) as u32;
+              let offset = cuts[column] - start;
+              let row = slot.row_ends().map_or_else(
+                || (offset / line).round().max(0.) as u32,
+                |ends| ends.partition_point(|end| end.0 * self.scale <= offset + 0.01) as u32,
+              );
               (row, place(column) - shift)
             })
             .collect();

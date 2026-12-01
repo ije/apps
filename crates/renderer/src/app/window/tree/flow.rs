@@ -1994,6 +1994,7 @@ impl LayoutTree<'_> {
     // Taffy passes the known border box size, but measure functions take the content box, like `available`.
     let inset = (padding + border).sum_axes();
     let mut baselines = None;
+    let mut row_ends = None;
     let mut content = None;
     let mut output = taffy::compute_leaf_layout(inputs, taffy, calc, |known, available| {
       let Some(measure) = measure else {
@@ -2014,6 +2015,7 @@ impl LayoutTree<'_> {
       );
       let (measured, lines) = measure(text, known, available, window);
       baselines = lines;
+      row_ends = window.row_ends.take();
       let size = taffy::Size {
         width: (measured.width.0.max(0.) * scale * 64.).ceil() / 64.,
         height: (measured.height.0.max(0.) * scale * 64.).ceil() / 64.,
@@ -2039,6 +2041,12 @@ impl LayoutTree<'_> {
       && (self.slots[index].state.as_ref())
         .and_then(|state| state.downcast_ref::<TextState>())
         .is_some_and(TextState::unplaced);
+    if perform && content.is_some() {
+      let slot = &mut self.slots[index];
+      if row_ends.is_some() || slot.row_ends().is_some() {
+        slot.cold_mut().row_ends = row_ends;
+      }
+    }
     if rebanded || unplaced {
       changed(self.slots, index);
     } else if remeasured {

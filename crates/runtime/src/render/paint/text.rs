@@ -1047,6 +1047,7 @@ pub(crate) struct InlineText {
   pub(crate) data: Rc<crate::render::inline::InlineText>,
   /// Rows can grow around runs or fallback glyphs, see `crate::render::inline::InlineText::mixed`.
   pub(crate) mixed: bool,
+  pub(crate) columned: bool,
   pub(crate) view: Rc<super::super::ViewState>,
   pub(crate) atoms: Rc<[AtomSlot]>,
   // The static places in the text.
@@ -1220,6 +1221,7 @@ type MeasuredSize = ((bool, Option<Pixels>), renderer::Size<Pixels>);
 type AtomSize = ([f32; 3], Option<AlignItems>, Option<bool>, bool);
 
 struct Measured {
+  row_ends: Option<std::cell::RefCell<Option<Rc<[Pixels]>>>>,
   data: Rc<crate::render::inline::InlineText>,
   margins: f32,
   atoms: Box<[AtomSize]>,
@@ -1234,6 +1236,7 @@ struct Measured {
 impl PartialEq for Measured {
   fn eq(&self, other: &Self) -> bool {
     Rc::ptr_eq(&self.data, &other.data)
+      && self.row_ends.is_some() == other.row_ends.is_some()
       && self.atoms == other.atoms
       && self.margins == other.margins
   }
@@ -1248,6 +1251,7 @@ impl From<InlineText> for renderer::Node {
     renderer::node()
       .measure(
         Measured {
+          row_ends: (text.columned && text.atoms.is_empty()).then(Default::default),
           data: data.clone(),
           margins: text.room,
           atoms: text
@@ -1263,6 +1267,7 @@ impl From<InlineText> for renderer::Node {
         },
         |kept, style, known, available, window| {
           let Measured {
+            row_ends,
             data,
             margins,
             atoms,
@@ -1310,6 +1315,9 @@ impl From<InlineText> for renderer::Node {
             .filter(|(cached, _): &(_, renderer::Size<Pixels>)| kept && *cached == key && !fresh)
           {
             measured.set([width.unwrap_or_default(), size.width]);
+            if let Some(ends) = row_ends.as_ref().and_then(|ends| ends.borrow().clone()) {
+              window.set_row_ends(ends);
+            }
             return (size, Some(kept_baselines.get()));
           }
           let system = window.text_system().clone();
@@ -1386,6 +1394,20 @@ impl From<InlineText> for renderer::Node {
             scale,
             *margins,
           );
+          if let Some(rows) = row_ends {
+            let ends = (room.is_some() && floats.is_none() && extents.len() > 1).then(|| {
+              Rc::<[Pixels]>::from_iter(extents.iter().scan(px(0.), |bottom, [above, below]| {
+                *bottom += line_height + *above + *below;
+                Some(*bottom)
+              }))
+            });
+            if let Some(ends) = &ends {
+              window.set_row_ends(Rc::clone(ends));
+            }
+            if kept {
+              *rows.borrow_mut() = ends;
+            }
+          }
           for [above, below] in &extents {
             size.height += *above + *below;
           }

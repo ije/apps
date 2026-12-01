@@ -629,6 +629,7 @@ pub struct Window {
   most_rebars: u8,
   // The widths of the atoms of the text that layout measures, see `atoms`.
   atoms: Vec<f32>,
+  row_ends: Option<Rc<[Pixels]>>,
   // The marks that texts placed in this prepaint.
   marks: Vec<(u64, Point<Pixels>, Option<bool>)>,
   restart: bool,
@@ -721,6 +722,7 @@ impl Window {
       rebars: 0,
       most_rebars: REBARS,
       atoms: Vec::new(),
+      row_ends: None,
       marks: Vec::new(),
       restart: false,
       restarts: 0,
@@ -755,6 +757,11 @@ impl Window {
   /// max-content widths.
   pub fn atoms(&self) -> &[f32] {
     &self.atoms
+  }
+
+  /// Gives column layout the bottom of each measured text row in content coordinates.
+  pub fn set_row_ends(&mut self, ends: Rc<[Pixels]>) {
+    self.row_ends = Some(ends);
   }
 
   /// Includes the zoom.
