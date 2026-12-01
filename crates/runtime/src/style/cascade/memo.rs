@@ -27,25 +27,39 @@ impl<T: ?Sized> std::hash::Hash for StyleRef<T> {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Inputs {
-  pub(crate) parent: Option<(StyleRef, bool)>,
+  pub(crate) parent: Option<StyleRef>,
+  pub(crate) full_parent: bool,
   pub(crate) units: [u32; 16],
+  pub(crate) display_context: u16,
 }
 
 impl Inputs {
-  pub(crate) fn new(font: FontUnits, root: FontUnits) -> Self {
+  pub(crate) fn new(
+    font: FontUnits,
+    root: FontUnits,
+    role: u16,
+    item: bool,
+    table_item: bool,
+  ) -> Self {
     let mut units = [0; 16];
     units[..8].copy_from_slice(&font.bits());
     units[8..].copy_from_slice(&root.bits());
     Self {
       parent: None,
+      full_parent: false,
       units,
+      // A table and a grid have the same internal display but blockify their children differently.
+      display_context: role << 2 | u16::from(item) << 1 | u16::from(table_item),
     }
   }
 
   pub(crate) fn hash(&self) -> u64 {
-    self.units.iter().fold(0, |hash: u64, &bits| {
-      (hash.rotate_left(5) ^ u64::from(bits)).wrapping_mul(0x517c_c1b7_2722_0a95)
-    })
+    self
+      .units
+      .iter()
+      .fold(u64::from(self.display_context), |hash, &bits| {
+        (hash.rotate_left(5) ^ u64::from(bits)).wrapping_mul(0x517c_c1b7_2722_0a95)
+      })
   }
 }
 

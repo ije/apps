@@ -2819,6 +2819,42 @@ fn empty_items_clearfix_tables_and_row_boxes_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn switching_between_grid_and_table_restores_inline_children() {
+  let text = run_hidden(
+    r#"
+      await load('table.html');
+      console.log('FLOW ' + await run(`(() => {
+        const box = document.querySelector('div');
+        const [a, b] = box.children;
+        return ['flex', 'grid', 'table', 'grid', 'table'].map(display => {
+          box.style.display = display;
+          const r = box.getBoundingClientRect();
+          const p = a.getBoundingClientRect();
+          const q = b.getBoundingClientRect();
+          const gap = q.y === p.y ? Math.round(q.x - p.right) : 'next';
+          return [getComputedStyle(a).display, r.height, gap,
+            document.elementFromPoint(q.x + q.width / 2, q.y + q.height / 2) === b,
+            getComputedStyle(b).fontWeight].join('/');
+        }).join(',');
+      })()`));
+    "#,
+    &[(
+      "table.html",
+      "<body style='margin:0;font:12px/16px Helvetica'><div style='position:absolute;gap:3px;font-weight:bold'>\
+       <i>a</i><i style='position:relative;left:1px'>b</i></div>",
+    )],
+  );
+  let flex = "block/16/4/true/700";
+  let grid = "block/35/next/true/700";
+  let table = "inline/16/1/true/700";
+  assert!(
+    text.contains(&format!("FLOW {flex},{grid},{table},{grid},{table}")),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn blocks_without_a_table_cell_share_an_anonymous_cell() {
   let (text, rects) = picture_rects(
     "table.html",

@@ -389,7 +389,7 @@ impl NodePass<'_> {
       // Custom properties of the parent that `style()` queries read.
       let style_reads = std::cell::RefCell::new(Vec::new());
       let parent = up.map_or(FontUnits::new(16.), |up| lengths[up].font);
-      let inputs = Inputs::new(parent, root);
+      let inputs = Inputs::new(parent, root, parent_role, item, table_item);
       let mut waiting: Vec<(usize, usize, ContainerQuery)> = Vec::new();
       let mut shadow: Vec<ShadowRule> = Vec::new();
       let mut contained =
@@ -937,7 +937,7 @@ impl NodePass<'_> {
                         }),
                         hints,
                         inputs: Inputs {
-                            parent: passed.clone().map(|passed| (passed, false)),
+                            parent: passed.clone(),
                             ..inputs
                         },
                         rules: StyleRef(matched),
@@ -949,7 +949,8 @@ impl NodePass<'_> {
                     if values.is_none()
                         && let Some(parent) = parent_style
                     {
-                        resolved.inputs.parent = Some((StyleRef(parent.clone()), true));
+                        resolved.inputs.parent = Some(StyleRef(parent.clone()));
+                        resolved.inputs.full_parent = true;
                         values = style_cache.values.get(&resolved);
                     }
                     let value = values.filter(|_| animated.is_none()).and_then(|values| {
@@ -1715,7 +1716,8 @@ impl NodePass<'_> {
         // The key doesn't hold the container, so styles with container units are not shared.
         if !queried && !deferred {
           if !keyword && passed.is_some() {
-            key.inputs.parent = passed.map(|passed| (passed, false));
+            key.inputs.parent = passed;
+            key.inputs.full_parent = false;
           }
           let values = style_cache.values.entry(key).or_default();
           if values.len() == 8 {
