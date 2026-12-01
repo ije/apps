@@ -65,7 +65,7 @@ impl NodePass<'_> {
       if root && style.get(Prop::DISPLAY) == Some("contents") {
         style.insert(Prop::DISPLAY, "block");
       }
-      blockify(style, item || root, table_item);
+      blockify(style, item && !table_item || root, table_item);
       let grouped = table_box(parent_role) || matches!(parent_role, 5..=7);
       let display;
       (role, display) = match style.get(Prop::DISPLAY).unwrap_or("inline") {
