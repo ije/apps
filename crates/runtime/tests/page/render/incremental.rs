@@ -269,17 +269,17 @@ fn new_nodes_read_styles_like_a_full_pass_before_the_first_frame() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn grid_items_build_again_only_when_they_read_a_new_area_or_window_height() {
-  // An item builds again for a new area only when a box in it reads the area at build: here the keyword size of
-  // `r`. Percent margins and padding of the boxes in `p` are for layout. A new window height builds only the boxes
-  // that read it.
   let page = "<body style='margin:0'><div id=g style='display:grid;grid-template-columns:1fr 1fr;width:400px'>\
        <div id=p><div id=pc style='margin-left:10%;padding:0 5%'><i id=pi style='display:block;margin-right:20%;height:5px'></i></div></div>\
-       <div id=r><div id=rc style='width:fit-content'>fit</div></div><div id=v style='height:10vh'></div></div></body>";
+       <div id=r><div id=rc style='width:fit-content'>fit</div></div><div id=v style='height:10vh'></div>\
+       <div id=d><div id=dc style='margin-top:10%'>margin</div></div></div></body>";
   let text = run_hidden(
     &format!(
       r#"{STEPS}{RECTS}
             await load('grid.html');
             await step('width', () => run("document.getElementById('g').style.width = '300px'"));
+            const offset = await run("document.getElementById('dc').getBoundingClientRect().top - document.getElementById('d').getBoundingClientRect().top");
+            if (offset !== 15) fail('grid item margin ' + offset);
             await step('height', async () => {{ const [width, height] = win.getContentSize(); win.setContentSize(width, height - 100); await wait(100); }});
             "#
     ),
@@ -288,7 +288,7 @@ fn grid_items_build_again_only_when_they_read_a_new_area_or_window_height() {
   if cfg!(debug_assertions) {
     let width = built(&text, "width");
     assert!(
-      width.contains(&"rc") && !width.iter().any(|id| id.starts_with('p')),
+      width.contains(&"dc") && !width.iter().any(|id| ["p", "pc", "pi", "r", "rc"].contains(id)),
       "width builds {width:?}"
     );
     let height = built(&text, "height");
@@ -305,9 +305,6 @@ fn grid_items_build_again_only_when_they_read_a_new_area_or_window_height() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn grid_items_keep_their_boxes_when_only_an_unread_area_height_changes() {
-  // `p` reads its area for the keyword width of `pc`, but nothing in it reads its height: a plain percent basis is
-  // for layout, and the units of an inline-size container take no height from it. So a taller row builds none of
-  // its boxes.
   let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=g style='display:grid;grid-template-columns:1fr 1fr;width:400px'>\
        <div id=p style='container-type:inline-size'><div id=pc style='width:fit-content'>fit</div>\
        <div id=pf style='display:flex'><i id=pi style='flex:1;height:5px'></i></div><i id=pq style='display:block;font-size:5cqw'>q</i></div>\
