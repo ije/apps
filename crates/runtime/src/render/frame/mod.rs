@@ -109,7 +109,17 @@ impl ViewState {
     let dom = &mut page.state;
     // Clear node-ID caches on reload or navigation: the new DOM reuses IDs. Stamp its layout revision on
     // the first frame.
-    if dom.layout.layout_revision == 0 {
+    let fresh = dom.layout.layout_revision == 0;
+    // Warning: the boxes of the last frame belong to the old DOM, under the same IDs.
+    let empty;
+    let tree = match fresh {
+      true => {
+        empty = renderer::Tree::default();
+        &empty
+      }
+      false => tree,
+    };
+    if fresh {
       window.forget_states();
       self.kept.take();
       self.patches.take();
@@ -401,6 +411,9 @@ impl ViewState {
         Some(Vec::new())
       }
     };
+    if !window.redrawing() && !window.reading() && !dom.layout.container_pass {
+      dom.layout.cull.since = super::LAYOUT_REVISION.load(std::sync::atomic::Ordering::Relaxed);
+    }
     let (changed, sources, framed) = if unchanged {
       dom
         .layout
@@ -457,11 +470,17 @@ impl ViewState {
     if !dom.layout.container_pass {
       let mut moved = 0.;
       dom.layout.cull.scrolled.clear();
+      // Warning: the prepaint before a settle pass made the mirror with the offsets that its scroll anchors moved.
+      let settling = window.redrawing();
       for (&id, handle) in &dom.geometry.scroll {
         let offset = handle.offset();
-        let last = dom.layout.cull.offsets.insert(id, offset).unwrap_or(offset);
+        let last = (dom.layout.cull.offsets.insert(id, offset))
+          .filter(|_| !settling)
+          .unwrap_or(offset);
         moved += f32::from((offset.x - last.x).abs() + (offset.y - last.y).abs());
-        if offset.y != last.y {
+        // Warning: a scroll anchor takes the places of the last layout, so with a change the spacers stay where that
+        // layout had them, and the ones that the new offset shows build again in the next pass.
+        if offset.y != last.y && changed.is_empty() {
           dom
             .layout
             .cull
@@ -470,8 +489,21 @@ impl ViewState {
         }
       }
       dom.layout.cull.resized = dom.layout.cull.frame[..2] != frame[..2];
-      dom.layout.cull.enabled =
-        !std::mem::take(&mut dom.layout.cull.off) && dom.layout.cull.frame[2] == frame[2];
+      dom.layout.cull.enabled = dom.layout.cull.frame[2] == frame[2];
+      // Warning: sizes of another pixel ratio or of old fonts are not the sizes of the boxes.
+      if dom.layout.cull.frame[2..] != frame[2..] {
+        dom.layout.cull.spaced.clear();
+      }
+      if dom.layout.cull.resized {
+        dom.layout.cull.resizing = Some(now);
+      }
+      // Warning: a window that keeps changing its size lays out the woken boxes faster than it builds them again, also
+      // when the page scrolls between its sizes.
+      if moved >= height / 2.
+        && (dom.layout.cull.resizing).is_none_or(|at| now - at > std::time::Duration::from_secs(1))
+      {
+        dom.layout.cull.woke.clear();
+      }
       if moved >= height / 2. {
         self.kept.borrow_mut().retain(|_, kept| !kept.culled);
       }
@@ -484,6 +516,7 @@ impl ViewState {
         bottom: height + moved,
         clips: Vec::new(),
         resized: dom.layout.cull.resized,
+        since: dom.layout.cull.since,
       })
     });
     let mut left = Vec::new();
@@ -567,6 +600,10 @@ impl ViewState {
       view: self,
       ancestors: Default::default(),
       flex_parent: false,
+      grid_parent: false,
+      area: false,
+      sized_parent: false,
+      sized_area: false,
       measured: &measured,
       perspective: None,
       siblings: &RefCell::default(),

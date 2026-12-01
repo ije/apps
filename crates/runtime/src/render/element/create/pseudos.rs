@@ -193,7 +193,7 @@ pub(super) fn pseudo_elements(
         .top(px(padding[0]))
         .right(px(padding[1]));
     }
-    let grid_item = !absolute && matches!(display, "grid" | "inline-grid");
+    let grid_item = !absolute && matches!(display, "grid" | "inline-grid") && !cx.build.grid_parent;
     if absolute || grid_item {
       decoration = decoration.absolute();
     }
@@ -275,6 +275,7 @@ pub(super) fn pseudo_elements(
           pseudo_radius,
           kinds.map(crate::render::effects::border_style),
           true,
+          None,
         ));
       }
     }
@@ -760,6 +761,12 @@ pub(super) fn pseudo_elements(
         rtl,
       });
     }
+    if cx.build.grid_parent {
+      decoration = super::grid::grid_item(pseudo, rtl, decoration, 0, None);
+      if !absolute {
+        super::grid::area_edges(&pseudo_units, pseudo, decoration.style(), [0.; 4], true);
+      }
+    }
     let order = pseudo
       .get(Prop::Z_INDEX)
       .and_then(|value| value.parse::<i32>().ok())
@@ -769,7 +776,7 @@ pub(super) fn pseudo_elements(
     let decoration = if pseudo
       .get(Prop::POSITION)
       .is_some_and(|value| value != "static")
-      || order != 0 && grid_item
+      || order != 0 && (grid_item || cx.build.grid_parent && !absolute)
     {
       decoration.z_index(order)
     } else {
@@ -821,7 +828,7 @@ pub(super) fn pseudo_elements(
     // Children with an `order` are sorted, so an ordered pseudo-element only moves to the far end.
     let flex_order = pseudo
       .get(Prop::ORDER)
-      .filter(|_| flexbox)
+      .filter(|_| flexbox || cx.build.grid_parent)
       .and_then(|value| value.parse::<i32>().ok())
       .unwrap_or(0);
     let flex_order = if floated == Some(false) {
@@ -831,7 +838,7 @@ pub(super) fn pseudo_elements(
     };
     if atom && !absolute {
       pseudo_atoms[index] = Some(decoration);
-    } else if grid_item || flexbox && !absolute {
+    } else if grid_item || (flexbox || cx.build.grid_parent) && !absolute {
       items[index] = Some((flex_order, decoration, pseudo_margin));
     } else if flow
       && !all_inline

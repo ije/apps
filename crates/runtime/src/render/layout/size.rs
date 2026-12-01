@@ -539,67 +539,57 @@ pub(crate) fn place(
   }
 }
 
+/// The rendered legend of a fieldset: the legend, the room that its band at the top of the fieldset adds below the top
+/// border, the top of its border box from the padding box, and its middle from the border box of the fieldset.
 pub(crate) fn legend(
   doc: &Document,
   styles: &style::ComputedStyles,
   fieldset: usize,
-) -> Option<(usize, f32, f32)> {
-  let corners = [
-    Prop::BORDER_TOP_LEFT_RADIUS,
-    Prop::BORDER_TOP_RIGHT_RADIUS,
-    Prop::BORDER_BOTTOM_RIGHT_RADIUS,
-    Prop::BORDER_BOTTOM_LEFT_RADIUS,
-  ];
-  if corners.into_iter().any(|corner| {
-    styles.values[fieldset]
-      .get(corner)
-      .is_some_and(|value| !matches!(value, "0" | "0px"))
-  }) {
+) -> Option<(usize, f32, f32, f32)> {
+  // A fieldset without a box of its own has no rendered legend.
+  if styles.values[fieldset].get(Prop::DISPLAY) == Some("contents") {
     return None;
   }
+  // Like Chrome, the first legend that is not floated or absolute, and its top margin doesn't count.
   let legend = doc.nodes[fieldset]
     .children
     .iter()
     .copied()
     .find(|&child| {
-      !doc.nodes[child].tag.starts_with('#')
-        && styles.values[child].get(Prop::DISPLAY) != Some("none")
+      let style = &styles.values[child];
+      doc.nodes[child].tag == "legend"
+        && style.get(Prop::DISPLAY) != Some("none")
+        && style.get(Prop::FLOAT).is_none_or(|value| value == "none")
+        && !matches!(style.get(Prop::POSITION), Some("absolute" | "fixed"))
     })?;
-  let style = &styles.values[legend];
-  if doc.nodes[legend].tag != "legend"
-    || style.get(Prop::FLOAT).is_some_and(|value| value != "none")
-    || style
-      .get(Prop::POSITION)
-      .is_some_and(|value| matches!(value, "absolute" | "fixed"))
-  {
-    return None;
-  }
-  let units = styles.lengths[legend];
+  let (style, units) = (&styles.values[legend], &styles.lengths[legend]);
   let padding = units.edges(style, css::properties::PADDING, 0.);
-  let border = |[width, kind, _]: [Prop; 3]| {
-    if style
-      .get(kind)
-      .is_none_or(|kind| matches!(kind, "none" | "hidden"))
-    {
-      0.
-    } else {
-      style
-        .get(width)
-        .and_then(|value| units.resolve(value, 0.))
-        .unwrap_or(3.)
-    }
+  let borders = units.borders(style, 0.);
+  let sides = padding[0] + padding[2] + borders[0] + borders[2];
+  let height = match style
+    .get(Prop::HEIGHT)
+    .and_then(|value| units.resolve(value, 0.))
+  {
+    Some(height) if style.get(Prop::BOX_SIZING) == Some("border-box") => height.max(sides),
+    Some(height) => height.max(0.) + sides,
+    None => units.font.lh + sides,
   };
-  let height = units.font.lh
-    + padding[0]
-    + padding[2]
-    + border(css::properties::BORDERS[0])
-    + border(css::properties::BORDERS[2]);
-  let margin = units.edges(style, css::properties::MARGIN, 0.);
+  let after = units.edges(style, css::properties::MARGIN, 0.)[2];
+  let border = styles.lengths[fieldset].borders(&styles.values[fieldset], 0.)[0];
+  let top = ((border - height) / 2.).max(0.);
   Some((
     legend,
-    margin[0] + height + margin[2],
-    margin[0] + height / 2.,
+    (height + after - border).max(0.),
+    top - border,
+    top + height / 2.,
   ))
+}
+
+pub(crate) fn band(doc: &Document, styles: &style::ComputedStyles, id: usize) -> Option<f32> {
+  (doc.nodes[id].tag == "fieldset" && turned(doc, styles, id).is_none())
+    .then(|| legend(doc, styles, id))
+    .flatten()
+    .map(|(_, band, ..)| band)
 }
 
 pub(crate) fn native_size(kind: ControlKind) -> [f32; 2] {

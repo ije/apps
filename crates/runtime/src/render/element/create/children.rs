@@ -1,5 +1,6 @@
 use super::super::STACK_LIMIT;
 use super::super::columns::{column_set, columns};
+use super::super::kept::{Query, hashed};
 use super::super::margin::{adjoining, block, clear_bits, in_flow, inline_fade, margins, run_cuts};
 use super::super::{Build, element};
 use super::create;
@@ -88,11 +89,21 @@ pub(super) fn children(
     .get(Prop::HEIGHT)
     .is_none_or(|v| v == "auto" || css::value::content_size(v));
   let painted = el.kids().len();
-  let (mut el, grid) = grid_container(cx, fr, el, items, &mut content, auto_height);
-  // The border box of a table, which paints, has its captions outside.
+  let (mut el, grid) = match build.grid_parent {
+    true => (el, None),
+    false => grid_container(cx, fr, el, items, &mut content, auto_height),
+  };
+  let table = style::table_box(style::role(styles, id));
+  let captioned = build.grid_parent
+    && table
+    && (flat.iter()).any(|&child| {
+      style::role(styles, child) == style::CAPTION && styles.flags[child] & style::DISPLAY_NONE == 0
+    });
+  // The border box of a table, which paints, has its captions outside. A table of the renderer places it.
   if let Some([above, below]) = (grid.as_ref())
     .map(|grid| grid.captions)
     .filter(|captions| *captions != [0.; 2])
+    .or(captioned.then_some([0.; 2]))
   {
     let mut kids = el.take_children();
     let sizer = kids.split_off(painted);
@@ -115,7 +126,13 @@ pub(super) fn children(
     if style.overflow.x != renderer::Overflow::Visible {
       own.escape = renderer::Escape::OUTLINE;
     }
-    let fixed = (!auto_height && slot.is_none()).then_some(&mut style.size.height);
+    if captioned {
+      own.cell = Some(Rc::new(renderer::GridCell {
+        flags: renderer::GridItem::FRAME,
+        ..Default::default()
+      }));
+    }
+    let fixed = (!auto_height && slot.is_none() && !captioned).then_some(&mut style.size.height);
     let limits = [&mut style.min_size.height, &mut style.max_size.height];
     for height in fixed.into_iter().chain(limits) {
       if let renderer::Length::Px(height) = height {
@@ -141,7 +158,22 @@ pub(super) fn children(
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(0)
     });
-  } else if flexbox {
+  } else if build.grid_parent && table {
+    // Like Chrome, captions go first and last by their side, then the sections.
+    let firsts = style::sections(doc, styles, id);
+    let rank = |child: &usize| match style::role(styles, *child) {
+      style::CAPTION if styles.values[*child].get(Prop::CAPTION_SIDE) == Some("bottom") => 2,
+      style::CAPTION => -2,
+      _ => match style::section(doc, styles, *child) {
+        group if group.is_some() && group == firsts[0] => -1,
+        group if group.is_some() && group == firsts[1] => 1,
+        _ => 0,
+      },
+    };
+    if children.iter().any(|child| rank(child) != 0) {
+      children.sort_by_key(rank);
+    }
+  } else if flexbox || build.grid_parent {
     let order = |child: &usize| {
       styles.values[*child]
         .get(Prop::ORDER)
@@ -159,7 +191,13 @@ pub(super) fn children(
         || !node.tag.starts_with('#') && node.tag != "br" && cx.inline_level(child)
     })
   };
-  let multicol = columns(style, &units, content[0]).filter(|_| multicol);
+  let multicol = columns(
+    style,
+    &units,
+    content[0],
+    [build.sized_area, build.sized_parent],
+  )
+  .filter(|_| multicol);
   let mut line_strut = false;
   let open_line = |decoration: renderer::Node, line_strut: &mut bool| {
     let (first, rest, aligned) = cx.with_strut(decoration.into(), line_justify);
@@ -191,8 +229,7 @@ pub(super) fn children(
   let mut collected: Vec<(Option<usize>, Child)> = Vec::new();
   let shown = |index: usize| {
     // Columns only size and paint the cells of a table.
-    if grid.is_some()
-      && style::table_box(style::role(styles, id))
+    if table
       && (matches!(doc.nodes[children[index]].tag.as_str(), "col" | "colgroup")
         || styles.values[children[index]]
           .get(Prop::DISPLAY)
@@ -200,13 +237,15 @@ pub(super) fn children(
     {
       return false;
     }
+    let child = &doc.nodes[children[index]];
+    if (flexbox || build.grid_parent || grid.is_some())
+      && matches!(child.tag.as_str(), "#text" | "br")
+    {
+      return measured.borrow().text_item(doc, children[index], preserve);
+    }
     // A plain block is an element, and its flags are closer than its node.
     if info[children[index]].flags & cull::PLAIN_BLOCK != 0 {
       return true;
-    }
-    let child = &doc.nodes[children[index]];
-    if (flexbox || grid.is_some()) && child.tag == "#text" {
-      return measured.borrow().text_item(doc, children[index], preserve);
     }
     preserve
       || !(child.tag == "#text" && child.text.trim_ascii().is_empty())
@@ -271,6 +310,8 @@ pub(super) fn children(
   #[cfg(debug_assertions)]
   let mut culled_ids = Vec::new();
   let mut plan = None;
+  let mut spaced = Vec::new();
+  let mut cells = Vec::new();
   if let Some(zone) = stack {
     let store = view.store.borrow();
     if let Some(dom) = store.page_state(view.id)
@@ -319,6 +360,9 @@ pub(super) fn children(
           &children,
           shown,
           |child| {
+            if dom.layout.cull.woke.contains(&child) {
+              return None;
+            }
             cull::member(
               info[child],
               dom
@@ -381,7 +425,210 @@ pub(super) fn children(
       }
       // The x of the content: the box moves its blocks, and so does its own scroll.
       let x = left + f32::from(dom.geometry.mirror_offset(id).x);
-      plan = (!runs.is_empty()).then_some((slots, runs, [x, width], zone));
+      let cull = &dom.layout.cull;
+      for run in runs.iter_mut().flatten() {
+        // Wrapped lines have the min-content width of their widest item, but no widths of one line.
+        let mut sizes = [0.; 10];
+        if wrap {
+          sizes[1..3].fill(f32::NAN);
+        }
+        sizes[3] = f32::INFINITY;
+        sizes[4..].fill(f32::NAN);
+        for &member in &run.members {
+          let sides = (cull.placed.get(member)).map_or(0., |placed| placed.2[1] + placed.2[3]);
+          let kept = match build.tree.contains(member) {
+            true => {
+              let kept = build.tree.contents(member);
+              spaced.push((member, kept, None));
+              kept
+            }
+            false => (cull.spaced.get(&member)).map_or([f32::NAN; 10], |kept| kept.sizes),
+          };
+          let widths = kept.map(|width| width + sides);
+          let [min, max, fit, room, ..] = &mut sizes;
+          for (kept, width) in [min, max, fit].into_iter().zip(widths) {
+            *kept = match kept.is_nan() || width.is_nan() {
+              true => f32::NAN,
+              false => kept.max(width),
+            };
+          }
+          *room = match room.is_infinite() || (*room - widths[3]).abs() <= 0.01 {
+            true => widths[3],
+            false => f32::NAN,
+          };
+        }
+        sizes[5] = run.height;
+        run.contents = sizes;
+      }
+      if !runs.is_empty() {
+        plan = Some((slots, runs, (x, (id, width), wrap), zone));
+      }
+    }
+  }
+  // Warning: the items of a subgrid give their sizes to the grid around it, and baselines need the boxes.
+  let mut far = Vec::new();
+  let tracks = [Prop::GRID_TEMPLATE_COLUMNS, Prop::GRID_TEMPLATE_ROWS];
+  if build.grid_parent
+    && !table
+    && let Some(zone) = &build.zone
+    && !(tracks.iter()).any(|&prop| style.get(prop).is_some_and(|v| v.starts_with("subgrid")))
+    && ![Prop::ALIGN_ITEMS, Prop::JUSTIFY_ITEMS]
+      .iter()
+      .any(|&prop| style.get(prop).is_some_and(|v| v.contains("baseline")))
+    && let Some(dom) = view.store.borrow().page_state(view.id)
+  {
+    let plain = |size: &renderer::Size<renderer::Length>| {
+      [&size.width, &size.height]
+        .iter()
+        .all(|length| matches!(length, renderer::Length::Auto | renderer::Length::Px(_)))
+    };
+    for (index, &child) in children.iter().enumerate() {
+      let placed = dom
+        .layout
+        .cull
+        .placed
+        .get(child)
+        .copied()
+        .unwrap_or_default();
+      // Warning: the boxes in an item that read its area take it from the last layout, so its content sizes change
+      // with its area.
+      let Some(([x, y, width, height], _)) = cull::member(
+        info[child],
+        placed,
+        dom.geometry.mirror.get(&child).filter(|_| shown(index)),
+        zone,
+        units.viewport[1],
+        false,
+      )
+      .filter(|_| {
+        info[child].flags & cull::READS_BLOCK == 0 && !dom.layout.cull.woke.contains(&child)
+      }) else {
+        continue;
+      };
+      let kept = match build.tree.style_of(child) {
+        Some(own)
+          if plain(&own.size)
+            && plain(&own.min_size)
+            && plain(&own.max_size)
+            && !own.content_box
+            && own.aspect_ratio.is_none()
+            && own.sizing.is_none()
+            && (own.grid.as_ref())
+              .is_none_or(|grid| grid.axes.iter().all(|axis| !axis.subgrid))
+            && own.cell.as_ref().is_none_or(|cell| cell.flags == 0)
+            && styles.values[child]
+              .get(Prop::JUSTIFY_SELF)
+              .is_none_or(|v| !v.contains("baseline")) =>
+        {
+          let item = (
+            own.cell.clone(),
+            [own.margin, own.padding],
+            own.border_widths,
+            [own.size, own.min_size, own.max_size],
+            own.overflow,
+            [own.align_self, own.justify_self],
+          );
+          let (kept, item) = (build.tree.contents(child), Rc::new(item));
+          spaced.push((child, kept, Some(item.clone())));
+          Some((kept, item))
+        }
+        Some(_) => None,
+        None => (dom.layout.cull.spaced.get(&child))
+          .and_then(|kept| Some((kept.sizes, kept.item.clone()?))),
+      };
+      let Some((contents, item)) = kept else {
+        continue;
+      };
+      let [_, right, _, left] = placed.2;
+      let run = cull::Run {
+        members: vec![child],
+        tops: vec![[0., height]],
+        top: y,
+        height,
+        width: width - left - right,
+        contents,
+        margins: [0.; 2],
+        watch: Vec::new(),
+        clear: 0,
+      };
+      far.push((child, Some((run, item, x, Rc::default(), false))));
+    }
+    far.sort_unstable_by_key(|far| far.0);
+  }
+  // Warning: a spacer that missed a question wakes, so its boxes stand in again only when their last layout answered
+  // it, or each build wakes them again.
+  if !spaced.is_empty() || plan.is_some() || !far.is_empty() {
+    #[cfg(debug_assertions)]
+    let checking = build.checking;
+    #[cfg(not(debug_assertions))]
+    let checking = false;
+    let mut store = view.store.borrow_mut();
+    let kept = &mut store.state(view.id).layout.cull.spaced;
+    for (member, sizes, item) in spaced {
+      let kept = kept.entry(member).or_default();
+      kept.sizes = sizes;
+      kept.item = item.or(kept.item.take());
+    }
+    let mut missed = |member: usize, sizes: &[f32; 10]| {
+      let missed = kept.entry(member).or_default().missed.clone();
+      let known = |at: usize| !sizes[at].is_nan();
+      let answers = [
+        known(0),
+        known(1),
+        known(0) && known(1) || known(2),
+        known(5),
+      ];
+      let woke = (0..4).any(|bit| missed.get() & 1 << bit != 0 && !answers[bit]);
+      if !woke && !checking {
+        missed.set(0);
+      }
+      (!woke).then_some(missed)
+    };
+    if let Some((slots, runs, ..)) = plan.as_mut() {
+      for (at, run) in runs.iter_mut().enumerate() {
+        match run
+          .as_ref()
+          .map(|run| missed(run.members[0], &run.contents))
+        {
+          Some(Some(cell)) => cells.push(Some(cell)),
+          Some(None) => {
+            *run = None;
+            slots
+              .iter_mut()
+              .filter(|slot| **slot == at + 1)
+              .for_each(|slot| *slot = 0);
+            cells.push(None);
+          }
+          None => cells.push(None),
+        }
+      }
+    }
+    far.retain_mut(|(child, far)| {
+      let cell = (far.as_ref()).and_then(|(run, ..)| missed(*child, &run.contents));
+      if let (Some(cell), Some(far)) = (cell.clone(), far.as_mut()) {
+        far.3 = cell;
+      }
+      cell.is_some()
+    });
+    // A grid that builds again in each frame, like one around an animation, keeps the spacers of its far items.
+    if !checking && let Some(zone) = &build.zone {
+      for (child, far) in &mut far {
+        let Some((run, item, _, _, same)) = far else {
+          continue;
+        };
+        // A spacer moves with its place in the window, so it keeps no record of that place.
+        let built = hashed((
+          [run.height, run.width].map(f32::to_bits),
+          run.contents.map(f32::to_bits),
+          Rc::as_ptr(item),
+          &zone.clips,
+          build.ancestors.iter().collect::<Vec<_>>(),
+        ));
+        *same = std::mem::replace(&mut kept.entry(*child).or_default().built, built) == built
+          && build
+            .tree
+            .contains(renderer::NodeKey(1 << 63 | *child as u64));
+      }
     }
   }
   let mut culled = Vec::new();
@@ -474,6 +721,7 @@ pub(super) fn children(
           .filter(|child| confines(child)),
       );
     }
+    set.extend(far.iter().map(|far| far.0).filter(confines));
   }
   macro_rules! place {
     ($element:expr, $child:expr) => {{
@@ -660,6 +908,10 @@ pub(super) fn children(
             .text_style()
             .set_text_wrap(renderer::TextWrap::Wrap);
         }
+        // Lines with percent atoms are as wide as the block, since their max-content counts the percentages as `auto`.
+        if atom_slots.iter().any(|slot| slot.percent) {
+          paragraph = paragraph.w(relative(1.));
+        }
         let mut block = renderer::node()
           .flex()
           .flex_col()
@@ -740,7 +992,7 @@ pub(super) fn children(
     }
     // Flex places a pseudo-element before the children of a higher order, and `::before` also before
     // those of its own.
-    if flexbox && items.iter().any(Option::is_some) {
+    if (flexbox || build.grid_parent) && items.iter().any(Option::is_some) {
       let order = styles.values[child]
         .get(Prop::ORDER)
         .and_then(|v| v.parse::<i32>().ok())
@@ -765,7 +1017,10 @@ pub(super) fn children(
       if let Some((slots, runs, then, zone)) = plan.as_mut()
         && let Some(&slot) = slots.get(index).filter(|&&slot| slot > 0)
       {
-        if let Some(run) = runs[slot - 1].take() {
+        if let Some(run) = runs[slot - 1].take()
+          && let Some(missed) = cells[slot - 1].take()
+        {
+          let (x, parent, wrap) = *then;
           culls.set(culls.get() + 1);
           #[cfg(debug_assertions)]
           culled_ids.extend(&run.members);
@@ -776,13 +1031,37 @@ pub(super) fn children(
             crate::render::paint::spacer::spacer(
               run,
               build.ancestors.clone(),
-              *then,
+              (x, Some(parent), wrap),
               zone.clone(),
-              view.clone()
+              view.clone(),
+              None,
+              missed
             ),
             None
           );
         }
+        continue;
+      }
+      if let Ok(at) = far.binary_search_by_key(&child, |far| far.0)
+        && let Some((run, item, x, missed, same)) = far[at].1.take()
+        && let Some(zone) = &build.zone
+      {
+        culls.set(culls.get() + 1);
+        #[cfg(debug_assertions)]
+        culled_ids.push(child);
+        let spacer = match same {
+          true => Child::Kept(renderer::NodeKey(1 << 63 | child as u64)),
+          false => crate::render::paint::spacer::spacer(
+            run,
+            build.ancestors.clone(),
+            (x, None, false),
+            zone.clone(),
+            view.clone(),
+            Some(item),
+            missed,
+          ),
+        };
+        place!(spacer, None);
         continue;
       }
       if culled.binary_search_by_key(&child, |&(id, _)| id).is_ok() || top_layer.contains(&child) {
@@ -862,7 +1141,23 @@ pub(super) fn children(
         ]
       } else if let Some(own) = own {
         own
-      } else if let Some((count, gap, _)) = columns {
+      } else if (build.grid_parent || build.sized_parent)
+        && info[child].flags & cull::READS_BLOCK != 0
+      {
+        // Layout gives the area of an item, and the width of a box with a content keyword width, so a child that
+        // reads it builds again when its last layout changes it.
+        let area = view
+          .store
+          .borrow()
+          .page_state(view.id)
+          .and_then(|dom| dom.layout.areas.get(&child).copied());
+        reader.log(
+          Query::Area(child as u32),
+          0,
+          hashed(area.map(|size| size.map(f32::to_bits))),
+        );
+        area.unwrap_or(content)
+      } else if let Some((count, gap, ..)) = columns {
         // Boxes in columns take percentages from the width of a column.
         let count = count as f32;
         [
@@ -1099,6 +1394,7 @@ pub(super) fn children(
         // its alignment, as the only item of a grid area. Grid lines make that area its containing
         // block.
         let child_element = if matches!(display, "grid" | "inline-grid")
+          && !build.grid_parent
           && made.absolute
           && child_style.get(Prop::POSITION) == Some("absolute")
           && ([[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]]
@@ -1369,7 +1665,7 @@ pub(super) fn children(
     culled_ids.sort_unstable();
     reader.plan.replace(culled_ids.into());
   }
-  if let Some((count, gap, rule)) = columns {
+  if let Some(columns) = columns {
     // A `column-span: all` child splits the columns into sets above and below it.
     let spanner = |child: &Option<usize>| {
       child.is_some_and(|child| styles.values[child].get(Prop::COLUMN_SPAN) == Some("all"))
@@ -1383,12 +1679,12 @@ pub(super) fn children(
       }
       if !set.is_empty() {
         let items = std::mem::take(&mut set);
-        el = el.child(column_set(style, content, count, gap, rule, alone, items));
+        el = el.child(column_set(style, content, columns, alone, items));
       }
       el = el.child(item);
     }
     if !set.is_empty() {
-      el = el.child(column_set(style, content, count, gap, rule, alone, set));
+      el = el.child(column_set(style, content, columns, alone, set));
     }
   }
   el = el.children(floating);

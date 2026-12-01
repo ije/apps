@@ -26,6 +26,8 @@ pub(super) fn detect(
   let walk = std::mem::take(&mut dom.layout.cull.walk);
   let mut marked = std::mem::take(&mut dom.layout.cull.marked);
   let (mut partial, mut list, mut placing) = (false, Vec::new(), false);
+  // Rows and row groups are not in the walk: their table reads them.
+  let grouping = |id: usize| (style::ROW..=style::FOOTER).contains(&style::role(styles, id));
   let rewalked = !walk.holds(cx.walked);
   // Composed children can change the walk of a node without a new revision. A patched walk lists
   // those nodes, another new walk doesn't.
@@ -62,6 +64,12 @@ pub(super) fn detect(
     marked.resize(cx.doc.nodes.len(), false);
     let parents = &dom.layout.cull.parents;
     let mut mark = |mut id: usize| {
+      while !walk.contains(id) && grouping(id) {
+        let Some(parent) = cx.doc.nodes[id].parent else {
+          return;
+        };
+        id = parent;
+      }
       while !marked[id] {
         marked[id] = true;
         list.push(id);
@@ -81,7 +89,7 @@ pub(super) fn detect(
     for &id in newer
       .iter()
       .chain(&patched)
-      .filter(|&&id| walk.contains(id))
+      .filter(|&&id| walk.contains(id) || grouping(id))
     {
       mark(id);
     }
@@ -148,6 +156,8 @@ pub(super) fn detect(
     std::hash::Hasher::finish(&hasher)
   };
   let mut memo = rustc_hash::FxHashMap::default();
+  let mut parts = rustc_hash::FxHashMap::default();
+  let mut pseudo_marks = rustc_hash::FxHashMap::default();
   let mut own_flags = |tag: &str, style: &Rc<css::properties::Style>, id: usize| {
     let kind = if tag.starts_with('#') {
       1
@@ -262,18 +272,76 @@ pub(super) fn detect(
             | "q"
             | "slot"
         ) || style::table_box(style::role(styles, id))
-          || style::role(styles, id) == style::CAPTION
-          || pseudos.is_some_and(|pair| {
-            pair.iter().any(|pseudo| {
-              pseudo
-                .get(Prop::CONTENT)
-                .is_some_and(|value| value.contains("counter") || value.contains("quote"))
+          || style::role(styles, id) == style::CAPTION;
+        // Pseudo-elements with counters or quotes, heights, percent edges or viewport units.
+        let generated = pseudos.map_or(0, |pair| {
+          *(pseudo_marks.entry(Rc::as_ptr(pair))).or_insert_with(|| {
+            pair.iter().fold(0, |marks, pseudo| {
+              [
+                (
+                  (pseudo.get(Prop::CONTENT))
+                    .is_some_and(|value| value.contains("counter") || value.contains("quote")),
+                  cull::READS_LAST_FRAME,
+                ),
+                (cull::reads_height(pseudo), cull::READS_HEIGHT),
+                (
+                  cull::reads_block(pseudo)
+                    || (css::properties::PADDING.iter())
+                      .chain(&[Prop::MARGIN_LEFT, Prop::MARGIN_RIGHT])
+                      .any(|&prop| pseudo.get(prop).is_some_and(|value| value.contains('%'))),
+                  cull::READS_BLOCK,
+                ),
+                (cull::viewed(pseudo), cull::READS_VIEWPORT),
+              ]
+              .into_iter()
+              .fold(
+                marks,
+                |marks, (on, bit)| if on { marks | bit } else { marks },
+              )
             })
-          });
-        let heighted = pseudos.is_some_and(|pair| pair.iter().any(cull::reads_height));
+          })
+        });
+        // A turned box takes its room from the height of its containing block or of the viewport, and percent widths
+        // from its width. Layout gives it its other sizes.
+        let turned = crate::render::layout::size::turned(cx.doc, styles, id).is_some();
+        let heighted = turned || generated & cull::READS_HEIGHT != 0;
+        // An svg with a ratio and no size fills the room, and so does a video with a ratio and no frame.
+        let free = |prop, attr| {
+          style
+            .get(prop)
+            .map_or(!node.attrs.contains_key(attr), |value| value == "auto")
+        };
+        let blocked = turned
+          && [Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH]
+            .into_iter()
+            .any(|prop| style.get(prop).is_some_and(|value| value.contains('%')))
+          || node.tag == "svg"
+          && (free(Prop::WIDTH, "width") && free(Prop::HEIGHT, "height")
+            || [Prop::WIDTH, Prop::HEIGHT]
+              .into_iter()
+              .any(|prop| style.get(prop).is_some_and(|value| value.contains('%'))))
+          || node.tag == "video"
+          // Taffy sizes a flex item before its percent edges are known, so the build gives them in pixels.
+          || (css::properties::PADDING.iter())
+            .chain(&[Prop::MARGIN_LEFT, Prop::MARGIN_RIGHT])
+            .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%')))
+            && cull::relative_edges(style)
+            && (pseudos.is_some()
+              || !cull::plain_tag(&node.tag)
+              || (node.parent).is_some_and(|parent| {
+                styles.values[parent]
+                  .get(Prop::DISPLAY)
+                  .is_some_and(|value| value.ends_with("flex"))
+              }))
+          // The build gives the percent edges of pseudo-elements in pixels, also in grid areas.
+          || generated & cull::READS_BLOCK != 0;
         (
           flags,
-          (u32::from(framed) * cull::READS_LAST_FRAME) | (u32::from(heighted) * cull::READS_HEIGHT),
+          (generated & (cull::READS_LAST_FRAME | cull::READS_VIEWPORT))
+            | (u32::from(framed) * cull::READS_LAST_FRAME)
+            | (u32::from(heighted) * cull::READS_HEIGHT)
+            | (u32::from(blocked) * cull::READS_BLOCK)
+            | (u32::from(turned) * cull::READS_VIEWPORT),
         )
       }
     };
@@ -288,6 +356,37 @@ pub(super) fn detect(
     );
     let (mut out, mut moved, mut below) = (0u64, 0u64, 0u32);
     let (mut positioned, mut any) = (rustc_hash::FxHasher::default(), false);
+    // Rows and row groups are not in the walk, so a table lists them with their layout values.
+    if style::table_box(style::role(styles, id)) {
+      let mut rows = rustc_hash::FxHasher::default();
+      let mut part = |part: usize, rows: &mut rustc_hash::FxHasher| {
+        let style = &styles.values[part];
+        let key = *parts.entry(Rc::as_ptr(style)).or_insert_with(|| {
+          let mut key = rustc_hash::FxHasher::default();
+          (style.iter())
+            .filter(|&(prop, _)| !cull::paints(prop))
+            .for_each(|value| value.hash(&mut key));
+          std::hash::Hasher::finish(&key)
+        });
+        (part, key).hash(rows);
+      };
+      let mut group = usize::MAX;
+      for [row, up] in style::table_rows(cx.doc, styles, id) {
+        part(row, &mut rows);
+        // A row with viewport units changes with the window size, as its table reads it.
+        if cull::viewed(&styles.values[row]) {
+          below |= cull::READS_VIEWPORT;
+        }
+        if up != group && up != id {
+          group = up;
+          part(group, &mut rows);
+          cx.doc.nodes[group].children.hash(&mut rows);
+        }
+      }
+      let rows = std::hash::Hasher::finish(&rows);
+      std::hash::Hasher::write_u64(&mut list, rows);
+      std::hash::Hasher::write_u64(&mut kids, rows);
+    }
     for &child in &node.children {
       let child_info = &info[child];
       below |= child_info.flags;
@@ -415,7 +514,9 @@ pub(super) fn detect(
               | cull::CONFINES
               | cull::READS_VIEWPORT
               | cull::READS_LAST_FRAME
-              | cull::READS_HEIGHT)
+              | cull::READS_HEIGHT
+              | cull::READS_BLOCK
+              | cull::READS_EDGES)
       },
     };
   }

@@ -910,8 +910,8 @@ fn embedding(
 pub(crate) const OPEN: usize = usize::MAX;
 pub(crate) const CLOSE: usize = usize::MAX - 1;
 
-/// The text of the inline content of `id`, or of `run`, a part of its children between its blocks. For a text node,
-/// `run` holds the text nodes after it that make one flex or grid item with it. `cuts` are the spliced inline boxes
+/// The text of the inline content of `id`, or of `run`, a part of its children between its blocks. For a text node
+/// or a `<br>`, `run` holds the nodes that make one flex or grid item with it. `cuts` are the spliced inline boxes
 /// with a part in `run`, with their `CUT_*` flags.
 pub(crate) fn inline_text(
   doc: &Document,
@@ -922,7 +922,7 @@ pub(crate) fn inline_text(
   ends: [bool; 2],
 ) -> Option<InlineText> {
   let parent = &styles.values[id];
-  let own = doc.nodes[id].tag == "#text";
+  let own = doc.nodes[id].tag == "#text" || doc.nodes[id].tag == "br" && !run.is_empty();
   // An element with no children is a line of its own only through an in-flow inline pseudo-element.
   let pseudo_line = || {
     styles.generated(id).is_some_and(|pseudos| {
@@ -1065,7 +1065,7 @@ pub(crate) fn inline_text(
   let mut space = !alone || space_before(doc, styles, id);
   // A pseudo-element is the node `usize::MAX - index` here.
   let mut pending: Vec<_> = if own {
-    (run.iter().rev().chain([&id]))
+    (run.iter().rev().chain(run.is_empty().then_some(&id)))
       .map(|&node| (node, None, None))
       .collect()
   } else if !run.is_empty() || !cuts.is_empty() {

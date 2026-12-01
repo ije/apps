@@ -1,7 +1,63 @@
 use super::*;
+use taffy::{MaybeMath, MaybeResolve, ResolveOrZero};
 
 impl LayoutTree<'_> {
   pub(super) fn flexbox(&mut self, node: NodeId, mut inputs: LayoutInput) -> LayoutOutput {
+    // Like Chrome, the min-content width of a box that wraps its items is the widest min-content contribution of an
+    // item, whatever their flex bases and gaps, as each item can take a line of its own.
+    let calc = |value, basis| crate::style::resolve_calc(value, basis);
+    let style = self.slots[usize::from(node)].taffy();
+    if inputs.run_mode == RunMode::ComputeSize
+      && inputs.axis == taffy::RequestedAxis::Horizontal
+      && inputs.known_dimensions.width.is_none()
+      && inputs.available_space.width == taffy::AvailableSpace::MinContent
+      && style.flex_wrap != taffy::FlexWrap::NoWrap
+      && (style
+        .size
+        .width
+        .maybe_resolve(inputs.parent_size.width, calc))
+      .is_none()
+    {
+      let edges = (style
+        .padding
+        .resolve_or_zero(inputs.parent_size.width, calc)
+        + style.border.resolve_or_zero(inputs.parent_size.width, calc))
+      .horizontal_axis_sum();
+      let [least, most] = [style.min_size.width, style.max_size.width]
+        .map(|size| size.maybe_resolve(inputs.parent_size.width, calc));
+      // Warning: the width of an earlier layout of this row would resolve the percent widths of its items.
+      self.rows.remove(&(usize::from(node) as u32));
+      let mut widest = 0f32;
+      for at in 0..self.slots[usize::from(node)].children.len() {
+        let child = self.slots[usize::from(node)].children[at];
+        let own = self.slots[usize::from(child)].taffy();
+        if own.display == taffy::Display::None || own.position == taffy::Position::Absolute {
+          continue;
+        }
+        let margin = own.margin.resolve_or_zero(None, calc).horizontal_axis_sum();
+        let [low, high] =
+          [own.min_size.width, own.max_size.width].map(|size| size.maybe_resolve(None, calc));
+        let width = self
+          .compute_child_layout(
+            child,
+            super::grid::input(
+              taffy::Size::NONE,
+              taffy::Size::NONE,
+              taffy::Size {
+                width: taffy::AvailableSpace::MinContent,
+                height: taffy::AvailableSpace::MaxContent,
+              },
+              RunMode::ComputeSize,
+              taffy::RequestedAxis::Horizontal,
+            ),
+          )
+          .size
+          .width;
+        widest = widest.max(width.maybe_clamp(low, high) + margin);
+      }
+      let width = (widest + edges).maybe_clamp(least, most).max(edges);
+      return LayoutOutput::from_outer_size(taffy::Size { width, height: 0. });
+    }
     // Taffy resolves percent heights of row items against a known height even when it is not definite. Such a
     // height comes from the content and limits of the box, so laying out without it gives the same size.
     if !inputs.known_dimensions_are_definite.height

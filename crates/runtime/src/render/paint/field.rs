@@ -44,15 +44,19 @@ impl From<FieldText> for renderer::Child {
   }
 }
 
-pub(crate) fn natural_width(natural: Pixels) -> renderer::Node {
-  renderer::node().measure(natural, |&natural, _, known, available, _| {
-    let width = known.width.unwrap_or(match available.width {
-      renderer::AvailableSpace::MinContent => px(0.),
-      renderer::AvailableSpace::MaxContent => natural,
-      renderer::AvailableSpace::Definite(space) => px(natural.0.min(space.0)),
-    });
-    (size(width, px(0.)), None)
-  })
+// A box of no height whose content sizes are a natural width, and `least` at the min-content size.
+pub(crate) fn natural_width(natural: Pixels, least: Pixels) -> renderer::Node {
+  renderer::node().measure(
+    [natural, least],
+    |&[natural, least], _, known, available, _| {
+      let width = known.width.unwrap_or(match available.width {
+        renderer::AvailableSpace::MinContent => least,
+        renderer::AvailableSpace::MaxContent => natural,
+        renderer::AvailableSpace::Definite(space) => px(natural.0.min(space.0)),
+      });
+      (size(width, px(0.)), None)
+    },
+  )
 }
 
 // Where each row starts for `text-align`, as the renderer places them. Left-aligned text needs none.

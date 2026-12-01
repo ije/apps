@@ -42,7 +42,7 @@ const BOUND_TAG: u64 = 0x7fc1 << 48;
 const ADDRESS: u64 = (1 << 48) - 1;
 
 impl Bound {
-  fn resolve(&self, basis: f32) -> f32 {
+  pub(crate) fn resolve(&self, basis: f32) -> f32 {
     match self {
       Self::Term(share, offset) => share * basis + offset,
       Self::Min(bounds) => bounds.iter().fold(f32::INFINITY, |least, bound| {
@@ -272,6 +272,8 @@ style! {
     flex_direction: FlexDirection = FlexDirection::Row,
     flex_wrap: FlexWrap = FlexWrap::NoWrap,
     flex_basis: Length = Length::Auto,
+    /// A content keyword of `flex-basis`, which layout measures in place of [`Style::flex_basis`].
+    flex_basis_content: Option<ContentWidth> = None,
     flex_grow: f32 = 0.,
     flex_shrink: f32 = 1.,
     baseline: Baseline = Baseline::Auto,
@@ -279,6 +281,8 @@ style! {
     inline: Inline = Inline::None,
     /// A block container: the auto heights of its children are not definite, unlike the flexed sizes of flex items.
     block: bool = false,
+    /// Sizes are of the content box, and layout adds the padding and borders, as with `box-sizing: content-box`.
+    content_box: bool = false,
     /// Layout finds whether the height of the box is the bottom of its content, for [`NodeCx::fits`].
     fits: bool = false,
     background: Option<Color> = None,
@@ -306,6 +310,13 @@ style! {
     breaks: u8 = 0,
     /// [`Flow`] bits of a box in a block formatting context with floats.
     flow: u8 = 0,
+    /// An inline atom of the text in its parent, or of the text that is its parent. Layout measures its min-content
+    /// and max-content widths, without a parent size, for a measure of that text without a width, see
+    /// [`crate::Window::atoms`].
+    atom: bool = false,
+    /// A box that a spacer can stand for when it is far from the view. Its last layout keeps its min-content and
+    /// max-content widths, see [`crate::Tree::contents`].
+    spaced: bool = false,
     /// The shape that lines run around instead of the margin box of a float.
     outside: Option<Rc<Outside>> = None,
     /// Sizes that are functions of the content sizes.
@@ -314,6 +325,189 @@ style! {
     scroll_anchor: u8 = 0,
     /// The bounds that [`Length::Bound`] lengths of this style index.
     bounds: Vec<Bound> = Vec::new(),
+    /// A grid container that the renderer lays out: its tracks, placement and table data.
+    grid: Option<Rc<GridStyle>> = None,
+    /// The place of a grid item in its grid. `None` is `auto` on both axes, without flags.
+    cell: Option<Rc<GridCell>> = None,
+    /// A box whose lines are orthogonal to the ones of its parent: its only child is a frame that turns the box in it,
+    /// and layout lays out that box with the axes swapped.
+    turn: Option<Turn> = None,
+}
+
+/// The layout of a turned box, see [`Style::turn`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+  /// The room of its lines in CSS pixels where the height that the parent gives is not definite.
+  pub room: f32,
+  /// Whether a width that the parent gives is its size, as in a flex line or a grid area, and not in a block.
+  pub fill: bool,
+}
+
+/// A track sizing function of a grid. Lengths are in CSS pixels, and percentages are of the content box of the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrackSize {
+  Length(Length),
+  MinContent,
+  MaxContent,
+  Auto,
+  Fr(f32),
+  /// `fit-content()`, only as a maximum.
+  FitContent(Length),
+}
+
+/// A grid track, `minmax(min, max)`. A single size is both: a minimum of `fr` or `fit-content()` is `auto`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Track {
+  pub min: TrackSize,
+  pub max: TrackSize,
+}
+
+/// `repeat(auto-fill, ..)` or `repeat(auto-fit, ..)`: as many repetitions as fit in the definite size, at least one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoRepeat {
+  /// Where the repetitions go in the tracks of the axis.
+  pub at: u16,
+  pub tracks: Vec<Track>,
+  /// Line names of one repetition, from its first line.
+  pub names: Vec<(u32, u16)>,
+  /// The line names of the axis before this index keep their line. The others come after the repetitions.
+  pub before: u16,
+  /// `auto-fit`: repeated tracks without items collapse.
+  pub fit: bool,
+}
+
+/// One axis of a grid.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridAxis {
+  /// The explicit tracks, without the automatic repetition. Fixed counts of `repeat()` are expanded.
+  pub tracks: Vec<Track>,
+  pub repeat: Option<Box<AutoRepeat>>,
+  /// `grid-auto-columns` or `grid-auto-rows`. Empty is `auto`.
+  pub auto: Vec<Track>,
+  /// Line names as numbers, and their lines from 0. The `-start` and `-end` names of areas are here too.
+  pub names: Vec<(u32, u16)>,
+  /// The tracks that `grid-template-areas` gives the axis.
+  pub areas: u16,
+  /// The first entries of `names` are the `-start` and `-end` names of the areas, in pairs.
+  pub area_names: u16,
+  /// The axis takes the tracks of its area in the parent grid. A `normal` gap is [`Length::Auto`], which takes the
+  /// gap of the parent.
+  pub subgrid: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridStyle {
+  /// The columns, then the rows.
+  pub axes: [GridAxis; 2],
+  /// `grid-auto-flow: column`.
+  pub column_flow: bool,
+  pub dense: bool,
+  pub justify_items: Option<AlignItems>,
+  /// `safe` content alignment of the columns, then of the rows: it falls back to the start when the tracks overflow.
+  pub safe: [bool; 2],
+  pub table: Option<Box<GridTable>>,
+}
+
+/// A table that lays out as a grid. Its items are its cells and captions, with [`GridCell::table`], spans and
+/// [`GridItem::CAPTION`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTable {
+  /// The width of each column from `<col>` and `<colgroup>`. Percentages are of the table without its gaps.
+  pub columns: Vec<Length>,
+  /// `table-layout: fixed` with a width: the widths of the first row size the columns.
+  pub fixed: bool,
+  /// Every row of the table in order, also the ones without cells: the nodes of the row and of its row group, and
+  /// its least height from the `height` of its `<tr>`, or 0.
+  pub rows: Vec<([u32; 2], Pixels)>,
+  /// A table without a box of its own: only its gaps are outside its captions.
+  pub anonymous: bool,
+  /// A `<table>` box of another display around its table, which it can clip: it can be narrower than its columns.
+  pub boxed: bool,
+  /// The `height` of the table, without its captions: a least height that its rows can pass.
+  pub height: Length,
+}
+
+/// A grid line of a grid item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GridLine {
+  #[default]
+  Auto,
+  /// From 1, or from the end of the explicit grid when negative. 0 is `auto`.
+  Line(i16),
+  Span(u16),
+  /// The `nth` line of a name, from the end when negative. Without `nth` (0), the first line of `area` (the name
+  /// with `-start` or `-end` of its side), or else of `name`.
+  Name {
+    name: u32,
+    area: u32,
+    nth: i16,
+  },
+  /// A span to the next line of a name. The count applies only when both lines are spans.
+  SpanName(u32, u16),
+}
+
+/// The place of a grid item: the start and end lines of the columns, then of the rows, and [`GridItem`] bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GridCell {
+  pub lines: [[GridLine; 2]; 2],
+  pub flags: u8,
+  /// In a table: the node of its row and of its row group. The items of one row are a row of the grid, and a cell
+  /// spans rows only to the end of its group. The spans are in `lines`.
+  pub table: [u32; 2],
+  /// The `width` of a table cell, which sizes its column: the cell itself fills its column.
+  pub width: CellWidth,
+}
+
+/// The `width` of a table cell, as the bits of its value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CellWidth {
+  #[default]
+  Auto,
+  /// A border box width in CSS pixels.
+  Px(u32),
+  /// A share of the table without its gaps.
+  Share(u32),
+}
+
+pub struct GridItem;
+
+impl GridItem {
+  /// Replaced content: with `normal` alignment, the item keeps its size at the start of its area.
+  pub const REPLACED: u8 = 1;
+  /// A stretched item fills its area, but not below its min-content width: a table with `width: fit-content`, or a
+  /// box with vertical lines.
+  pub const FILL: u8 = 2;
+  /// `min-height` is a content keyword: it counts as 0 in the rows, and a stretched item keeps its content height.
+  pub const CONTENT_MIN_HEIGHT: u8 = 4;
+  /// `height: stretch`.
+  pub const STRETCH_HEIGHT: u8 = 8;
+  /// `height: calc-size(auto, ..)`: a stretched item gives the height of its area to [`Sizing::height`] as `auto`.
+  pub const AREA_HEIGHT: u8 = 16;
+  /// A table caption: it spans all columns, and sits outside the border and padding of the table.
+  pub const CAPTION: u8 = 32;
+  /// `caption-side: bottom`.
+  pub const BOTTOM: u8 = 64;
+  /// An absolute box of a table that takes its border box without its captions, where the table paints.
+  pub const FRAME: u8 = 128;
+}
+
+/// The used tracks of a grid after its last layout, in CSS pixels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTracks {
+  /// The sizes of the columns, then of the rows.
+  pub sizes: [Vec<f32>; 2],
+  /// The gaps with the space that content distribution gives them.
+  pub gaps: [f32; 2],
+  /// Where the first track starts in the content box.
+  pub offsets: [f32; 2],
+  /// The heights of the captions above and below a table.
+  pub captions: [f32; 2],
+  /// The repetitions of `auto-fill` or `auto-fit` in each axis, also the ones that `auto-fit` dropped.
+  pub repeats: [u16; 2],
+  /// The width and height of the grid area of each in-flow item, by its box.
+  pub(crate) areas: Vec<(u32, [f32; 2])>,
+  /// The box of each row of [`GridTable::rows`] in the border box of the table: x, y, width and height.
+  pub rows: Vec<[f32; 4]>,
 }
 
 /// The static place of the out-of-flow box that follows `key`.
@@ -397,6 +591,8 @@ impl Aligned {
 pub struct Columns {
   pub count: u16,
   pub gap: Pixels,
+  /// The `column-width` of a box with an `auto` column count. Like Chrome, it is the content width of the box.
+  pub width: Option<Pixels>,
   /// The height of the columns, which `fill` makes fixed. Without `fill`, they balance up to it.
   pub height: Option<Pixels>,
   pub fill: bool,
@@ -560,6 +756,9 @@ impl ScrollAnchor {
   pub const NONE: u8 = 1;
   /// A sticky box, which moves with the scroll: like in Chrome, it is no anchor, nor any box in it.
   pub const STICKY: u8 = 2;
+  /// A box that stands in for boxes that a later build makes, like a spacer: a scroll container that shows it chooses
+  /// no anchor until they are there.
+  pub const STANDS_IN: u8 = 4;
 }
 
 pub struct Escape;
@@ -573,6 +772,16 @@ impl Escape {
 }
 
 impl Style {
+  pub(crate) fn grid_cell(&self) -> &GridCell {
+    const AUTO: GridCell = GridCell {
+      lines: [[GridLine::Auto; 2]; 2],
+      flags: 0,
+      table: [0; 2],
+      width: CellWidth::Auto,
+    };
+    self.cell.as_deref().unwrap_or(&AUTO)
+  }
+
   /// The Taffy style, and the scaled bounds that its calc handles point to, which must outlive it.
   pub(crate) fn to_taffy(&self, scale: f32) -> (taffy::Style, Box<[Bound]>) {
     use taffy::{Dimension, LengthPercentage, LengthPercentageAuto, style as t};
@@ -641,6 +850,7 @@ impl Style {
     let widths = &self.border_widths;
     let padding = &self.padding;
     let mut layout = t::Style {
+      item_is_table: (self.grid.as_deref()).is_some_and(|grid| grid.table.is_some()),
       display: match self.display {
         Display::Block => t::Display::Block,
         Display::Flex => t::Display::Flex,
@@ -706,11 +916,20 @@ impl Style {
         FlexWrap::Wrap => t::FlexWrap::Wrap,
         FlexWrap::WrapReverse => t::FlexWrap::WrapReverse,
       },
-      flex_basis: dimension(self.flex_basis),
+      flex_basis: match self.flex_basis_content {
+        Some(ContentWidth::Min) => t::Dimension::min_content(),
+        Some(ContentWidth::Max) => t::Dimension::max_content(),
+        Some(ContentWidth::Fit) => t::Dimension::fit_content(),
+        None => dimension(self.flex_basis),
+      },
       // A box without baselines contains its layout, so taffy reads none from inside it.
       contain: match self.baseline {
         Baseline::None => t::Contain::LAYOUT,
         _ => t::Contain::NONE,
+      },
+      box_sizing: match self.content_box {
+        true => t::BoxSizing::ContentBox,
+        false => t::BoxSizing::BorderBox,
       },
       ..Default::default()
     };

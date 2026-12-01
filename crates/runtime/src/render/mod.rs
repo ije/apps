@@ -200,6 +200,9 @@ impl ViewState {
     // The paint order of boxes, which hit tests sort by.
     if let Ok(mut store) = self.store.try_borrow_mut() {
       let dom = store.state(self.id);
+      for (&id, handle) in &dom.geometry.scroll {
+        dom.layout.cull.offsets.insert(id, handle.offset());
+      }
       dom.layout.painted.fill(0);
       let page = self.id;
       for (order, &mark) in window.marks().iter().enumerate() {

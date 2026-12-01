@@ -8,7 +8,8 @@ pub(super) fn columns(
   style: &css::properties::Style,
   units: &css::value::units::Lengths,
   width: f32,
-) -> Option<(usize, f32, Option<ColumnRule>)> {
+  [layout, sized]: [bool; 2],
+) -> Option<(usize, f32, Option<ColumnRule>, Option<f32>)> {
   let count = style
     .get(Prop::COLUMN_COUNT)
     .and_then(|value| value.parse::<usize>().ok());
@@ -24,15 +25,22 @@ pub(super) fn columns(
     .and_then(|value| units.resolve(value, width))
     .unwrap_or(units.font.em)
     .max(0.);
+  let auto = count.is_none();
+  // Warning: a box with a content keyword width is as wide as its columns, so its count is not of the width here.
   let fit = column_width
     .filter(|value| *value > 0.)
-    .map(|value| (((width + gap) / (value + gap)).floor() as usize).max(1));
+    .map(|value| match sized {
+      true => count.unwrap_or(1),
+      false => (((width + gap) / (value + gap)).floor() as usize).max(1),
+    });
   let count = match (count, fit) {
     (Some(count), Some(fit)) => count.min(fit),
     (count, fit) => count.or(fit)?,
   }
   .clamp(1, 64);
-  if count < 2 {
+  // Where layout gives the width, a `column-width` with an `auto` count keeps its set, whose content width is the
+  // column width.
+  if count < 2 && !(layout && auto && column_width.is_some()) {
     return None;
   }
   let (rule_width, rule_style, rule_color) = (
@@ -55,16 +63,14 @@ pub(super) fn columns(
       (width, color, super::super::effects::border_style(kind))
     })
     .filter(|(width, ..)| *width > 0.);
-  Some((count, gap, rule))
+  Some((count, gap, rule, column_width.filter(|_| auto)))
 }
 
 // A set of columns: its first child holds the flow of content, as wide as one column, which the renderer breaks.
 pub(super) fn column_set(
   style: &css::properties::Style,
   content: [f32; 2],
-  count: usize,
-  gap: f32,
-  rule: Option<ColumnRule>,
+  (count, gap, rule, width): (usize, f32, Option<ColumnRule>, Option<f32>),
   alone: bool,
   items: impl IntoIterator<Item = impl Into<Child>>,
 ) -> renderer::Node {
@@ -78,6 +84,7 @@ pub(super) fn column_set(
   set.style().columns = Some(Box::new(renderer::Columns {
     count: count as u16,
     gap: px(gap),
+    width: width.map(px),
     height: (limited && alone).then_some(px(content[1])),
     fill: fixed && style.get(Prop::COLUMN_FILL) == Some("auto"),
   }));

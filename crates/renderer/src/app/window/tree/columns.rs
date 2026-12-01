@@ -20,7 +20,17 @@ impl LayoutTree<'_> {
     if inputs.known_dimensions.width.is_none() {
       let mut output = output;
       let count = f32::from(columns.count);
-      output.size.width = output.size.width * count + columns.gap.0 * self.scale * (count - 1.);
+      output.size.width = match columns.width {
+        Some(width) if inputs.available_space.width == taffy::AvailableSpace::MinContent => {
+          output.size.width.min(width.0 * self.scale)
+        }
+        Some(width) => width.0 * self.scale,
+        None => output.size.width * count + columns.gap.0 * self.scale * (count - 1.),
+      };
+      // Like Chrome, a box that fits the room is no wider than it.
+      if let taffy::AvailableSpace::Definite(room) = inputs.available_space.width {
+        output.size.width = output.size.width.min(room.max(0.));
+      }
       return output;
     }
     if inputs.run_mode != RunMode::PerformLayout {

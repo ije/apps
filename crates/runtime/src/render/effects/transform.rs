@@ -64,6 +64,20 @@ pub(crate) fn reach(
   mapped.fold([first; 2], |[near, far], at| [near.min(at), far.max(at)])
 }
 
+// The bounds of `rect` after `matrix`, or None if a corner is behind the eye.
+pub(crate) fn bounds(matrix: &Matrix, rect: Rect<Pixels>) -> Option<Rect<Pixels>> {
+  let [left, top, right, bottom] =
+    [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::from);
+  let mut corners = [[left, top], [right, top], [left, bottom], [right, bottom]]
+    .into_iter()
+    .map(|corner| map(matrix, corner).map(|[x, y]| point(px(x), px(y))));
+  let first = corners.next()??;
+  let [near, far] = corners.try_fold([first; 2], |[near, far], at| {
+    at.map(|at| [near.min(at), far.max(at)])
+  })?;
+  Some(Rect::between(near, far))
+}
+
 pub(crate) fn translation(matrix: &Matrix) -> Option<[f32; 2]> {
   let plain = translate(matrix[12], matrix[13], 0.);
   (*matrix == plain).then_some([matrix[12], matrix[13]])

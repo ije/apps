@@ -115,7 +115,7 @@
     return offset;
   };
   // Do not cache client boxes from observer reads: they use the previous frame's styles.
-  const client = node => { if (slot(node) < 0) return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; if (observing) return call('dom.client', node._id, true); const cached = node._client; if (cached?.[14] === geometry[2] && cached[15] === version) return cached; return node._client = [...call('dom.client', node._id), geometry[2], version]; };
+  const client = node => { if (slot(node) < 0) return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; if (observing) return call('dom.client', node._id, true); const cached = node._client; if (cached?.[15] === geometry[2] && cached[16] === version) return cached; return node._client = [...call('dom.client', node._id), geometry[2], version]; };
   // Only scroll boxes have a scroll range, so other boxes take the border boxes of their children as their
   // scrollable overflow, then their end padding.
   // Layout is in zoomed pixels, and the offset, client and scroll values of a box in CSS pixels of its zoom.
@@ -124,7 +124,8 @@
   const unzoom = (node, offset) => { const z = zoomOf(node); return z === 1 ? offset : Math.round(offset / z); };
   const extent = (node, axis) => {
     const box = client(node), i = slot(node), z = zoomOf(node);
-    if (i < 0 || marks[node._id] & 2) return Math.round((box[2 + axis] + (i < 0 ? 0 : geometry[i + 6 + axis])) / z);
+    const inner = box[2 + axis] - (axis && box[14] || 0);
+    if (i < 0 || marks[node._id] & 2) return Math.round((inner + (i < 0 ? 0 : geometry[i + 6 + axis])) / z);
     // The bounds of the children of a scaled box are scaled too, so its own size is used.
     if (marks[node._id] & 128 && (box[8] !== geometry[i + 2] || box[9] !== geometry[i + 3])) return Math.round(box[2 + axis] / z);
     if (!box[2] && !box[3] && !box[4] && !box[5] && !box[6] && !box[7] && /^(inline|contents)$/.test(getComputedStyle(node).display)) return 0;
@@ -137,7 +138,7 @@
       seen[3 + axis] = call('dom.overflow', node._id, axis, start, !axis && getComputedStyle(node).direction === 'rtl' ? start + box[2] : null);
     }
     const end = seen[3 + axis];
-    return Math.round(Math.max(box[2 + axis], end && end + box[5 + axis]) / z);
+    return Math.round(Math.max(inner, end && end - box[2 + axis] + inner + box[5 + axis]) / z);
   };
   const offset = (node, axis) => {
     if (slot(node) < 0 || node === document.body) return 0;
@@ -147,7 +148,10 @@
     for (let p = node.parentElement; p && p !== parent; p = p.parentElement) if (marks[p._id] & 2) scrolled += metric(p, 4 + axis);
     if (!parent || parent.localName === 'body' && !(marks[parent._id] & 8)) return Math.round((start + metric(document, 4 + axis) + scrolled) / zoomOf(node));
     if (marks[parent._id] & 2) scrolled += metric(parent, 4 + axis);
-    return Math.round((start - parent.getBoundingClientRect()[axis ? 'top' : 'left'] - client(parent)[axis] + scrolled) / zoomOf(node));
+    const box = client(parent);
+    // Warning: like Chrome, the offsets of an absolute box in a fieldset count from the box below the legend, less the border.
+    const band = parent.localName === 'fieldset' && /^(absolute|fixed)$/.test(getComputedStyle(node).position) ? box[axis] + (axis && box[14]) : 0;
+    return Math.round((start - parent.getBoundingClientRect()[axis ? 'top' : 'left'] - box[axis] - band + scrolled) / zoomOf(node));
   };
   const owned = (doc, node) => { if (doc !== document) node._owner = doc; return node; };
   const rootElement = node => node._m.tag === 'html' && node._m.up === records[0];
@@ -1333,7 +1337,8 @@
       const target = this.getBoundingClientRect(), own = getComputedStyle(this), zoom = zoomOf(this), margin = side => (parseFloat(own['scrollMargin' + side]) || 0) * zoom;
       let left = target.left - margin('Left'), top = target.top - margin('Top');
       const width = target.width + margin('Left') + margin('Right'), height = target.height + margin('Top') + margin('Bottom');
-      for (let p = this.assignedSlot ?? this.parentElement ?? this.getRootNode().host; p; p = p.assignedSlot ?? p.parentElement ?? p.getRootNode().host) {
+      for (let child = this, p = this.assignedSlot ?? this.parentElement ?? this.getRootNode().host; p; child = p, p = p.assignedSlot ?? p.parentElement ?? p.getRootNode().host) {
+        if (p.localName === 'fieldset' && child.localName === 'legend' && [...p.children].find(kid => { const s = kid.localName === 'legend' && getComputedStyle(kid); return s && s.display !== 'none' && s.float === 'none' && !/^(absolute|fixed)$/.test(s.position); }) === child) continue;
         const style = getComputedStyle(p), root = p === document.documentElement, z = zoomOf(p), bounds = root ? new DOMRect() : p.getBoundingClientRect(), [viewWidth, viewHeight] = root ? viewSize() : [], to = [null, null]; let scrollable = false;
         const padding = (side, extent) => { const value = style['scrollPadding' + side]; return value.endsWith('%') ? parseFloat(value) / 100 * extent : (parseFloat(value) || 0) * z; };
         for (const [axis, align, start, size, edge, client, near, far] of [
@@ -3895,6 +3900,9 @@
     // `least` is the smallest valid value: a smaller one reads as the default, and setting one throws.
     const long = least => (attr, fallback) => ({ get() { const value = parseInt(this.getAttribute(attr), 10); return value >= least ? value : +fallback; }, set(value) { value = Math.trunc(Number(value)) || 0; if (value < least) throw new DOMException(`The value is less than ${least}`, 'IndexSizeError'); this.setAttribute(attr, value); } });
     const double = (attr, fallback) => ({ get() { const value = parseFloat(this.getAttribute(attr)); return Number.isFinite(value) ? value : +fallback; }, set(value) { this.setAttribute(attr, Number(value)); } });
+    // A span clamps to `most`, and a value outside 0 to 2^31 - 1 stores the default, as in Chrome.
+    const span = (least, most) => (attr, fallback) => ({ get() { const value = parseInt(this.getAttribute(attr), 10); return value >= least ? Math.min(value, most) : +fallback; }, set(value) { value = Number(value) >>> 0; this.setAttribute(attr, value > 2147483647 ? fallback : value); } });
+    const color = attr => ({ get() { return this.getAttribute(attr) ?? ''; }, set(value) { this.setAttribute(attr, value === null ? '' : value); } });
     const boolean = attr => ({ get() { return this.hasAttribute(attr); }, set(value) { this.toggleAttribute(attr, !!value); } });
     const keyword = values => (attr, fallback = '') => ({ get() { const value = this.getAttribute(attr)?.toLowerCase(); return values.includes(value) ? value : fallback; }, set(value) { this.setAttribute(attr, value); } });
     define('', 'accessKey autocapitalize', string);
@@ -3911,7 +3919,7 @@
     define('img script link video audio', 'crossOrigin', attr => ({ get() { const value = this.getAttribute(attr); return value === null ? null : value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous'; }, set(value) { if (value === null) this.removeAttribute(attr); else this.setAttribute(attr, value); } }));
     define('input textarea', 'maxLength=-1 minLength=-1', long(0)); define('input', 'size=20', long(1));
     define('textarea', 'rows=2 cols=20', long(1)); define('textarea', 'placeholder wrap autocomplete', string);
-    define('td th', 'colSpan=1', long(1)); define('td th', 'rowSpan=1', long(0)); define('td th', 'headers scope abbr', string); define('col colgroup', 'span=1', long(1));
+    define('td th', 'colSpan=1', span(1, 1000)); define('td th', 'rowSpan=1', span(0, 65534)); define('td th', 'headers scope abbr', string); define('td th', 'width height align vAlign axis', string); define('td th', 'noWrap', boolean); define('table', 'width align border frame rules summary', string); define('td th tr table', 'bgColor', color); define('table', 'cellPadding cellSpacing', color); define('td th tr tbody thead tfoot col colgroup', 'ch chOff', attr => string(attr === 'ch' ? 'char' : 'charoff')); define('tr tbody thead tfoot col colgroup', 'align vAlign', string); define('col colgroup', 'width', string); define('col colgroup', 'span=1', span(1, 1000));
     define('ol', 'start=1', long(-Infinity)); define('ol', 'reversed', boolean); define('li', 'value=0', long(-Infinity));
     define('progress', 'max=1 value=0', double); define('meter', 'value=0 min=0 max=1', double);
     define('script', 'async defer noModule', boolean); define('script', 'charset integrity', string); define('style', 'media', string);

@@ -160,6 +160,12 @@ struct ScrollState {
   // The scroll size less the client size before they round to device pixels, which `scrollWidth` rounds.
   overflow: Point<Pixels>,
   bounds: Rect,
+  // The exact box inside the borders and the padding, as sticky boxes stick to it.
+  view: Rect,
+  // Warning: the offsets before and after the last clamp, with the frame of its pass and whether a script read
+  // laid it out. Like Chrome, a clamp holds only after a frame: until then, as for a box that takes its static place
+  // in the pass that settles the frame, a pass starts from the offset before it.
+  clamped: Option<([Point<Pixels>; 2], u64, bool)>,
   // The room of the scroll bars in the last layout.
   room: Edges<Pixels>,
   // The axes whose content needs a bar, and the ones that got theirs in this frame.
@@ -235,6 +241,8 @@ pub(crate) struct Anchor {
   // A box from the anchor to the scroll container changed its place or size by style, so the next layout keeps
   // the offset and drops the anchor.
   pub(crate) suppressed: bool,
+  // A box that a stand-in leaf holds the place of: the key of the leaf and the top of the box below its top.
+  pub(crate) within: Option<((u64, u32), f32)>,
 }
 
 const STIFFNESS: f32 = 20.;
@@ -618,6 +626,10 @@ impl ScrollRef {
     self.0.borrow().bounds
   }
 
+  pub fn view(&self) -> Rect {
+    self.0.borrow().view
+  }
+
   pub fn room(&self) -> Edges<Pixels> {
     self.0.borrow().room
   }
@@ -894,7 +906,7 @@ impl ScrollRef {
   /// Sets the range of a handle that no box tracks, like the scrollback of a terminal.
   pub fn set_range(&self, bounds: Rect, max_offset: Point<Pixels>) {
     let scroll = &mut *self.0.borrow_mut();
-    (scroll.bounds, scroll.range) = (bounds, [-max_offset, Point::default()]);
+    (scroll.bounds, scroll.view, scroll.range) = (bounds, bounds, [-max_offset, Point::default()]);
     scroll.overflow = max_offset;
   }
 
@@ -973,10 +985,11 @@ impl ScrollRef {
   pub(crate) fn clamp(
     &self,
     style: &Style,
-    bounds: Rect,
+    [bounds, view]: [Rect; 2],
     client: Size<Pixels>,
     content: Size<Pixels>,
     scale: f32,
+    (frame, read): (u64, bool),
   ) -> Point<Pixels> {
     // Padding was truncated to layout units, so it is truncated the same way here.
     let unit = |value: Pixels| px(crate::geometry::to_layout_unit(value.0, scale) / scale);
@@ -1014,10 +1027,23 @@ impl ScrollRef {
     );
     let range = [high - max, high];
     let scroll = &mut *self.0.borrow_mut();
-    let offset = within(range, scroll.offset);
+    let from = match scroll.clamped.take() {
+      Some(([from, to], at, by_read))
+        if to == scroll.offset
+          && (at == frame && (by_read || !read) || by_read && !read && at + 1 == frame) =>
+      {
+        from
+      }
+      _ => scroll.offset,
+    };
+    let offset = within(range, from);
+    if offset != from {
+      scroll.clamped = Some(([from, offset], frame, read));
+    }
     if let Some(anchor) = &mut scroll.anchor
       && anchor.offset == scroll.offset
     {
+      anchor.at += (offset.y - scroll.offset.y).0 * scale;
       anchor.offset = offset;
     }
     scroll.set(offset);
@@ -1025,7 +1051,7 @@ impl ScrollRef {
       glide.to = within(range, glide.to);
     }
     (scroll.range, scroll.overflow) = (range, overflow);
-    scroll.bounds = bounds;
+    (scroll.bounds, scroll.view) = (bounds, view);
     scroll.room = style.bars;
     scroll.painted = snap_offset(scroll.offset + scroll.stretch, scale);
     scroll.rested = Some([scroll.offset, scroll.stretch]);
@@ -1044,7 +1070,9 @@ impl ScrollRef {
 
   // A scroll around the box moved it by `by` without a prepaint.
   pub(crate) fn shift(&self, by: Point<Pixels>) {
-    self.0.borrow_mut().bounds.origin += by;
+    let scroll = &mut *self.0.borrow_mut();
+    scroll.bounds.origin += by;
+    scroll.view.origin += by;
   }
 }
 

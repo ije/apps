@@ -10,10 +10,11 @@ impl Tree {
 
   pub(crate) fn prepaint(&mut self, root: NodeId, window: &mut Window) {
     self.prepaints = self.prepaints.wrapping_add(1);
-    // Like the restarts of release builds, some passes go through the boxes that scrolls moved.
+    // Like the restarts of release builds, some passes go through the boxes that scrolls moved. Counts of
+    // `APPS_TRACE_LAYOUT` show the work of release builds, so they turn this and the check below off.
     #[cfg(debug_assertions)]
     {
-      self.unshift |= self.prepaints % 5 == 2;
+      self.unshift |= self.prepaints % 5 == 2 && !crate::trace::on();
     }
     window.begin_prepaint(self.prepaints);
     mem::swap(&mut self.touched, &mut self.last_touched.1);
@@ -48,7 +49,7 @@ impl Tree {
     // The check lays out all boxes again, so it checks every third pass, and state that a skip keeps reaches it.
     // Hooks then hold the state of the full pass, which copies don't show, so the next paint draws all boxes.
     #[cfg(debug_assertions)]
-    if !window.redraws() && self.prepaints.is_multiple_of(3) {
+    if !window.redraws() && self.prepaints.is_multiple_of(3) && !crate::trace::on() {
       self.checked = true;
       // The boxes inside a box that a scroll moved keep their old places.
       let mut stale = vec![false; self.slots.len()];
@@ -97,7 +98,7 @@ impl Tree {
       self.scrolled.clear();
       self.ports.clear();
       self.full = true;
-      self.prepaint_node(index_of(root), Point::default(), false, window);
+      crate::muted!(self.prepaint_node(index_of(root), Point::default(), false, window));
       self.full = false;
       let full = (
         boxes(self),
@@ -165,6 +166,7 @@ impl Tree {
       self.keep(index, parent, window);
       return;
     }
+    crate::count!(Prepaints);
     self.rebase(index, window);
     let slot = &mut self.slots[index as usize];
     // The boxes inside a box that a skip kept in the last pass are as they were, also when the box itself
@@ -272,7 +274,11 @@ impl Tree {
     (slot.cut, slot.unscroll) = (cut, unscroll);
     slot.cuts = cuts;
     match escaped {
-      Some(_) => slot.cold_mut().escaped = escaped,
+      Some(_) => {
+        let cold = slot.cold_mut();
+        cold.escaped = escaped;
+        cold.block = depth.map_or(u32::MAX, |at| at as u32);
+      }
       None => {
         if let Some(cold) = &mut slot.cold {
           cold.escaped = None;
@@ -380,9 +386,10 @@ impl Tree {
 
   fn prepaint_box(&mut self, index: u32, style: &Style, covered: bool, window: &mut Window) {
     let origin = self.slots[index as usize].origin;
-    let [bounds, _] = self.place(index, origin, window);
+    let [bounds, exact] = self.place(index, origin, window);
     let scale = window.scale_factor();
     let slot = &self.slots[index as usize];
+    let view = inner(exact, &slot.layout, scale);
     let scroll = slot
       .events
       .as_ref()
@@ -403,7 +410,14 @@ impl Tree {
         Some(handle) => {
           handle.drive(window);
           self.anchor(index, handle, scale);
-          handle.clamp(style, bounds, client, content, scale)
+          handle.clamp(
+            style,
+            [bounds, view],
+            client,
+            content,
+            scale,
+            (window.frames_drawn(), window.reading()),
+          )
         }
         None => Point::default(),
       };
@@ -868,6 +882,7 @@ impl Tree {
   }
 
   fn keep(&mut self, index: u32, parent: Point<f32>, window: &mut Window) {
+    crate::count!(Keeps);
     self.rebase(index, window);
     let slot = &mut self.slots[index as usize];
     let location = slot.layout.location;
@@ -968,6 +983,7 @@ impl Tree {
             && let Some(inner) = self.viewports(index, first..last, (pass, regions), by)
             && let Some(start) = window.shift_regions(pass, regions, by, &inner)
     {
+      crate::count!(Shifts);
       // The hooks of the scroll bars read the place of their scroll container.
       self.rested(index, first..last, Some(by));
       let slot = &self.slots[index as usize];
@@ -980,8 +996,9 @@ impl Tree {
           let Some(hooks) = slot.hooks.as_ref().filter(|hooks| hooks.skips_inside()) else {
             continue;
           };
-          if let Some(state) =
-            (slot.state.as_ref()).and_then(|state| state.downcast_ref::<TextState>())
+          if matches!(slot.kind, Kind::Text(..))
+            && let Some(state) =
+              (slot.state.as_ref()).and_then(|state| state.downcast_ref::<TextState>())
           {
             state.layout.shift(by);
           }
@@ -1045,6 +1062,7 @@ impl Tree {
       && self.based(index, Point::default())
       && let Some(start) = window.copy_regions(pass, regions)
     {
+      crate::count!(Skips);
       self.rested(index, first..last, None);
       let slot = &self.slots[index as usize];
       if (slot.hooks.as_ref()).is_none_or(|hooks| hooks.skip(slot.exact, window)) {
@@ -1309,8 +1327,8 @@ impl Tree {
           false => self.prepaints,
         };
         // Paint leaves out a box outside its mask, and an out-of-flow box has the mask of its containing block.
-        let mask = match slot.escaped() {
-          Some(mask) => moved_mask(mask, by, Clip::default(), Clip::default()),
+        let mask = match self.escaped_mask(at, by, window) {
+          Some(mask) => mask,
           None => window.cut_between(
             moved_mask(slot.list_mask(), by, was, now),
             depth,
@@ -1325,6 +1343,25 @@ impl Tree {
           }) || self.unpainted(slot)
             && (slot.reach).is_some_and(|reach| !(reach + by).intersects(mask.bounds)))
       })
+  }
+
+  // The mask of an escaped box in a box that a skip moves by `by`. A containing block around that box is in `blocks`
+  // with its mask of this pass, as `escape` takes it, and one inside it moves with it.
+  fn escaped_mask(&self, at: u32, by: Point<Pixels>, window: &Window) -> Option<Clip<Pixels>> {
+    let slot = &self.slots[at as usize];
+    let mask = slot.escaped()?;
+    let block = slot.cold.as_ref().map_or(u32::MAX, |cold| cold.block) as usize;
+    if block > self.blocks.len() {
+      return Some(moved_mask(mask, by, Clip::default(), Clip::default()));
+    }
+    let mask = match block {
+      0 => Clip::from(Rect::new(Point::default(), window.viewport_size())),
+      _ => self.blocks[block - 1].1,
+    };
+    Some(match self.depths.last() {
+      Some(&(context, _)) if slot.cuts => window.cut_between(mask, context, slot.cut as usize),
+      _ => mask,
+    })
   }
 
   // The scroll viewports from depth `from` to `to` around the current box moved by `by` since the last pass.
@@ -1351,16 +1388,24 @@ impl Tree {
       if by != Point::default() {
         self.drift(at, by);
       }
+      let escaped = self.escaped_mask(at, by, window);
       let slot = &mut self.slots[at as usize];
       if by != Point::default() {
         slot.ahead += by;
         let cold = slot.cold_mut();
         cold.list_mask = moved_mask(cold.list_mask, by, was, now);
-        cold.escaped = cold
-          .escaped
-          .map(|mask| moved_mask(mask, by, Clip::default(), Clip::default()));
       }
-      let mask = window.cut_between(slot.list_mask(), depth, usize::MAX);
+      // An escaped box lists itself with the mask of its containing block.
+      if let Some(mask) = escaped {
+        let cold = slot.cold_mut();
+        (cold.escaped, cold.list_mask) = (escaped, mask);
+      }
+      // Warning: the scrolls inside the containing block of an out-of-flow box must not cut it, as in `escape`.
+      let to = match slot.escaped() {
+        Some(_) => (slot.cut as usize).max(depth),
+        None => usize::MAX,
+      };
+      let mask = window.cut_between(slot.list_mask(), depth, to);
       if let (Some(order), Some(list)) = (slot.style.z_index, self.stacks.last_mut()) {
         list.push((order, at, mask));
       }
@@ -1374,9 +1419,12 @@ impl Tree {
   // `kept`: the box and its mask stayed since the last pass, or moved together by a scroll offset.
   fn keep_box(&mut self, index: u32, style: &Style, [moved, kept]: [bool; 2], window: &mut Window) {
     let origin = self.slots[index as usize].origin;
-    let [bounds, _] = match moved {
+    let [bounds, exact] = match moved {
       true => self.place(index, origin, window),
-      false => [self.slots[index as usize].painted; 2],
+      false => [
+        self.slots[index as usize].painted,
+        self.slots[index as usize].exact,
+      ],
     };
     let scale = window.scale_factor();
     let first = parts(&self.slots[index as usize], bounds.origin, scale)
@@ -1409,7 +1457,15 @@ impl Tree {
             true => client,
             false => self.content(index, origin, scale),
           };
-          handle.clamp(style, bounds, client, content, scale)
+          let view = inner(exact, &self.slots[index as usize].layout, scale);
+          handle.clamp(
+            style,
+            [bounds, view],
+            client,
+            content,
+            scale,
+            (window.frames_drawn(), window.reading()),
+          )
         });
         if style.contains != 0 {
           // The boxes in the block see this move of the offset, also by the scroll of the block.
@@ -1486,38 +1542,33 @@ impl Tree {
   // Text can overflow horizontally and one glyph line vertically. Extend its reach across the window.
   fn reach(&mut self, index: u32, scale: f32) {
     let slot = &self.slots[index as usize];
-    let reach = slot
-      .hooks
-      .as_ref()
-      .is_none_or(|hooks| hooks.bounded())
-      .then(|| {
-        let style = &slot.style;
-        let grow = style.box_shadow.iter().fold(px(0.), |grow, shadow| {
-          grow.max(
-            shadow.offset.x.abs()
-              + shadow.offset.y.abs()
-              + shadow.blur_radius * 2.
-              + shadow.spread_radius,
-          )
-        });
-        let mut reach = slot.painted.outset(grow);
-        for part in parts(slot, slot.painted.origin, scale) {
-          reach = reach.union(part.outset(grow));
-        }
-        if matches!(slot.kind, Kind::Text(..) | Kind::Measured) {
-          let line = slot.text.line_height.round() * 2.;
-          reach = Rect::new(
-            point(px(-1e9), reach.origin.y - line),
-            size(px(2e9), reach.size.height + line * 2.),
-          );
-        }
-        reach
-      });
-    let reach = reach.and_then(|reach| {
-      slot.children.iter().try_fold(reach, |reach, &child| {
-        Some(reach.union(self.slots[index_of(child) as usize].reach?))
-      })
+    let style = &slot.style;
+    let grow = style.box_shadow.iter().fold(px(0.), |grow, shadow| {
+      grow.max(
+        shadow.offset.x.abs()
+          + shadow.offset.y.abs()
+          + shadow.blur_radius * 2.
+          + shadow.spread_radius,
+      )
     });
+    let mut reach = slot.painted.outset(grow);
+    for part in parts(slot, slot.painted.origin, scale) {
+      reach = reach.union(part.outset(grow));
+    }
+    if matches!(slot.kind, Kind::Text(..) | Kind::Measured) {
+      let line = slot.text.line_height.round() * 2.;
+      reach = Rect::new(
+        point(px(-1e9), reach.origin.y - line),
+        size(px(2e9), reach.size.height + line * 2.),
+      );
+    }
+    let reach = slot.children.iter().try_fold(reach, |reach, &child| {
+      Some(reach.union(self.slots[index_of(child) as usize].reach?))
+    });
+    let reach = match &slot.hooks {
+      Some(hooks) => reach.and_then(|reach| hooks.paint_reach(reach)),
+      None => reach,
+    };
     self.slots[index as usize].reach = reach;
   }
 
@@ -1534,6 +1585,10 @@ impl Tree {
       return inner(self, &style, window);
     };
     let (text, state, split) = (slot.text.clone(), slot.state.clone(), slot.split.clone());
+    let tracks = (slot.cold.as_ref())
+      .filter(|_| slot.style.grid.is_some())
+      .and_then(|cold| Some(cold.grid.as_ref()?.tracks.clone()));
+    let area = self.area(index);
     let scale = window.scale_factor();
     let mut cx = NodeCx {
       window,
@@ -1541,10 +1596,13 @@ impl Tree {
       exact: slot.exact,
       unscroll: slot.unscroll,
       inset: inset(&slot.layout, scale),
+      margin: margins(&slot.layout, scale),
       baselines: self.baselines(index, scale),
       fits: slot.cold.as_ref().and_then(|cold| cold.fits),
       text: &text,
       style: &style,
+      tracks: tracks.as_deref(),
+      area,
       state: state.as_ref(),
       split: split.as_deref(),
     };

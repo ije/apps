@@ -3,7 +3,7 @@ mod children;
 mod controls;
 mod cx;
 mod finish;
-mod grid;
+pub(super) mod grid;
 mod marker;
 mod native;
 mod outline;
@@ -26,15 +26,16 @@ use self::paragraph::paragraph;
 use self::props::natural_box;
 use self::props::{new_box, props};
 use self::pseudos::pseudo_elements;
-use self::replaced::replaced;
+use self::replaced::{natural_measure, replaced};
 use self::svg::svg_box;
 use self::turn::{turn, turn_corners, turn_style};
-use super::border::{bands, border_canvas, fieldset_border, inset_shadows, shade_border};
+use super::border::{bands, border_canvas, inset_shadows, shade_border};
 use super::columns::columns;
 use super::kept::{Query, Read, Replay, hashed};
 use super::margin::{definite_line, in_flow, margins, overscroll, viewport_overflow};
 use super::query::{
-  backdrop, box_parent, content_editable, positioner, row_fill, scrolled, starts_line,
+  backdrop, box_parent, content_editable, padding_start, positioner, row_fill, scrolled,
+  starts_line,
 };
 use super::{Build, element};
 use crate::css;
@@ -59,6 +60,7 @@ pub(super) fn create(
   slot: Option<([f32; 4], crate::render::layout::grid::Grid)>,
   pseudo: Option<usize>,
 ) -> Child {
+  renderer::count!(Creates);
   let reader = build;
   let Build {
     doc,
@@ -68,6 +70,7 @@ pub(super) fn create(
     view,
     ref ancestors,
     flex_parent,
+    grid_parent,
     measured,
     perspective: ref parent_perspective,
     siblings: _,
@@ -138,10 +141,15 @@ pub(super) fn create(
   let stacking = id == 0 || composited || made.stacking || layered || joins;
   let chain = ancestors.push(id);
   // A column width can give columns for a wider content box than the containing one, so it always counts here.
-  let multicol = columns(style, &units, containing[0]).is_some()
+  let multicol = columns(style, &units, containing[0], [false; 2]).is_some()
     || style
       .get(Prop::COLUMN_WIDTH)
       .is_some_and(|value| value != "auto");
+  let plain = matches!(display, "grid" | "inline-grid")
+    && (style::role(styles, id) == 0 || style::table_box(style::role(styles, id)));
+  let sized = props::sized_width(&node.tag, style)
+    && slot.is_none()
+    && crate::render::layout::size::turned(doc, styles, id).is_none();
   let child_build = Build {
     columned: columned || multicol,
     space: made.preserves,
@@ -177,10 +185,16 @@ pub(super) fn create(
           bottom: zone.bottom.min(rect[1] + rect[3]) + moved,
           clips: zone.clips.iter().copied().chain([id]).collect(),
           resized: zone.resized,
+          since: zone.since,
         }))
       }),
     ancestors: chain.clone(),
     flex_parent: matches!(display, "flex" | "inline-flex"),
+    grid_parent: plain,
+    // Layout gives a content keyword width, so the boxes in it take their percent edges from layout too.
+    area: reader.area || reader.grid_parent || sized,
+    sized_parent: sized,
+    sized_area: (reader.sized_area || sized) && !plain,
     perspective: style
       .get(Prop::PERSPECTIVE)
       .filter(|value| *value != "none")
@@ -325,7 +339,7 @@ pub(super) fn create(
   let face = &parsed.face;
   let line_height = parsed.line_height;
   let mut carry = Carry::default();
-  if node.tag == "br" {
+  if node.tag == "br" && !measured.borrow().joined.contains_key(&id) {
     let empty = starts_line(build, id);
     reader.log(Query::Break, depth, hashed(empty));
     let painter = view.clone();
@@ -591,6 +605,7 @@ pub(super) fn create(
     && node.native_control(style).is_none()
     && extras.generated.is_none()
     && !top_layer.contains(&id)
+    && crate::render::layout::size::turned(doc, styles, id).is_none()
     && matches!(
       node.tag.as_str(),
       "div"
@@ -633,7 +648,7 @@ pub(super) fn create(
       containing.map(f32::to_bits),
       container.map(f32::to_bits),
       block_size.is_some(),
-      flex_parent,
+      (flex_parent, grid_parent, plain),
       columned,
       space,
       info[id].flags & !(cull::CHANGED | cull::CHILDREN_CHANGED | cull::GEOMETRY_CHANGED),
@@ -765,6 +780,7 @@ pub(super) fn create(
     && !node.tag.starts_with('#')
     && !flex_parent
     && slot.is_none()
+    && !grid_parent
     && !matches!(
       node.tag.as_str(),
       "img" | "svg" | "canvas" | "input" | "button" | "select" | "textarea" | "iframe"
@@ -821,7 +837,7 @@ pub(super) fn create(
     } else if inline_box {
       inline_fill = color;
     } else if matches!(clip, "padding-box" | "content-box") {
-      clipped_fill = Some((color, clip == "content-box"));
+      clipped_fill = Some((color, 1 + u8::from(clip == "content-box")));
     } else if hit.is_none() {
       el = el.bg(color);
     }
@@ -955,15 +971,16 @@ pub(super) fn create(
     &units,
     containing[0],
     flex_parent,
-    slot.is_some(),
+    slot.is_some() || grid_parent,
   );
   if slot.is_none() {
     // The style of a box of `bounded_end` differs.
     let bounded = super::margin::bounded_end(build, id, containing[0], units.container).is_some();
+    // Margins collapse only on the block axis.
     reader.log(
       Query::Margins,
       depth,
-      hashed((margin.map(f32::to_bits), bounded)),
+      hashed(([margin[0], margin[2]].map(f32::to_bits), bounded)),
     );
   }
   if hit.is_none() {
@@ -976,15 +993,23 @@ pub(super) fn create(
   if node.tag == "legend"
     && let Some(fieldset) = node.parent
     && doc.nodes[fieldset].tag == "fieldset"
-    && let Some((legend, height, _)) = legend(doc, styles, fieldset)
+    && let Some((legend, _, top, _)) = legend(doc, styles, fieldset)
     && legend == id
   {
-    let left = styles.lengths[fieldset].edges(
-      &styles.values[fieldset],
-      css::properties::PADDING,
-      containing[0],
-    )[3];
-    el = el.absolute().top(px(-height)).left(px(left));
+    let (start, rtl) = padding_start(styles, fieldset, containing[0]);
+    reader.log(
+      Query::FlatParentPadding,
+      depth,
+      hashed(Some((start.to_bits(), rtl))),
+    );
+    el = el.absolute().top(px(top - margin[0]));
+    el = match rtl {
+      true => el.right(px(start)),
+      false => el.left(px(start)),
+    };
+  }
+  if hit.is_none() && info[id].flags & cull::PLAIN_BLOCK != 0 && style::role(styles, id) == 0 {
+    el.style().spaced = true;
   }
   for (side, prop) in css::properties::MARGIN.iter().enumerate() {
     if hit.is_none() && style.get(*prop).is_some_and(|s| s == "auto") {
@@ -996,7 +1021,51 @@ pub(super) fn create(
       };
     }
   }
-  let rtl_parent = slot.is_none() && reader.parent(id, Prop::DIRECTION) == Some("rtl");
+  if hit.is_none()
+    && (grid_parent
+      || reader.area
+        && (!flex_parent || reader.sized_area)
+        && cull::relative_edges(style)
+        && cull::plain_tag(&node.tag)
+        && styles.generated(id).is_none())
+  {
+    grid::area_edges(
+      &units,
+      style,
+      el.style(),
+      [0., reserved[1], reserved[0], opposite],
+      grid_parent,
+    );
+    // Warning: the build can't add the percent padding that layout resolves to a size of the content box.
+    let own = el.style();
+    own.content_box = style::role(styles, id) != style::CELL
+      && style.get(Prop::BOX_SIZING) != Some("border-box")
+      && !sized
+      && [
+        Prop::WIDTH,
+        Prop::MIN_WIDTH,
+        Prop::MAX_WIDTH,
+        Prop::HEIGHT,
+        Prop::MIN_HEIGHT,
+        Prop::MAX_HEIGHT,
+      ]
+      .into_iter()
+      .any(|prop| {
+        style
+          .get(prop)
+          .is_some_and(|value| !matches!(value, "auto" | "none"))
+      })
+      && [
+        own.padding.top,
+        own.padding.right,
+        own.padding.bottom,
+        own.padding.left,
+      ]
+      .iter()
+      .any(|side| matches!(side, renderer::Length::Calc(..)));
+  }
+  let rtl_parent =
+    slot.is_none() && !grid_parent && reader.parent(id, Prop::DIRECTION) == Some("rtl");
   if rtl_parent && hit.is_none() {
     el.style().flow |= renderer::Flow::RTL;
   }
@@ -1005,6 +1074,7 @@ pub(super) fn create(
   }
   let blockish = !flex_parent
     && slot.is_none()
+    && !grid_parent
     && style.get(Prop::DISPLAY).is_some_and(|value| {
       matches!(
         value,
@@ -1163,22 +1233,36 @@ pub(super) fn create(
   );
   let legend = (node.tag == "fieldset")
     .then(|| legend(doc, styles, id))
-    .flatten()
-    .filter(|&(_, height, _)| height > borders[0]);
-  if let Some((legend, height, middle)) = legend {
-    el = el.child(fieldset_border(
-      legend,
-      height,
-      middle,
-      borders,
-      border_colors,
-      border_kinds,
-      view.clone(),
-    ));
-    borders[0] = height;
-    border_colors = [renderer::Color::TRANSPARENT; 4];
-    border_kinds = ["solid"; 4];
+    .flatten();
+  let (mut band, mut shift) = (0., 0.);
+  let anon = crate::render::layout::size::band(doc, styles, id).is_some();
+  if let Some((_, room, _, middle)) = legend {
+    // Warning: borders snap to device pixels, and the band must not.
+    band = room;
+    if turn.is_none() {
+      shift = (middle - borders[0] / 2.).max(0.);
+    }
+    padding[0] += band;
+    el = el.pt(px(padding[0]));
+    if let Some(color) = el.style().background.take() {
+      clipped_fill = Some((color, 0));
+    }
   }
+  let boxed = boxed && !anon;
+  let paint_padding = [padding[0] - band, padding[1], padding[2], padding[3]];
+  let shifted = |child: &mut Child| {
+    if let Child::Node(node) = child
+      && shift > 0.
+    {
+      let style = node.style();
+      if let renderer::Length::Px(top) = style.inset.top {
+        style.inset.top = (top + px(shift)).into();
+      }
+      if style.inset.bottom == renderer::Length::Auto {
+        (style.inset.bottom, style.size.height) = (px(0.).into(), renderer::Length::Auto);
+      }
+    }
+  };
   let border_image = hit
     .is_none()
     .then(|| crate::render::paint::background::border_image(style, units, id, 0, borders, view))
@@ -1197,22 +1281,24 @@ pub(super) fn create(
   let first = visible.clone().next();
   // Borders draw as their own child when the box can't draw them: shaded or mixed styles, or image layers
   // that reach under the border and must paint below it.
-  let shaded = visible.clone().any(|side| {
-    matches!(border_kinds[side], "groove" | "ridge" | "inset" | "outset")
-      || first.is_some_and(|first| border_kinds[side] != border_kinds[first])
-  }) || first.is_some()
-    && style
-      .get(Prop::BACKGROUND_IMAGE)
-      .is_some_and(|value| value != "none")
-    && css::value::tokens::components(
-      style
-        .get(Prop::BACKGROUND_CLIP)
-        .filter(|clip| !clip.is_empty())
-        .unwrap_or("border-box"),
-      ',',
-    )
-    .iter()
-    .any(|clip| !matches!(clip.trim(), "padding-box" | "content-box"));
+  let shaded = legend.is_some() && first.is_some()
+    || visible.clone().any(|side| {
+      matches!(border_kinds[side], "groove" | "ridge" | "inset" | "outset")
+        || first.is_some_and(|first| border_kinds[side] != border_kinds[first])
+    })
+    || first.is_some()
+      && style
+        .get(Prop::BACKGROUND_IMAGE)
+        .is_some_and(|value| value != "none")
+      && css::value::tokens::components(
+        style
+          .get(Prop::BACKGROUND_CLIP)
+          .filter(|clip| !clip.is_empty())
+          .unwrap_or("border-box"),
+        ',',
+      )
+      .iter()
+      .any(|clip| !matches!(clip.trim(), "padding-box" | "content-box"));
   if hit.is_none()
     && let Some(first) = first
   {
@@ -1235,13 +1321,28 @@ pub(super) fn create(
   } else {
     let [padding, borders] = match turn {
       Some(_) => page,
-      None => [padding, borders],
+      // Like Chrome, the band of a legend takes room from a height of the content box.
+      None => [
+        [padding[0] - band, padding[1], padding[2], padding[3]],
+        borders,
+      ],
     };
     [
       padding[1] + padding[3] + borders[1] + borders[3] - reserved[1] - opposite,
       padding[0] + padding[2] + borders[0] + borders[2] - reserved[0],
     ]
   };
+  // Like Chrome, a ratio is of the box of `box-sizing`, so layout adds the padding and borders of a content box.
+  if hit.is_none()
+    && extra != [0.; 2]
+    && turn.is_none()
+    && style::role(styles, id) != style::CELL
+    && style
+      .get(Prop::ASPECT_RATIO)
+      .is_some_and(|value| value != "auto" && !(value.contains("auto") && natural_ratio.is_some()))
+  {
+    el.style().content_box = true;
+  }
   // The left and right insets of a positioned box take room from its width.
   let inset_x = [Prop::LEFT, Prop::RIGHT].map(|prop| {
     style
@@ -1270,6 +1371,11 @@ pub(super) fn create(
         .is_none_or(|v| v == "auto" || prop == Prop::HEIGHT && css::value::content_size(v))
     });
     let percent = style.get(Prop::WIDTH).is_some_and(|v| v.ends_with('%'));
+    // Layout adds the padding and borders to the width of a content box.
+    let inner = match el.style_ref().content_box {
+      true => chrome,
+      false => [0.; 2],
+    };
     let [width, height] = field_size(
       doc,
       id,
@@ -1287,16 +1393,25 @@ pub(super) fn create(
             .iter()
             .all(|&prop| style.get(prop).is_some_and(|value| value != "auto")))
       {
-        el = el.w(px(width + chrome[0]));
+        el = el.w(px(width + chrome[0] - inner[0]));
+      } else if grid_parent {
+        // A stretched field of a grid takes its width as its content sizes.
+        el = el.child(crate::render::paint::field::natural_width(
+          px(width),
+          px(width),
+        ));
       }
       if let Some(min) = fr
         .floor(&cx, 0, width + chrome[0])
         .filter(|_| node.tag != "textarea")
       {
-        el = el.min_w(px(min));
+        el = el.min_w(px(min - inner[0]));
       }
     } else if percent {
-      el = el.child(crate::render::paint::field::natural_width(px(width)));
+      el = el.child(crate::render::paint::field::natural_width(
+        px(width),
+        px(0.),
+      ));
     }
     // Like Chrome, a textarea in a flex line has the baseline of its first line.
     if flex_parent && node.tag == "textarea" {
@@ -1310,7 +1425,7 @@ pub(super) fn create(
       el = el.child(mark);
     }
     if auto[1] && (node.tag != "textarea" || style.get(Prop::FIELD_SIZING) != Some("content")) {
-      el = el.min_h(px(height + chrome[1]));
+      el = el.min_h(px(height + chrome[1] - inner[1]));
     }
   }
   let basis = || {
@@ -1349,19 +1464,424 @@ pub(super) fn create(
       .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%')))
     && !flex_parent
     && slot.is_none()
+    && !grid_parent
     && !matches!(position, "absolute" | "fixed"))
   .then(|| {
     let definite = definite_line(doc, styles, id);
     reader.log(Query::LineBase(id as u32), 0, hashed(definite));
-    definite
+    definite == Some(true)
   });
   // The content of a details box is in a slot of auto height, so its percent heights and offsets are `auto`.
   let in_details = !flex_parent
     && slot.is_none()
+    && !grid_parent
     && node.tag != "summary"
     && !matches!(position, "absolute" | "fixed")
     && parent.is_some_and(|parent| doc.nodes[parent].tag == "details");
   el = props(&cx, &mut fr, el, &mut inner_shadows, line_base, in_details);
+  if plain {
+    // A grid that laid out at build time before must not ask for the size of its last build.
+    view
+      .store
+      .borrow_mut()
+      .state(view.id)
+      .layout
+      .flexed_grids
+      .remove(&id);
+    // The tracks, placement and alignment of the grid.
+    if hit.is_none() {
+      let mut grid = renderer::GridStyle {
+        column_flow: style
+          .get(Prop::GRID_AUTO_FLOW)
+          .is_some_and(|v| v.contains("column")),
+        dense: style
+          .get(Prop::GRID_AUTO_FLOW)
+          .is_some_and(|v| v.contains("dense")),
+        justify_items: grid::align(style.get(Prop::JUSTIFY_ITEMS), true, rtl),
+        ..Default::default()
+      };
+      let rows: Vec<Vec<&str>> = style
+        .get(Prop::GRID_TEMPLATE_AREAS)
+        .unwrap_or_default()
+        .split(['"', '\''])
+        .skip(1)
+        .step_by(2)
+        .map(css::value::area_cells)
+        .collect();
+      let mut regions: Vec<(&str, [usize; 4])> = Vec::new();
+      for (y, row) in rows.iter().enumerate() {
+        for (x, &cell) in row.iter().enumerate().filter(|(_, cell)| **cell != ".") {
+          match regions.iter_mut().find(|(name, _)| *name == cell) {
+            Some((_, region)) => {
+              *region = [
+                region[0].min(x),
+                region[1].min(y),
+                region[2].max(x + 1),
+                region[3].max(y + 1),
+              ]
+            }
+            None => regions.push((cell, [x, y, x + 1, y + 1])),
+          }
+        }
+      }
+      // Like Chrome, a table without columns has no border spacing, and one without rows none between rows.
+      let mut bare = [false; 2];
+      if style::table_box(style::role(styles, id)) {
+        let mut width = |node: usize| {
+          let value = styles.values[node].get(Prop::WIDTH)?;
+          grid::length(&styles.lengths[node], value, el.style()).filter(|_| value != "auto")
+        };
+        let kind = |node: usize| match doc.nodes[node].tag.as_str() {
+          "colgroup" => "table-column-group",
+          "col" => "table-column",
+          _ => styles.values[node].get(Prop::DISPLAY).unwrap_or_default(),
+        };
+        let mut columns = Vec::new();
+        for &group in &node.children {
+          let cols = match kind(group) {
+            "table-column-group" => &doc.nodes[group].children[..],
+            "table-column" => std::slice::from_ref(&group),
+            _ => continue,
+          };
+          let start = columns.len();
+          for &col in cols.iter().filter(|&&col| kind(col) == "table-column") {
+            let size = width(col).unwrap_or(renderer::Length::Auto);
+            columns.extend(std::iter::repeat_n(
+              size,
+              style::span(&doc.nodes[col], "span"),
+            ));
+          }
+          if columns.len() == start {
+            let size = width(group).unwrap_or(renderer::Length::Auto);
+            columns.extend(std::iter::repeat_n(
+              size,
+              style::span(&doc.nodes[group], "span"),
+            ));
+          }
+          columns.truncate(4096);
+        }
+        let rows = style::table_rows(doc, styles, id);
+        let rows: Vec<_> = (rows.into_iter())
+          .filter(|&[row, group]| row != group)
+          .map(|[row, group]| {
+            let height = styles.values[row]
+              .get(Prop::HEIGHT)
+              .filter(|v| !v.contains('%'))
+              .and_then(|v| styles.lengths[row].resolve(v, 0.))
+              .filter(|height| *height > 0.);
+            (
+              [row, group].map(|node| node as u32),
+              px(height.unwrap_or(0.)),
+            )
+          })
+          .collect();
+        let cells = flat.iter().any(|&child| {
+          let kid = &doc.nodes[child];
+          match style::role(styles, child) {
+            style::CELL => true,
+            style::CAPTION => false,
+            _ if kid.tag == "#text" => !kid.text.trim_ascii().is_empty(),
+            _ => {
+              !kid.tag.starts_with('#')
+                && !matches!(kid.tag.as_str(), "col" | "colgroup")
+                && styles.flags[child] & style::DISPLAY_NONE == 0
+            }
+          }
+        });
+        let open = cells || !columns.is_empty();
+        bare = [!open, !open || !cells && rows.is_empty()];
+        grid.table = Some(Box::new(renderer::GridTable {
+          columns,
+          fixed: style.get(Prop::TABLE_LAYOUT) == Some("fixed")
+            && style
+              .get(Prop::WIDTH)
+              .is_some_and(|v| !matches!(v, "auto" | "fit-content")),
+          rows,
+          anonymous: style::role(styles, id) >= 10,
+          boxed: style::role(styles, id) == 3,
+          height: renderer::Length::Auto,
+        }));
+      }
+      grid.axes[0].areas = rows.iter().map(Vec::len).max().unwrap_or(0).min(4096) as u16;
+      grid.axes[1].areas = rows.len().min(4096) as u16;
+      for (axis, (template, auto)) in [
+        (Prop::GRID_TEMPLATE_COLUMNS, Prop::GRID_AUTO_COLUMNS),
+        (Prop::GRID_TEMPLATE_ROWS, Prop::GRID_AUTO_ROWS),
+      ]
+      .into_iter()
+      .enumerate()
+      {
+        let own = &mut grid.axes[axis];
+        own.area_names = (2 * regions.len()).min(4096) as u16;
+        for (cell, region) in &regions {
+          own.names.extend([
+            (grid::name([cell, "-start"]), region[axis] as u16),
+            (grid::name([cell, "-end"]), region[axis + 2] as u16),
+          ]);
+        }
+        match style
+          .get(template)
+          .unwrap_or("none")
+          .strip_prefix("subgrid")
+        {
+          // Like Chrome, a grid that is not an item of a grid, a fieldset, whose grid is its anonymous content box,
+          // and a grid with a formatting context of its own are no subgrids, and their template is `none`.
+          Some(value)
+            if grid_parent
+              && !matches!(position, "absolute" | "fixed")
+              && !style.get(Prop::CONTAIN).is_some_and(|value| {
+                ["layout", "paint", "strict", "content"]
+                  .iter()
+                  .any(|kind| value.contains(kind))
+              })
+              && !style
+                .get(Prop::CONTAINER_TYPE)
+                .is_some_and(|value| matches!(value, "size" | "inline-size"))
+              && style
+                .get(Prop::CONTENT_VISIBILITY)
+                .is_none_or(|value| value == "visible")
+              && node.tag != "fieldset" =>
+          {
+            own.subgrid = true;
+            // Each list is a line, and name 0 marks it, also when it is empty.
+            let names = |lists: &[&str], names: &mut Vec<(u32, u16)>| {
+              for (line, list) in lists.iter().enumerate() {
+                names.push((0, line as u16));
+                names.extend(
+                  list
+                    .split_whitespace()
+                    .map(|word| (grid::name([word, ""]), line as u16)),
+                );
+              }
+            };
+            let (lists, fill) = css::value::subgrid_lists(value);
+            names(&lists, &mut own.names);
+            if let Some((at, lists)) = fill {
+              let mut repeated = Vec::new();
+              names(&lists, &mut repeated);
+              own.repeat = Some(Box::new(renderer::AutoRepeat {
+                at: at as u16,
+                tracks: Vec::new(),
+                names: repeated,
+                before: 0,
+                fit: false,
+              }));
+            }
+          }
+          Some(_) => {}
+          None => grid::tracks(
+            &units,
+            style.get(template).unwrap_or("none"),
+            el.style(),
+            own,
+            false,
+          ),
+        }
+        let mut implicit = renderer::GridAxis::default();
+        grid::tracks(
+          &units,
+          style.get(auto).unwrap_or("auto"),
+          el.style(),
+          &mut implicit,
+          true,
+        );
+        own.auto = implicit.tracks;
+      }
+      let content = |prop| {
+        let value = style.get(prop)?;
+        let safe = value.starts_with("safe ");
+        use renderer::AlignContent::*;
+        let justify = prop == Prop::JUSTIFY_CONTENT;
+        let align = match value
+          .trim_start_matches("safe ")
+          .trim_start_matches("unsafe ")
+        {
+          "center" => Center,
+          "start" | "flex-start" => Start,
+          "end" | "flex-end" => End,
+          "left" if justify => [Start, End][usize::from(rtl)],
+          "right" if justify => [End, Start][usize::from(rtl)],
+          "space-between" => SpaceBetween,
+          "space-around" => SpaceAround,
+          "space-evenly" => SpaceEvenly,
+          "stretch" => Stretch,
+          _ => return None,
+        };
+        Some((align, safe))
+      };
+      let [justify, aligned] = [Prop::JUSTIFY_CONTENT, Prop::ALIGN_CONTENT].map(content);
+      grid.safe = [justify, aligned].map(|value| value.is_some_and(|(_, safe)| safe));
+      let own = el.style();
+      own.justify_content = justify.map(|(value, _)| value);
+      own.align_content = aligned.map(|(value, _)| value);
+      own.align_items = grid::align(style.get(Prop::ALIGN_ITEMS), false, rtl);
+      for (prop, gap) in [Prop::COLUMN_GAP, Prop::ROW_GAP].into_iter().enumerate() {
+        let value = match style.get(gap).filter(|value| *value != "normal") {
+          None if grid.axes[prop].subgrid => Some(renderer::Length::Auto),
+          value => value.and_then(|value| grid::length(&units, value, el.style())),
+        }
+        .unwrap_or(renderer::Length::Px(px(0.)));
+        let own = el.style();
+        let gap = if bare[prop] {
+          renderer::Length::Px(px(0.))
+        } else {
+          value
+        };
+        let size = &mut own.gap;
+        *[&mut size.width, &mut size.height][prop] = gap;
+        if let (true, renderer::Length::Px(spacing)) = (bare[prop], value) {
+          let padding = &mut own.padding;
+          let sides = match prop {
+            0 => [&mut padding.left, &mut padding.right],
+            _ => [&mut padding.top, &mut padding.bottom],
+          };
+          for side in sides {
+            *side = match *side {
+              renderer::Length::Px(at) => renderer::Length::Px(at - spacing),
+              renderer::Length::Calc(share, at) => renderer::Length::Calc(share, at - spacing),
+              renderer::Length::Fraction(share) => renderer::Length::Calc(share, -spacing),
+              other => other,
+            };
+          }
+        }
+      }
+      #[cfg(debug_assertions)]
+      {
+        let mut seen = rustc_hash::FxHashMap::<u32, String>::default();
+        let lines = [Prop::GRID_TEMPLATE_COLUMNS, Prop::GRID_TEMPLATE_ROWS]
+          .into_iter()
+          .filter_map(|prop| style.get(prop))
+          .flat_map(|value| value.split(['[', ']']).skip(1).step_by(2))
+          .flat_map(str::split_whitespace)
+          .map(str::to_owned);
+        let areas =
+          (regions.iter()).flat_map(|(cell, _)| [format!("{cell}-start"), format!("{cell}-end")]);
+        for word in lines.chain(areas) {
+          let old = seen.insert(grid::name([&word, ""]), word.clone());
+          debug_assert!(
+            old.as_ref().is_none_or(|old| *old == word),
+            "grid line names {old:?} and {word} get one number"
+          );
+        }
+      }
+      if let Some(table) = grid.table.as_mut().filter(|table| !table.anonymous) {
+        let own = el.style();
+        table.height = std::mem::replace(&mut own.size.height, renderer::Length::Auto);
+        // Warning: parents see an `auto` height, so a table with a height must not stretch to its flex line or area.
+        if table.height != renderer::Length::Auto && cx.stretches(1) {
+          own.align_self = Some(renderer::AlignItems::FlexStart);
+        }
+      }
+      el.style().grid = Some(std::rc::Rc::new(grid));
+    }
+  }
+  // Like Chrome, a ratio gives the height in which the rows of a grid size, and the height of other boxes but table
+  // parts and replaced boxes, and a taller content makes the box taller, unless it scrolls.
+  let own = el.style_ref();
+  if hit.is_none()
+    && (plain
+      || style::role(styles, id) == 0
+        && node.tag != "svg"
+        && natural.is_none()
+        && !editable
+        && style
+          .get(Prop::OVERFLOW_Y)
+          .is_none_or(|value| value == "visible"))
+    && own.sizing.is_none()
+    && own.size.height == renderer::Length::Auto
+    && own.min_size.height == renderer::Length::Auto
+    && let Some(ratio) = own.aspect_ratio
+  {
+    let own = el.style();
+    own.aspect_ratio = None;
+    // Like Chrome, an absolute box with a known width takes the height of its ratio, not the one of its insets.
+    let auto = renderer::Length::Auto;
+    if own.position == renderer::Position::Absolute
+      && (own.size.width != auto || own.inset.left != auto && own.inset.right != auto)
+      && own.inset.top != auto
+    {
+      own.inset.bottom = auto;
+    }
+    own.sizing = Some(std::rc::Rc::new(renderer::Sizing {
+      key: hashed(("ratio", ratio.to_bits())),
+      width: None,
+      height: Some(Box::new(|height| height)),
+      ratio: Some(ratio),
+      definite: true,
+    }));
+  }
+  if hit.is_none() && grid_parent {
+    let replaced = node.tag == "svg" || natural.is_some() && node.tag != "input";
+    // Like Chrome, a table of `auto` width stretches in its area, but not below its content.
+    let fill =
+      style::table_box(style::role(styles, id)) && style.get(Prop::WIDTH) == Some("fit-content");
+    let own = (u8::from(replaced) * renderer::GridItem::REPLACED)
+      | (u8::from(fill) * renderer::GridItem::FILL);
+    let rtl = reader.parent(id, Prop::DIRECTION) == Some("rtl");
+    let found = parent
+      .filter(|&parent| style::table_box(style::role(styles, parent)))
+      .map(|_| grid::table_cell(doc, styles, id));
+    reader.log(Query::Lane, depth, hashed(found));
+    let table = found.map(|found| {
+      // `calc(1 / 2 * 100%)` is a share too. Like Chrome, other math with percentages is `auto`.
+      let width = match style.get(Prop::WIDTH).filter(|_| found.2 == 0) {
+        Some(value) if value.contains('%') => {
+          match (cx::percentage(value), units.resolve(value, 0.)) {
+            (Some(percent), _) => renderer::CellWidth::Share((percent / 100.).to_bits()),
+            (None, Some(offset))
+              if offset == 0.
+                && !(["min(", "max(", "clamp("]
+                  .iter()
+                  .any(|name| value.contains(name))
+                  && (value.as_bytes().windows(2))
+                    .any(|pair| pair[0].is_ascii_digit() && pair[1].is_ascii_alphabetic())) =>
+            {
+              let share = units.resolve(value, 100.).unwrap_or(0.) / 100.;
+              renderer::CellWidth::Share(share.to_bits())
+            }
+            _ => renderer::CellWidth::Auto,
+          }
+        }
+        Some(value) => units
+          .resolve(value, 0.)
+          .map_or(renderer::CellWidth::Auto, |width| {
+            // Like Chrome, percent padding counts as 0 in the width that a cell gives its column, and so does the
+            // half of a collapsed border that its neighbor shares.
+            let side = match fr.extra[0] {
+              0. => 0.,
+              extra => {
+                let fixed = units.edges(style, css::properties::PADDING, 0.);
+                let shared = match super::query::collapses(doc, styles, id) {
+                  true => (fr.borders[1] + fr.borders[3]) / 2.,
+                  false => 0.,
+                };
+                extra - fr.padding[1] - fr.padding[3] + fixed[1] + fixed[3] - shared
+              }
+            };
+            renderer::CellWidth::Px((width.max(0.) + side).to_bits())
+          }),
+        None => renderer::CellWidth::Auto,
+      };
+      // Like Chrome, the height of a cell is a least height, and its `min-height` and `max-height` don't apply.
+      let own = el.style();
+      if found.2 == 0 {
+        own.min_size.height = std::mem::replace(&mut own.size.height, renderer::Length::Auto);
+        own.max_size.height = renderer::Length::Auto;
+      }
+      // Like Chrome, a cell has no margins, but collapsed borders overlap by theirs.
+      if found.2 == 0 && !super::query::collapses(doc, styles, id) {
+        let zero = renderer::Length::Px(px(0.));
+        el.style().margin = renderer::Edges {
+          top: zero,
+          right: zero,
+          bottom: zero,
+          left: zero,
+        };
+      }
+      (found.0, found.1, found.2, width)
+    });
+    el = grid::grid_item(style, rtl, el, own, table);
+  }
   if let Some(turn) = &fr.turn {
     el.style().corner_radii = upright;
     turn_style(el.style(), turn);
@@ -1408,6 +1928,7 @@ pub(super) fn create(
     && auto.contains(&true)
     && !flex_parent
     && slot.is_none()
+    && !grid_parent
     && matches!(
       display,
       "block" | "flex" | "grid" | "list-item" | "flow-root"
@@ -1447,15 +1968,36 @@ pub(super) fn create(
   if hit.is_none()
     && !flex_parent
     && slot.is_none()
+    && !grid_parent
     && !matches!(position, "absolute" | "fixed")
     && display.starts_with("inline")
     && let Some(parent) = node.parent
   {
     el = vertical_align(&cx, &fr, el, parent, replaced, check, input, &native);
   }
-  if let Some((color, content)) = clipped_fill {
+  if legend.is_some() && !el.style_ref().box_shadow.is_empty() {
+    let shadows = std::mem::take(&mut el.style().box_shadow);
+    let mut shade = renderer::canvas(
+      |_, _| (),
+      move |bounds, _, window| {
+        let outer = Rect::between(
+          bounds.origin - point(px(borders[3]), px(borders[0])),
+          bounds.bottom_right() + point(px(borders[1]), px(borders[2])),
+        );
+        window.draw_shadows(outer, radius.resolve(outer.size), &shadows, false);
+      },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into();
+    shifted(&mut shade);
+    el = el.child(shade);
+  }
+  if let Some((color, clip)) = clipped_fill {
     let inset = std::array::from_fn::<_, 4, _>(|side| {
-      px(borders[side] + if content { padding[side] } else { 0. })
+      px([0., borders[side], borders[side] + paint_padding[side]][usize::from(clip)])
     });
     let mut fill = renderer::canvas(
       |_, _| (),
@@ -1482,6 +2024,8 @@ pub(super) fn create(
     if boxed {
       fill.style().escape = renderer::Escape::OUTLINE;
     }
+    let mut fill = fill.into();
+    shifted(&mut fill);
     el = el.child(fill);
   }
   let layers = canvas.map_or(style, |source| &styles.values[source]);
@@ -1530,7 +2074,7 @@ pub(super) fn create(
       } else {
         radius
       },
-      [borders, padding, [0.; 4]],
+      [borders, paint_padding, [0.; 4]],
       view.clone(),
       base.as_ref(),
       &view.store.borrow().app.assets,
@@ -1568,11 +2112,16 @@ pub(super) fn create(
         }),
     );
   } else {
+    background.iter_mut().for_each(shifted);
     el = el.children(background);
   }
   if !inner_shadows.is_empty() {
-    el = el.child(inset_shadows(inner_shadows, radius, borders));
+    let mut shadows = inset_shadows(inner_shadows, radius, borders);
+    shifted(&mut shadows);
+    el = el.child(shadows);
   }
+  let mut border_image = border_image.map(Child::from);
+  border_image.iter_mut().for_each(shifted);
   el = el.children(border_image);
   el = el.children(field_layer);
   el = el.children(content_layers);
@@ -1600,6 +2149,9 @@ pub(super) fn create(
         ),
       });
     image.style().aspect_ratio = natural_ratio;
+    if let Some(natural) = natural.filter(|_| grid_parent || flex_parent) {
+      image = natural_measure(image, natural, style);
+    }
     if !cropped {
       image.style().corner_radii = renderer::Radii {
         x: corners.x.map(renderer::Length::Px),
@@ -1674,11 +2226,14 @@ pub(super) fn create(
       radius,
       border_kinds.map(crate::render::effects::border_style),
       false,
+      legend.map(|(legend, ..)| (legend, view.clone())),
     );
     // The overflow clip of the box is inside its border.
-    if overflow != [renderer::Overflow::Visible; 2] {
+    if overflow != [renderer::Overflow::Visible; 2] && !anon {
       border.style().escape = renderer::Escape::OUTLINE;
     }
+    let mut border = border.into();
+    shifted(&mut border);
     el = el.child(border);
   }
   if native.is_some() || node.tag == "textarea" {
@@ -1708,12 +2263,17 @@ pub(super) fn create(
     }
   };
   let mut bars = None;
+  let mut inner = anon.then(|| renderer::node().id(("fieldset", id)));
   if let Some(handle) = handle {
+    let (scroller, [padding, borders]) = match inner.as_mut() {
+      Some(inner) => (inner, [paint_padding, [0.; 4]]),
+      None => (&mut el, [padding, borders]),
+    };
     if !editable {
-      el = el.track_scroll(&handle);
+      *scroller = std::mem::take(scroller).track_scroll(&handle);
       if hit.is_none() {
-        el.style().restrict_scroll_to_axis = true;
-        el.style().overscroll = overscroll;
+        scroller.style().restrict_scroll_to_axis = true;
+        scroller.style().overscroll = overscroll;
       }
     }
     bars = Some(scrollbar::Scrollbar {
@@ -1730,7 +2290,8 @@ pub(super) fn create(
       quiet: false,
     });
   }
-  let bars = grid_bar.or(bars);
+  let mut bars = grid_bar.or(bars);
+  let decorations = el.kids().len();
   if display == "list-item" {
     el = list_marker(&cx, &fr, el);
   }
@@ -1741,20 +2302,22 @@ pub(super) fn create(
     .then(|| {
       let mut store = view.store.borrow_mut();
       let dom = store.state(view.id);
-      let last = dom.layout.cull.widths.get(&id).copied();
+      // Block-axis units of an inline-size container use the next size container, or the viewport, so its own
+      // height changes nothing.
+      let inline = kind == Some("inline-size");
+      let last = (dom.layout.cull.widths.get(&id))
+        .map(|&[width, height]| [width, if inline { 0. } else { height }]);
       reader.log(
         Query::Width(id as u32),
         0,
         hashed(last.map(|size| size.map(f32::to_bits))),
       );
-      let size = last.unwrap_or_else(content_box);
-      dom.layout.containers.insert(id, size);
-      // Block-axis units of an inline-size container use the next size container, or the viewport.
-      if kind == Some("inline-size") {
-        [size[0], container[1]]
-      } else {
-        size
+      let mut size = last.unwrap_or_else(content_box);
+      if inline {
+        size[1] = container[1];
       }
+      dom.layout.containers.insert(id, size);
+      size
     });
   if let Some(pseudos) = styles.generated(id).filter(|_| !skipped) {
     el = match pseudo_elements(&cx, &fr, el, &mut carry, pseudos, own) {
@@ -1767,6 +2330,7 @@ pub(super) fn create(
     .is_some_and(|v| matches!(v, "pre" | "pre-wrap" | "break-spaces"))
     || node.tag == "pre";
   if hit.is_none()
+    && !grid_parent
     && (node.tag == "#text" || display == "inline" && !flex_parent && slot.is_none())
     && style
       .get(Prop::WHITE_SPACE)
@@ -1822,7 +2386,7 @@ pub(super) fn create(
     el = el.cursor(renderer::Cursor::Text);
   }
   let mut reach = crate::render::paint::Reach::Plain;
-  let cell = slot.is_some() && style::role(styles, id) == style::CELL;
+  let cell = (slot.is_some() || grid_parent) && style::role(styles, id) == style::CELL;
   // As in browsers, a button centers its content in its height, and `align-content` aligns it in a block.
   // Content that overflows starts at the top, unless the value says `unsafe`.
   let content = match style.get(Prop::ALIGN_CONTENT) {
@@ -1956,6 +2520,11 @@ pub(super) fn create(
       _ if !cell => content,
       Some("middle") => Some(renderer::AlignContent::Center),
       Some("bottom") => Some(renderer::AlignContent::FlexEnd),
+      Some("top") => None,
+      _ if grid_parent && parent.is_some_and(|at| style::table_box(style::role(styles, at))) => {
+        el.style().align_self = Some(renderer::AlignItems::Baseline);
+        None
+      }
       _ => None,
     };
     if all_inline {
@@ -1972,6 +2541,71 @@ pub(super) fn create(
       .mr(px(margin[1]))
       .mb(px(margin[2]))
       .ml(px(margin[3]));
+  }
+  if let Some(mut inner) = inner {
+    let mut content = el.take_children();
+    let decorations = content.drain(..decorations).collect::<Vec<_>>();
+    let key = legend.map(|(legend, ..)| renderer::NodeKey::from(legend));
+    let legend = content.iter().position(|child| match child {
+      Child::Node(node) => node.element_id() == key,
+      Child::Kept(own) | Child::Placed(own, _) => Some(*own) == key,
+    });
+    let legend = legend.map(|at| content.remove(at));
+    let (own, it) = (el.style(), inner.style());
+    let negative = |length: renderer::Length| match length {
+      renderer::Length::Px(value) => renderer::Length::Px(-value),
+      renderer::Length::Calc(share, value) => renderer::Length::Calc(-share, -value),
+      renderer::Length::Fraction(share) => renderer::Length::Fraction(-share),
+      _ => px(0.).into(),
+    };
+    it.padding = own.padding;
+    it.padding.top = px(paint_padding[0]).into();
+    it.margin = renderer::Edges {
+      top: negative(it.padding.top),
+      right: negative(it.padding.right),
+      bottom: negative(it.padding.bottom),
+      left: negative(it.padding.left),
+    };
+    if let (renderer::Length::Px(top), renderer::Length::Px(bottom)) =
+      (it.padding.top, it.padding.bottom)
+    {
+      it.size.height = renderer::Length::Calc(1., top + bottom);
+    }
+    it.bars = std::mem::take(&mut own.bars);
+    it.overflow = std::mem::take(&mut own.overflow);
+    it.clip_margin = own.clip_margin.take();
+    it.grid = own.grid.take();
+    it.columns = own.columns.take();
+    it.gap = std::mem::replace(
+      &mut own.gap,
+      renderer::Size::new(px(0.).into(), px(0.).into()),
+    );
+    (it.display, it.flex_direction, it.flex_wrap, it.block) =
+      (own.display, own.flex_direction, own.flex_wrap, own.block);
+    (
+      it.align_items,
+      it.align_content,
+      it.justify_content,
+      it.safe,
+    ) = (
+      own.align_items.take(),
+      own.align_content.take(),
+      own.justify_content.take(),
+      std::mem::take(&mut own.safe),
+    );
+    (it.contains, it.scroll_anchor, it.visibility) =
+      (own.contains, own.scroll_anchor, own.visibility);
+    let rtl = own.flow & (renderer::Flow::RTL_BLOCK | renderer::Flow::RTL_ITEMS);
+    it.flow = rtl | (u8::from(rtl & renderer::Flow::RTL_BLOCK != 0) * renderer::Flow::RTL);
+    (it.text, it.cursor, it.bounds) = (own.text.clone(), own.cursor, own.bounds.clone());
+    (own.display, own.flex_direction, own.flex_wrap, own.block) = (
+      renderer::Display::Flex,
+      renderer::FlexDirection::Column,
+      renderer::FlexWrap::NoWrap,
+      true,
+    );
+    inner = inner.children(content).children(bars.take());
+    el = el.children(decorations).child(inner).children(legend);
   }
   finish(
     &cx,

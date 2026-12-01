@@ -35,7 +35,7 @@ Window ids come from `windows`. Without `window`, `evaluate`, `debugger` and `wa
 
 | Tool | Use |
 |---|---|
-| `windows` | Open windows: id, title, URL, bounds |
+| `windows` | Open windows: id, title, URL, bounds, cursor |
 | `evaluate` | Run JavaScript in the main process or a page. Promises are awaited |
 | `screenshot` | PNG of a window, or of one element with `selector` |
 | `dom` | HTML of the page or of an element, its box, computed `styles`, and with `"rules":true` the CSS rules that match it |

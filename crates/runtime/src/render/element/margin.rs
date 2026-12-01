@@ -466,7 +466,7 @@ fn open(build: &Build<'_>, id: usize, side: usize, width: f32) -> bool {
 }
 
 // Whether the block around the line of a box has a definite height, which its percent heights resolve against.
-pub(super) fn definite_line(doc: &Document, styles: &ComputedStyles, id: usize) -> bool {
+pub(super) fn definite_line(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<bool> {
   let block =
     std::iter::successors(doc.nodes[id].parent, |&node| doc.nodes[node].parent).find(|&node| {
       styles.values[node]
@@ -476,8 +476,14 @@ pub(super) fn definite_line(doc: &Document, styles: &ComputedStyles, id: usize) 
   definite_height(doc, styles, block)
 }
 
-pub(super) fn definite_height(doc: &Document, styles: &ComputedStyles, id: Option<usize>) -> bool {
-  let Some(id) = id else { return true };
+// Whether a box has a definite height: `Some(true)` when the build knows it, `Some(false)` when only layout does,
+// so percentages of it must be relative lengths.
+pub(super) fn definite_height(
+  doc: &Document,
+  styles: &ComputedStyles,
+  id: Option<usize>,
+) -> Option<bool> {
+  let Some(id) = id else { return Some(true) };
   let (style, parent) = (&styles.values[id], doc.nodes[id].parent);
   let parent_style = |prop| parent.and_then(|parent| styles.values[parent].get(prop));
   let set = |prop| style.get(prop).is_some_and(|value| value != "auto");
@@ -490,15 +496,16 @@ pub(super) fn definite_height(doc: &Document, styles: &ComputedStyles, id: Optio
   };
   match style.get(Prop::HEIGHT) {
     // The root element takes percentages from the viewport.
-    Some(height) if height.contains('%') => {
-      parent.is_none_or(|parent| parent == 0) || definite_height(doc, styles, parent)
-    }
-    Some(height) if height != "auto" => styles.lengths[id].resolve(height, 0.).is_some(),
+    Some(height) if height.contains('%') => match parent {
+      None | Some(0) => Some(true),
+      parent => definite_height(doc, styles, parent),
+    },
+    Some(height) if height != "auto" => styles.lengths[id].resolve(height, 0.).map(|_| true),
     _ if style
       .get(Prop::POSITION)
       .is_some_and(|value| matches!(value, "absolute" | "fixed")) =>
     {
-      set(Prop::TOP) && set(Prop::BOTTOM)
+      (set(Prop::TOP) && set(Prop::BOTTOM)).then_some(true)
     }
     // A cell takes the height of its table.
     _ if style.get(Prop::DISPLAY) == Some("table-cell") => definite_height(
@@ -510,20 +517,40 @@ pub(super) fn definite_height(doc: &Document, styles: &ComputedStyles, id: Optio
     // Stretched grid items, and stretched items of a flex row or growing items of a flex column of a definite
     // height.
     _ => match parent_style(Prop::DISPLAY) {
-      Some("grid" | "inline-grid") => stretched(),
+      // Like Chrome, a stretched grid item is definite. The renderer sizes the rows of a grid after the build, so
+      // the build knows only rows of a length.
+      Some("grid" | "inline-grid") => stretched().then(|| {
+        parent.is_none_or(|grid| {
+          let (style, units) = (&styles.values[grid], &styles.lengths[grid]);
+          let fixed = |value: &str| {
+            css::value::tokens::components(value, ' ')
+              .iter()
+              .all(|part| {
+                part.starts_with('[')
+                  || !part.contains('%')
+                    && units.resolve(part, f32::NAN).is_some_and(f32::is_finite)
+              })
+          };
+          crate::style::role(styles, grid) != 0
+            || style
+              .get(Prop::GRID_TEMPLATE_ROWS)
+              .is_some_and(|value| value != "none" && fixed(value))
+              && style.get(Prop::GRID_AUTO_ROWS).is_none_or(fixed)
+            || definite_height(doc, styles, Some(grid)) == Some(true)
+        })
+      }),
       Some("flex" | "inline-flex")
         if parent_style(Prop::FLEX_DIRECTION).is_none_or(|value| value.starts_with("row")) =>
       {
-        stretched() && definite_height(doc, styles, parent)
+        definite_height(doc, styles, parent).filter(|_| stretched())
       }
-      Some("flex" | "inline-flex") => {
+      Some("flex" | "inline-flex") => definite_height(doc, styles, parent).filter(|_| {
         style
           .get(Prop::FLEX_GROW)
           .and_then(|value| value.parse::<f32>().ok())
           .is_some_and(|grow| grow > 0.)
-          && definite_height(doc, styles, parent)
-      }
-      _ => false,
+      }),
+      _ => None,
     },
   }
 }

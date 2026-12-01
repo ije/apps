@@ -83,11 +83,23 @@ impl Fingerprint for Style {
       self.text.lines_kept,
       self.columns.as_deref().map(|columns| {
         let height = columns.height.map(|height| height.0.to_bits());
-        (columns.count, columns.gap.0.to_bits(), height, columns.fill)
+        let width = columns.width.map(|width| width.0.to_bits());
+        (
+          columns.count,
+          columns.gap.0.to_bits(),
+          width,
+          height,
+          columns.fill,
+        )
       }),
     )
       .hash(hasher);
     self.bounds.iter().for_each(|bound| bound.hash(hasher));
+    (
+      self.cell.as_deref(),
+      (self.grid.as_deref()).map(|grid| grid.axes.each_ref().map(|axis| axis.tracks.len())),
+    )
+      .hash(hasher);
   }
 }
 
@@ -159,7 +171,7 @@ impl Interned<Styled> {
           .all(fixed);
         Styled {
           taffy,
-          _bounds: bounds,
+          scaled: bounds,
           style,
           relative,
         }
@@ -233,6 +245,7 @@ mod tests {
     style.columns = Some(Box::new(crate::Columns {
       count: 2,
       gap: px(10.),
+      width: None,
       height: None,
       fill: false,
     }));

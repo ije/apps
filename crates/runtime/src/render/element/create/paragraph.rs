@@ -174,6 +174,8 @@ pub(super) fn paragraph(
     && after.is_empty()
     && !stacking
     && slot.is_none()
+    // A cell aligns its lines in its row.
+    && !(reader.grid_parent && crate::style::role(styles, id) == crate::style::CELL)
     && (flex_parent || display != "inline")
     && !rtl
     && line_justify.is_none()
@@ -194,26 +196,27 @@ pub(super) fn paragraph(
   if last.is_some() || justify[1] || plaintext {
     paragraph.style().flex_grow = 1.;
   }
+  // Lines with percent atoms are as wide as the block, since their max-content counts the percentages as `auto`.
+  if atom_slots.iter().any(|slot| slot.percent) {
+    paragraph = paragraph.w(relative(1.));
+  }
   // Text straight in a multi-column box breaks between its rows.
   let multicol = (flow && data.atoms.is_empty())
     .then(|| {
       let content = content_box();
-      columns(style, &units, content[0])
-        .filter(|_| multicol)
-        .map(|set| (set, content))
+      columns(
+        style,
+        &units,
+        content[0],
+        [build.sized_area, build.sized_parent],
+      )
+      .filter(|_| multicol)
+      .map(|set| (set, content))
     })
     .flatten();
-  el = if let Some(((count, gap, rule), content)) = multicol {
+  el = if let Some((set, content)) = multicol {
     let paragraph = paragraph.min_w(px(0.)).flex_shrink(1.);
-    el.child(column_set(
-      style,
-      content,
-      count,
-      gap,
-      rule,
-      true,
-      [paragraph],
-    ))
+    el.child(column_set(style, content, set, true, [paragraph]))
   } else if alone {
     el.adopt(paragraph)
   } else {
@@ -313,6 +316,7 @@ pub(super) fn beside(
     let lifted = Build {
       ancestors: (path.into_iter().rev()).fold(build.ancestors.clone(), |path, up| path.push(up)),
       flex_parent: false,
+      grid_parent: false,
       perspective: None,
       zone: None,
       #[cfg(debug_assertions)]

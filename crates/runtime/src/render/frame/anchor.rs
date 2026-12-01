@@ -544,6 +544,7 @@ impl Cx<'_> {
     let style = &self.styles.values[node];
     let units = &self.styles.lengths[node];
     let [top, right, bottom, left] = units.borders(style, rect[2]);
+    let top = top + crate::render::layout::size::band(self.doc, self.styles, node).unwrap_or(0.);
     let size = self
       .dom
       .layout

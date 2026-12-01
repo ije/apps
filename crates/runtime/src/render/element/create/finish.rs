@@ -1,7 +1,9 @@
 use super::super::Build;
 use super::super::kept::{Query, Read, Shared, hashed};
 use super::super::margin::{bounded_end, clear_bits, float_side};
-use super::super::query::{boxless, collapses, insets, padding_start, scroller};
+use super::super::query::{
+  SKIP_FIRST, boxless, collapses, insets, padding_start, scroller, unscrolled_legend,
+};
 use super::cx::{Cx, Frame};
 use crate::css;
 use crate::css::properties::Prop;
@@ -69,6 +71,7 @@ pub(super) fn finish(
     reads,
     top_layer,
     flex_parent,
+    grid_parent,
     ref ancestors,
     perspective: ref parent_perspective,
     ..
@@ -188,20 +191,19 @@ pub(super) fn finish(
     .then(|| {
       let store = view.store.borrow();
       let scrolls = &store.page_state(view.id)?.geometry.scroll;
-      let parent = scroller(doc, styles, ancestors.iter(), 0);
-      let border = insets(styles, parent, false, containing[0]);
+      let escape = if unscrolled_legend(doc, styles, id) {
+        SKIP_FIRST
+      } else {
+        0
+      };
+      let parent = scroller(doc, styles, ancestors.iter(), escape);
       reader.log(
-        Query::Scroller(0),
+        Query::Scroller(escape),
         ancestors.place(parent).map_or(1, |index| index + 1),
-        hashed((
-          parent,
-          border.map(f32::to_bits),
-          scrolls.contains_key(&parent),
-        )),
+        hashed((parent, scrolls.contains_key(&parent))),
       );
-      let block = ancestors
-        .last()
-        .map(|parent| (parent, insets(styles, parent, true, containing[0])));
+      let block =
+        (ancestors.last()).map(|parent| (parent, insets(doc, styles, parent, containing[0])));
       reader.log(
         Query::StickyParent,
         depth,
@@ -209,7 +211,6 @@ pub(super) fn finish(
       );
       Some(Box::new(crate::render::paint::Sticky {
         scroll: scrolls.get(&parent)?.clone(),
-        border,
         block,
       }))
     })
@@ -218,6 +219,7 @@ pub(super) fn finish(
   if hit.is_none()
     && !flex_parent
     && slot.is_none()
+    && !grid_parent
     && !display.starts_with("inline")
     && el.style_ref().align_self.is_none()
     && (replaced
@@ -268,13 +270,12 @@ pub(super) fn finish(
         }
         _ => None,
       };
-      // A content height doesn't stretch.
+      // A content size doesn't stretch.
       let start = match start {
         None | Some(renderer::AlignItems::Stretch)
-          if !inline
-            && style
-              .get(Prop::HEIGHT)
-              .is_some_and(css::value::content_size) =>
+          if style
+            .get(if inline { Prop::WIDTH } else { Prop::HEIGHT })
+            .is_some_and(css::value::content_size) =>
         {
           Some(renderer::AlignItems::FlexStart)
         }
@@ -287,6 +288,18 @@ pub(super) fn finish(
       }
     }
   }
+  // Percent padding and margins that layout resolves give their sizes to the page from layout.
+  let relative = |edges: &renderer::Edges<renderer::Length>| {
+    [edges.top, edges.right, edges.bottom, edges.left]
+      .map(|side| matches!(side, renderer::Length::Calc(..)))
+  };
+  let laid = relative(&el.style_ref().padding).contains(&true);
+  let laid_margin = relative(&el.style_ref().margin);
+  let out = matches!(position, "absolute" | "fixed");
+  let placed_margin = std::array::from_fn(|side| match laid_margin[side] && !out {
+    true => f32::NAN,
+    false => margin[side],
+  });
   let ends = fr
     .turn
     .is_none()
@@ -300,9 +313,26 @@ pub(super) fn finish(
       let mut outer = renderer::node()
         .id(("vertical", id))
         .relative()
-        .flex_shrink_0()
-        .w(px(turn.block))
-        .h(px(turn.inline));
+        .flex_shrink_0();
+      // Layout lays out the box in the frame and gives the frame its size. In a block, the width of the block is no
+      // size of the frame, which takes the height of the box in it as its width.
+      let fill = reader.flex_parent
+        || reader.grid_parent
+        || matches!(style.get(Prop::POSITION), Some("absolute" | "fixed"));
+      let own = outer.style();
+      own.turn = Some(renderer::Turn {
+        room: turn.room,
+        fill,
+      });
+      if !fill {
+        own.sizing = Some(std::rc::Rc::new(renderer::Sizing {
+          key: hashed("turn"),
+          width: Some((renderer::ContentWidth::Max, Box::new(|width| width))),
+          height: None,
+          ratio: None,
+          definite: false,
+        }));
+      }
       let (own, inner) = (outer.style(), el.style());
       own.position = inner.position;
       own.inset = std::mem::replace(
@@ -311,6 +341,7 @@ pub(super) fn finish(
       );
       own.margin = std::mem::replace(&mut inner.margin, renderer::Edges::all(px(0.).into()));
       (own.align_self, own.justify_self) = (inner.align_self, inner.justify_self);
+      own.cell = inner.cell.take();
       (own.escape, own.placed) = (inner.escape, inner.placed);
       (inner.escape, inner.placed) = (0, 0);
       own.flow = inner.flow
@@ -319,12 +350,10 @@ pub(super) fn finish(
           | renderer::Flow::CLEAR_RIGHT
           | renderer::Flow::RTL);
       inner.flow = 0;
-      outer.child(Turned::node(
-        el.absolute().top_0().left_0().into(),
-        turn.clockwise,
-        turn.block,
-        turn.inline,
-      ))
+      if el.style_ref().grid.is_some() {
+        el = el.hooks(crate::render::paint::TurnedGrid(view.clone(), id));
+      }
+      outer.child(Turned::node(el.into(), turn.clockwise))
     }
     None => el,
   };
@@ -373,6 +402,7 @@ pub(super) fn finish(
       style.get(Prop::POSITION) == Some("fixed"),
       paint::STYLE_FIXED,
     );
+  let container = positioner.filter(|&block| position == "fixed" || Some(block) != parent_box);
   let hooks = DomBox {
     text_clip,
     drawn: node.attrs.contains_key("drawable")
@@ -384,11 +414,20 @@ pub(super) fn finish(
     offset: Default::default(),
     based: Default::default(),
     frame: node.tag == "iframe",
+    reads_area: (grid_parent || reader.sized_parent) && info[id].flags & cull::READS_BLOCK != 0,
     anchored: anchored.is_some_and(|used| used.scrolls),
     hidden: Default::default(),
     unplaced,
-    block: made.absolute.then_some(borders),
-    container: positioner.filter(|&block| position == "fixed" || Some(block) != parent_box),
+    block: made.absolute.then(|| {
+      let band = crate::render::layout::size::band(reader.doc, reader.styles, id);
+      [
+        borders[0] + band.unwrap_or(0.),
+        borders[1],
+        borders[2],
+        borders[3],
+      ]
+    }),
+    container,
     rtl: rtl_block,
     sized: positioner
       .filter(|&block| block != 0 && Some(block) != parent_box)
@@ -409,18 +448,21 @@ pub(super) fn finish(
     }),
     units,
     revision: cull::revision(info[id]),
-    sides: {
-      let mut sides = [
-        padding[1] + padding[3] + borders[1] + borders[3],
-        padding[0] + padding[2] + borders[0] + borders[2],
-      ];
-      // The page measures the box, not its turned frame.
-      if fr.turn.is_some() {
-        sides.reverse();
+    sides: match laid {
+      true => [f32::NAN; 2],
+      false => {
+        let mut sides = [
+          padding[1] + padding[3] + borders[1] + borders[3],
+          padding[0] + padding[2] + borders[0] + borders[2],
+        ];
+        // The page measures the box, not its turned frame.
+        if fr.turn.is_some() {
+          sides.reverse();
+        }
+        sides
       }
-      sides
     },
-    margin,
+    margin: placed_margin,
     ends,
     cell: slot.as_ref().and(parent),
     grid: slot
@@ -475,33 +517,8 @@ pub(super) fn finish(
       ]
     }),
     parts: if style::table_box(style::role(styles, id)) {
-      let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
-      let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-      for &cell in &node.children {
-        // A hidden row or cell keeps the bounds of its last frame.
-        let Some(row) = doc.nodes[cell].parent.filter(|&row| {
-          row != id
-            && styles.flags[cell] & style::DISPLAY_NONE == 0
-            && (style::ROW..=style::FOOTER).contains(&style::role(styles, row))
-        }) else {
-          continue;
-        };
-        match rows.last_mut() {
-          Some((last, cells)) if *last == row => cells.push(cell),
-          _ => {
-            rows.push((row, vec![cell]));
-            if let Some(group) = doc.nodes[row].parent.filter(|&group| group != id) {
-              match groups.last_mut() {
-                Some((last, members)) if *last == group => members.push(row),
-                _ => groups.push((group, vec![row])),
-              }
-            }
-          }
-        }
-      }
-      let rows = rows.into_iter().map(|(row, cells)| (row, true, cells));
-      let rows = rows.chain(groups.into_iter().map(|(group, rows)| (group, false, rows)));
-      Some(Rc::new(crate::render::paint::Parts::Rows(rows.collect())))
+      let rows = style::table_rows(doc, styles, id);
+      Some(Rc::new(crate::render::paint::Parts::Rows(rows)))
     } else {
       (!cuts.is_empty()).then(|| {
         cut_parts.sort_by_key(|&(_, at, _)| at);
@@ -526,10 +543,13 @@ pub(super) fn finish(
     view: view.clone(),
     sticky,
     fixed: position == "fixed" && positioner.is_none(),
+    // Layout places a box in its parent by its insets, so only fixed and sticky boxes and boxes in another
+    // containing block keep them.
     inset: [Prop::TOP, Prop::RIGHT, Prop::BOTTOM, Prop::LEFT].map(|prop| {
       let axis = usize::from(matches!(prop, Prop::TOP | Prop::BOTTOM));
       style
         .get(prop)
+        .filter(|_| matches!(position, "sticky" | "fixed") || container.is_some())
         .and_then(|v| units.resolve(v, containing[axis]))
     }),
   };
@@ -561,17 +581,16 @@ pub(super) fn finish(
         hooks.boxless,
         hooks.text,
         hooks.fixed,
-        hooks
-          .sticky
-          .as_ref()
-          .map(|sticky| (sticky.border, sticky.block)),
+        hooks.sticky.as_ref().map(|sticky| sticky.block),
       ),
     )
   )));
   if hit.is_none() {
     let mut flow = clear_bits(style);
-    let placed =
-      !flex_parent && slot.is_none() && matches!(position, "static" | "relative" | "sticky");
+    let placed = !flex_parent
+      && slot.is_none()
+      && !grid_parent
+      && matches!(position, "static" | "relative" | "sticky");
     let root = node
       .parent
       .is_none_or(|parent| doc.nodes[parent].tag.starts_with('#'));
@@ -590,6 +609,8 @@ pub(super) fn finish(
       None
         if placed
           && !root
+          && (!replaced || matches!(node.tag.as_str(), "progress" | "meter"))
+          && !matches!(node.tag.as_str(), "fieldset" | "output")
           && matches!(display, "block" | "list-item")
           && el.style_ref().overflow.x == renderer::Overflow::Visible
           && el.style_ref().overflow.y == renderer::Overflow::Visible
@@ -687,7 +708,14 @@ pub(super) fn finish(
         plan: Default::default(),
         ..*reader
       };
-      let fresh = super::create(&shadow, id, containing, cx.container, None, None);
+      let fresh = renderer::muted!(super::create(
+        &shadow,
+        id,
+        containing,
+        cx.container,
+        None,
+        None
+      ));
       reader.prints.borrow_mut().truncate(printed);
       let own = |reads: &[Read]| {
         let mut own: Vec<_> = reads
@@ -752,7 +780,17 @@ fn shape_outside(cx: &Cx<'_>, fr: &Frame, value: &str) -> Option<Rc<renderer::Ou
     inset.map(f32::to_bits),
     format!("{radii:?}"),
     margin.to_bits(),
-    [units.font.em, units.viewport[0], units.viewport[1]].map(f32::to_bits),
+    {
+      let viewed = f32::from(u8::from(
+        cx.reader.info[cx.id].flags & cull::READS_VIEWPORT != 0,
+      ));
+      [
+        units.font.em,
+        units.viewport[0] * viewed,
+        units.viewport[1] * viewed,
+      ]
+      .map(f32::to_bits)
+    },
   ));
   Some(Rc::new(renderer::Outside {
     key,

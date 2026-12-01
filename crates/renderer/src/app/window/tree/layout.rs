@@ -1,5 +1,7 @@
 use super::*;
 
+type Found = (u32, f32, Option<(NodeKey, f32)>);
+
 impl Tree {
   // `unanchored` holds the boxes whose style moved or sized them since the last layout.
   pub(crate) fn layout(
@@ -9,6 +11,7 @@ impl Tree {
     unanchored: FxHashSet<u64>,
     window: &mut Window,
   ) {
+    crate::count!(Layouts);
     let scale = window.scale_factor();
     let space = taffy::Size {
       width: taffy::AvailableSpace::Definite(viewport.width.0 * scale),
@@ -23,7 +26,8 @@ impl Tree {
     self.choose_anchors(&unanchored, window);
     let mut tree = LayoutTree {
       slots: &mut self.slots,
-      window,
+      window: Some(window),
+      grids: &mut self.grids,
       scale,
       exact: false,
       floats: Vec::new(),
@@ -32,9 +36,12 @@ impl Tree {
       origin: [0.; 2],
       natural: false,
       naturals: Vec::new(),
+      contributing: false,
+      guesses: 0,
       active: false,
       joined: false,
       hung: Vec::new(),
+      rows: Default::default(),
       viewport: [viewport.width.0 * scale, viewport.height.0 * scale],
       roomed: Vec::new(),
     };
@@ -89,15 +96,23 @@ impl Tree {
       let kept: Vec<_> = tree
         .slots
         .iter_mut()
-        .map(|slot| (mem::take(&mut slot.cache), slot.layout, slot.baselines))
+        .map(|slot| {
+          let naturals = (slot.cold.as_mut()).and_then(|cold| cold.naturals.take());
+          (
+            mem::take(&mut slot.cache),
+            naturals,
+            slot.layout,
+            slot.baselines,
+          )
+        })
         .collect();
       tree.exact = true;
-      taffy::compute_root_layout(&mut tree, root, space);
+      crate::trace::muted(|| taffy::compute_root_layout(&mut tree, root, space));
       tree.forget();
       let mut pending = vec![index_of(root)];
       while let Some(index) = pending.pop() {
         let slot = &tree.slots[index as usize];
-        let (_, layout, baselines) = &kept[index as usize];
+        let (_, _, layout, baselines) = &kept[index as usize];
         // `contain` moves escaped boxes after layout.
         let location = match self.escaping.contains(&index) {
           true => layout.location,
@@ -115,8 +130,11 @@ impl Tree {
         );
         pending.extend(slot.children.iter().map(|&child| index_of(child)));
       }
-      for (slot, (cache, layout, baselines)) in tree.slots.iter_mut().zip(kept) {
+      for (slot, (cache, naturals, layout, baselines)) in tree.slots.iter_mut().zip(kept) {
         (slot.cache, slot.layout, slot.baselines) = (cache, layout, baselines);
+        if let Some(cold) = &mut slot.cold {
+          cold.naturals = naturals;
+        }
       }
     }
     self.contain(viewport, scale);
@@ -283,8 +301,13 @@ impl Tree {
   // chose its scroll anchor chooses again there when the content inside lays out again, as in Chrome.
   fn choose_anchors(&mut self, unanchored: &FxHashSet<u64>, window: &mut Window) {
     let scale = window.scale_factor();
-    for at in 0..self.anchoring.len() {
-      let Some(&index) = self.keys.get(&self.anchoring[at]) else {
+    let unchosen = mem::take(&mut self.unchosen);
+    for at in 0..self.anchoring.len() + unchosen.len() {
+      let key = match self.anchoring.get(at) {
+        Some(key) => key,
+        None => &unchosen[at - self.anchoring.len()],
+      };
+      let Some(&index) = self.keys.get(key) else {
         continue;
       };
       let Some(handle) = scroll_of(&self.slots[index as usize]) else {
@@ -293,9 +316,16 @@ impl Tree {
       let offset = handle.offset();
       let mut anchor = handle
         .anchor()
-        .filter(|anchor| anchor.offset == offset && self.keys.contains_key(&anchor.key));
-      if anchor.is_none() && offset.y != Pixels::ZERO && self.slots[index as usize].cache.is_empty()
+        .filter(|anchor| anchor.offset == offset && self.placed(anchor).is_some());
+      if anchor.is_none()
+        && offset.y != Pixels::ZERO
+        && (self.slots[index as usize].cache.is_empty() || unchosen.contains(key))
       {
+        // Warning: the layout before a settle pass placed boxes with the inputs that the pass builds again.
+        if window.settling {
+          self.unchosen.push(*key);
+          continue;
+        }
         let slot = &self.slots[index as usize];
         let taffy::Layout { size, border, .. } = slot.layout;
         let view = [
@@ -305,19 +335,28 @@ impl Tree {
           size.height - border.bottom,
         ];
         let shift = point(offset.x.0 * scale, offset.y.0 * scale);
-        anchor = self
-          .find_anchor(index, shift, view, slot.style.contains)
-          .map(|(found, at)| Anchor {
-            key: self.slots[found as usize].key,
-            at,
-            offset,
-            suppressed: false,
+        let found = self.find_anchor(index, shift, view, slot.style.contains, scale);
+        // Warning: a box that a later layout places can be the anchor, so the next layout chooses one.
+        if found.is_some_and(|(found, ..)| found == NONE) {
+          self.unchosen.push(*key);
+        }
+        anchor = found
+          .filter(|&(found, ..)| found != NONE)
+          .map(|(found, at, within)| {
+            let slot = &self.slots[found as usize];
+            Anchor {
+              key: within.map_or(slot.key, |(key, _)| (identity(Some(key), 0), 0)),
+              at,
+              offset,
+              suppressed: false,
+              within: within.map(|(_, top)| (slot.key, top)),
+            }
           });
       }
       // A change of the style of a box between the anchor and the scroll container suppresses the adjustment.
       if let Some(anchor) = &mut anchor
         && !unanchored.is_empty()
-        && let Some(mut node) = self.keys.get(&anchor.key).copied()
+        && let Some((mut node, _)) = self.placed(anchor)
       {
         loop {
           let slot = &self.slots[node as usize];
@@ -336,20 +375,22 @@ impl Tree {
 
   // The first box in tree order that the viewport shows, as Chrome finds it: one that it shows whole, or else the
   // last box on the path to the first one that it shows in part. `at` places the box in the viewport, and the
-  // result has the top of the anchor there.
+  // result has the top of the anchor there. `NONE` is a box that the view shows but a later layout places. In a
+  // stand-in leaf, the anchor is one of its boxes: its key and its top below the leaf.
   fn find_anchor(
     &self,
     index: u32,
     at: Point<f32>,
     view @ [left, top, right, bottom]: [f32; 4],
     contains: u8,
-  ) -> Option<(u32, f32)> {
+    scale: f32,
+  ) -> Option<Found> {
     for &child in &self.slots[index as usize].children {
       let child = index_of(child);
       let slot = &self.slots[child as usize];
       let style = &slot.style;
       if style.display == Display::None
-        || style.scroll_anchor != 0
+        || style.scroll_anchor & !ScrollAnchor::STANDS_IN != 0
         || matches!(slot.kind, Kind::Layers(_))
         || style.escape & (Escape::FIXED | Escape::OUTLINE) != 0
         || style.escape & Escape::ABSOLUTE != 0 && contains & Escape::ABSOLUTE == 0
@@ -365,25 +406,52 @@ impl Tree {
       let contains = contains | style.contains;
       // A scroll container is an anchor itself, since its boxes move with its own offset.
       let scrolls = (slot.events.as_ref()).is_some_and(|events| events.scroll.is_some());
+      let far = point(origin.x + size.width, origin.y + size.height);
+      let outside = origin.x >= right || far.x <= left || origin.y >= bottom || far.y <= top;
+      if style.scroll_anchor & ScrollAnchor::STANDS_IN != 0 {
+        // A leaf without a place stands in for boxes that the last layout placed elsewhere.
+        if outside || size.height <= 0. {
+          continue;
+        }
+        let places = (slot.state.as_ref())
+          .and_then(|state| state.downcast_ref::<crate::StandIn>())
+          .map_or(&[][..], |stand| &stand.places[..]);
+        return Some(
+          (places.iter())
+            .map(|&(key, [y, height])| (key, y * scale, height * scale))
+            .find(|&(_, y, height)| origin.y + y + height > top && origin.y + y < bottom)
+            .map_or((NONE, 0., None), |(key, y, _)| {
+              (child, origin.y + y, Some((key, y)))
+            }),
+        );
+      }
       if !slot.keyed && !matches!(slot.kind, Kind::Text(_)) || size.width <= 0. || size.height <= 0.
       {
         // Anonymous boxes are no anchors, but the boxes in them can be.
-        if !scrolls && let Some(found) = self.find_anchor(child, origin, view, contains) {
+        if !scrolls && let Some(found) = self.find_anchor(child, origin, view, contains, scale) {
           return Some(found);
         }
         continue;
       }
-      let far = point(origin.x + size.width, origin.y + size.height);
-      if origin.x >= right || far.x <= left || origin.y >= bottom || far.y <= top {
+      if outside {
         continue;
       }
       let whole = origin.x >= left && origin.y >= top && far.x <= right && far.y <= bottom;
       if whole || scrolls {
-        return Some((child, origin.y));
+        return Some((child, origin.y, None));
       }
+      // Warning: boxes that the last layout didn't place yet, like the boxes of a spacer, can be in the view.
+      let unplaced = (slot.children.iter()).any(|&kid| {
+        let kid = &self.slots[usize::from(kid)];
+        kid.cache.is_empty() && kid.layout.size == taffy::Size::ZERO
+      });
       return self
-        .find_anchor(child, origin, view, contains)
-        .or(Some((child, origin.y)));
+        .find_anchor(child, origin, view, contains, scale)
+        .or(Some(if unplaced {
+          (NONE, 0., None)
+        } else {
+          (child, origin.y, None)
+        }));
     }
     None
   }
@@ -404,15 +472,9 @@ impl Tree {
     let Some(anchor) = handle.anchor() else {
       return;
     };
-    let Some(mut node) = self
-      .keys
-      .get(&anchor.key)
-      .copied()
-      .filter(|_| anchor.offset == offset)
-    else {
+    let Some((mut node, mut top)) = self.placed(&anchor).filter(|_| anchor.offset == offset) else {
       return handle.set_anchor(None);
     };
-    let mut top = 0.;
     while node != index {
       let slot = &self.slots[node as usize];
       top += slot.layout.location.y + slot.split.as_ref().map_or(0., |split| split.shift.y);
@@ -434,6 +496,19 @@ impl Tree {
     }
     if delta != 0. {
       handle.anchor_by(px(-delta / scale));
+    }
+  }
+
+  // The slot of the anchor, or of the stand-in leaf that holds its place, and the top of the anchor below it.
+  fn placed(&self, anchor: &Anchor) -> Option<(u32, f32)> {
+    match self.keys.get(&anchor.key) {
+      Some(&node) => Some((node, 0.)),
+      None => {
+        let (key, top) = anchor.within?;
+        let &node = self.keys.get(&key)?;
+        let stands = self.slots[node as usize].style.scroll_anchor & ScrollAnchor::STANDS_IN != 0;
+        stands.then_some((node, top))
+      }
     }
   }
 

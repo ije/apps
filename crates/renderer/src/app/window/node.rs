@@ -126,6 +126,31 @@ pub(crate) enum Content {
   Layers(bool),
 }
 
+/// The sizes that a leaf answers layout with for boxes that a frame doesn't build, in CSS pixels, as
+/// [`crate::Tree::contents`] gives them: the min-content and max-content widths, a width in a definite room and that
+/// room, and three widths and the heights at them. Layout takes them as they are, without rounding, so they are the
+/// values of the boxes. A question without an answer takes `guess`, the width and height, and sets its bit in
+/// `missed`: 1 min-content, 2 max-content, 4 room, 8 height. Blocks have their height in `sizes[5]` and the width
+/// of their room in `room`, else NaN. `places` has the boxes in tree order with their top and height below the top
+/// of the leaf, so a scroll container that shows the leaf takes one of them as its scroll anchor.
+pub struct StandIn {
+  pub sizes: [f32; 10],
+  pub room: f32,
+  pub guess: [f32; 2],
+  pub missed: Rc<Cell<u8>>,
+  pub places: Rc<[(NodeKey, [f32; 2])]>,
+}
+
+impl PartialEq for StandIn {
+  fn eq(&self, other: &Self) -> bool {
+    self.sizes.map(f32::to_bits) == other.sizes.map(f32::to_bits)
+      && self.room.to_bits() == other.room.to_bits()
+      && self.guess.map(f32::to_bits) == other.guess.map(f32::to_bits)
+      && Rc::ptr_eq(&self.missed, &other.missed)
+      && self.places == other.places
+  }
+}
+
 pub(crate) trait Measurement {
   fn same(&self, old: Option<&Rc<dyn Any>>) -> bool;
   fn build(self: Box<Self>) -> (Rc<dyn Any>, Box<MeasureFn>);
@@ -233,6 +258,11 @@ pub trait Hooks: 'static {
   fn reach(&self, _size: Size<Pixels>, corners: [Point<Pixels>; 2]) -> [Point<Pixels>; 2] {
     corners
   }
+  // Where paint draws a box whose own paint and the boxes inside reach `reach` without these hooks, or None
+  // when that is not known. Paint leaves out a box whose reach is outside the window.
+  fn paint_reach(&self, reach: Rect) -> Option<Rect> {
+    self.bounded().then_some(reach)
+  }
   // Return true if the lines that a measured box draws overflow it to the left, like right-to-left text.
   fn overflows_left(&self) -> bool {
     false
@@ -251,10 +281,13 @@ impl Chain {
       exact,
       unscroll,
       inset,
+      margin,
       baselines,
       fits,
       text,
       style,
+      tracks,
+      area,
       state,
       split,
       ..
@@ -266,10 +299,13 @@ impl Chain {
         exact,
         unscroll,
         inset,
+        margin,
         baselines,
         fits,
         text,
         style,
+        tracks,
+        area,
         state,
         split,
       };
@@ -359,6 +395,10 @@ impl Hooks for Chain {
     self.0.reach(size, self.1.reach(size, corners))
   }
 
+  fn paint_reach(&self, reach: Rect) -> Option<Rect> {
+    self.0.paint_reach(self.1.paint_reach(reach)?)
+  }
+
   fn overflows_left(&self) -> bool {
     self.0.overflows_left() || self.1.overflows_left()
   }
@@ -382,11 +422,18 @@ pub struct NodeCx<'a> {
   /// How far the scrolls between an out-of-flow box and its containing block moved it.
   pub unscroll: Point<Pixels>,
   pub inset: [Pixels; 4],
+  /// The margins of the last layout: top, right, bottom and left.
+  pub margin: [Pixels; 4],
   pub baselines: [Option<Pixels>; 2],
   /// For a box with `Style::fits`: whether its last layout gave it the height of its content, without clamps.
   pub fits: Option<bool>,
   pub text: &'a TextStyle,
   pub style: &'a Style,
+  /// The used tracks of a grid of [`Style::grid`].
+  pub tracks: Option<&'a crate::GridTracks>,
+  /// The width and height of the grid area of an item of such a grid, or of the content box of a parent whose width
+  /// is a function of its content sizes.
+  pub area: Option<[f32; 2]>,
   pub(crate) state: Option<&'a Rc<dyn Any>>,
   pub(crate) split: Option<&'a Split>,
 }
@@ -520,6 +567,11 @@ impl Node {
       None => outer,
     });
     self
+  }
+
+  /// A leaf that answers layout with the sizes of the boxes it stands for, see [`StandIn`].
+  pub fn stand_in(self, stand: StandIn) -> Self {
+    self.measure(stand, |_, _, _, _, _| (Size::new(px(0.), px(0.)), None))
   }
 
   /// Sizes the node with `measure`, which layout calls again only when `input` changes.

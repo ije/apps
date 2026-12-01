@@ -34,6 +34,7 @@ pub(super) fn props(
     flexbox,
     editable,
     sizeless,
+    display,
     block_size,
     opacity,
     effect_layer,
@@ -46,6 +47,7 @@ pub(super) fn props(
     pixel_ratio,
     measured,
     flex_parent,
+    grid_parent,
     ..
   } = *reader;
   let Frame {
@@ -55,9 +57,13 @@ pub(super) fn props(
     natural_ratio,
     ..
   } = *fr;
+  let extra = match el.style_ref().content_box {
+    true => [0.; 2],
+    false => extra,
+  };
   let viewport = || viewport(reader);
   let column_stretched = || {
-    slot.is_some()
+    (slot.is_some() || grid_parent)
       && style
         .get(Prop::JUSTIFY_SELF)
         .filter(|value| *value != "auto")
@@ -88,6 +94,8 @@ pub(super) fn props(
   // Layout gives the content heights of other boxes. The cells of a grid have the heights of their tracks.
   let sizes_content = !replaced && slot.is_none() && fr.turn.is_none();
   let mut content_sized = false;
+  // A table of the renderer takes its content width there.
+  let mut fit = false;
   // Layout reads the last baseline of an item that has the alignment itself.
   if hit.is_none()
     && flex_parent
@@ -121,6 +129,8 @@ pub(super) fn props(
     };
     match prop {
       Prop::WIDTH | Prop::HEIGHT if sizeless => {}
+      // A cell of a table fills its column, and its width sizes the column.
+      Prop::WIDTH if grid_parent && style::role(styles, id) == style::CELL => {}
       Prop::WIDTH
       | Prop::HEIGHT
       | Prop::MIN_WIDTH
@@ -128,6 +138,20 @@ pub(super) fn props(
       | Prop::MIN_HEIGHT
       | Prop::MAX_HEIGHT => {
         if vertical && line_base == Some(false) && value.contains('%') {
+          continue;
+        }
+        // Layout resolves the percent heights of a flex or grid box against the height of its parent, also one
+        // that is not definite, where they are `auto`.
+        if vertical
+          && value.contains('%')
+          && (flexbox || display.ends_with("grid"))
+          && block_size.or_else(page_size).is_none()
+          && {
+            let definite = definite_height(doc, styles, parent);
+            reader.log(Query::Definite(id as u32), 0, hashed(definite));
+            definite.is_none()
+          }
+        {
           continue;
         }
         let axis = usize::from(vertical);
@@ -167,6 +191,13 @@ pub(super) fn props(
         } else if prop == Prop::WIDTH
           && style::table_box(style::role(styles, id))
           && value == "fit-content"
+          && cx.build.grid_parent
+        {
+          (fit, content_sized) = (true, true);
+          continue;
+        } else if prop == Prop::WIDTH
+          && style::table_box(style::role(styles, id))
+          && value == "fit-content"
         {
           // The grid's measure child gives the content sizes, and these bounds clamp a stretched width.
           let [min, max, ..] = intrinsic::intrinsic(
@@ -192,7 +223,7 @@ pub(super) fn props(
           if vertical && block_size.or_else(page_size).is_none() {
             let definite = definite_height(doc, styles, parent);
             reader.log(Query::Definite(id as u32), 0, hashed(definite));
-            if !definite {
+            if definite.is_none() {
               continue;
             }
           }
@@ -213,6 +244,7 @@ pub(super) fn props(
           }
         } else if sizes_content
           && (value.starts_with("calc-size(") && !matches!(prop, Prop::MIN_WIDTH | Prop::MAX_WIDTH)
+            || prop == Prop::WIDTH && sized_width(&node.tag, style)
             || vertical && css::value::content_size(value))
         {
           content_sized = true;
@@ -268,8 +300,10 @@ pub(super) fn props(
         el.style().box_shadow = css::value::box_shadows(&units, value, false);
         *inner_shadows = css::value::box_shadows(&units, value, true);
       }
+      // Like Chrome, a table cell has no ratio.
       Prop::ASPECT_RATIO => {
         if !(value.contains("auto") && natural_ratio.is_some())
+          && style::role(styles, id) != style::CELL
           && let Some(ratio) = aspect_ratio(value)
         {
           el.style().aspect_ratio = Some(ratio);
@@ -326,21 +360,13 @@ pub(super) fn props(
         } else if let Some(length) = units.resolve(value, base) {
           px(length.max(0.) + extra[axis]).into()
         } else if axis == 0 && !matches!(value, "auto" | "content") {
-          let [min, max, ..] = intrinsic::intrinsic(
-            doc,
-            id,
-            styles,
-            None,
-            None,
-            text,
-            &mut measured.borrow_mut(),
-          );
-          let sides = margin[1] + margin[3] + extra[0];
-          let [min, max] = [min - sides, max - sides];
-          intrinsic::keyword_content(value, &units, [min, max], Some(base - sides), max, base, 0.)
-            .map_or(renderer::Length::Auto, |size| {
-              px(layout_ceil(size + extra[0], pixel_ratio)).into()
-            })
+          el.style().flex_basis_content = match value {
+            "min-content" => Some(renderer::ContentWidth::Min),
+            "max-content" => Some(renderer::ContentWidth::Max),
+            "fit-content" => Some(renderer::ContentWidth::Fit),
+            _ => None,
+          };
+          renderer::Length::Auto
         } else {
           renderer::Length::Auto
         };
@@ -417,6 +443,7 @@ pub(super) fn props(
         let fraction = !(position == "relative"
           && vertical
           && slot.is_none()
+          && !grid_parent
           && reader.parent(id, Prop::HEIGHT).is_none_or(|height| {
             height == "auto"
               || css::value::content_size(height)
@@ -493,7 +520,7 @@ pub(super) fn props(
     }
   }
   if content_sized {
-    el = content_sizes(cx, fr, el);
+    el = content_sizes(cx, fr, el, fit);
   }
   el
 }
@@ -519,7 +546,15 @@ fn limited_parent(cx: &Cx<'_>) -> bool {
 
 /// Gives layout the sizes that are functions of the content sizes.
 #[inline(never)]
-fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::Node {
+// Layout gives a content keyword width, but not to the boxes whose content size is not their natural size.
+pub(super) fn sized_width(tag: &str, style: &css::properties::Style) -> bool {
+  matches!(
+    style.get(Prop::WIDTH),
+    Some("min-content" | "max-content" | "fit-content")
+  ) && !matches!(tag, "textarea" | "svg" | "audio")
+}
+
+fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> renderer::Node {
   let Cx {
     reader,
     id,
@@ -538,7 +573,6 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::N
   let mut parts = [0f32; 12];
   parts[..2].copy_from_slice(&extra);
   parts[2..4].copy_from_slice(&sums);
-  parts[4] = containing[0];
   let mut values = [None; 4];
   let mut width = None;
   let mut loose = false;
@@ -551,6 +585,12 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::N
       basis = inner;
     }
     let side = extra[0];
+    // Layout adds the padding and borders to a width of the content box.
+    let outer = match el.style_ref().content_box {
+      true => 0.,
+      false => side,
+    };
+    parts[4] = containing[0];
     let fills = basis == "stretch" || basis == "auto" && cx.fills();
     if fills || !css::value::content_size(value) {
       // A linear function is a share of the containing block.
@@ -560,13 +600,13 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::N
         .map(|(_, size)| format!("calc({})", css::value::with_size(size, &room)))
         .and_then(|size| percent_calc(&units, &size));
       el = match share {
-        Some((share, offset)) => el.w(renderer::Length::Calc(share, px(offset + side))),
+        Some((share, offset)) => el.w(renderer::Length::Calc(share, px(offset + outer))),
         None => {
           let space = (containing[0] - sums[0] - side).max(0.);
           let ends = [0.; 2];
           let base = containing[0];
           let size = intrinsic::keyword_content(value, &units, ends, Some(space), space, base, 0.);
-          el.w(px(size.map_or(0., |size| size + side)))
+          el.w(px(size.map_or(0., |size| size + outer)))
         }
       };
     } else {
@@ -586,15 +626,50 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::N
       width = Some((content, size));
       loose = cx.fills() || cx.stretches(0);
     }
+  } else if fit {
+    values[0] = Some("fit-content");
+    width = Some((renderer::ContentWidth::Fit, Box::new(|found| found)));
+    // A table in a grid area stretches, but not below its content.
+    loose = cx.fills() && !reader.grid_parent;
+  } else if let Some(value) = style
+    .get(Prop::WIDTH)
+    .filter(|_| sized_width(&cx.node.tag, style))
+  {
+    values[0] = Some(value);
+    let content = match value {
+      "min-content" => renderer::ContentWidth::Min,
+      "max-content" => renderer::ContentWidth::Max,
+      _ => renderer::ContentWidth::Fit,
+    };
+    // Like Chrome, the `auto` basis of a flex item in a row is its width.
+    if reader.flex_parent
+      && style
+        .get(Prop::FLEX_BASIS)
+        .is_none_or(|basis| basis == "auto")
+      && reader
+        .parent(id, Prop::FLEX_DIRECTION)
+        .is_none_or(|direction| direction.starts_with("row"))
+    {
+      el.style().flex_basis_content = Some(content);
+    }
+    width = Some((content, Box::new(|found| found)));
+    loose = cx.fills() || cx.stretches(0);
   }
   let table = style::table_box(style::role(reader.styles, id));
+  // A grid of the renderer reads a content keyword in the `min-height` of a stretched item from the cell flags.
+  let flagged = reader.grid_parent;
   let [height, min, max] = [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT].map(|prop| {
     style
       .get(prop)
       // Like Chrome, a table takes no calculation for its height.
       .filter(|value| match value.starts_with("calc-size(") {
         true => !table,
-        false => css::value::content_size(value),
+        false => {
+          css::value::content_size(value)
+            && !(flagged
+              && prop == Prop::MIN_HEIGHT
+              && style.get(Prop::HEIGHT).is_none_or(|v| v == "auto"))
+        }
       })
   });
   let (mut definite, mut ratio) = (false, None);
@@ -615,7 +690,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::N
     let space = block_size.map(|size| size[1]).or_else(|| {
       let definite = definite_height(reader.doc, reader.styles, parent);
       reader.log(Query::Definite(id as u32), 0, hashed(definite));
-      definite.then_some(containing[1])
+      (definite == Some(true)).then_some(containing[1])
     });
     let outer = space.filter(|_| calculates);
     let space = outer.map(|space| (space - sums[1] - side).max(0.));
@@ -694,8 +769,21 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> renderer::N
     el.style().align_self = Some(renderer::AlignItems::FlexStart);
   }
   if width.is_some() || tall.is_some() {
+    // Warning: a box that reads no viewport keeps its record over a new window size, so its key must not hold it.
+    let mut keyed = units;
+    if reader.info[id].flags & crate::render::layout::cull::READS_VIEWPORT == 0 {
+      keyed.viewport = [0.; 2];
+      keyed.container = keyed.container.map(|[width, _]| [width, 0.]);
+    }
     el.style().sizing = Some(std::rc::Rc::new(renderer::Sizing {
-      key: hashed((parts.map(f32::to_bits), values, format!("{units:?}"))),
+      // Only functions like `calc-size()` read the units.
+      key: hashed((
+        parts.map(f32::to_bits),
+        values,
+        (values.iter().flatten())
+          .any(|value| value.contains('('))
+          .then(|| format!("{keyed:?}")),
+      )),
       width,
       height: tall,
       ratio,
@@ -743,6 +831,11 @@ pub(super) fn natural_box(
     padding[1] + padding[3] + borders[1] + borders[3],
     padding[0] + padding[2] + borders[0] + borders[2],
   ];
+  // Layout adds the padding and borders to the sizes of a content box.
+  let inner = match el.style_ref().content_box {
+    true => chrome,
+    false => [0.; 2],
+  };
   let props = [Prop::WIDTH, Prop::HEIGHT];
   let hint = [0, 1].map(|axis| {
     node
@@ -757,10 +850,10 @@ pub(super) fn natural_box(
       .map(|length| length * units.font.zoom + extra[axis])
   });
   if let Some(width) = hint[0] {
-    el = el.w(px(width));
+    el = el.w(px(width - inner[0]));
   }
   if let Some(height) = hint[1] {
-    el = el.h(px(height));
+    el = el.h(px(height - inner[1]));
   }
   let set = [0, 1].map(|axis| {
     hint[axis].is_some()
@@ -779,7 +872,8 @@ pub(super) fn natural_box(
       })
       .map(|length| (length - chrome[axis]).max(0.))
   });
-  // A flex item's automatic minimum is the smaller of its specified and natural widths.
+  // A flex item's automatic minimum is the smaller of its specified, maximum and natural widths. Its natural
+  // measure gives 0 as the min-content width of a percentage, which is its contribution to the flex box.
   if flex_parent
     && style
       .get(Prop::MIN_WIDTH)
@@ -787,14 +881,23 @@ pub(super) fn natural_box(
     && reader
       .parent(id, Prop::FLEX_DIRECTION)
       .is_none_or(|value| !value.starts_with("column"))
-    && let Some(percent) = style
-      .get(Prop::WIDTH)
-      .and_then(|value| value.strip_suffix('%'))
-      .and_then(|value| value.parse::<f32>().ok())
+    && let Ok(index) = u8::try_from(el.style().bounds.len())
   {
-    el = el.min_w(px(
-      (percent.max(0.) / 100. * containing[0] + extra[0]).min(natural[0] + chrome[0]),
-    ));
+    let mut terms: Vec<_> = [Prop::WIDTH, Prop::MAX_WIDTH]
+      .into_iter()
+      .filter_map(|prop| {
+        let value = style.get(prop)?;
+        let (share, offset) = percentage(value)
+          .map(|percent| (percent.max(0.) / 100., 0.))
+          .or_else(|| percent_calc(&units, value))?;
+        Some(renderer::Bound::Term(share, offset + extra[0] - inner[0]))
+      })
+      .collect();
+    if !terms.is_empty() {
+      terms.push(renderer::Bound::Term(0., natural[0] + chrome[0] - inner[0]));
+      el.style().bounds.push(renderer::Bound::Min(terms));
+      el = el.min_w(renderer::Length::Bound(index));
+    }
   }
   let stretch = [cx.stretched(0), cx.stretched(1)];
   let css = el.style().aspect_ratio.is_some();
@@ -853,15 +956,15 @@ pub(super) fn natural_box(
         } else {
           (width - chrome[0]).max(0.) / ratio + chrome[1]
         };
-        el = el.w(px(width)).h(px(height));
+        el = el.w(px(width - inner[0])).h(px(height - inner[1]));
       }
       None => el = el.w(renderer::Length::Calc(1., px(-margin[1] - margin[3]))),
     }
   } else if sized {
     if let Some(width) = width {
-      el = el.w(px(width + chrome[0]));
+      el = el.w(px(width + chrome[0] - inner[0]));
       if let Some(min) = fr.floor(cx, 0, width + chrome[0]) {
-        el = el.min_w(px(min));
+        el = el.min_w(px(min - inner[0]));
       }
     } else {
       el.style().aspect_ratio = natural_ratio;
@@ -874,7 +977,7 @@ pub(super) fn natural_box(
     Some(ratio) if matches!(position, "absolute" | "fixed") => width.map(|width| width / ratio),
     Some(_) => None,
   } {
-    let height = height + chrome[1];
+    let height = height + chrome[1] - inner[1];
     if stretch[1]
       && style
         .get(Prop::MIN_HEIGHT)
@@ -883,8 +986,8 @@ pub(super) fn natural_box(
       el = el.min_h(px(height));
     } else {
       el = el.h(px(height));
-      if let Some(min) = fr.floor(cx, 1, height) {
-        el = el.min_h(px(min));
+      if let Some(min) = fr.floor(cx, 1, height + inner[1]) {
+        el = el.min_h(px(min - inner[1]));
       }
     }
   }

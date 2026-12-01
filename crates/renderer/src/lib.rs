@@ -7,15 +7,17 @@ mod input;
 mod platform;
 mod style;
 mod text;
+#[cfg(debug_assertions)]
+pub mod trace;
 
 pub use app::window::node::{
-  Child, Hooks, Node, NodeCx, NodeKey, canvas, canvas_watching, canvas_within, layers, node,
-  shared, text,
+  Child, Hooks, Node, NodeCx, NodeKey, StandIn, canvas, canvas_watching, canvas_within, layers,
+  node, shared, text,
 };
 pub use app::window::scroll::ScrollEvent;
 pub use app::window::scroll::{ScrollRef, scroll_moves};
 pub use app::window::snap::{ScrollSnaps, Snap, SnapAlign, SnapArea};
-pub use app::window::tree::Tree;
+pub use app::window::tree::{Slots, Tree};
 pub use app::window::*;
 pub use app::{App, THREAD_PER_APP, run, spawn};
 pub use color::*;
@@ -41,6 +43,27 @@ pub use text::{
   TextRun, TextStyle, TextSystem, TextWrap, WhiteSpace, WordBreak, Wrapping, reorders,
   right_to_left, warm, widest_piece,
 };
+
+/// Counts layout work for `APPS_TRACE_LAYOUT` in debug builds.
+#[macro_export]
+macro_rules! count {
+  ($count:ident) => {{
+    #[cfg(debug_assertions)]
+    $crate::trace::add($crate::trace::Count::$count);
+  }};
+}
+
+/// Runs a debug check without counting its layout work.
+#[macro_export]
+macro_rules! muted {
+  ($run:expr) => {{
+    #[cfg(debug_assertions)]
+    let value = $crate::trace::muted(|| $run);
+    #[cfg(not(debug_assertions))]
+    let value = $run;
+    value
+  }};
+}
 
 /// True when images can be surfaces.
 pub extern "C" fn supports_surfaces() -> bool {

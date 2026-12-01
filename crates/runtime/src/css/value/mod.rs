@@ -108,6 +108,41 @@ pub(crate) fn area_cells(row: &str) -> Vec<&str> {
   cells
 }
 
+/// The line name lists of `subgrid ...`, without their brackets, with `repeat()` of a count expanded, and the lists of
+/// one `repeat(auto-fill, ..)` with the index of the list before which it goes.
+pub(crate) fn subgrid_lists(value: &str) -> (Vec<&str>, Option<(usize, Vec<&str>)>) {
+  let (mut lists, mut fill) = (Vec::new(), None);
+  fn list(part: &str) -> &str {
+    part.trim_matches(['[', ']']).trim()
+  }
+  for part in tokens::components(value.trim_start_matches("subgrid"), ' ') {
+    let repeat = (part
+      .strip_prefix("repeat(")
+      .and_then(|v| v.strip_suffix(')')))
+    .and_then(|v| v.split_once(','));
+    match repeat {
+      Some((count, body)) if count.trim() == "auto-fill" => {
+        fill = Some((
+          lists.len(),
+          tokens::components(body, ' ')
+            .into_iter()
+            .map(list)
+            .collect(),
+        ));
+      }
+      Some((count, body)) => {
+        for _ in 0..count.trim().parse::<usize>().unwrap_or(0).min(4096) {
+          lists.extend(tokens::components(body, ' ').into_iter().map(list));
+        }
+      }
+      None if part.starts_with('[') => lists.push(list(part)),
+      None => {}
+    }
+    lists.truncate(4096);
+  }
+  (lists, fill)
+}
+
 type ShadowMemo = rustc_hash::FxHashMap<u64, (Box<str>, bool, [u32; 20], Vec<renderer::BoxShadow>)>;
 
 thread_local! {

@@ -452,6 +452,1493 @@ fn absolute_boxes_of_right_to_left_blocks_align_from_the_right() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn grids_of_the_renderer_resolve_percentages_like_chrome() {
+  // An image of a percent width takes its natural width in an auto column, a leaf takes its calc width of the
+  // area, and percent rows and row gaps of an auto height resolve against the height that they give the grid.
+  let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='20'%3E%3C/svg%3E";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('TRACKS ' + await run("['p', 'q'].map(id => getComputedStyle(document.getElementById(id)).gridTemplateRows).join('|')"));
+            console.log('PADDING ' + await run("getComputedStyle(document.getElementById('d')).paddingLeft"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      &format!(
+        "<body style='margin:0;font:16px sans-serif'><style>.w{{width:400px;display:grid}}</style>\
+             <div class=w style='grid-template-columns:auto 1fr'><img id=a src=\"{svg}\" style='width:100%'><i></i></div>\
+             <div class=w style='grid-template-columns:100px 100px'><i></i><span id=b style='width:calc(50% + 20px)'>x</span></div>\
+             <div class=w id=p style='grid-template-rows:25% 50px'><div style='height:20px'></div><div id=c></div></div>\
+             <div class=w id=q style='row-gap:10%'><div style='height:20px'></div><div id=e style='height:20px'></div></div>\
+             <div class=w style='grid-template-columns:200px 100px'><div></div><div id=d style='box-sizing:border-box;padding-left:10%;height:5px'></div></div>\
+             </body>"
+      ),
+    )],
+  );
+  let rects = rects(&text);
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(
+    [
+      &*rects["a"],
+      &rects["b"][..9],
+      &*rects["c"],
+      &*rects["e"],
+      &*rects["d"]
+    ],
+    [
+      "0,0,60,20",
+      "100,0,70,",
+      "0,17.5,400,50",
+      "0,24,400,20",
+      "200,0,100,5"
+    ],
+    "{text}"
+  );
+  assert_eq!(line("TRACKS "), Some("17.5px 50px|20px 20px"), "{text}");
+  assert_eq!(line("PADDING "), Some("10px"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn subgrids_size_the_tracks_of_their_parent_like_chrome() {
+  // The items of a subgrid with its own gap, padding and line names size the tracks of the parent, also through a
+  // nested subgrid, and the parent sizes them again when an item changes. A subgrid of rows takes its rows.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            const tracks = "['s', 'p', 'q'].map(id => {{ const s = getComputedStyle(document.getElementById(id)); return id == 'q' ? s.gridTemplateRows : s.gridTemplateColumns; }}).join('|')";
+            console.log('TRACKS ' + await run(tracks));
+            console.log('RECTS ' + await rects());
+            await run("document.getElementById('p').style.width = '500px'; document.getElementById('a').style.width = '60px'");
+            await win.webContents.capturePage();
+            console.log('MOVED ' + await run(tracks));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.g{display:grid}i{display:block;height:10px}</style>\
+           <div class=w><div class=g id=p style='width:400px;grid-template-columns:auto auto 1fr;column-gap:10px'>\
+           <div class=g id=s style='grid-column:1/-1;grid-template-columns:subgrid [x] [y];column-gap:30px;padding-left:5px'>\
+           <i id=a style='width:40px'></i><i id=b style='width:20px;grid-column:y'></i>\
+           <div class=g id=t style='grid-column:3;grid-template-columns:subgrid;padding-right:4px'><i id=c style='width:30px'></i></div></div></div></div>\
+           <div class=w><div class=g id=q style='width:300px;grid-template-columns:1fr 1fr;grid-template-rows:auto auto;row-gap:4px'>\
+           <div class=g id=r style='grid-row:1/3;grid-template-rows:subgrid;padding-top:6px;row-gap:10px'><i id=d style='height:20px'></i><i id=e></i></div>\
+           <i id=f></i><i id=h></i></div></div></body>",
+    )],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(
+    line("TRACKS "),
+    Some("subgrid [x] [y] [] []|55px 40px 285px|29px 13px"),
+    "{text}"
+  );
+  assert_eq!(
+    line("MOVED "),
+    Some("subgrid [x] [y] [] []|75px 40px 365px|29px 13px"),
+    "{text}"
+  );
+  let [first, moved] = [0, 1].map(|at| {
+    let line = (text.lines())
+      .filter_map(|line| line.strip_prefix("RECTS "))
+      .nth(at)
+      .unwrap_or_default();
+    rects(&format!("RECTS {line}"))
+  });
+  assert_eq!(
+    ["a", "b", "t", "d", "e", "h"].map(|id| first[id].clone()),
+    [
+      "5,0,40,10",
+      "75,0,20,10",
+      "125,0,275,10",
+      "0,6,150,20",
+      "0,36,150,10",
+      "150,33,150,10"
+    ]
+    .map(String::from),
+    "{text}"
+  );
+  assert_eq!(
+    ["a", "b", "t", "c"].map(|id| moved[id].clone()),
+    ["5,0,60,10", "95,0,20,10", "145,0,355,10", "145,0,30,10"].map(String::from),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_take_the_content_sizes_of_layout_like_chrome() {
+  // Layout sizes a `fit-content`, `min-content` or `max-content` width from the real boxes: a centered grid, a box
+  // whose child has a ratio, an absolute box with both insets and a box with a percent padding inside.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('keywords.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "keywords.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>i{display:block}</style>\
+           <div class=w><div id=g style='display:grid;grid-template-columns:auto auto;width:fit-content;margin:0 auto;\
+           padding-left:10%'><i id=a>one</i><i id=b>two</i></div></div>\
+           <div class=w><div id=r style='width:fit-content;border:2px solid'><i style='aspect-ratio:2;height:40px'></i></div></div>\
+           <div class=w style='position:relative;height:30px'><div id=s style='position:absolute;left:10px;right:10px;\
+           width:fit-content'>abs</div></div>\
+           <div class=w><div id=t style='width:max-content'><i id=d style='padding-left:10%'>percent</i></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["g", "a", "b", "r", "s", "t", "d"].map(|id| &*rects[id]),
+    [
+      "154.2,0,91.59,20",
+      "194.2,0,26.7,20",
+      "220.9,0,24.9,20",
+      "0,0,84,44",
+      "10,0,25.8,20",
+      "0,0,53.37,20",
+      "0,0,53.37,20"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_beside_floats_take_the_room_only_for_fit_content_like_chrome() {
+  // Boxes with their own formatting context beside a float: `fit-content` fills the room, the others keep their
+  // content width, and a `max-content` box that doesn't fit goes below the float.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('floats.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "floats.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.w{clear:both}.f{float:left;width:300px;height:20px}\
+           .o{overflow:hidden}</style>\
+           <div class=w><i class=f></i><div id=a class=o style='width:fit-content'>fit content words that wrap</div></div>\
+           <div class=w><i class=f></i><div id=b class=o style='width:max-content'>max content</div></div>\
+           <div class=w><i class=f></i><div id=c class=o style='width:min-content'>min content</div></div>\
+           <div class=w><i class=f style='width:380px'></i><div id=d class=o style='width:max-content'>max content</div></div>\
+           <div class=w><i class=f style='width:50px'></i><div id=e class=o style='width:fit-content'>fit content words</div></div>\
+           <div class=w><i class=f style='width:50px'></i><div id=g style='width:max-content'>\
+           <code style='white-space:break-spaces'>code</code></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers. Chrome puts the line of `g` below the float (see the `float` row of COMPATIBILITY_CSS.md), so
+  // only its width.
+  assert_eq!(
+    ["a", "b", "c", "d", "e"].map(|id| &*rects[id]),
+    [
+      "300,0,100,60",
+      "300,0,87.16,20",
+      "300,0,52.48,40",
+      "0,20,87.16,20",
+      "50,0,116.5,20"
+    ],
+    "{text}"
+  );
+  assert_eq!(rects["g"].split(',').nth(2), Some("38.53"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_flex_bases_take_the_content_size_over_the_width_like_chrome() {
+  // A `max-content` or `min-content` basis is the content size, whatever the width says, also with a grid inside.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('bases.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "bases.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><div class=w style='display:flex;width:300px'>\
+           <div id=k style='flex:0 0 max-content;width:50px'><div style='display:grid;grid-template-columns:auto auto'>\
+           <span>w</span><span>x</span></div></div><div id=m style='flex:0 0 min-content;width:150px'>min basis words</div>\
+           </div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["k", "m"].map(|id| &*rects[id]),
+    ["0,0,19.55,60", "19.55,0,42.68,60"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn new_inline_grids_and_keyword_flex_bases_lay_out_no_grid_at_build_time() {
+  // A new inline grid, inline table or inline box with a grid in it, also with a percent width, and an item with a
+  // content keyword basis, take their sizes from layout, so debug builds count no grid layout of the build.
+  let text = run_hidden(
+    r#"await load('page.html');
+            console.log('LAYOUT_COUNTS');
+            "#,
+    &[(
+      "page.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><p>text <span style='display:inline-grid;\
+           grid-template-columns:auto auto'><b>a</b><b>b</b></span> <span style='display:inline-flex'>token \
+           <span style='display:grid'>x</span></span> <span style='display:inline-table'><span \
+           style='display:table-cell'>cell</span></span> <span style='display:inline-grid;width:50%'><b>c</b></span></p><div style='display:flex'><div style='flex:0 0 max-content;\
+           width:50px'><div style='display:grid;grid-template-columns:auto auto'><i>w</i><i>x</i></div></div>\
+           <div style='flex:0 0 min-content'><div style='display:grid'><i>min</i></div></div></div></body>",
+    )],
+  );
+  if cfg!(debug_assertions) {
+    let lines: Vec<_> = text
+      .lines()
+      .filter(|line| line.starts_with("LAYOUT "))
+      .collect();
+    assert!(!lines.is_empty(), "{text}");
+    for line in lines {
+      assert!(line.contains(" Grids=0 "), "{line}");
+    }
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn inline_block_fieldsets_with_a_legend_measure_their_content_box_few_times() {
+  // The anonymous box below the legend is one more box, so the first frame of 100 inline-block fieldsets with a
+  // legend computes few sizes and text measures for each of them.
+  let page = (0..100)
+    .map(|i| {
+      format!(
+        "<fieldset style='width:150px;display:inline-block'><legend>L{i}</legend><span>text {i}</span></fieldset>"
+      )
+    })
+    .collect::<String>();
+  let text = run_hidden(
+    r#"await load('page.html');
+            console.log('LAYOUT_COUNTS');
+            "#,
+    &[(
+      "page.html",
+      &format!("<!doctype html><body style='font:14px Helvetica'>{page}</body>"),
+    )],
+  );
+  if cfg!(debug_assertions) {
+    let count = |line: &str, name: &str| -> u32 {
+      let key = format!(" {name}=");
+      line
+        .split(&key)
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next()?.parse().ok())
+        .unwrap()
+    };
+    let line = text.lines().find(|line| line.starts_with("LAYOUT "));
+    let line = line.unwrap_or_else(|| panic!("{text}"));
+    assert!(count(line, "Size") <= 60 * 100, "{line}");
+    assert!(count(line, "Text") <= 7 * 100 + 10, "{line}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_widths_of_columns_read_the_heights_that_their_items_resolve_against_like_chrome() {
+  // A column with a known height gives its items a base for percent heights, so an item with a ratio takes its width
+  // from that height. Numbers from Chrome on the same page.
+  let page = "<body style='margin:8px;font:14px/20px Helvetica'><style>.w{width:300px;margin-bottom:4px;display:flow-root}\
+       .fl{float:left;width:40px;height:20px}.fr{float:right;width:30px;height:20px}\
+       .s{display:inline-block;vertical-align:top}</style>\
+       <div class=w><div class=s id=a><div style='height:100px'><div style='height:50%;aspect-ratio:1'></div>\
+       </div></div></div>\
+       <div class=w><div class=s id=b><div style='height:100px'><canvas width=50 height=10 style='display:block;\
+       height:50%'></canvas></div></div></div>\
+       <div class=w><div style='display:flex;height:100px'><div id=c><div style='height:50%;aspect-ratio:1'></div>\
+       </div></div></div>\
+       <div class=w><div class=s id=d><div style='display:flex;flex-direction:column;align-items:center;height:80px'>\
+       <div style='height:50%;aspect-ratio:1'></div></div></div></div>\
+       <div class=w><div class=s id=e><div style='box-sizing:border-box;padding:10px;height:100px'>\
+       <div style='height:50%;aspect-ratio:1'></div></div></div></div>\
+       <div class=w><div class=s id=f><div style='height:100px'><img style='display:block;height:50%;aspect-ratio:3'>\
+       </div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  let chrome = [
+    ("a", "0,0,50,100"),
+    ("b", "0,0,250,100"),
+    ("c", "0,0,50,100"),
+    ("d", "0,0,40,80"),
+    ("e", "0,0,60,100"),
+    ("f", "0,0,150,100"),
+  ];
+  for (id, want) in chrome {
+    assert_eq!(rects[id], want, "{id}\n{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_widths_of_columns_measure_items_whose_columns_come_from_their_height_like_taffy() {
+  // A wrapping column flex and a column-flow grid make their columns from their height, which Taffy knows when it
+  // measures the item, so these items keep the column off the fast width. The grid numbers are from Chrome.
+  let item = "<div style='height:30px;width:50px;flex:none'></div>".repeat(4);
+  let page = format!(
+    "<body style='margin:8px'><style>.w{{width:300px;margin-bottom:4px;display:flow-root}}\
+       .s{{display:inline-block;vertical-align:top}}</style>\
+       <div class=w><div class=s id=a><div style='display:flex;flex-direction:column;flex-wrap:wrap;max-height:60px'>\
+       {item}</div></div></div>\
+       <div class=w><div class=s id=b><div style='display:flex;flex-direction:column;flex-wrap:wrap;\
+       max-height:calc(50px + 10px);margin:0 7px;border:2px solid;padding:1px'>{item}</div></div></div>\
+       <div class=w><div class=s id=c><div style='display:grid;grid-auto-flow:column;\
+       grid-template-rows:repeat(auto-fill,30px);max-height:60px'>{item}</div></div></div></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", &page)],
+  );
+  let rects = rects(&text);
+  assert_eq!(rects["c"], "0,0,100,60", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_measure_their_content_once_per_change() {
+  // A box with a content keyword width keeps its min-content and max-content widths, and a block parent lays it out
+  // once at its width, so a frame measures each box and its text only a few times.
+  let boxes = (0..40)
+    .map(|i| {
+      format!("<div class=k id=k{i}>box {i} text</div><div class='k g'><b>a{i}</b><b>b</b></div>")
+    })
+    .collect::<String>();
+  let page = format!(
+    "<style>body{{margin:0;font:16px/20px Helvetica}}.k{{width:fit-content;border:1px solid}}\
+     .g{{display:grid;grid-template-columns:auto auto}}</style><div id=w class=w style='width:300px'>{boxes}</div>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('page.html');
+            console.log('LAYOUT_COUNTS');
+            await step('text', () => run("document.getElementById('k7').textContent = 'a longer text in box seven'"));
+            await step('width', () => run("document.getElementById('w').style.width = '120px'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", &page)],
+  );
+  // Chrome's numbers.
+  let rects = rects(&text);
+  assert_eq!(
+    ["k0", "k7"].map(|id| &*rects[id]),
+    ["0,0,71.38,22", "0,308,120,42"],
+    "{text}"
+  );
+  if cfg!(debug_assertions) {
+    let count = |line: &str, name: &str| -> u32 {
+      let key = format!(" {name}=");
+      line
+        .split(&key)
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next()?.parse().ok())
+        .unwrap()
+    };
+    let lines: Vec<_> = text
+      .lines()
+      .filter(|line| line.starts_with("LAYOUT "))
+      .collect();
+    assert!(!lines.is_empty(), "{text}");
+    for line in lines {
+      assert!(count(line, "Size") <= 20 * 40, "{line}");
+      assert!(count(line, "Text") <= 10 * 40 + 10, "{line}");
+    }
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn flex_items_in_content_keyword_widths_take_percent_edges_of_their_row_like_chrome() {
+  // Like Chrome, the percent padding and margins of a flex item count as 0 in the content width of a box with a
+  // content keyword width, and then resolve against the row. In a grid item, they still count.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><style>.w{width:400px}.k{width:fit-content;\
+       border:2px solid}</style><div class=w><div class=k id=a><div style='display:flex'><div id=a1 \
+       style='padding-left:10%'>flex item pct</div></div></div></div><div class=w><div class=k id=b \
+       style='width:max-content'><div style='display:flex'><div id=b1 style='margin-left:10%'>flex margin pct</div>\
+       </div></div></div><div class=w><div class=k id=c><div style='display:flex'><div style='display:flex'><div \
+       id=c1 style='padding-right:20%'>deep flex</div></div></div></div></div><div class=w style='display:grid;\
+       grid-template-columns:auto 1fr'><div>ab</div><div id=d style='min-width:0'><div style='display:flex'><div \
+       id=d1 style='padding-left:10%'>a</div></div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "a1", "b", "b1", "c", "c1", "d", "d1"].map(|id| &*rects[id]),
+    [
+      "0,0,89.36,44",
+      "2,2,85.36,40",
+      "0,0,108.04,44",
+      "12.4,2,93.64,40",
+      "0,0,68.94,44",
+      "2,2,64.94,40",
+      "17.8,0,382.2,20",
+      "17.8,0,47.12,20"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_keep_their_min_content_contributions_like_chrome() {
+  // A max-content box gives its max-content width as its min-content contribution to a min-content box, a table
+  // cell, an absolute box and a flex row around it, but a flex item still shrinks to its min-content size.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><style>.w{width:400px;position:relative;height:60px}\
+       .mn{width:min-content}.mx{width:max-content}</style><div class=w><div class=mn id=a><div class=mx>max in min\
+       </div></div></div><div class=w><table id=b style='width:1px'><tr><td><div class=mx>max in cell</div></td></tr>\
+       </table></div><div class=w><div class=mn id=c><div class=mx style='display:inline-block'>inline max</div></div>\
+       </div><div class=w><div class=mn id=d style='position:absolute'><div class=mx>abs parent</div></div></div><div \
+       class=w><div class=mn id=e><div style='display:flex'><div class=mx>flex in min</div></div></div></div><div \
+       class=w><div style='display:flex;width:80px'><div class=mx id=f>flex item max words</div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "b", "c", "d", "e", "f"].map(|id| &*rects[id]),
+    [
+      "0,0,77.35,20",
+      "0,0,81.58,26",
+      "0,0,72.03,20",
+      "0,0,75.61,20",
+      "0,0,72.02,20",
+      "0,0,80,40"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_keep_columns_ratios_flex_bases_and_percent_padding_like_chrome() {
+  // A fit-content box with a column width has one column, a ratio gives it a height, a `min-content` flex basis
+  // doesn't cap the content width of its row, a flex item takes its percent padding from its row, and a keyword
+  // box counts its own percent padding as 0 in the content width around it.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><style>.w{width:400px}.fc{width:fit-content}\
+       .mx{width:max-content}.ib{display:inline-block}</style>\
+       <div class=w><div class=fc id=a style='column-width:60px'>colw fit content some words</div></div>\
+       <div class=w><div class=fc id=b style='aspect-ratio:2'>ratio fit</div></div>\
+       <div class=w><div class=fc id=c style='display:flex'><div style='flex-basis:min-content'>nested min words</div>\
+       <div>b</div></div></div>\
+       <div class=w><div class=fc><div style='display:flex'><i id=d style='padding-left:10%'>fp</i></div>\
+       <span>a much much longer text now</span></div></div>\
+       <div class=w><div class=mx id=e>x <span class=ib><div class=fc style='padding-left:5%'>deep kw</div></span></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers, which are in 64ths of a pixel.
+  let chrome = [
+    "0,0,60,78.38",
+    "0,0,42.02,21.01",
+    "0,0,117.51,58.78",
+    "0,0,29.96,19.59",
+    "0,0,63.04,39.19",
+  ];
+  let numbers = |rect: &str| {
+    rect
+      .split(',')
+      .map(|v| v.parse::<f32>().unwrap())
+      .collect::<Vec<_>>()
+  };
+  for (id, want) in ["a", "b", "c", "d", "e"].into_iter().zip(chrome) {
+    let near = (numbers(&rects[id]).iter().zip(numbers(want))).all(|(a, b)| (a - b).abs() < 0.02);
+    assert!(near, "{id}: {} {want}\n{text}", rects[id]);
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn floats_in_content_keyword_widths_add_only_to_lines_and_formatting_contexts_like_chrome() {
+  // A float with a percent width and padding counts as its content in the width of a fit-content box, floats add to
+  // a line after them but not to a block, a percent padding adds to a width of the content box, and a flex item in a
+  // min-content box keeps its content width beside its percent padding.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><style>.w{width:500px;display:flow-root}\
+       .k{width:fit-content;border:2px solid}.fl{float:left;width:60px}.fr{float:right;width:40px}</style>\
+       <div class=w><div class=k id=a><div class=fl style='width:30%;padding-left:10%'>fl</div>\
+       <div>some wider text here</div></div></div>\
+       <div class=w><div class=k id=b><div class=fl style='width:80px'>px</div><div>some wider text here</div></div></div>\
+       <div class=w><div class=k id=c><div class=fl>fl</div><div class=fr>fr</div><div>block text</div></div></div>\
+       <div class=w><div class=k id=d><div class=fl>fl</div><div class=fr>fr</div>inline text</div></div>\
+       <div class=w><div class=k id=e><div class=fl>fl</div><div style='overflow:hidden'>bfc text</div></div></div>\
+       <div class=w><div class=k><div id=f style='padding-left:10%;width:60px'>cb</div><span>text f</span></div></div>\
+       <div class=w><div style='width:min-content;border:2px solid'><div style='display:flex'><div id=g \
+       style='padding-left:10%'>min words here</div></div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers, which are in 64ths of a pixel.
+  let chrome = [
+    "0,0,133.95,43.19",
+    "0,0,133.95,43.19",
+    "0,0,104,43.19",
+    "0,0,163.15,23.59",
+    "0,0,109.13,23.59",
+    "2,2,66,19.59",
+    "2,2,41.08,58.78",
+  ];
+  let numbers = |rect: &str| {
+    rect
+      .split(',')
+      .map(|v| v.parse::<f32>().unwrap())
+      .collect::<Vec<_>>()
+  };
+  for (id, want) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().zip(chrome) {
+    let near = (numbers(&rects[id]).iter().zip(numbers(want))).all(|(a, b)| (a - b).abs() < 0.02);
+    assert!(near, "{id}: {} {want}\n{text}", rects[id]);
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn replaced_boxes_and_controls_avoid_floats_like_chrome() {
+  // Images, canvases, inputs, buttons and fieldsets make their own formatting context: a float before them adds to
+  // the fit-content width of an inline-block, an absolute box and a float, and they go beside the float or below it.
+  let page = "<body style='margin:8px;font:14px/20px Helvetica'><style>.w{width:400px;display:flow-root}\
+       .fl{float:left;width:40px;height:20px}.s{display:inline-block}</style>\
+       <div class=w><div class=s id=a><div class=fl></div><img id=a1 style='display:block;width:50px;height:10px'></div></div>\
+       <div class=w style='position:relative;height:30px'><div id=b style='position:absolute'><div class=fl></div>\
+       <canvas id=b1 style='display:block;width:50px;height:10px'></canvas></div></div>\
+       <div class=w><div id=c style='float:left'><div class=fl></div><fieldset id=c1 style='margin:0;padding:0;\
+       border:2px solid'><div style='width:30px;height:10px'></div></fieldset></div></div>\
+       <div class=w><div class=s id=d><div class=fl></div><input id=d1 style='display:block;width:50px;padding:0;\
+       border:0'></div></div>\
+       <div class=w style='width:100px'><div class=fl></div><button id=e style='display:block;padding:0;border:0'>\
+       <span style='display:inline-block;width:30px;height:10px'></span></button></div>\
+       <div class=w style='width:70px'><div class=fl></div><img id=f style='display:block;width:50px;height:10px'></div>\
+       <div class=w style='width:70px'><div class=fl></div><fieldset id=g style='margin:0;padding:0;border:2px solid'>\
+       <div style='height:10px'></div></fieldset></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  let chrome = [
+    ("a", "0,0,90,20"),
+    ("a1", "40,0,50,10"),
+    ("b", "0,0,90,20"),
+    ("b1", "40,0,50,10"),
+    ("c", "0,0,74,20"),
+    ("c1", "40,0,34,14"),
+    ("d", "0,3,90,20"),
+    ("d1", "40,3,50,15.5"),
+    ("e", "40,0,30,15.5"),
+    ("f", "0,20,50,10"),
+    ("g", "40,0,30,14"),
+  ];
+  for (id, want) in chrome {
+    assert_eq!(rects[id], want, "{id}\n{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn progress_and_meter_are_plain_blocks_beside_floats_and_output_avoids_them_like_chrome() {
+  // Chrome lets replaced elements and form controls avoid floats, but `progress` and `meter` are plain blocks, and
+  // `output` is a form control. Numbers from Chrome on the same page.
+  let page = "<body style='margin:8px;font:14px/20px Helvetica'><style>.w{width:300px;margin-bottom:4px;display:flow-root}\
+       .fl{float:left;width:40px;height:20px}.fr{float:right;width:30px;height:20px}\
+       .s{display:inline-block;vertical-align:top}</style>\
+       <div class=w><div class=fl></div><progress id=a style='display:block'></progress></div>\
+       <div class=w><div class=fl></div><meter id=b value=0.5 style='display:block'></meter></div>\
+       <div class=w><div class=fl></div><output id=c style='display:block'>out</output></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  for (id, want) in [
+    ("a", "0,0,140,14"),
+    ("b", "0,0,70,14"),
+    ("c", "40,0,260,20"),
+  ] {
+    assert_eq!(rects[id], want, "{id}\n{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn boxes_beside_floats_take_their_auto_margins_and_alignment_in_the_room_beside_them_like_chrome() {
+  // A box that avoids floats centers with auto margins, and a box in a right-to-left block goes to the right, in the
+  // room beside the floats and not in the whole line. A right-to-left box that is too wide keeps its right edge. Numbers from Chrome on the same page.
+  let page = "<body style='margin:8px;font:14px/20px Helvetica'><style>.w{width:300px;margin-bottom:4px;display:flow-root}\
+       .fl{float:left;width:40px;height:20px}.fr{float:right;width:30px;height:20px}\
+       .s{display:inline-block;vertical-align:top}</style>\
+       <div class=w><div class=fl></div><canvas id=d width=50 height=10 style='display:block;margin:0 auto'></canvas></div>\
+       <div class=w><div class=fr></div><canvas id=e width=50 height=10 style='display:block;margin:0 auto'></canvas></div>\
+       <div class=w><div class=fl></div><div id=f style='overflow:hidden;width:60px;margin:0 auto'>f</div></div>\
+       <div class=w dir=rtl><div class=fl></div><select id=g style='display:block'><option>Option one</option>\
+       </select></div>\
+       <div class=w dir=rtl><div class=fr></div><canvas id=h width=50 height=10 style='display:block'></canvas></div>\
+       <div class=w dir=rtl><div class=fl></div><input id=i style='display:block'></div>\
+       <div class=w dir=rtl><div class=fl style='height:0'></div><div style='clear:both'></div>\
+       <select id=j style='display:block;margin:0 auto'><option>Option</option></select></div>\
+       <div class=w dir=rtl><div class=fl></div><div id=k style='width:400px;height:10px;overflow:hidden'></div></div>\
+       </body>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("page.html", page)],
+  );
+  let rects = rects(&text);
+  let chrome = [
+    ("d", "145,0,50,10"),
+    ("e", "110,0,50,10"),
+    ("f", "140,0,60,20"),
+    ("g", "216.5,0,83.5,19"),
+    ("h", "220,0,50,10"),
+    ("i", "153,0,147,21.5"),
+    ("j", "121.25,0,57.5,19"),
+    ("k", "-100,20,400,10"),
+  ];
+  for (id, want) in chrome {
+    assert_eq!(rects[id], want, "{id}\n{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_keep_their_flex_controls_and_percentages_like_chrome() {
+  // A max-content flex item shrinks, a fit-content one fits the row, a textarea and an svg keep their natural widths, percentages inside a
+  // fit-content box resolve against its width, a multi-column fit-content box fits the room, a fieldset keeps its
+  // height, a display: contents fieldset has no rendered legend, and a box with a column width is one column wide.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('keywords.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            console.log('HEIGHT ' + await run(`getComputedStyle(document.getElementById('g')).height`));
+            "#
+    ),
+    &[(
+      "keywords.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.w{width:300px}.k{width:fit-content}</style>\
+           <div class=w style='display:flex;width:200px'><div id=a style='width:max-content'>a long text that is wider \
+           than the row</div></div>\
+           <div class=w style='display:flex;width:200px'><div id=a2 style='width:fit-content;flex-shrink:0'>a long text \
+           that is wider than the row</div></div>\
+           <div class=w><textarea id=b style='width:max-content'>area</textarea></div>\
+           <div class=w><svg id=c width=70 height=20 style='width:fit-content'></svg></div>\
+           <div class=w><div class=k id=d style='border:1px solid'><div id=d1 style='margin-top:10%'>margin top</div>\
+           </div></div>\
+           <div class=w><div class=k><div id=e1 style='padding-left:10%;box-sizing:content-box;width:60px'>pad</div>\
+           <div>some wider text here</div></div></div>\
+           <div class=w><div id=f style='width:fit-content;columns:2'>multi column text that flows into two columns</div>\
+           </div>\
+           <div class=w><fieldset id=g style='height:100px;margin:0'><legend>legend</legend></fieldset></div>\
+           <div class=w><fieldset style='display:contents'><legend id=h>contents</legend></fieldset></div>\
+           <div class=w><div class=k id=i><div style='column-width:80px;column-gap:10px'>alpha beta gamma delta \
+           epsilon zeta eta theta</div></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers, which are in 64ths of a pixel.
+  let chrome = [
+    "0,0,200,40",
+    "0,0,200,40",
+    "0,0,183,37",
+    "0,0,70,20",
+    "0,0,77.59,29.55",
+    "1,8.55,75.59,20",
+    "0,0,74.84,20",
+    "0,0,300,40",
+    "0,0,300,20",
+    "0,0,80,120",
+  ];
+  let numbers = |rect: &str| {
+    rect
+      .split(',')
+      .map(|v| v.parse::<f32>().unwrap())
+      .collect::<Vec<_>>()
+  };
+  for (id, want) in ["a", "a2", "b", "c", "d", "d1", "e1", "f", "h", "i"]
+    .into_iter()
+    .zip(chrome)
+  {
+    let near = (numbers(&rects[id]).iter().zip(numbers(want))).all(|(a, b)| (a - b).abs() < 0.02);
+    assert!(near, "{id}: {} {want}\n{text}", rects[id]);
+  }
+  assert!(text.contains("HEIGHT 100px"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn fieldsets_put_their_first_legend_on_the_border_like_chrome() {
+  // The first legend of a grid fieldset is no item, also after an item, and its top margin doesn't count. The band of
+  // the legend takes room from a content height, an RTL legend goes to the right, and a fieldset is no subgrid.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('fieldset.html');
+            await win.webContents.capturePage();
+            console.log('TRACKS ' + await run("['f', 's'].map(id => getComputedStyle(document.getElementById(id)).gridTemplateColumns).join('|')"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "fieldset.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>fieldset{margin:0;padding:4px 10px;border:2px solid}\
+           legend{width:60px}i{display:block;height:10px}</style>\
+           <div class=w><fieldset id=f style='display:grid;grid-template-columns:100px 1fr;width:300px'><i id=a></i>\
+           <legend id=l style='margin:10px 0 6px'>Legend</legend><i id=b></i></fieldset></div>\
+           <div class=w><fieldset style='height:100px'><legend id=m>Tall</legend><i id=c style='height:50%'></i></fieldset></div>\
+           <div class=w><fieldset dir=rtl style='display:grid;width:300px'><legend id=n>Right</legend><i id=d></i></fieldset></div>\
+           <div class=w style='display:grid;grid-template-columns:50px 70px'>\
+           <fieldset id=s style='display:grid;grid-column:span 2;grid-template-columns:subgrid'><i id=e></i><i id=h></i></fieldset></div></body>",
+    )],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("TRACKS "), Some("100px 1fr|subgrid"), "{text}");
+  let rects = rects(&text);
+  assert_eq!(
+    ["a", "l", "b", "m", "c", "n", "d", "e", "h"].map(|id| rects[id].clone()),
+    [
+      "12,30,100,10",
+      "12,0,64,20",
+      "112,30,200,10",
+      "12,0,64,20",
+      "12,24,376,41",
+      "248,0,64,20",
+      "12,24,300,10",
+      "12,6,96,10",
+      "12,16,96,10"
+    ]
+    .map(String::from),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn fieldsets_hold_their_content_in_a_box_below_the_legend_like_chrome() {
+  // The anonymous content box starts below the legend: it scrolls without the legend, its scroll size has no band,
+  // and it is the containing block of absolute boxes. Numbers from Chrome on the same page.
+  let probe = "const R = (el, f) => { const r = el.getBoundingClientRect(), q = f.getBoundingClientRect(); return [r.x - q.x, r.y - q.y, r.width, r.height].map(v => Math.round(v * 100) / 100).join() }; \
+    const {b, bl, a, a1, d, d2, g, g1} = Object.fromEntries([...document.querySelectorAll('[id]')].map(el => [el.id, el])); \
+    b.scrollTop = 1000; \
+    [[b.clientHeight, b.offsetHeight, b.scrollHeight, b.scrollTop].join(), R(bl, b).split(',').slice(0, 2), R(a1, a), R(d2, d), R(g1, g)].join(' ')";
+  let text = run_hidden(
+    &format!(
+      r#"
+            await load('fieldset.html');
+            await win.webContents.capturePage();
+            console.log('FIELDSETS ' + await win.webContents.executeJavaScript({probe:?}));
+            const [x, y, inner] = JSON.parse(await run("(r => JSON.stringify([r.x, r.y, innerWidth]))(document.getElementById('p').getBoundingClientRect())"));
+            const image = await win.webContents.capturePage(), scale = image.getSize().width / inner, bitmap = image.toBitmap();
+            const pixel = top => {{ const at = 4 * (Math.round((y + top) * scale) * image.getSize().width + Math.round((x + 150) * scale)); return [bitmap[at + 2], bitmap[at + 1], bitmap[at]].join(); }};
+            console.log('PAINT ' + [pixel(6), pixel(10), pixel(14)].join(' '));
+            "#
+    ),
+    &[(
+      "fieldset.html",
+      "<body style='margin:8px;font:16px/20px Helvetica'><style>fieldset{width:200px;margin:0 0 6px;border:2px solid;\
+           display:inline-block;vertical-align:top}i{display:block;position:absolute;width:20px;height:10px}</style>\
+           <fieldset id=p style='border:4px solid rgb(0,0,255);background:rgb(255,0,0) padding-box'><legend>pb</legend></fieldset>\
+           <fieldset id=b style='overflow:auto;height:60px'><legend id=bl>auto</legend><div style='height:200px'></div></fieldset>\
+           <fieldset id=a style='position:relative;height:80px;border-width:4px;padding:6px 10px'><legend>top</legend>\
+           <i id=a1 style='top:0;left:0'></i></fieldset>\
+           <fieldset id=d style='position:relative;height:80px;border:0;padding:6px 10px'><legend>b0</legend>\
+           <i id=d2 style='height:50%;bottom:0'></i></fieldset>\
+           <fieldset id=g style='display:grid;min-height:120px;align-content:end'><legend>min</legend>\
+           <div id=g1>1</div></fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("FIELDSETS "));
+  assert_eq!(
+    line,
+    Some("76,80,216,158 14,0 4,20,20,10 10,56,20,36 14,25.59,200,20"),
+    "{text}"
+  );
+  // Like Chrome, the border and the background start at the middle of the legend.
+  let paint = (text.lines()).find_map(|line| line.strip_prefix("PAINT "));
+  assert_eq!(paint, Some("255,255,255 0,0,255 255,0,0"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn sticky_boxes_in_scrolled_fieldsets_stick_below_the_legend_like_chrome() {
+  // The anonymous box below the legend scrolls, so a sticky box sticks at its padding edge, also at the bottom, and a
+  // sticky legend doesn't move. Numbers from Chrome on the same page.
+  let text = run_hidden(
+    r#"
+            win.setContentSize(800, 600);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            await load('fieldset.html');
+            await run("for (const id of ['b', 'c', 'e']) document.getElementById(id).scrollTop = 50");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('STICKY ' + await run("['b', 'c', 'd', 'e'].map(id => document.getElementById(id + '1').getBoundingClientRect().y - document.getElementById(id).getBoundingClientRect().y).join()"));
+            "#,
+    &[(
+      "fieldset.html",
+      "<!doctype html><body style='margin:8px;font:14px/20px Helvetica'><style>fieldset{width:200px;height:100px;\
+           padding:10px;border:4px solid;overflow:auto;margin:0 8px 8px 0;display:inline-block;vertical-align:top}\
+           legend{font:14px/30px Helvetica;padding:0 4px}.k{position:sticky;top:0;height:20px}\
+           .kb{position:sticky;bottom:0;height:20px}.t{height:60px}</style>\
+           <fieldset id=b><legend>legend</legend><div class=k id=b1></div><div class=t></div><div class=t></div>\
+           <div class=t></div></fieldset>\
+           <fieldset id=c style='padding:0'><legend>legend</legend><div class=k id=c1></div><div class=t></div>\
+           <div class=t></div><div class=t></div></fieldset>\
+           <fieldset id=d><legend>bottom</legend><div class=t></div><div class=t></div><div class=t></div>\
+           <div class=kb id=d1></div><div class=t></div></fieldset>\
+           <fieldset id=e><legend class=k id=e1>sticky legend</legend><div class=t></div><div class=t></div>\
+           <div class=t></div></fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("STICKY "));
+  assert_eq!(line, Some("40,30,94,0"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn sticky_legends_stay_in_their_fieldset_when_the_page_scrolls_like_chrome() {
+  // A rendered legend doesn't scroll with its fieldset, but the page scrolls it, and the fieldset is its containing
+  // block: a `top: 0` legend stops at the bottom of the fieldset, and a `bottom: 0` legend below the window stays at the
+  // top of its fieldset. Numbers from Chrome on the same page.
+  let text = run_hidden(
+    r#"
+            win.setContentSize(800, 600);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            await load('fieldset.html');
+            const place = "['a', 'c'].map(id => document.getElementById(id + 'l').getBoundingClientRect().top - document.getElementById(id).getBoundingClientRect().top).join()";
+            await win.webContents.capturePage();
+            const first = await run(place);
+            await run('window.scrollTo(0, 400)');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('STICKY ' + first + ' ' + await run(place));
+            "#,
+    &[(
+      "fieldset.html",
+      "<!doctype html><body style='margin:8px;font:14px/20px Helvetica'><style>fieldset{border:4px solid;\
+           padding:10px;margin:0 0 6px;width:150px}</style>\
+           <fieldset id=a><legend id=al style='position:sticky;top:0'>sticky top</legend><div style='height:100px'>\
+           </div></fieldset><div style='height:1300px'></div>\
+           <fieldset id=c><legend id=cl style='position:sticky;bottom:0'>sticky bottom</legend>\
+           <div style='height:100px'></div></fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("STICKY "));
+  assert_eq!(line, Some("0,0 110,0"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn sticky_boxes_stick_inside_the_padding_of_their_scroller_like_chrome() {
+  // Chrome takes the view of a sticky box inside the padding of its scroller, also for a box deeper in it and for the
+  // legend of a fieldset in a scrolled fieldset.
+  let text = run_hidden(
+    r#"
+            win.setContentSize(800, 600);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            await load('sticky.html');
+            await run("for (const id of ['a', 'b', 'c', 'd']) document.getElementById(id).scrollTop = 40");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('STICKY ' + await run("['a', 'b', 'c', 'd'].map(id => Math.round(document.getElementById(id + '1').getBoundingClientRect().top - document.getElementById(id).getBoundingClientRect().top)).join()"));
+            "#,
+    &[(
+      "sticky.html",
+      "<!doctype html><body style='margin:8px;font:14px/20px Helvetica'><style>.s{height:100px;overflow:auto;\
+           padding:10px;border:4px solid;width:150px;margin-bottom:6px}.t{height:300px}\
+           .k{position:sticky;top:0;height:20px}.kb{position:sticky;bottom:0;height:20px}\
+           fieldset{border:4px solid;padding:10px;margin:0;width:150px}</style>\
+           <div class=s id=a><div class=k id=a1></div><div class=t></div></div>\
+           <div class=s id=b><div><div class=k id=b1></div><div class=t></div></div></div>\
+           <div class=s id=c><div><div class=t></div><div class=kb id=c1></div></div><div class=t></div></div>\
+           <fieldset id=d style='height:100px;overflow:auto'><legend>outer</legend><fieldset style='height:200px'>\
+           <legend class=k id=d1>inner</legend><div class=t></div></fieldset><div class=t></div></fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("STICKY "));
+  assert_eq!(line, Some("14,14,94,30"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn sticky_boxes_take_the_percent_padding_of_their_scroller_from_its_containing_block_like_chrome() {
+  let text = run_hidden(
+    r#"
+            win.setContentSize(800, 600);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            await load('sticky.html');
+            await run("document.getElementById('s').scrollTop = 100");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('STICKY ' + await run("['a', 'b'].map(id => (document.getElementById(id).getBoundingClientRect().top - document.getElementById('s').getBoundingClientRect().top).toFixed(1)).join()"));
+            "#,
+    &[(
+      "sticky.html",
+      "<!doctype html><body style='margin:8px'><div id=s style='overflow:auto;height:200px;width:220px;padding:10%'>\
+           <div id=a style='position:sticky;top:0;height:20px'></div><div style='width:50%'>\
+           <div id=b style='position:sticky;top:0;height:20px'></div><div style='height:1200px'></div></div></div></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("STICKY "));
+  assert_eq!(line, Some("78.4,78.4"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn sticky_boxes_in_padded_scrollers_at_fractional_places_stay_where_chrome_puts_them() {
+  // A stuck box sits at the exact padding edge, and a box that is not stuck doesn't move.
+  let text = run_hidden(
+    r#"
+            win.setContentSize(800, 600);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            await load('sticky.html');
+            await run("for (const box of document.querySelectorAll('.sc')) box.scrollTop = 30");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('STICKY ' + await run("(a => a.top.toFixed(3) + ',' + a.left.toFixed(3))(document.getElementById('b').getBoundingClientRect()) + ',' + document.getElementById('c').getBoundingClientRect().left.toFixed(3)"));
+            "#,
+    &[(
+      "sticky.html",
+      "<!doctype html><body style='margin:8px'><style>.sc{overflow:auto;height:150px;width:200px;padding:10px}\
+           .s{position:sticky;top:0;height:20px}</style><div style='height:10.4px'></div>\
+           <div class=sc style='padding:10.25px'><div class=s id=b></div><div style='height:800px'></div></div>\
+           <div class=sc style='margin-left:0.4px'><div class=s id=c style='left:0;width:30px'></div><div style='height:800px'></div></div></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("STICKY "));
+  assert_eq!(line, Some("28.648,18.250,18.398"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn focus_and_scroll_into_view_keep_the_scroll_of_a_fieldset_for_its_legend_like_chrome() {
+  // A fieldset doesn't scroll its rendered legend, so a button in the legend that takes the focus and a legend that
+  // scrolls into view leave the scroll offset of the fieldset as it is.
+  let text = run_hidden(
+    r#"
+            await load('fieldset.html');
+            await run("for (const id of ['a', 'b']) document.getElementById(id).scrollTop = 50");
+            await win.webContents.capturePage();
+            console.log('SCROLL ' + await run("document.getElementById('a1').focus(); document.getElementById('b1').scrollIntoView(); document.getElementById('a').scrollTop + ',' + document.getElementById('b').scrollTop"));
+            "#,
+    &[(
+      "fieldset.html",
+      "<!doctype html><body style='margin:8px;font:14px/20px Helvetica'><style>fieldset{width:150px;height:100px;\
+           overflow:auto}.t{height:300px}</style>\
+           <fieldset id=a><legend><button id=a1>button</button></legend><div class=t></div></fieldset>\
+           <fieldset id=b><legend id=b1 style='position:sticky;bottom:0;top:auto'>legend</legend><div class=t></div>\
+           </fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("SCROLL "));
+  assert_eq!(line, Some("50,50"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn turned_fieldsets_keep_the_band_of_the_legend_in_their_scroll_height_like_chrome() {
+  // A turned fieldset has no anonymous box below the legend, so its scroll height is its client height, as in Chrome
+  // (171 and 171). A fieldset in the page loses the band (96 in Chrome).
+  let text = run_hidden(
+    r#"
+            await load('fieldset.html');
+            await win.webContents.capturePage();
+            console.log('SIZES ' + await run("['a', 'b'].map(id => { const el = document.getElementById(id); return el.scrollHeight + ',' + el.clientHeight; }).join(' ')"));
+            "#,
+    &[(
+      "fieldset.html",
+      "<!doctype html><body style='margin:8px;font:14px/20px Helvetica'><style>fieldset{margin:0 8px 8px 0;\
+           display:inline-block;vertical-align:top}</style>\
+           <fieldset id=a style='writing-mode:vertical-lr;height:150px'><legend>vertical</legend><i>1</i></fieldset>\
+           <fieldset id=b style='height:100px'><legend>plain</legend>x</fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("SIZES "));
+  let [a, b] = [0, 1].map(|at| {
+    line
+      .unwrap_or_else(|| panic!("{text}"))
+      .split(' ')
+      .nth(at)
+      .unwrap()
+  });
+  let (scroll, client) = a.split_once(',').unwrap();
+  assert_eq!(scroll, client, "{text}");
+  assert_eq!(b, "96,114", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn absolute_boxes_in_fieldsets_take_the_box_below_the_legend_like_chrome() {
+  // Anchor functions, `position-area`, `anchor-size()`, percent insets and sizes, position fallbacks and the offsets
+  // of absolute boxes count from the anonymous content box below the legend. Numbers from Chrome on the same page.
+  let probe = "[...document.querySelectorAll('i')].map(el => { const r = el.getBoundingClientRect(), \
+    f = el.closest('fieldset').getBoundingClientRect(); return [el.offsetLeft, el.offsetTop, r.x - f.x, r.y - f.y, \
+    r.width, r.height].map(v => Math.round(v * 100) / 100).join(); }).join(' ')";
+  let text = run_hidden(
+    &format!(
+      r#"
+            win.setContentSize(800, 600);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            await load('fieldset.html');
+            await run("document.getElementById('g').scrollTop = 20");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('BOXES ' + await win.webContents.executeJavaScript({probe:?}));
+            "#
+    ),
+    &[(
+      "fieldset.html",
+      "<!doctype html><body style='margin:8px;font:14px/20px Helvetica'><style>fieldset{width:200px;height:100px;margin:0 0 6px;\
+           padding:10px;border:4px solid;position:relative;display:inline-block;vertical-align:top}\
+           legend{font:14px/30px Helvetica;padding:0}.an{width:40px;height:20px;margin-left:50px}\
+           i{display:block;position:absolute;width:30px;height:20px}</style>\
+           <fieldset><legend>a</legend><div class=an style='anchor-name:--a'></div>\
+           <i style='position-anchor:--a;top:anchor(bottom);left:anchor(left)'></i></fieldset>\
+           <fieldset><legend>b</legend><div class=an style='anchor-name:--b'></div>\
+           <i style='position-anchor:--b;position-area:bottom right'></i></fieldset>\
+           <fieldset><legend>c</legend><div class=an style='anchor-name:--c'></div><i style='position-anchor:--c;\
+           top:anchor(bottom);left:0;width:anchor-size(width);height:anchor-size(height)'></i></fieldset>\
+           <fieldset><legend>d</legend><i style='top:10%;left:10%;width:50%;height:50%'></i></fieldset>\
+           <fieldset><legend>e</legend><div class=an style='anchor-name:--e;margin-top:40px'></div><i style='\
+           position-anchor:--e;top:anchor(bottom);left:anchor(left);height:30px;position-try-fallbacks:flip-block'>\
+           </i></fieldset>\
+           <fieldset id=g style='overflow:auto'><legend>g</legend><div class=an style='anchor-name:--g;\
+           margin-top:30px'></div><div style='height:200px'></div><i style='position-anchor:--g;top:anchor(bottom);\
+           left:anchor(left)'></i></fieldset>\
+           <fieldset><legend>h</legend><div style='padding:6px'><i style='top:0;left:0'></i></div></fieldset></body>",
+    )],
+  );
+  let line = (text.lines()).find_map(|line| line.strip_prefix("BOXES "));
+  assert_eq!(
+    line,
+    Some(
+      "56,26,64,60,30,20 96,26,104,60,30,20 -4,26,4,60,40,20 18,5,26,39.4,110,47 56,16,64,50,30,30 \
+       56,56,64,70,30,20 -4,-4,4,30,30,20"
+    ),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn subgrids_and_grids_that_lay_out_at_build_time_mix_like_chrome() {
+  // A subgrid with a table item lays out at build time with its parent, a grid with a table item in an `auto`
+  // column takes its content width, a subgrid fills its area also with a `max-width`, and a size container is no
+  // subgrid.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('TRACKS ' + await run("getComputedStyle(document.getElementById('k')).gridTemplateColumns"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.g{display:grid}i{display:block;height:10px}</style>\
+           <div class=w><div class=g id=p style='width:510px;grid-template-columns:auto auto auto'>\
+           <div class=g id=s style='grid-column:1/-1;grid-template-columns:subgrid'><i id=a style='width:40px'></i>\
+           <div id=t style='display:table'><i style='width:30px'></i></div><i id=b style='width:20px'></i></div>\
+           <i id=x style='width:10px'></i></div></div>\
+           <div class=w><div class=g id=q style='width:500px;grid-template-columns:auto 1fr 80px'><i id=c style='width:20px'></i>\
+           <div class=g id=o style='grid-template-columns:auto auto'><div id=ot style='display:table'><i style='width:30px'></i></div>\
+           <i id=oi style='width:50px'></i></div><i id=d></i></div></div>\
+           <div class=w><div class=g id=r style='width:300px;grid-template-columns:100px 100px 100px'>\
+           <div class=g id=m style='grid-column:1/4;max-width:120px;justify-self:start;grid-template-columns:subgrid'><i id=m1></i></div>\
+           <div class=g id=k style='grid-column:1/-1;container-type:inline-size;grid-template-columns:subgrid'><i id=k1></i><i id=k2></i></div>\
+           </div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("TRACKS "), Some("none"), "{text}");
+  assert_eq!(
+    [
+      "a", "t", "b", "x", "o", "ot", "oi", "d", "m", "m1", "k1", "k2"
+    ]
+    .map(|id| rects[id].clone()),
+    [
+      "0,0,40,10",
+      "180,0,170,10",
+      "350,0,20,10",
+      "0,10,10,10",
+      "20,0,400,10",
+      "20,0,190,10",
+      "210,0,50,10",
+      "420,0,80,10",
+      "0,0,300,10",
+      "0,0,100,10",
+      "0,10,300,10",
+      "0,20,300,10"
+    ]
+    .map(String::from),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn boxes_in_grid_items_take_the_area_for_tables_flex_items_and_far_items_like_chrome() {
+  // Tables and `display: table` boxes take 50% of the area, a flex item adds 10% of the area to its content, a
+  // stretched table counts as `auto` for the tracks, and an item far below the window takes its area too, though
+  // the box in it was far when the area came.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.w{display:grid;width:600px;grid-template-columns:100px 1fr}\
+           td{padding:0}table{border-spacing:0}i{display:block;width:20px;height:5px}</style>\
+           <div class=w><div></div><div><table id=a style='width:50%'><tr><td>a</td></tr></table></div></div>\
+           <div class=w><div></div><div><div id=b style='display:table;width:50%'>a</div></div></div>\
+           <div class=w><div></div><div><div style='display:flex'><div id=c style='padding-left:10%'><i></i></div></div></div></div>\
+           <div class=w style='grid-template-columns:repeat(3,1fr)'><div><table id=e style='width:stretch'><tr><td><i></i></td></tr></table></div><div></div><div></div></div>\
+           <div style='height:3000px'></div>\
+           <div class=w><div></div><div><pre id=d style='width:50%;margin:0;padding-left:5%'>p</pre></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["a", "b", "c", "d", "e"].map(|id| &*rects[id]),
+    [
+      "100,0,250,20",
+      "100,0,250,20",
+      "100,0,70,5",
+      "100,0,275,20",
+      "0,0,200,5"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn an_early_forced_layout_leaves_empty_padded_inline_boxes_like_chrome() {
+  // A page script reads geometry before the first frame. Like Chrome, the paragraph with an empty padded span is
+  // one line tall after the frames.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('p.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "p.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><div class=w style='width:400px'>\
+           <p id=p style='margin:0'><span style='padding:3px;border:1px solid'></span></p></div>\
+           <script>document.querySelector('span').getBoundingClientRect()</script></body>",
+    )],
+  );
+  assert_eq!(&*rects(&text)["p"], "0,0,400,20", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn line_breaks_join_the_text_item_around_them_in_grid_and_flex_boxes_like_chrome() {
+  // Like Chrome, a `<br>` and the text around it are one anonymous item, whatever `display` the `<br>` has. A `<br>`
+  // between elements is an item of its own.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('br.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "br.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.g{display:grid;width:300px}\
+           .f{display:flex;width:300px;align-items:start}i{display:block;width:10px;height:10px}</style>\
+           <div class='w g'>g<br>h<i id=a></i></div>\
+           <div class='w f'>g<br>h<i id=b></i></div>\
+           <div class='w g'><br>h<i id=c></i></div>\
+           <div class='w g'><i></i><br><i id=d></i></div>\
+           <div class='w g'>g<br style='display:block'>h<i id=e></i></div>\
+           <div class='w g'>g<br><br>h<i id=f></i></div>\
+           </body>",
+    )],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["a", "b", "c", "d", "e", "f"].map(|id| &*rects[id]),
+    [
+      "0,40,10,10",
+      "8.9,0,10,10",
+      "0,40,10,10",
+      "0,30,10,10",
+      "0,40,10,10",
+      "0,60,10,10"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn replaced_boxes_with_percent_widths_give_no_min_content_width_like_chrome() {
+  // Like Chrome, an image with a percent width or max-width adds 0 to the min-content width of the box around it.
+  // As a flex item, its automatic minimum is the smallest of its width, its maximum and its natural width.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('pct.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "pct.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.g{display:grid;width:400px}\
+           .f{display:flex}span{display:block;flex-shrink:0}</style><div class=w>\
+           <div class=g style='grid-template-columns:1fr 1fr;width:600px'><div class=f>\
+           <img id=a width=200 height=10 style='width:50%'><span style='width:250px'>x</span></div></div>\
+           <div class=g style='grid-template-columns:min-content 1fr'><div class=f>\
+           <img id=b width=200 height=10 style='max-width:50%'><span style='width:50px'>x</span></div><div>b</div></div>\
+           <div class=g style='grid-template-columns:1fr 1fr'><div class=f>\
+           <img id=c width=200 height=10 style='width:calc(50% + 10px)'><span style='width:250px'>x</span></div></div>\
+           <div class=g style='grid-template-columns:min-content 1fr'><img id=d width=200 height=10 style='width:50%'>\
+           <div>b</div></div>\
+           <div style='float:left'><div class=f><img id=e width=200 height=10 style='width:50%'>\
+           <span style='width:50px'>x</span></div></div></div>\
+           </body>",
+    )],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["a", "b", "c", "d", "e"].map(|id| &*rects[id]),
+    [
+      "0,0,150,10",
+      "0,20,25,10",
+      "0,40,135,10",
+      "0,60,0,10",
+      "0,80,125,10"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn runs_of_line_breaks_are_one_item_of_grid_and_flex_boxes_like_chrome() {
+  // Like Chrome, `<br>` elements with no text between them make one anonymous item, also across a comment.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('br.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "br.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>.g{display:grid;grid-template-columns:100px 100px;width:300px}\
+           .f{display:flex;width:300px}i{display:block;width:10px;height:10px}</style>\
+           <div class='w g'><br><br><i id=a></i></div>\
+           <div class='w f'><br><br><i id=b></i></div>\
+           <div class='w f' style='flex-direction:column;gap:5px'><br><br><br><i id=c></i></div>\
+           <div class='w g'><br><!-- x --><br><br><i id=d></i></div>\
+           </body>",
+    )],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["a", "b", "c", "d"].map(|id| &*rects[id]),
+    ["100,0,10,10", "0,0,10,10", "0,65,10,10", "100,0,10,10"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn stretched_grid_items_in_auto_rows_give_percent_heights_like_chrome() {
+  // A 60px sibling sizes the auto row. Like Chrome, the stretched item is definite, so the percent heights of the
+  // flex and grid boxes in it resolve against the row, and so do `min-height` and `stretch`.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      "<body style='margin:0;font:16px sans-serif'><style>.w{width:300px;display:grid;grid-template-columns:100px 100px}\
+           .t{height:60px}.x{width:20px;height:50%}</style>\
+           <div class=w><div><div class=x id=a style='display:flex'>x</div></div><div class=t></div></div>\
+           <div class=w><div><div class=x id=b style='display:grid'>x</div></div><div class=t></div></div>\
+           <div class=w><div><div class=x id=c style='display:flex;height:auto;min-height:50%'>x</div></div><div class=t></div></div>\
+           <div class=w><div><div class=x id=d style='height:stretch'>x</div></div><div class=t></div></div>\
+           </body>",
+    )],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["a", "b", "c", "d"].map(|id| &*rects[id]),
+    ["0,0,20,30", "0,0,20,30", "0,0,20,30", "0,0,20,60"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn boxes_in_grid_items_take_percentages_of_the_laid_out_area_like_chrome() {
+  // Lines from the end, line names, areas and column flow place the items, and `auto` columns size by content. The
+  // boxes in an item take percentages, keyword sizes and container sizes of the area that layout gives the item,
+  // also after the grid width changes.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            await run("for (const grid of document.querySelectorAll('.w')) grid.style.width = '500px'");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('NARROW ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      "<body style='margin:0'><style>.w{width:600px;display:grid}.w i{display:block;height:5px}</style>\
+             <div class=w style='grid-template-columns:100px 100px 300px'><div style='grid-column:1/-1'><i id=a style='margin-left:50%'></i></div></div>\
+             <div class=w style='grid-template-columns:[a] 100px [b] 400px [c]'><div style='grid-column:b/c'><i id=b style='margin-left:50%'></i></div></div>\
+             <div class=w style='grid-template-columns:100px 400px;grid-template-areas:\"x y\"'><div style='grid-area:y'><i id=c style='margin-left:50%'></i></div></div>\
+             <div class=w style='grid-auto-flow:column;grid-template-rows:5px 5px;grid-template-columns:100px 400px'><i></i><i></i><div><i id=d style='margin-left:50%'></i></div></div>\
+             <div class=w style='grid-template-columns:auto 1fr'><i style='width:100px'></i><div><i id=e style='width:fit-content;padding-left:10%'><i style='width:20px'></i></i>\
+             <i id=f style='margin-left:20%'></i></div></div>\
+             <div class=w style='grid-template-columns:auto 1fr'><i style='width:100px'></i><div style='container-type:inline-size'><i id=g style='width:50cqw'></i></div></div>\
+             </body>",
+    )],
+  );
+  let line = |prefix: &str| -> std::collections::HashMap<String, String> {
+    let line = (text.lines()).find_map(|line| line.strip_prefix(prefix));
+    serde_json::from_str(line.unwrap_or_else(|| panic!("{text}"))).unwrap()
+  };
+  for (prefix, expected) in [
+    (
+      "RECTS ",
+      [
+        "250,0,250,5",
+        "300,0,200,5",
+        "300,0,200,5",
+        "300,0,200,5",
+        "100,0,70,5",
+        "200,5,400,5",
+        "100,0,250,5",
+      ],
+    ),
+    (
+      "NARROW ",
+      [
+        "250,0,250,5",
+        "300,0,200,5",
+        "300,0,200,5",
+        "300,0,200,5",
+        "100,0,60,5",
+        "180,5,320,5",
+        "100,0,200,5",
+      ],
+    ),
+  ] {
+    let rects = line(prefix);
+    let got = ["a", "b", "c", "d", "e", "f", "g"].map(|id| rects[id].clone());
+    assert_eq!(got, expected, "{prefix}{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn grid_items_measure_their_content_like_layout() {
   let text = run_hidden(
     &format!(
@@ -2325,4 +3812,624 @@ fn column_items_clamped_by_max_height_keep_the_column_and_line_heights_like_chro
              <div id=c style='display:flex;flex-direction:column;width:200px'><div style='max-height:0;overflow:hidden'>a<br>b</div></div><i>x</i></body>",
     )],
   );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_lay_out_in_the_renderer_like_chrome() {
+  // Percent columns over 100%, a fixed table that its first row widens, the free height of a table with a caption,
+  // a cell height and margins, a table beside a float, a row span cut at its group, two header and footer groups,
+  // percent math, and a row span that centers its content. The numbers are Chrome's.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:0;font:16px/20px Helvetica'><style>td{padding:1px}</style><div class=w><table style=\"width:300px\"><tr><td id=p1 style=\"width:70%\">a</td><td id=p2 style=\"width:70%\">b</td></tr></table></div><div class=w><table id=f style=\"table-layout:fixed;width:100px\"><tr><td style=\"width:80px\">a</td><td style=\"width:80px\">b</td></tr></table></div><div class=w><table id=h style=\"height:120px\"><caption>cap</caption><tr><td id=h1>a</td></tr><tr style=\"height:50px\"><td id=h2>b</td></tr></table></div><div class=w><table><tr><td id=c style=\"height:5px;padding:10px;margin:10px\">c</td></tr></table></div><div class=w style=\"width:300px\"><div style=\"float:left;width:80px;height:40px\"></div><table id=b><tr><td>beside</td></tr></table></div><div class=w><table><tbody><tr><td rowspan=3 id=r1>cut</td><td>x</td></tr></tbody><tbody><tr><td id=r2>y</td><td id=r3>z</td></tr></tbody></table></div><div class=w><table><tfoot><tr><td id=s1>f1</td></tr></tfoot><tfoot><tr><td id=s2>f2</td></tr></tfoot><tbody><tr><td id=s3>b</td></tr></tbody><thead><tr><td id=s4>h1</td></tr></thead><thead><tr><td id=s5>h2</td></tr></thead></table></div><div class=w><table style=\"width:400px\"><tr><td id=m1 style=\"width:min(50%,60%)\">a</td><td id=m2 style=\"width:max(0px,50%)\">b</td><td id=m3>c</td></tr></table></div><div class=w><table><tr><td rowspan=2><span id=v>mid</span></td><td>x<br>x</td></tr><tr><td>y<br>y</td></tr></table></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("p1", "2,2,205.8,22"),
+    ("p2", "209.8,2,88.2,22"),
+    ("f", "0,0,170,26"),
+    ("h", "0,0,25.8,140"),
+    ("h1", "2,22,21.8,64"),
+    ("h2", "2,88,21.8,50"),
+    ("c", "2,2,28,40"),
+    ("b", "80,0,53.15,26"),
+    ("r1", "82,2,23.34,22"),
+    ("r2", "82,26,23.34,22"),
+    ("r3", "107.34,26,10,22"),
+    ("s1", "2,98,19.8,22"),
+    ("s2", "2,26,19.8,22"),
+    ("s3", "2,50,19.8,22"),
+    ("s4", "2,2,19.8,22"),
+    ("s5", "2,74,19.8,22"),
+    ("m1", "2,2,196,22"),
+    ("m2", "200,2,102.21,22"),
+    ("m3", "304.21,2,93.79,22"),
+    ("v", "3,35.5,25.78,18.5"),
+  ];
+  for (id, rect) in expected {
+    assert_eq!(rects[id], rect, "{id}: {text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_beside_floats_with_heights_and_insets_lay_out_like_chrome() {
+  // A table that doesn't fit beside a float goes below it. The height of a table is a least height that its rows
+  // can pass, and a flex line or a grid area doesn't stretch it. An absolute table with both insets and a table of
+  // percent width in a box that shrinks to fit take the width of their content. The numbers are Chrome's.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{margin:0;border-spacing:4px}td,caption{padding:2px}.w{height:150px;width:300px;position:relative;overflow:hidden}</style>\
+       <div class=w><div style='float:left;width:200px;height:50px'></div><table id=a><tr><td>wordwordwordword</td><td>abc</td></tr></table></div>\
+       <div class=w style='display:flex;height:140px'><table id=f style='height:60px'><tr><td>a</td></tr></table></div>\
+       <div class=w><table id=b style='height:100px;max-height:30px'><tr><td>a</td></tr></table></div>\
+       <div class=w style='display:flex;height:140px'><table id=c style='height:60px'><caption>c</caption><tr><td>a</td></tr></table></div>\
+       <div class=w style='display:grid;grid-template-rows:140px;width:500px'><table id=g style='height:60px'><caption>c</caption><tr><td>a</td></tr></table></div>\
+       <div class=w><table id=h style='position:absolute;left:0;right:0'><tr><td>abs both</td></tr></table></div>\
+       <div class=w><div style='display:inline-block'><table id=p style='width:100%'><tr><td style='width:50%'>in shrink box</td><td>b b</td></tr></table></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", "0,50,163.96,31.59"),
+    ("f", "0,0,19.79,60"),
+    ("b", "0,0,19.79,31.59"),
+    ("c", "0,0,19.79,83.59"),
+    ("g", "0,0,500,83.59"),
+    ("h", "0,0,65.71,31.59"),
+    ("p", "0,0,177.19,31.59"),
+  ];
+  for (id, rect) in expected {
+    assert_eq!(rects[id], rect, "{id}: {text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn table_cells_on_a_baseline_move_their_content_like_chrome() {
+  // A cell on the baseline of its row keeps filling the row and moves its content down to the baseline, also in a
+  // rowspan cell. A cell without a line gives the bottom of its content. The rows grow by the content below the
+  // baseline, and a row without cells on a baseline gives an inline table the bottom of a cell's content.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:0;font:14px/1.4 Helvetica'><style>table{border-spacing:4px}td{padding:2px;vertical-align:baseline}</style>\
+       <div class=w><table><tr><td id=a style='font-size:30px'>Big</td><td style='padding-top:20px'><span id=b>pad</span></td>\
+       <td style='vertical-align:middle;height:80px'>m</td><td><span id=c>s</span></td></tr><tr><td id=d rowspan=2><span id=e>s</span></td>\
+       <td id=f style='font-size:30px'>Big<br>Big</td><td style='height:60px'><div id=g style='height:20px'></div></td><td><span id=h>s</span></td></tr>\
+       <tr><td>y</td></tr></table>a<table id=i style='display:inline-table'><tr><td style='vertical-align:middle;height:40px'>x</td></tr></table>\
+       <span id=j>b</span></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's tops and heights.
+  let expected = [
+    ("a", 4., 84.),
+    ("b", 25.5, 16.),
+    ("c", 25.5, 16.),
+    ("d", 92., 115.59),
+    ("e", 112., 16.),
+    ("f", 92., 88.),
+    ("g", 105., 20.),
+    ("h", 112., 16.),
+    ("i", 211.59, 52.),
+    ("j", 244.59, 16.),
+  ];
+  for (id, top, height) in expected {
+    let rect: Vec<f32> = rects[id].split(',').map(|v| v.parse().unwrap()).collect();
+    assert!(
+      (rect[1] - top).abs() < 0.2 && (rect[3] - height).abs() < 0.2,
+      "{id}: {rect:?} {text}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_that_fill_a_shrink_to_fit_box_keep_its_width() {
+  // The columns that fill the width of a table can add up to a bit more than it, which must not widen the table.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:3px}td{padding:2px}</style>\
+       <div class=w style='width:334px'><div style='width:70%'><div style='display:inline-block'><table id=t><tr>\
+       <td>inline-block table with some words that may wrap</td><td>x</td></tr></table></div></div></div></body>",
+    )],
+  );
+  // Chrome's width.
+  assert_eq!(rects(&text)["t"].split(',').nth(2), Some("233.8"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_and_grids_with_calc_size_widths_apply_the_function_once() {
+  // `calc-size(fit-content, size + 40px)` adds 40px to the content width once, in a block, in a right to left box,
+  // which lays out its children in flexbox, and on a grid.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:3px}td{padding:2px}</style>\
+       <div class=w style='width:500px'><table id=a style='width:calc-size(fit-content, size + 40px)'><tr>\
+       <td>calc-size table</td><td>x</td></tr></table><div dir=rtl><table id=b style='width:calc-size(fit-content, size + 40px)'>\
+       <tr><td>calc-size table</td><td>x</td></tr></table></div><div id=c style='display:grid;grid-template-columns:auto auto;\
+       width:calc-size(fit-content, size + 40px)'><span>calc-size grid</span><span>x</span></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "b", "c"].map(|id| &*rects[id]),
+    [
+      "0,0,152.7,29.59",
+      "347.3,29.59,152.7,29.59",
+      "0,59.19,128.7,19.59"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn cells_ignore_min_and_max_heights_and_spanning_cell_heights_leave_the_free_height_to_rows() {
+  // Like Chrome, `min-height` and `max-height` of a cell don't apply, and a cell with a height that spans rows keeps
+  // its first row in the free height of the table.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:3px}td{padding:2px}</style>\
+       <div class=w><table style='height:200px'><tr><td id=f rowspan=2 style='height:100px'>f</td><td id=g>g</td></tr>\
+       <tr><td id=h>h</td></tr><tr><td id=i>i</td></tr></table><table style='height:150px'><tr><td id=n \
+       style='min-height:10px'>n</td></tr><tr><td id=o>o</td></tr></table><table><tr><td id=a style='min-height:50px'>\
+       a</td></tr></table><table><tr><td id=b style='height:50px;max-height:20px'>b</td></tr></table></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let height = |id: &str| rects[id].split(',').nth(3).unwrap().parse::<f32>().unwrap();
+  // Chrome's heights.
+  for (id, chrome) in [
+    ("f", 155.39),
+    ("g", 76.2),
+    ("h", 76.2),
+    ("i", 35.61),
+    ("n", 70.5),
+    ("o", 70.5),
+    ("a", 23.59),
+    ("b", 54.),
+  ] {
+    assert!((height(id) - chrome).abs() < 0.05, "{id}: {text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_without_columns_have_no_border_spacing() {
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:3px 5px}</style><div class=w>\
+       <table id=a></table><table id=b style='padding:4px;border:2px solid'><tr style='height:20px'></tr>\
+       <tr id=r style='height:10px'></tr></table></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "b", "r"].map(|id| &*rects[id]),
+    ["0,0,0,0", "0,0,12,42", "6,26,0,10"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn inline_blocks_take_no_last_line_from_a_table() {
+  // Like Chrome, an inline-block whose last child is a table has its baseline at its bottom, or at a line before it.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{margin:0;border-spacing:4px}td{padding:2px}\
+       .w{height:110px;width:400px}</style><div class=w>a<span style='display:inline-block'><table><tr>\
+       <td style='font-size:30px'>Big</td></tr></table></span><span id=a>b</span></div><div class=w>a<span \
+       style='display:inline-block'>x<table><tr><td style='font-size:30px'>Big</td></tr></table></span><span id=b>b</span>\
+       </div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "b"].map(|id| &*rects[id]),
+    ["63.15,41,7.79,16", "63.15,1.5,7.79,16"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn the_free_height_of_a_table_skips_rows_with_a_height_of_a_cell() {
+  // Like a row with a height of its own, a row whose cell has a height takes no part of the free height of a table.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('table.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "table.html",
+      "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:4px}td{padding:2px}</style>\
+       <div class=w><table style='height:80px'><tr><td id=a>a</td></tr><tr><td id=b style='height:30px'>b</td></tr></table>\
+       <table style='height:100px'><tr style='height:20px'><td id=c>c</td></tr><tr><td id=d style='height:10px'>d</td></tr>\
+       <tr><td id=e>e</td></tr></table></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "b", "c", "d", "e"].map(|id| &*rects[id]),
+    [
+      "4,4,11.79,34",
+      "4,42,11.79,34",
+      "4,84,11.79,23.59",
+      "4,111.59,11.79,23.59",
+      "4,139.19,11.79,36.81"
+    ],
+    "{text}"
+  );
+}
+
+// Chrome rounds to 1/64 px, so values within a tenth of a pixel are the same.
+fn near(rects: &std::collections::HashMap<String, String>, expected: &[(&str, [f32; 4])]) -> bool {
+  expected.iter().all(|(id, want)| {
+    let got: Vec<f32> = rects[*id].split(',').map(|v| v.parse().unwrap()).collect();
+    got
+      .iter()
+      .zip(want)
+      .all(|(got, want)| (got - want).abs() < 0.1)
+  })
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn ratios_of_content_boxes_add_padding_and_borders_like_chrome() {
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('ratio.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "ratio.html",
+      "<body style='margin:0;font:13px/1.3 Helvetica'><style>.r{aspect-ratio:2;padding:10px;border:5px solid}</style><div class=w>\
+         <div class=r id=a style='width:300px'></div>\
+         <div style='display:flex;align-items:flex-start'><div class=r id=b style='height:40px'></div></div>\
+         <div style='display:grid;grid-template-columns:200px;align-items:start'><div class=r id=c></div></div>\
+         <div class=r id=d style='display:grid;width:300px;grid-template-columns:1fr'><div></div></div>\
+         <span class=r id=e style='display:inline-block;width:80px'></span>\
+         <div style='display:grid;grid-template-columns:200px;align-items:start'>\
+         <div class=r id=f style='box-sizing:border-box;width:100px'>text taller than ratio</div></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", [0., 0., 330., 180.]),
+    ("b", [0., 180., 110., 70.]),
+    ("c", [0., 250., 200., 115.]),
+    ("d", [0., 365., 330., 180.]),
+    ("e", [0., 545., 110., 70.]),
+    ("f", [0., 619.4, 100., 63.8]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn grid_items_add_percent_padding_to_sizes_of_their_content_box_like_chrome() {
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('grid.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "grid.html",
+      "<body style='margin:0'><div class=w>\
+         <div style='display:grid;width:400px;grid-template-columns:auto 1fr'>\
+         <div id=a style='width:100px;padding:0 10%'></div><div id=b></div>\
+         <div id=c style='height:40px;padding-top:10%'></div><div></div>\
+         <div id=d style='max-width:50px;padding-left:20%;min-height:10px'></div></div>\
+         <div style='display:grid;width:400px;grid-template-columns:1fr 1fr'>\
+         <div style='display:contents'><div id=e style='width:50px;height:20px;padding:5%'></div></div></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", [0., 0., 120., 0.]),
+    ("b", [100., 0., 300., 0.]),
+    ("c", [0., 0., 100., 50.]),
+    ("d", [0., 50., 70., 10.]),
+    ("e", [0., 60., 70., 40.]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn turned_items_of_grids_and_tables_size_their_tracks_like_chrome() {
+  // A turned item stretches in its area, and its content sizes its track, also from a stretched box in it.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('turned.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "turned.html",
+      "<body style='margin:0;font:13px/1.3 Helvetica'><style>.r{writing-mode:vertical-rl}</style><div class=w>\
+         <div style='display:grid;width:400px;grid-template-columns:1fr 1fr;align-items:start'>\
+         <div class=r id=a style='height:80px'>vertical text one</div>\
+         <div class=r id=b style='height:80px;justify-self:start'>vertical text one</div></div>\
+         <div style='display:grid;width:400px;grid-template-columns:auto 1fr'><div class=r id=c>auto column</div>\
+         <div style='display:flex;flex-direction:column'><div class=r id=d>stretched in a column</div></div></div>\
+         <table style='border-spacing:0'><tr><th class=r id=e>head</th><td id=f>cell</td></tr></table></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", [0., 0., 200., 80.]),
+    ("b", [200., 0., 33.8, 80.]),
+    ("c", [0., 80., 16.9, 123.57]),
+    ("d", [16.9, 80., 383.1, 123.57]),
+    ("e", [0., 203.57, 18.9, 32.34]),
+    ("f", [18.9, 203.57, 21.51, 32.34]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn ratios_of_content_boxes_take_sizes_from_stretched_and_own_heights_like_chrome() {
+  // A flex item takes its width from its stretched height, and a grid item with a height keeps it. A cell with
+  // percent padding gives its column only its width, and a turned grid gives its used tracks.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('ratio.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            console.log('TRACKS ' + await run("['gridTemplateColumns', 'gridTemplateRows'].map(name => getComputedStyle(document.getElementById('g'))[name]).join(' / ')"));
+            "#
+    ),
+    &[(
+      "ratio.html",
+      "<body style='margin:0;font:14px/1.4 Helvetica'><style>.r{aspect-ratio:2;padding:10px;border:5px solid}</style><div class=w>\
+         <div style='display:flex;height:80px'><div class=r id=a></div><div class=r id=b style='width:60px'></div></div>\
+         <div style='display:grid;grid-template-columns:200px;align-items:start'>\
+         <div class=r id=c style='height:30px;justify-self:start;padding:4px 20px'></div></div>\
+         <table style='width:300px'><tr><td id=d style='width:60px;padding:0 10%'>cell</td><td id=e>c2</td></tr></table>\
+         <div id=g style='display:grid;height:150px;width:300px;writing-mode:vertical-rl;grid-template-columns:1fr 1fr;\
+         grid-template-rows:50px 1fr'><div>a</div><div>b</div></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", [0., 0., 130., 80.]),
+    ("b", [130., 0., 90., 80.]),
+    ("c", [0., 80., 110., 48.]),
+    ("d", [2., 130., 60., 21.59]),
+    ("e", [64., 130., 234., 21.59]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
+  assert!(text.contains("TRACKS 75px 75px / 50px 250px"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn a_box_with_a_ratio_takes_its_new_content_height_after_a_padding_change() {
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('ratio.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            await run("for (const el of document.querySelectorAll('.r')) el.style.padding = '4px 20px'");
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "ratio.html",
+      "<body style='margin:0;font:14px/1.4 Helvetica'><style>.r{aspect-ratio:2;padding:10px;border:5px solid}</style><div class=w>\
+         <div style='display:grid;grid-template-columns:200px;align-items:start'>\
+         <div class=r id=a style='box-sizing:border-box;width:100px'>text taller than ratio</div></div>\
+         <div class=r id=b style='width:100px'>text that is taller than ratio</div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [("a", [0., 0., 100., 96.38]), ("b", [0., 96.38, 150., 68.])];
+  assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn turned_grid_items_cells_controls_and_absolute_boxes_take_their_sizes_like_chrome() {
+  // A turned item shrinks to a fixed area, a cell has no ratio, a control adds its padding once, and an absolute
+  // box takes its width from its insets' height, or the height of its ratio from its insets' width.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('boxes.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "boxes.html",
+      "<body style='margin:0;font:14px/1.4 Helvetica'><style>.r{aspect-ratio:2;padding:10px;border:5px solid}</style><div class=w>\
+         <div style='display:grid;grid-template-columns:60px 60px;grid-template-rows:50px'>\
+         <div id=a style='writing-mode:vertical-rl'>a long vertical text that does not fit</div></div>\
+         <table style='border-spacing:0'><tr><td class=r id=b style='width:100px'>b</td>\
+         <td id=c style='aspect-ratio:2;width:100px'>c</td></tr></table>\
+         <input class=r id=d><textarea class=r id=e style='width:100px'></textarea>\
+         <div style='position:relative;height:120px;width:600px'><div class=r id=f style='position:absolute;left:0;top:0;bottom:0'></div>\
+         <div class=r id=g style='position:absolute;left:300px;right:0;top:0;bottom:0'></div></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", [0., 0., 60., 50.]),
+    ("b", [0., 50., 130., 49.59]),
+    ("c", [130., 50., 102., 49.59]),
+    ("d", [0., 125.59, 169., 99.5]),
+    ("e", [169., 99.59, 130., 80.]),
+    ("f", [0., 225.09, 210., 120.]),
+    ("g", [300., 225.09, 300., 165.]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn border_boxes_with_a_ratio_grow_to_their_content_and_collapsed_cells_share_borders_like_chrome() {
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('ratio.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "ratio.html",
+      "<body style='margin:0;font:14px/1.4 Helvetica'><style>.q{aspect-ratio:3;width:90px;box-sizing:border-box;\
+         padding:5px 12px;border:2px solid}</style><div class=w>\
+         <div class=q id=a>text that is much taller than the ratio of this box</div>\
+         <div class=q id=b style='overflow:hidden'>text that is much taller than the ratio of this box</div>\
+         <div style='display:flex;align-items:flex-start'><div class=q id=c>text that is much taller than the ratio</div></div>\
+         <table style='border-collapse:collapse'><tr><td id=d style='width:60px;padding:5px 12px;border:2px solid'>x</td>\
+         <td id=e style='width:40px;padding:6px 10%;border:3px solid'>y</td></tr></table></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  // A collapsed cell gives its column half of the borders it shares, and no percent padding.
+  let expected = [
+    ("a", [0., 0., 90., 131.56]),
+    ("b", [0., 131.56, 90., 30.]),
+    ("c", [0., 161.56, 90., 92.38]),
+    ("d", [1., 255.44, 86.5, 34.59]),
+    ("e", [87.5, 255.44, 43., 34.59]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn turned_boxes_take_the_sizes_that_layout_gives_their_frame_like_chrome() {
+  // Layout lays out the box in the frame with the axes swapped: a stretched item keeps its max size, and a size of
+  // its own wins over its area.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('turned.html');
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "turned.html",
+      "<body style='margin:0;font:14px/1.4 Helvetica'><style>.r{writing-mode:vertical-rl}</style><div class=w>\
+         <div style='display:grid;width:400px;grid-template-columns:repeat(3,auto)'>\
+         <div class=r id=a style='height:60px'>long vertical text that wraps</div><div id=b>h</div>\
+         <div class=r id=c style='max-height:40px'>max h vertical words</div></div>\
+         <div class=r id=d style='height:100px'>v <div id=e style='writing-mode:horizontal-tb'>horiz in</div></div>\
+         <div style='display:grid;grid-template-columns:200px;grid-template-rows:150px'>\
+         <div class=r id=f style='height:90px'>own height wins</div></div>\
+         <div style='display:flex;align-items:flex-start'><div class=r id=g>flex item text</div>\
+         <div class=r id=h style='width:50px'>wide</div></div></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  let expected = [
+    ("a", [0., 0., 163.39, 60.]),
+    ("c", [256.2, 0., 143.8, 40.]),
+    ("d", [0., 60., 64.73, 100.]),
+    ("f", [0., 160., 200., 90.]),
+    ("g", [0., 310., 19.59, 78.59]),
+    ("h", [19.59, 310., 50., 28.8]),
+  ];
+  assert!(near(&rects, &expected), "{text}");
 }

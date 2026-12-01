@@ -302,7 +302,8 @@ pub(super) fn client(
       0.,
       0.,
       0.,
-      units.font.zoom
+      units.font.zoom,
+      0.
     ]));
   }
   if tag.starts_with('#')
@@ -325,7 +326,8 @@ pub(super) fn client(
       0.,
       0.,
       1.,
-      units.font.zoom
+      units.font.zoom,
+      0.
     ]));
   }
   let shared = style::role(&computed, id) == style::CELL
@@ -353,6 +355,8 @@ pub(super) fn client(
   let bars = (state.geometry.scroll.get(&id)).map_or([0.; 4], |handle| {
     crate::render::paint::scrollbar::room(style, computed.extras(id), units, handle, true)
   });
+  // Warning: `dom.js` takes the band from the client height for the scroll height.
+  let band = crate::render::layout::size::band(doc, &computed, id).unwrap_or(0.);
   // Like offsetWidth, client sizes ignore transforms, so a transformed box takes its layout size,
   // and the shift from its bounds to its own untransformed corner.
   let transformed = state.geometry.mirror.is_transformed(id);
@@ -398,7 +402,8 @@ pub(super) fn client(
     shift[0],
     shift[1],
     0.,
-    units.font.zoom
+    units.font.zoom,
+    band
   ]))
 }
 

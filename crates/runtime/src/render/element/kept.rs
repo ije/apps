@@ -24,6 +24,8 @@ pub(crate) enum Query {
   Block(u32),
   Scroll(u32),
   Width(u32),
+  // The grid area of an item in the last layout.
+  Area(u32),
   Track(u32, u8),
   Baselines(u32),
   Atom(u32),
@@ -32,6 +34,8 @@ pub(crate) enum Query {
   Boxless(u32),
   RowFill,
   Collapse,
+  // The row, row group, spans and caption side of an item of a table.
+  Lane,
   Value(u32),
   Viewport,
   Theme,
@@ -52,6 +56,7 @@ impl Query {
       Query::Block(node) => Query::Block(at(node)?),
       Query::Scroll(node) => Query::Scroll(at(node)?),
       Query::Width(node) => Query::Width(at(node)?),
+      Query::Area(node) => Query::Area(at(node)?),
       Query::Backdrop(node) => Query::Backdrop(at(node)?),
       Query::Track(node, axis) => Query::Track(at(node)?, axis),
       Query::Baselines(node) => Query::Baselines(at(node)?),
@@ -76,6 +81,7 @@ impl Query {
         | Query::Block(_)
         | Query::Scroll(_)
         | Query::Width(_)
+        | Query::Area(_)
         | Query::Track(..)
         | Query::Baselines(_)
         | Query::Atom(_)
@@ -101,6 +107,10 @@ pub(crate) struct Patch {
   pub(crate) container: [f32; 2],
   pub(crate) slot: Option<([f32; 4], super::super::layout::grid::Grid)>,
   pub(crate) flex_parent: bool,
+  pub(crate) grid_parent: bool,
+  pub(crate) area: bool,
+  pub(crate) sized_parent: bool,
+  pub(crate) sized_area: bool,
   pub(crate) columned: bool,
   pub(crate) space: bool,
   pub(crate) perspective: Option<(f32, String)>,
@@ -118,12 +128,14 @@ pub(crate) struct Kept {
   pub(crate) reads: Box<[Read]>,
   pub(super) ancestors: super::Path,
   pub(super) epoch: std::cell::Cell<u64>,
-  // The call drops a height that the style doesn't read, but a build in place needs it: a stretched image
-  // takes its width from it.
-  pub(super) containing: std::cell::Cell<[f32; 2]>,
+  // The call drops what the style doesn't read, but a build in place needs it: a stretched image takes its width
+  // from the height. Then the container size.
+  pub(super) containing: std::cell::Cell<[[f32; 2]; 2]>,
   pub(crate) culled: bool,
   // The cell of a grid item, so it can build in place.
   pub(super) slot: Option<([f32; 4], super::super::layout::grid::Grid)>,
+  // Warning: the outer box of a turned box has another key than the element.
+  pub(super) key: renderer::NodeKey,
   #[cfg(debug_assertions)]
   pub(crate) print: u64,
   // The print that the records around hold. It stays when the box builds in place.
@@ -150,6 +162,10 @@ pub(crate) struct Call {
   pub(super) containing: [f32; 2],
   pub(super) container: [f32; 2],
   pub(super) flex_parent: bool,
+  pub(super) grid_parent: bool,
+  pub(super) area: bool,
+  pub(super) sized_parent: bool,
+  pub(super) sized_area: bool,
   pub(super) columned: bool,
   pub(super) space: bool,
   pub(super) cell: Option<(bool, bool, u64)>,

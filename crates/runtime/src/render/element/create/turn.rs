@@ -2,8 +2,7 @@ use super::super::kept::{Query, hashed};
 use super::super::margin::definite_height;
 use super::cx::{Cx, Turn};
 use crate::css::properties::Prop;
-use crate::render::layout::grid::intrinsic::frame_size;
-use crate::render::layout::size::{layout_ceil, turned};
+use crate::render::layout::size::turned;
 use renderer::{Corners, Length, Radii, point};
 
 /// The turned layout of a box whose writing mode is orthogonal to the one of its parent.
@@ -25,6 +24,7 @@ pub(super) fn turn(
   };
   let definite = definite_height(build.doc, build.styles, cx.parent);
   build.log(Query::Definite(cx.id as u32), 0, hashed(definite));
+  let definite = definite == Some(true);
   let length = |prop, axis: usize| {
     style
       .get(prop)
@@ -32,57 +32,44 @@ pub(super) fn turn(
       .and_then(|value| units.resolve(value, containing[axis]))
       .map(|value| value.max(0.) + sides[axis])
   };
-  let clamp = |value: f32, [min, max]: [Prop; 2], axis| {
-    value
-      .min(length(max, axis).unwrap_or(f32::INFINITY))
-      .max(length(min, axis).unwrap_or(0.))
-  };
-  let area = cx
-    .slot
-    .as_ref()
-    .map(|([_, _, width, height], _)| [*width, *height]);
   let outer = [margin[1] + margin[3], margin[0] + margin[2]];
-  let stretched = |axis: usize| match area {
-    Some(area) => Some(area[axis] - outer[axis]),
-    None => (cx.stretches(axis) && (axis == 0 || definite)).then(|| containing[axis] - outer[axis]),
+  // The room of the lines is the size of the containing block across its own lines where that is definite, or else
+  // the size of the viewport along the lines.
+  let vertical = style
+    .get(Prop::WRITING_MODE)
+    .is_some_and(|value| !value.starts_with("horizontal"));
+  let fixed = match vertical {
+    true => definite,
+    false => (cx.parent).is_some_and(|parent| {
+      (build.styles.values[parent].get(Prop::WIDTH))
+        .is_some_and(|value| value != "auto" && !value.contains('%'))
+    }),
   };
-  let frame = |inline| {
-    frame_size(
-      build.doc,
-      cx.id,
-      build.styles,
-      inline,
-      build.text,
-      &mut build.measured.borrow_mut(),
-    )
-  };
-  let room = match definite {
+  let room = match fixed {
     true => containing[1] - outer[1],
-    false => units.viewport[1],
+    false => units.viewport[usize::from(vertical)],
   };
-  let inline = length(Prop::HEIGHT, 1)
-    .or_else(|| stretched(1))
-    .unwrap_or_else(|| frame(None)[0].min(room));
-  let inline = clamp(inline, [Prop::MIN_HEIGHT, Prop::MAX_HEIGHT], 1);
-  let block = length(Prop::WIDTH, 0)
-    .or_else(|| stretched(0))
-    .unwrap_or_else(|| frame(Some(inline))[1]);
-  let block = clamp(block, [Prop::MIN_WIDTH, Prop::MAX_WIDTH], 0);
-  let ceil = |size| layout_ceil(size, build.pixel_ratio);
+  let sizes = |[size, min, max]: [Prop; 3], axis| [size, min, max].map(|prop| length(prop, axis));
   Some(Turn {
     clockwise,
-    inline: ceil(inline),
-    block: ceil(block),
+    inline: sizes([Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT], 1),
+    block: sizes([Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH], 0),
+    room,
   })
 }
 
-/// Gives the box of a turned layout the sizes, corners and shadows of its frame.
+/// Gives the box of a turned layout the sizes of its style along and across its lines, and the corners and shadows
+/// of its frame.
 pub(super) fn turn_style(style: &mut renderer::Style, turn: &Turn) {
-  style.size.width = renderer::px(turn.inline).into();
-  style.size.height = renderer::px(turn.block).into();
-  style.min_size = Default::default();
-  style.max_size = Default::default();
+  let length = |size: Option<f32>| size.map_or(Length::Auto, |size| renderer::px(size).into());
+  [style.size.width, style.min_size.width, style.max_size.width] = turn.inline.map(length);
+  [
+    style.size.height,
+    style.min_size.height,
+    style.max_size.height,
+  ] = turn.block.map(length);
   style.aspect_ratio = None;
+  style.content_box = false;
   style.corner_radii = turn_corners(std::mem::take(&mut style.corner_radii), turn.clockwise);
   for shadow in &mut style.box_shadow {
     let [x, y] = [shadow.offset.x, shadow.offset.y];

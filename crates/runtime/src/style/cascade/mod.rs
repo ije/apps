@@ -34,7 +34,8 @@ pub(super) mod scope;
 mod shadow;
 mod sheets;
 mod table;
-pub(crate) use table::{Slots, span};
+pub(crate) use renderer::Slots;
+pub(crate) use table::{section, sections, span, table_rows};
 mod used_values;
 
 pub(crate) use computed::Used;

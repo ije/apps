@@ -150,6 +150,7 @@ pub(crate) fn intrinsic(
   text: &renderer::TextSystem,
   measured: &mut Measurements,
 ) -> [f32; 4] {
+  renderer::count!(Intrinsic);
   if let Some((parent, index)) = pseudo_item(id) {
     return pseudo_size(
       doc,
@@ -167,47 +168,24 @@ pub(crate) fn intrinsic(
   if let Some(value) = measured.size((key.0, key.1, key.2, false)) {
     return value;
   }
+  renderer::count!(Misses);
+  // Layout gives a turned box its sizes, and its style is the guess until then.
   if super::super::size::turned(doc, styles, id).is_some() {
     let units = &styles.lengths[id];
+    let style = &styles.values[id];
     let base = width.unwrap_or(0.);
-    let margin = units.edges(&styles.values[id], css::properties::MARGIN, base);
-    let [across, along] = [margin[1] + margin[3], margin[0] + margin[2]];
-    let [widest, _] = frame_size(doc, id, styles, None, text, measured);
-    let inline = widest.min(units.viewport[1]);
-    let [_, block] = frame_size(doc, id, styles, Some(inline), text, measured);
-    let result = [
-      block + across,
-      block + across,
-      block + across,
-      inline + along,
-    ];
+    let margin = units.edges(style, css::properties::MARGIN, base);
+    let [width, height] = [Prop::WIDTH, Prop::HEIGHT].map(|prop| {
+      (style.get(prop))
+        .and_then(|value| units.resolve(value, base))
+        .unwrap_or(0.)
+    });
+    let block = width + margin[1] + margin[3];
+    let result = [block, block, block, height + margin[0] + margin[2]];
     measured.set_size((key.0, key.1, key.2, false), result);
-    let own = |value: f32| [value.max(0.), value.min(0.)];
-    measured.set_margins(key, [own(margin[0]), own(margin[2])]);
     return result;
   }
   measure(doc, id, styles, width, height, text, measured, key)
-}
-
-// Marks the measures of a turned box in the frame of its layout, apart from those on the page.
-const FRAME: u32 = u32::MAX - 1;
-
-/// The width of the lines of a turned box and its height across them, as border box sizes: the widest without an
-/// `inline` size, and for that size.
-pub(crate) fn frame_size(
-  doc: &Document,
-  id: usize,
-  styles: &ComputedStyles,
-  inline: Option<f32>,
-  text: &renderer::TextSystem,
-  measured: &mut Measurements,
-) -> [f32; 2] {
-  let key = (id, inline.map(f32::to_bits), Some(FRAME));
-  let [_, widest, _, height] = match measured.size((key.0, key.1, key.2, false)) {
-    Some(value) => value,
-    None => measure(doc, id, styles, inline, None, text, measured, key),
-  };
-  [widest, height]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +199,7 @@ fn measure(
   measured: &mut Measurements,
   key: (usize, Option<u32>, Option<u32>),
 ) -> [f32; 4] {
+  renderer::count!(Measures);
   let node = &doc.nodes[id];
   let style = &styles.values[id];
   let units = &styles.lengths[id];
@@ -241,28 +220,15 @@ fn measure(
   }
   let measuring = measured.depth.replace((id, depth));
   let base = width.unwrap_or(0.);
-  let turn = match key.2 == Some(FRAME) {
-    true => super::super::size::turned(doc, styles, id),
-    false => None,
-  };
   let edges = || {
-    let edges = [
+    [
       units.edges(style, css::properties::PADDING, base),
       units.edges(style, css::properties::MARGIN, base),
       units.borders(style, base),
-    ];
-    match turn {
-      // The margins of a turned box stay on the page.
-      Some(clockwise) => {
-        let [padding, _, border] = edges;
-        let sides = |sides| super::super::size::turn_sides(sides, clockwise);
-        [sides(padding), [0.; 4], sides(border)]
-      }
-      None => edges,
-    }
+    ]
   };
   let [padding, margin, border] = match &mut measured.edges {
-    Some(memo) if turn.is_none() => *memo
+    Some(memo) => *memo
       .entry((std::rc::Rc::as_ptr(style), base.to_bits()))
       .or_insert_with(edges),
     _ => edges(),
@@ -287,16 +253,13 @@ fn measure(
     });
   let keywords = std::cell::Cell::new([false; 2]);
   let sizes = |props: [Prop; 3], base: Option<f32>| {
-    let axis = usize::from((props[0] == Prop::HEIGHT) != turn.is_some());
+    let axis = usize::from(props[0] == Prop::HEIGHT);
     props.map(|prop| {
       let value = style
         .get(prop)
         .filter(|_| !(sizeless && matches!(prop, Prop::WIDTH | Prop::HEIGHT)))
         .filter(|v| !matches!(*v, "auto" | "none"))?;
       if keyword(value) {
-        if turn.is_some() {
-          return None;
-        }
         let mut axes = keywords.get();
         axes[axis] = true;
         keywords.set(axes);
@@ -314,11 +277,8 @@ fn measure(
       .min(max.unwrap_or(f32::INFINITY))
       .max(min.unwrap_or(0.))
   };
-  let mut horizontal = [Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH];
-  let mut upright = [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT];
-  if turn.is_some() {
-    std::mem::swap(&mut horizontal, &mut upright);
-  }
+  let horizontal = [Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH];
+  let upright = [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT];
   let mut fixed = sizes(horizontal, None);
   let mut used = sizes(horizontal, width);
   // Content-sized widths measure the content without a width first.
@@ -364,7 +324,7 @@ fn measure(
         .get(prop)
         .is_some_and(|v| !matches!(v, "visible" | "clip"))
     });
-  let bars = match turn.is_none() && scrolls {
+  let bars = match scrolls {
     true => {
       let extras = styles.extras(id);
       let handle = Default::default();
@@ -460,7 +420,7 @@ fn measure(
         let width = available.unwrap_or(0.);
         [width, width / ratio]
       }
-      _ => [width.unwrap_or(24.), height.unwrap_or(24.)],
+      _ => [width.unwrap_or(300.), height.unwrap_or(150.)],
     };
     content = [width, width, height];
   } else if super::super::size::text_field(node, style) {
@@ -763,6 +723,11 @@ fn measure(
       .into_iter()
       .any(|name| style.get(name).is_some_and(|v| v.starts_with("subgrid")))
   {
+    #[cfg(debug_assertions)]
+    assert!(
+      cfg!(test) || std::env::var_os("APPS_GRID_ORACLE").is_some(),
+      "grid {id} measures at build time"
+    );
     // Without rows, only the columns are laid out, and the rows and captions are 0.
     let mut extent = |width: Option<f32>, height: Option<f32>, rows: bool| {
       let bits = if rows {
@@ -852,7 +817,10 @@ fn measure(
     }
     let made: Vec<bool> = match flex {
       true => (node.children.iter())
-        .map(|&child| doc.nodes[child].tag != "#text" || measured.text_item(doc, child, preserve))
+        .map(|&child| {
+          !matches!(doc.nodes[child].tag.as_str(), "#text" | "br")
+            || measured.text_item(doc, child, preserve)
+        })
         .collect(),
       false => Vec::new(),
     };
@@ -866,6 +834,7 @@ fn measure(
             true => made[at],
             false => preserve || !doc.nodes[child].text.trim_ascii().is_empty(),
           }
+        || flex && doc.nodes[child].tag == "br" && !made[at]
         || doc.nodes[child].tag == "#text"
           && node.tag == "details"
           && !node.attrs.contains_key("open")
@@ -1513,7 +1482,6 @@ fn measure(
   ];
   // A max-width below the max-content width wraps the content.
   if width.is_none()
-    && turn.is_none()
     && bounds[1][0].is_none()
     && max < content[1]
     && natural.is_none()
@@ -1665,7 +1633,7 @@ pub(super) fn first_baseline(
     let own = &styles.values[child];
     match doc.nodes[child].tag.as_str() {
       "#comment" => false,
-      "#text" if flex || grid => measured.text_item(doc, child, preserve),
+      "#text" | "br" if flex || grid => measured.text_item(doc, child, preserve),
       "#text" => preserve || !doc.nodes[child].text.trim_ascii().is_empty(),
       _ => {
         own.get(Prop::DISPLAY) != Some("none")

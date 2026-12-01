@@ -45,6 +45,13 @@ pub(crate) fn layout(
   measured: &mut Measurements,
   rows: bool,
 ) -> Grid {
+  renderer::count!(Grids);
+  // Warning: only the debug oracle and its tests lay out grids at build time.
+  #[cfg(debug_assertions)]
+  assert!(
+    cfg!(test) || std::env::var_os("APPS_GRID_ORACLE").is_some(),
+    "grid {id} lays out at build time"
+  );
   use Sizing::*;
   let style = &styles.values[id];
   let units = &styles.lengths[id];
@@ -357,17 +364,15 @@ pub(crate) fn layout(
         .is_some_and(|value| !matches!(value, "none" | "normal"))
     })
   };
-  let mut children: Vec<(usize, Item)> =
-    (shown(0).then_some(!(id * 2)).into_iter())
-      .chain(
-        doc.nodes[id].children.iter().copied().filter(|&child| {
-          doc.nodes[child].tag != "#text" || measured.text_item(doc, child, false)
-        }),
-      )
-      .chain(shown(1).then_some(!(id * 2 + 1)))
-      .map(|child| (child, read(child)))
-      .filter(|(_, item)| item.flowed)
-      .collect();
+  let mut children: Vec<(usize, Item)> = (shown(0).then_some(!(id * 2)).into_iter())
+    .chain(doc.nodes[id].children.iter().copied().filter(|&child| {
+      !matches!(doc.nodes[child].tag.as_str(), "#text" | "br")
+        || measured.text_item(doc, child, false)
+    }))
+    .chain(shown(1).then_some(!(id * 2 + 1)))
+    .map(|child| (child, read(child)))
+    .filter(|(_, item)| item.flowed)
+    .collect();
   if table {
     // Captions and header rows go first and footer rows last, whatever their place in the DOM.
     children.sort_by_key(|&(child, item)| {

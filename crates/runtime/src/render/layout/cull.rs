@@ -31,6 +31,11 @@ pub(crate) const PINNED: u32 = 262144;
 // The box, or a box in it, confines what uncullable boxes in it paint, so it can become a spacer. Its place then holds
 // while none of the boxes in it changed.
 pub(crate) const CONFINES: u32 = 524288;
+// The box, or a box in it, resolves a value against its containing block at build, so a grid item around it takes
+// the area of its last layout as its containing block.
+pub(crate) const READS_BLOCK: u32 = 1048576;
+// The box, or a box in it, has percent padding or side margins, which the build resolves in pixels outside a grid area.
+pub(crate) const READS_EDGES: u32 = 2097152;
 
 // The revision of the box that its place holds for.
 pub(crate) fn revision(info: Info) -> u64 {
@@ -108,6 +113,182 @@ pub(crate) fn skipping(
   skips(flags, style, id, &layout.measurements, forced)
 }
 
+pub(crate) fn viewed(style: &css::properties::Style) -> bool {
+  (style.iter()).any(|(prop, value)| {
+    let bytes = value.as_bytes();
+    !prop.is_custom()
+      && (css::value::units::reads_viewport(value)
+        || memchr::memchr_iter(b'q', bytes).any(|at| at > 0 && bytes[at - 1] == b'c'))
+  })
+}
+
+// Percent padding and side margins that layout resolves inside a grid item, as they are not read at build there.
+// The tag and pseudo-elements of the box must allow it too (`plain_tag`).
+pub(crate) fn relative_edges(style: &css::properties::Style) -> bool {
+  let is = |prop, values: &[&str]| style.get(prop).is_none_or(|value| values.contains(&value));
+  is(Prop::DISPLAY, &["block", "flow-root", "flex", "grid"])
+    && is(Prop::POSITION, &["static", "relative"])
+    && is(Prop::OVERFLOW_X, &["visible"])
+    && is(Prop::OVERFLOW_Y, &["visible"])
+    && is(Prop::CONTAINER_TYPE, &["normal"])
+    && is(Prop::CONTENT_VISIBILITY, &["visible"])
+    && is(Prop::WRITING_MODE, &["horizontal-tb"])
+    && style
+      .get(Prop::TEXT_INDENT)
+      .is_none_or(|value| !value.contains('%'))
+    // Layout adds the padding to a size of the content box, or measures a content keyword width with it, but the
+    // build adds it to keywords and bounds in pixels.
+    && (style.get(Prop::BOX_SIZING) == Some("border-box")
+      || {
+        let keyword = style
+          .get(Prop::WIDTH)
+          .is_some_and(|value| matches!(value, "min-content" | "max-content" | "fit-content"));
+        [
+          Prop::WIDTH,
+          Prop::MIN_WIDTH,
+          Prop::MAX_WIDTH,
+          Prop::HEIGHT,
+          Prop::MIN_HEIGHT,
+          Prop::MAX_HEIGHT,
+        ]
+        .into_iter()
+        .all(|prop| {
+          style.get(prop).is_none_or(|value| match prop {
+            Prop::WIDTH if keyword => true,
+            Prop::HEIGHT | Prop::MIN_HEIGHT | Prop::MAX_HEIGHT if keyword => {
+              matches!(value, "auto" | "none")
+            }
+            _ => !["min(", "max(", "clamp(", "content", "stretch", "fill"]
+              .iter()
+              .any(|word| value.contains(word)),
+          })
+        })
+      }
+      || (css::properties::PADDING.iter())
+        .all(|&prop| style.get(prop).is_none_or(|value| !value.contains('%'))))
+}
+
+pub(crate) fn plain_tag(tag: &str) -> bool {
+  !tag.starts_with('#')
+    && !replaced(tag)
+    && !matches!(
+      tag,
+      "img"
+        | "svg"
+        | "input"
+        | "textarea"
+        | "select"
+        | "button"
+        | "progress"
+        | "meter"
+        | "fieldset"
+        | "legend"
+        | "details"
+        | "summary"
+        | "audio"
+        | "terminal"
+        | "html"
+        | "body"
+    )
+}
+
+pub(crate) fn reads_block(style: &css::properties::Style) -> bool {
+  let display = style.get(Prop::DISPLAY).unwrap_or("inline");
+  let edges = std::cell::OnceCell::new();
+  // A sticky box takes its insets in pixels. Layout resolves the insets of other boxes against their parent, and
+  // the build against the last layout of another containing block.
+  let positioned = style.get(Prop::POSITION) == Some("sticky");
+  let corners = [
+    Prop::BORDER_TOP_LEFT_RADIUS,
+    Prop::BORDER_TOP_RIGHT_RADIUS,
+    Prop::BORDER_BOTTOM_LEFT_RADIUS,
+    Prop::BORDER_BOTTOM_RIGHT_RADIUS,
+  ];
+  // Warning: this runs for each restyled box, so the value scans come after the cheap tests of the property.
+  (style.iter()).any(|(prop, value)| {
+    let edge = css::properties::PADDING.contains(&prop)
+      || matches!(prop, Prop::MARGIN_LEFT | Prop::MARGIN_RIGHT);
+    // Layout resolves percent widths, and the percent heights of blocks. Plain percentages of a radius are of the
+    // box itself, and the ones of a basis are for layout.
+    let percent = match prop {
+      Prop::HEIGHT | Prop::MIN_HEIGHT | Prop::MAX_HEIGHT => display.starts_with("inline"),
+      Prop::MARGIN_TOP
+      | Prop::MARGIN_BOTTOM
+      | Prop::TEXT_INDENT
+      | Prop::ROW_GAP
+      | Prop::COLUMN_GAP
+      | Prop::SHAPE_MARGIN
+      | Prop::SHAPE_OUTSIDE => true,
+      _ => {
+        edge
+          || positioned && css::properties::INSETS.contains(&prop)
+          || (corners.contains(&prop) || prop == Prop::FLEX_BASIS) && value.contains('(')
+      }
+    };
+    // Warning: the build of a box with a size of its content box reads its padding in pixels, also where layout
+    // resolves that padding.
+    percent
+      && value.contains('%')
+      && (!edge
+        || *edges.get_or_init(|| {
+          !relative_edges(style)
+            || style.get(Prop::BOX_SIZING) != Some("border-box")
+              && (css::properties::PADDING.iter())
+                .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%')))
+              && [
+                Prop::WIDTH,
+                Prop::MIN_WIDTH,
+                Prop::MAX_WIDTH,
+                Prop::HEIGHT,
+                Prop::MIN_HEIGHT,
+                Prop::MAX_HEIGHT,
+              ]
+              .into_iter()
+              .any(|prop| style.get(prop).is_some_and(|value| !matches!(value, "auto" | "none")))
+        }))
+      || matches!(
+        prop,
+        Prop::WIDTH
+          | Prop::MIN_WIDTH
+          | Prop::MAX_WIDTH
+          | Prop::HEIGHT
+          | Prop::MIN_HEIGHT
+          | Prop::MAX_HEIGHT
+          | Prop::FLEX_BASIS
+      ) && ["content", "calc-size", "stretch", "-webkit-fill"]
+        .iter()
+        .any(|keyword| value.contains(keyword))
+      // Warning: the build resolves percentages in pixels in math functions other than `calc()`, and other than
+      // `min()`, `max()` and `clamp()` of sizes.
+      || {
+        let names: &[&str] = match prop {
+          Prop::WIDTH
+          | Prop::MIN_WIDTH
+          | Prop::MAX_WIDTH
+          | Prop::HEIGHT
+          | Prop::MIN_HEIGHT
+          | Prop::MAX_HEIGHT => &["calc", "min", "max", "clamp"],
+          _ if css::properties::INSETS.contains(&prop) => &["calc"],
+          _ => &[],
+        };
+        !names.is_empty()
+          && value.contains('%')
+          && (value.split('(').rev().skip(1))
+            .any(|head| !names.iter().any(|name| head.ends_with(name)))
+      }
+  }) || display.ends_with("grid")
+    && style
+      .get(Prop::ASPECT_RATIO)
+      .is_some_and(|value| value != "auto")
+    // A new size container takes the size of its containing block for its queries.
+    || style
+      .get(Prop::CONTAINER_TYPE)
+      .is_some_and(|value| matches!(value, "size" | "inline-size"))
+    || [Prop::COLUMN_COUNT, Prop::COLUMN_WIDTH]
+      .into_iter()
+      .any(|prop| style.get(prop).is_some_and(|value| value != "auto"))
+}
+
 pub(crate) fn reads_height(style: &css::properties::Style) -> bool {
   [
         Prop::HEIGHT,
@@ -125,8 +306,10 @@ pub(crate) fn reads_height(style: &css::properties::Style) -> bool {
     .into_iter()
     .any(|prop| {
         style.get(prop).is_some_and(|value| {
-            value.contains('%')
+            // Layout resolves a plain percentage of a basis.
+            value.contains('%') && !(prop == Prop::FLEX_BASIS && !value.contains('('))
                 || value.starts_with("calc-size(")
+                || value.contains("content")
                 || matches!(value, "stretch" | "-webkit-fill-available")
         })
     })
@@ -156,10 +339,11 @@ pub(crate) struct Cull {
   pub(crate) info: Vec<Info>,
   pub(crate) placed: Vec<(u64, [f32; 2], [f32; 4])>,
   pub(crate) widths: rustc_hash::FxHashMap<usize, [f32; 2]>,
-  pub(crate) off: bool,
   pub(crate) enabled: bool,
   pub(crate) frame: [f32; 4],
   pub(crate) resized: bool,
+  pub(crate) resizing: Option<std::time::Instant>,
+  pub(crate) since: u64,
   pub(crate) offsets: rustc_hash::FxHashMap<usize, renderer::Point<renderer::Pixels>>,
   pub(crate) visible: Vec<bool>,
   pub(crate) walk: crate::dom::Walk,
@@ -185,7 +369,29 @@ pub(crate) struct Cull {
   pub(crate) subtrees: Subtrees,
   pub(crate) scrolled: rustc_hash::FxHashMap<usize, f32>,
   pub(crate) reskipped: bool,
+  pub(crate) spaced: rustc_hash::FxHashMap<usize, Spaced>,
+  pub(crate) woke: rustc_hash::FxHashSet<usize>,
 }
+
+// Warning: the tree no longer has the boxes that a spacer stands for, so their sizes, and the styles that a grid reads
+// of an item, stay here.
+#[derive(Default)]
+pub(crate) struct Spaced {
+  pub(crate) sizes: [f32; 10],
+  pub(crate) item: Option<Rc<Item>>,
+  pub(crate) missed: Rc<std::cell::Cell<u8>>,
+  // A hash of what the last spacer of the item got, so a build that would make the same spacer keeps it.
+  pub(crate) built: u64,
+}
+
+pub(crate) type Item = (
+  Option<Rc<renderer::GridCell>>,
+  [renderer::Edges<renderer::Length>; 2],
+  renderer::Edges<renderer::Pixels>,
+  [renderer::Size<renderer::Length>; 3],
+  renderer::Point<renderer::Overflow>,
+  [Option<renderer::AlignItems>; 2],
+);
 
 pub(crate) type Subtrees = (u64, rustc_hash::FxHashMap<usize, Vec<usize>>);
 
@@ -195,6 +401,9 @@ impl Cull {
     self.placed.shrink_to_fit();
     self.walk = Default::default();
     self.parents = Vec::new();
+    self.spaced.retain(|&id, _| id < len);
+    self.spaced.shrink_to_fit();
+    self.woke.retain(|&id| id < len);
     self.cells = Vec::new();
     self.kinds = Vec::new();
     self.marked = Vec::new();
@@ -213,6 +422,9 @@ pub(crate) struct Zone {
   pub(crate) bottom: f32,
   pub(crate) clips: Vec<usize>,
   pub(crate) resized: bool,
+  // Warning: a box that this frame built or changed has records of a layout that later passes of the frame can ask
+  // other questions, so it becomes a spacer only from the next frame.
+  pub(crate) since: u64,
 }
 
 impl Zone {
@@ -231,16 +443,19 @@ impl Zone {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Run {
   pub(crate) members: Vec<usize>,
+  pub(crate) tops: Vec<[f32; 2]>,
   pub(crate) top: f32,
   pub(crate) height: f32,
   pub(crate) width: f32,
+  pub(crate) contents: [f32; 10],
   pub(crate) margins: [f32; 2],
   pub(crate) watch: Vec<(usize, f32)>,
   // The clear flow bits of the first block, which the spacer keeps, as clearance places it below floats.
   pub(crate) clear: u8,
 }
 
-pub(crate) fn cosmetic(old: &css::properties::Style, new: &css::properties::Style) -> bool {
+// The property changes only how the box paints.
+pub(crate) fn paints(prop: Prop) -> bool {
   fn rule(prop: Prop) -> bool {
     let name = prop.name();
     prop.is_custom()
@@ -305,11 +520,12 @@ pub(crate) fn cosmetic(old: &css::properties::Style, new: &css::properties::Styl
       .map(|name| rule(Prop::new(name)))
       .collect()
   });
-  let paint = |prop: Prop| {
-    prop
-      .index()
-      .map_or_else(|| rule(prop), |index| PAINT[index])
-  };
+  prop
+    .index()
+    .map_or_else(|| rule(prop), |index| PAINT[index])
+}
+
+pub(crate) fn cosmetic(old: &css::properties::Style, new: &css::properties::Style) -> bool {
   let (mut a, mut b) = (old.iter().peekable(), new.iter().peekable());
   loop {
     let name = match (a.peek().copied(), b.peek().copied()) {
@@ -335,7 +551,7 @@ pub(crate) fn cosmetic(old: &css::properties::Style, new: &css::properties::Styl
         y
       }
     };
-    if !paint(name) {
+    if !paints(name) {
       return false;
     }
   }
@@ -490,15 +706,22 @@ pub(crate) fn flags(
       DEFINITE_SIZE,
     ),
     (reads_height(style), READS_HEIGHT),
+    (reads_block(style), READS_BLOCK),
+    (
+      (css::properties::PADDING.iter())
+        .chain(&[Prop::MARGIN_LEFT, Prop::MARGIN_RIGHT])
+        .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%'))),
+      READS_EDGES,
+    ),
     (skippable(tag, style), SKIPS),
     (
       // Turned boxes take the viewport height as room, and emphasis marks take margins as percentages of its width.
+      // Container units take the viewport without a container.
       turned
         || style
           .get(Prop::TEXT_EMPHASIS_STYLE)
           .is_some_and(|value| value != "none")
-        || (style.iter())
-          .any(|(prop, value)| !prop.is_custom() && css::value::units::reads_viewport(value)),
+        || viewed(style),
       READS_VIEWPORT,
     ),
   ]
@@ -537,7 +760,7 @@ pub(crate) fn member(
   let fits = info.flags & (UNCULLABLE | PLAIN_BLOCK | SHOWN) == PLAIN_BLOCK
     && (!flex || info.flags & DEFINITE_SIZE == 0)
     && (!zone.resized || info.flags & READS_VIEWPORT == 0);
-  if !fits || info.revision == 0 || placed != revision(info) {
+  if !fits || info.revision == 0 || placed != revision(info) || revision(info) >= zone.since {
     return None;
   }
   let [x, y, _, height] = *bounds?;
@@ -570,15 +793,18 @@ pub(crate) fn plan(
     }) {
       Some(run) => {
         run.members.push(child);
+        run.tops.push([y - run.top, height]);
         run.height = y + height - run.top;
         run.width = run.width.max(width);
         run.margins[1] = margins[1];
       }
       None => runs.push(Some(Run {
         members: vec![child],
+        tops: vec![[0., height]],
         top: y,
         height,
         width,
+        contents: [0.; 10],
         margins,
         watch: Vec::new(),
         clear,
@@ -634,14 +860,18 @@ pub(crate) fn lines(
       .filter(|run| open && (top - run.top - run.height - gap).abs() <= 0.5)
     {
       Some(run) => {
+        let at = [top - run.top, bottom - top];
+        run.tops.extend(ids.clone().map(|_| at));
         run.members.extend(ids);
         run.height = bottom - run.top;
       }
       None => runs.push(Some(Run {
+        tops: ids.clone().map(|_| [0., bottom - top]).collect(),
         members: ids.collect(),
         top,
         height: bottom - top,
         width: 0.,
+        contents: [0.; 10],
         margins: [0.; 2],
         watch: Vec::new(),
         clear: 0,
@@ -731,6 +961,53 @@ mod tests {
   }
 
   #[test]
+  fn boxes_read_their_containing_block_where_the_build_resolves_it() {
+    let (doc, styles, id) = page(
+      "<div id=a style='margin:0 10%;padding:5%'></div><div id=i style='width:50%;height:20%'></div>\
+       <div id=b style='padding-left:5%;width:50%'></div><div id=c style='margin-top:10%'></div>\
+       <div id=d style='width:fit-content'></div><span id=e style='display:inline-block;height:50%'></span>\
+       <div id=f style='box-sizing:border-box;padding-left:5%;width:50%'></div>\
+       <div id=g style='overflow:auto;padding:5%'></div><div id=h style='width:10cqw'></div>\
+       <div id=j style='position:absolute;left:50%;top:10%'></div><div id=k style='position:sticky;top:10%'></div>\
+       <div id=l style='--w:50%;background:linear-gradient(red 10%, blue)'></div>\
+       <div id=m style='border-radius:calc(10% + 1px)'></div><div id=n style='border-radius:10%'></div>\
+       <div id=o style='width:round(down, 68%, 10px)'></div><div id=p style='width:min(50%, 100px)'></div>\
+       <div id=q style='position:absolute;left:max(10%, 5px)'></div><div id=r style='position:absolute;left:calc(10% + 5px)'></div>",
+    );
+    for (name, reads) in [
+      ("a", false),
+      ("b", true),
+      ("c", true),
+      ("d", true),
+      ("e", true),
+      ("f", false),
+      ("g", true),
+      ("h", false),
+      ("i", false),
+      ("j", false),
+      ("k", true),
+      ("l", false),
+      ("m", true),
+      ("n", false),
+      ("o", true),
+      ("p", false),
+      ("q", true),
+      ("r", false),
+    ] {
+      let node = id(name);
+      let flags = super::flags(
+        &doc.nodes[node].tag,
+        &styles.values[node],
+        &styles.lengths[node],
+        600.,
+      );
+      assert_eq!(flags & READS_BLOCK != 0, reads, "{name}");
+      assert_eq!(flags & READS_VIEWPORT != 0, name == "h", "{name}");
+      assert_eq!(flags & READS_EDGES != 0, "abfg".contains(name), "{name}");
+    }
+  }
+
+  #[test]
   fn flags_follow_the_box_style() {
     let (doc, styles, id) = page(
       "<style>#s{box-shadow:0 0 0 900px red}#t{box-shadow:0 2px 4px red}</style>\
@@ -773,7 +1050,7 @@ mod tests {
       ("c", UNCULLABLE | OUT_OF_FLOW),
       ("d", OUT_OF_FLOW | HIDDEN),
       ("e", UNCULLABLE | PINNED | PLAIN_BLOCK),
-      ("f", UNCULLABLE | PINNED | PLAIN_BLOCK),
+      ("f", UNCULLABLE | PINNED | PLAIN_BLOCK | READS_BLOCK),
       ("s", UNCULLABLE | PLAIN_BLOCK),
       ("t", PLAIN_BLOCK),
       ("g", UNCULLABLE | PINNED),
@@ -791,7 +1068,7 @@ mod tests {
       ("p", DEFINITE_SIZE | READS_HEIGHT),
       ("q", PLAIN_BLOCK | DEFINITE_SIZE),
       ("r", 0),
-      ("u", PLAIN_BLOCK),
+      ("u", PLAIN_BLOCK | READS_BLOCK),
       ("v", PLAIN_BLOCK),
     ] {
       assert_eq!(flags(name) & !READS_LAST_FRAME, expected, "{name}");
@@ -910,6 +1187,7 @@ mod tests {
       bottom: 600.,
       clips: Vec::new(),
       resized: false,
+      since: u64::MAX,
     };
     let info = Info {
       revision: 7,
@@ -942,6 +1220,7 @@ mod tests {
         bottom: 600.,
         clips: Vec::new(),
         resized: false,
+        since: u64::MAX,
       }
     };
     let bounds = Some(&below);
@@ -1040,6 +1319,7 @@ mod tests {
       bottom: 2400.,
       clips: vec![3],
       resized: false,
+      since: u64::MAX,
     };
     assert_eq!(
       super::member(
@@ -1090,23 +1370,40 @@ mod tests {
       4.,
     );
     assert_eq!(slots, [1, 1, 0, 1, 2, 2, 0, 3]);
-    let run = |members: Vec<usize>, top: f32, height: f32, width: f32, margins: [f32; 2]| {
-      Some(Run {
-        members,
-        top,
-        height,
-        width,
-        margins,
-        watch: Vec::new(),
-        clear: 0,
-      })
-    };
+    let run =
+      |members: Vec<usize>, tops: Vec<[f32; 2]>, top: f32, height: f32, width: f32, margins| {
+        Some(Run {
+          members,
+          tops,
+          top,
+          height,
+          width,
+          contents: [0.; 10],
+          margins,
+          watch: Vec::new(),
+          clear: 0,
+        })
+      };
     assert_eq!(
       runs,
       [
-        run(vec![1, 2, 4], 1000., 78., 310., [0.; 2]),
-        run(vec![5, 6], 2000., 44., 300., [0.; 2]),
-        run(vec![8], 2048., 20., 300., [0.; 2]),
+        run(
+          vec![1, 2, 4],
+          vec![[0., 20.], [24., 30.], [58., 20.]],
+          1000.,
+          78.,
+          310.,
+          [0.; 2]
+        ),
+        run(
+          vec![5, 6],
+          vec![[0., 20.], [24., 20.]],
+          2000.,
+          44.,
+          300.,
+          [0.; 2]
+        ),
+        run(vec![8], vec![[0., 20.]], 2048., 20., 300., [0.; 2]),
       ]
     );
     let spaced: HashMap<usize, ([f32; 4], [f32; 2])> = [
@@ -1130,8 +1427,15 @@ mod tests {
     assert_eq!(
       runs,
       [
-        run(vec![1, 2, 4], 1000., 79., 300., [3., 5.]),
-        run(vec![5], 1090., 20., 300., [3., 5.])
+        run(
+          vec![1, 2, 4],
+          vec![[0., 20.], [30., 20.], [59., 20.]],
+          1000.,
+          79.,
+          300.,
+          [3., 5.]
+        ),
+        run(vec![5], vec![[0., 20.]], 1090., 20., 300., [3., 5.])
       ]
     );
     let (slots, runs) = plan(&children, |_| true, |_| None, 0.);

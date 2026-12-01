@@ -98,11 +98,13 @@ pub(super) fn percentage(value: &str) -> Option<f32> {
     .filter(|v| v.is_finite())
 }
 
-/// A box that lays out in a frame turned by 90 degrees: the size of the frame along and across its lines.
+/// A box that lays out in a frame turned by 90 degrees: its border box sizes along and across its lines, with their
+/// min and max sizes, where its style gives them, and the room of its lines. Layout gives it the other sizes.
 pub(super) struct Turn {
   pub(super) clockwise: bool,
-  pub(super) inline: f32,
-  pub(super) block: f32,
+  pub(super) inline: [Option<f32>; 3],
+  pub(super) block: [Option<f32>; 3],
+  pub(super) room: f32,
 }
 
 /// The edges and sizes of the box, for the stages after its padding, borders and margins are known.
@@ -171,10 +173,13 @@ impl Frame {
       depth,
       ..
     } = *cx;
+    // Layout gives a turned box the sizes that its style doesn't, so its content takes its room and no height.
     if let Some(turn) = &self.turn {
       return [
-        turn.inline - padding[1] - padding[3] - borders[1] - borders[3],
-        turn.block - padding[0] - padding[2] - borders[0] - borders[2],
+        turn.inline[0].unwrap_or(turn.room) - padding[1] - padding[3] - borders[1] - borders[3],
+        turn.block[0].map_or(0., |block| {
+          block - padding[0] - padding[2] - borders[0] - borders[2]
+        }),
       ];
     }
     let mut content = containing;
@@ -200,8 +205,11 @@ impl Frame {
         .filter(|value| !(value.contains("auto") && natural_ratio.is_some()))
         .and_then(aspect_ratio)
       {
-        // Like the layout, the ratio applies to the border box.
-        content[1] = (content[0] + padding[1] + padding[3] + borders[1] + borders[3]) / ratio;
+        // Like the layout, the ratio applies to the box of `box-sizing`.
+        content[1] = match extra == [0.; 2] {
+          true => (content[0] + padding[1] + padding[3] + borders[1] + borders[3]) / ratio,
+          false => content[0] / ratio + padding[0] + padding[2] + borders[0] + borders[2],
+        };
       }
       if let Some(value) = style
         .get(max)
@@ -624,24 +632,74 @@ impl Cx<'_> {
       0,
       hashed(last.map(|size| size.map(f32::to_bits))),
     );
-    let size = last.unwrap_or_else(|| {
-      if atom.pseudo != 0 {
-        return pseudo();
+    let replaced = atom.pseudo == 0 && {
+      let tag = doc.nodes[atom.node].tag.as_str();
+      matches!(tag, "img" | "svg" | "input" | "select" | "textarea") || cull::replaced(tag)
+    };
+    let line = styles.lengths[atom.node].font.lh;
+    let size = match last {
+      Some(size) => size,
+      None if atom.pseudo != 0 => pseudo(),
+      // Grids and tables lay out in the renderer only, so the first layout of a box with one gives its size, in the
+      // same frame.
+      None
+        if !replaced && {
+          let mut pending = vec![atom.node];
+          let mut grid = false;
+          while let Some(node) = pending.pop().filter(|_| !grid) {
+            match styles.values[node].get(Prop::DISPLAY) {
+              Some(display) if display.ends_with("grid") => grid = true,
+              Some("none") => {}
+              _ => pending.extend(&doc.nodes[node].children),
+            }
+          }
+          grid
+        } =>
+      {
+        [0., line, line * 0.8]
       }
-      let [_, max, _, height] = crate::render::layout::grid::intrinsic::intrinsic(
+      None => {
+        let [_, max, _, height] = crate::render::layout::grid::intrinsic::intrinsic(
+          doc,
+          atom.node,
+          styles,
+          Some(containing),
+          None,
+          text,
+          &mut measured.borrow_mut(),
+        );
+        [max, height.max(line), line * 0.8]
+      }
+    };
+    // As in Chrome, an atom gives a box that shrinks to fit the contributions where its percent sizes count as `auto`:
+    // a non-replaced one from layout, and a replaced one from its natural size, with no min-content contribution for
+    // a percent `width` or `max-width`. Other replaced atoms give their used size.
+    let style = match atom.pseudo {
+      0 => &*styles.values[atom.node],
+      pseudo => &styles.generated(self.id).unwrap()[usize::from(pseudo - 1)],
+    };
+    let percent = |prop| style.get(prop).is_some_and(|value| value.contains('%'));
+    let percent = [Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH]
+      .into_iter()
+      .any(percent)
+      .then(|| percent(Prop::WIDTH) || percent(Prop::MAX_WIDTH));
+    let fit = percent.filter(|_| replaced).map(|compressible| {
+      let [min, max, ..] = crate::render::layout::grid::intrinsic::intrinsic(
         doc,
         atom.node,
         styles,
-        Some(containing),
+        None,
         None,
         text,
         &mut measured.borrow_mut(),
       );
-      let line = styles.lengths[atom.node].font.lh;
-      [max, height.max(line), line * 0.8]
+      [if compressible { 0. } else { min }, max]
     });
     crate::render::paint::text::AtomSlot {
       size,
+      fit,
+      percent: percent.is_some(),
+      bound: !replaced,
       align: self.align_of(child),
       at: std::cell::Cell::new(point(px(0.), px(0.))),
     }
@@ -656,8 +714,10 @@ impl Cx<'_> {
     slots: &Rc<[AtomSlot]>,
     padding: [f32; 4],
   ) -> renderer::Node {
-    let Build { styles, view, .. } = *self.build;
-    let id = self.id;
+    let view = self.build.view;
+    // Warning: the room of the line must not bind the size that the hooks read. A box that shrinks to fit its text,
+    // like a cell, gets its room from the atom size of the last frame, so a bound size never grows. An atom with
+    // percent sizes resolves them against the block, and its contributions to the line are in its slot.
     let mut wrapper = renderer::node()
       .absolute()
       .left(px(padding[3]))
@@ -665,23 +725,15 @@ impl Cx<'_> {
       .flex()
       .flex_row();
     wrapper.style().align_items = Some(renderer::AlignItems::Baseline);
-    // A box that shrinks to its atom gives percent sizes of the atom nothing to resolve against.
-    let atom_style = match atom.pseudo {
-      0 => &*styles.values[atom.node],
-      pseudo => &styles.generated(id).unwrap()[usize::from(pseudo - 1)],
-    };
-    let rest = [Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH]
-      .iter()
-      .any(|&prop| {
-        atom_style
-          .get(prop)
-          .is_some_and(|value| value.contains('%'))
-      })
-      .then(Rc::<std::cell::Cell<renderer::Pixels>>::default);
-    wrapper = match &rest {
-      Some(_) => wrapper.right(px(padding[1])),
-      None => wrapper.max_w(renderer::Length::Calc(1., px(-padding[1] - padding[3]))),
-    };
+    let slot = &slots[index];
+    let rest = (slot.percent).then(Rc::<std::cell::Cell<renderer::Pixels>>::default);
+    // An inline-block wraps in the room of the line, and a replaced atom without percent sizes keeps its own size.
+    if rest.is_some() {
+      wrapper = wrapper.right(px(padding[1]));
+    } else if slot.bound {
+      wrapper = wrapper.max_w(renderer::Length::Calc(1., px(-padding[1] - padding[3])));
+    }
+    wrapper.style().atom = slot.bound;
     wrapper = wrapper
       .hooks(crate::render::paint::text::AtomBox {
         slots: slots.clone(),
@@ -731,6 +783,23 @@ impl Cx<'_> {
       [Prop::MARGIN_LEFT, Prop::MARGIN_RIGHT],
       [Prop::MARGIN_TOP, Prop::MARGIN_BOTTOM],
     ][axis];
+    // A grid item stretches with `normal` alignment unless it is replaced.
+    if reader.grid_parent {
+      let [own, items] = [
+        [Prop::JUSTIFY_SELF, Prop::JUSTIFY_ITEMS],
+        [Prop::ALIGN_SELF, Prop::ALIGN_ITEMS],
+      ][axis];
+      let value = (style.get(own).filter(|value| *value != "auto"))
+        .or_else(|| reader.parent(id, items))
+        .unwrap_or("normal");
+      let tag = self.node.tag.as_str();
+      let replaced = cull::replaced(tag) || matches!(tag, "img" | "svg");
+      return !matches!(position, "absolute" | "fixed")
+        && [start, end]
+          .iter()
+          .all(|&prop| style.get(prop) != Some("auto"))
+        && (value == "stretch" || value == "normal" && !replaced);
+    }
     flex_parent
       && reader
         .parent(id, Prop::FLEX_DIRECTION)

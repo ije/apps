@@ -187,6 +187,38 @@ fn slotted_and_part_pseudo_elements_paint_and_query_inner_containers() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn transformed_boxes_far_from_the_window_draw_where_their_transforms_move_them() {
+  // Paint leaves out a transformed box by the place that its transform gives the boxes in it.
+  run_hidden(
+    r#"
+        win.setContentSize(400, 300);
+        await load('page.html');
+        const green = async (x, y) => {
+            const b = (await win.webContents.capturePage({ x, y, width: 1, height: 1 })).toBitmap();
+            return b[1] > 100 && b[0] < 60 && b[2] < 60;
+        };
+        for (const top of [0, 2600, 5000, 0]) {
+            await run(`scrollTo(0, ${top}); 0`);
+            await win.webContents.capturePage();
+            const want = top ? [] : [[40, 40], [230, 40]];
+            for (const [x, y] of [[40, 40], [230, 40]]) {
+                if (await green(x, y) !== want.some(([a, b]) => a === x && b === y)) fail(`at ${top}: ${x},${y} `);
+            }
+        }
+        "#,
+    &[(
+      "page.html",
+      "<body style='margin:0;background:white;height:9000px'>\
+             <div style='position:absolute;left:10px;top:4000px;width:60px;height:60px;background:green;\
+             transform:translateY(-3990px) rotate(10deg)'></div>\
+             <div style='position:absolute;left:200px;top:5000px'><div style='width:60px;height:60px;\
+             background:green;transform:translateY(-4960px) rotate(45deg)'></div></div></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn borders_that_the_interest_area_cut_draw_after_a_scroll_jump() {
   // Debug builds check each copied paint against a fresh one. Rows below a short window are not painted.
   run_hidden(

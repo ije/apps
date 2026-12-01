@@ -73,7 +73,7 @@ pub(super) fn check(
     ..*build
   };
   let start = build.reads.borrow().len();
-  let fresh = create(&shadow, id, containing, container, slot, None);
+  let fresh = renderer::muted!(create(&shadow, id, containing, container, slot, None));
   let depth = build.ancestors.len();
   let set = |reads: &[Read]| {
     let mut set: Vec<_> = reads
@@ -105,16 +105,23 @@ pub(super) fn check(
     now.iter().map(|read| read.0).collect::<Vec<_>>(),
     kept.iter().map(|read| read.0).collect::<Vec<_>>()
   );
-  let print = print(&shadow, printed + 1, &fresh);
+  let field = super::text_field(&build.doc.nodes[id], &build.styles.values[id]);
+  let print = print(&shadow, printed + 1, id.into(), field, &fresh);
   let mut prints = build.prints.borrow_mut();
   assert_eq!(
-    prints[printed], print,
+    prints[printed].1, print,
     "kept box {id} <{tag}> builds otherwise when built again"
   );
   prints.truncate(printed + 1);
 }
 
-pub(super) fn print(build: &Build<'_>, from: usize, child: &Child) -> u64 {
+pub(super) fn print(
+  build: &Build<'_>,
+  from: usize,
+  key: renderer::NodeKey,
+  field: bool,
+  child: &Child,
+) -> u64 {
   use std::hash::Hasher;
   struct Hashed(rustc_hash::FxHasher);
   impl std::fmt::Write for Hashed {
@@ -123,16 +130,39 @@ pub(super) fn print(build: &Build<'_>, from: usize, child: &Child) -> u64 {
       Ok(())
     }
   }
-  let mut hasher = Hashed(Default::default());
-  if let Child::Node(node) = child {
-    let _ = std::fmt::Write::write_fmt(&mut hasher, format_args!("{:?}", node.style_ref()));
+  fn walk(hasher: &mut Hashed, child: &Child, below: &[u64], field: bool) {
+    let Child::Node(node) = child else {
+      return;
+    };
+    let _ = std::fmt::Write::write_fmt(hasher, format_args!("{:?}", node.style_ref()));
+    // Warning: a field builds again on its own when its value changes, after the build that keeps it.
+    if let Some((text, runs)) = node.text_content().filter(|_| !field) {
+      hasher.0.write(text.as_bytes());
+      hasher.0.write_usize(runs.map_or(0, <[_]>::len));
+    }
+    hasher.0.write_usize(node.kids().len());
+    for kid in node.kids() {
+      if let Child::Node(kid) = kid
+        && kid
+          .element_id()
+          .is_some_and(|key| below.binary_search(&key.0).is_ok())
+      {
+        continue;
+      }
+      walk(hasher, kid, below, field);
+    }
   }
+  let mut hasher = Hashed(Default::default());
   hasher.0.write_u64(build.extra.take());
   let mut prints = build.prints.borrow_mut();
-  for print in prints.drain(from..) {
+  let mut below = Vec::with_capacity(prints.len() - from);
+  for (key, print) in prints.drain(from..) {
     hasher.0.write_u64(print);
+    below.push(key.0);
   }
+  below.sort_unstable();
+  walk(&mut hasher, child, &below, field);
   let print = hasher.0.finish();
-  prints.push(print);
+  prints.push((key, print));
   print
 }

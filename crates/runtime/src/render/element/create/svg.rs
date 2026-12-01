@@ -33,6 +33,7 @@ pub(super) fn svg_box(
     ids,
     view,
     flex_parent,
+    grid_parent,
     ..
   } = *reader;
   // Padding and borders, which the drawing doesn't fill.
@@ -95,6 +96,9 @@ pub(super) fn svg_box(
     };
     containing[0] - margins[1] - margins[3] - insets[0] - insets[1]
   };
+  // An item of a grid of the renderer fills its grid area, which is not known yet.
+  let fill =
+    grid_parent && width.is_none() && height.is_none() && ratio.is_some() && frame == [0.; 2];
   let [width, height] = match (width, height, ratio) {
     (None, Some(height), Some(ratio)) => [height * ratio, height],
     (Some(width), None, Some(ratio)) => [width, width / ratio],
@@ -309,7 +313,14 @@ pub(super) fn svg_box(
     );
     state.media.svg_sources.insert(id, source);
   }
-  el = el.w(px(width)).h(px(height));
+  el = match fill {
+    true => {
+      let margins = units.edges(style, css::properties::MARGIN, containing[0]);
+      el.style().aspect_ratio = ratio;
+      el.w(renderer::Length::Calc(1., px(-margins[1] - margins[3])))
+    }
+    false => el.w(px(width)).h(px(height)),
+  };
   // As in Chrome, an `<svg>` with `overflow: visible` paints outside its box.
   let spill = [Prop::OVERFLOW_X, Prop::OVERFLOW_Y]
     .into_iter()

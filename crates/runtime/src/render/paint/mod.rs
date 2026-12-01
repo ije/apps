@@ -15,38 +15,30 @@ use std::{cell::Cell, rc::Rc};
 
 pub(crate) struct Turned {
   clockwise: bool,
-  block: f32,
-  inline: f32,
   matrix: Cell<crate::css::value::transform::Matrix>,
 }
 
 impl Turned {
-  pub(crate) fn node(child: Child, clockwise: bool, block: f32, inline: f32) -> renderer::Node {
-    let mut style = renderer::Style {
-      position: renderer::Position::Absolute,
-      ..Default::default()
-    };
-    style.size.width = px(block).into();
-    style.size.height = px(inline).into();
+  pub(crate) fn node(child: Child, clockwise: bool) -> renderer::Node {
     let mut node = renderer::node().child(child).hooks(Turned {
       clockwise,
-      block,
-      inline,
       matrix: Cell::new(crate::css::value::transform::IDENTITY),
     });
-    *node.style() = style;
+    node.style().position = renderer::Position::Absolute;
     node
   }
 
-  fn matrix(&self, origin: Point<Pixels>) -> crate::css::value::transform::Matrix {
-    let [x, y] = [f32::from(origin.x), f32::from(origin.y)];
+  // The frame is as wide as the box in it is tall.
+  fn matrix(&self, bounds: Rect<Pixels>) -> crate::css::value::transform::Matrix {
+    let [x, y] = [f32::from(bounds.origin.x), f32::from(bounds.origin.y)];
+    let [block, inline] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
     let mut m = crate::css::value::transform::IDENTITY;
     if self.clockwise {
       [m[0], m[1], m[4], m[5]] = [0., 1., -1., 0.];
-      [m[12], m[13]] = [x + self.block + y, y - x];
+      [m[12], m[13]] = [x + block + y, y - x];
     } else {
       [m[0], m[1], m[4], m[5]] = [0., -1., 1., 0.];
-      [m[12], m[13]] = [x - y, y + self.inline + x];
+      [m[12], m[13]] = [x - y, y + inline + x];
     }
     m
   }
@@ -76,7 +68,7 @@ impl Hooks for Turned {
   }
 
   fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
-    let matrix = self.matrix(cx.bounds.origin);
+    let matrix = self.matrix(cx.bounds);
     self.matrix.set(matrix);
     cx.window.with_keyed_hit_transform(matrix, None, inner);
   }
@@ -86,6 +78,32 @@ impl Hooks for Turned {
       ..Default::default()
     };
     cx.window.with_effect(effect, inner);
+  }
+}
+
+// The box of a turned grid in its frame, whose hooks are on the frame: it gives the page its used tracks.
+pub(crate) struct TurnedGrid(pub(crate) Rc<super::ViewState>, pub(crate) usize);
+
+impl Hooks for TurnedGrid {
+  fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
+    if let Some(tracks) = cx.tracks
+      && let Some(dom) = self.0.store.borrow_mut().page_state_mut(self.0.id)
+    {
+      dom.layout.note_tracks(self.1, tracks);
+    }
+    inner(cx.window)
+  }
+  fn volatile(&self) -> bool {
+    false
+  }
+  fn bounded(&self) -> bool {
+    true
+  }
+  fn cached(&self) -> bool {
+    true
+  }
+  fn skippable(&self) -> bool {
+    true
   }
 }
 
@@ -121,6 +139,13 @@ impl Hooks for Transformed {
 
   fn reach(&self, size: Size<Pixels>, corners: [Point<Pixels>; 2]) -> [Point<Pixels>; 2] {
     super::effects::transform::reach(&self.local, &self.style, &self.units, size, corners)
+  }
+
+  fn paint_reach(&self, reach: Rect<Pixels>) -> Option<Rect<Pixels>> {
+    match self.matrix.get() {
+      Some(matrix) => super::effects::transform::bounds(&matrix, reach),
+      None => Some(reach),
+    }
   }
 
   fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
@@ -368,7 +393,6 @@ impl Hooks for Picture {
 
 pub(crate) struct Sticky {
   pub(crate) scroll: renderer::ScrollRef,
-  pub(crate) border: [f32; 4],
   pub(crate) block: Option<(usize, [f32; 4])>,
 }
 
@@ -730,6 +754,7 @@ pub(crate) struct DomBox {
   pub(crate) space: renderer::Space,
   pub(crate) units: css::value::units::Lengths,
   pub(crate) revision: u64,
+  // The padding and borders of each axis, or NaN for the ones of layout.
   pub(crate) sides: [f32; 2],
   pub(crate) margin: [f32; 4],
   // What `bounded_end` gave the build, which layout checks.
@@ -748,6 +773,8 @@ pub(crate) struct DomBox {
   // The part of `offset` from the containing block.
   pub(crate) based: Cell<Point<Pixels>>,
   pub(crate) frame: bool,
+  // A grid item that built with the area of its last layout as its containing block.
+  pub(crate) reads_area: bool,
   // Scrolls move or hide the box with its anchor.
   pub(crate) anchored: bool,
   pub(crate) hidden: Cell<bool>,
@@ -764,8 +791,8 @@ const _: () = assert!(size_of::<DomBox>() + 16 <= 512);
 /// Boxes whose bounds join the bounds of others after a prepaint.
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub(crate) enum Parts {
-  /// The rows and row groups of a table, with their cells or rows.
-  Rows(Vec<(usize, bool, Vec<usize>)>),
+  /// The rows of a table with their row groups, from `style::table_rows`.
+  Rows(Vec<[usize; 2]>),
   /// The spliced inline boxes of a block, with their parts, and the left and right sides of its content box,
   /// which a run of blocks spans. In columns, a run of blocks spans its blocks.
   Cuts {
@@ -865,7 +892,7 @@ impl DomBox {
     }
   }
 
-  fn unions(&self) {
+  fn unions(&self, tracks: Option<&renderer::GridTracks>) {
     let view = &*self.view;
     if let Some(([first, last], [above, below])) = self.text {
       let mut store = view.store.borrow_mut();
@@ -975,32 +1002,83 @@ impl DomBox {
     }
     if let Some(Parts::Rows(rows)) = self.parts.as_deref() {
       let mut store = view.store.borrow_mut();
-      let bounds = &mut store.state(view.id).geometry.mirror;
-      // Rows and row groups span all columns of the table. A row ends where its first cell that
-      // spans no rows below ends.
-      let mut across = [f32::INFINITY, f32::NEG_INFINITY];
-      for (part, row, members) in rows {
-        let union = members
-          .iter()
-          .filter_map(|member| bounds.get(member).copied())
-          .reduce(|[x, y, w, h], [a, b, c, d]| {
-            let [left, top] = [x.min(a), y.min(b)];
-            let bottom = if *row {
-              (y + h).min(b + d)
-            } else {
-              (y + h).max(b + d)
-            };
-            [left, top, (x + w).max(a + c) - left, bottom - top]
-          });
-        if let Some(union) = union {
-          across = [across[0].min(union[0]), across[1].max(union[0] + union[2])];
-          bounds.insert(*part, union);
+      let (doc, dom, _) = store.page_parts(view.id);
+      let bounds = &mut dom.geometry.mirror;
+      let Some(&[left, top, ..]) = bounds.get(&self.id) else {
+        return;
+      };
+      let parts = rows.iter().filter(|[part, up]| part != up);
+      let boxes: Vec<[f32; 4]> = match (tracks, doc) {
+        (Some(tracks), _) => (tracks.rows.iter())
+          .map(|&[x, y, width, height]| [left + x, top + y, width, height])
+          .collect(),
+        // A table that laid out at build time: a row ends where its first cell that spans no rows below ends, and
+        // all rows span the columns.
+        (None, Some(doc)) => {
+          let mut boxes: Vec<[f32; 4]> = parts
+            .map(|&[row, _]| {
+              (doc.nodes[row].children.iter())
+                .filter_map(|cell| bounds.get(cell).copied())
+                .reduce(|[x, y, w, h], [a, b, c, d]| {
+                  let [left, top] = [x.min(a), y.min(b)];
+                  [
+                    left,
+                    top,
+                    (x + w).max(a + c) - left,
+                    (y + h).min(b + d) - top,
+                  ]
+                })
+                .unwrap_or([left, top, 0., 0.])
+            })
+            .collect();
+          let across = (boxes.iter())
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], rect| {
+              [low.min(rect[0]), high.max(rect[0] + rect[2])]
+            });
+          for rect in &mut boxes {
+            [rect[0], rect[2]] = [across[0], across[1] - across[0]];
+          }
+          boxes
+        }
+        (None, None) => return,
+      };
+      // Like Chrome, a row group without rows is empty, after the rows before it or at the top of the table.
+      let gap = tracks.map_or(0., |tracks| tracks.gaps[1]);
+      let mut last = (boxes.first()).map_or([left, top, 0., 0.], |&[x, y, width, _]| {
+        [x, y - gap, width, 0.]
+      });
+      let mut boxes = boxes.into_iter();
+      // Warning: the visibility pass doesn't show a new row or row group, so it shows here.
+      let place = |bounds: &mut crate::dom::LayoutMirror, node: usize, rect: [f32; 4]| {
+        bounds.insert(node, rect);
+        if !bounds.shown(node) {
+          bounds.show(node, true);
+        }
+      };
+      let mut group: Option<(usize, [f32; 4])> = None;
+      for &[part, up] in rows {
+        let rect = match part == up {
+          true => [last[0], last[1] + last[3], last[2], 0.],
+          false => match boxes.next() {
+            Some(rect) => rect,
+            None => break,
+          },
+        };
+        place(bounds, part, rect);
+        last = rect;
+        match &mut group {
+          _ if part == up => {}
+          Some((node, all)) if *node == up => all[3] = rect[1] + rect[3] - all[1],
+          _ => {
+            if let Some((node, all)) = group.take() {
+              place(bounds, node, all);
+            }
+            group = (up != self.id).then_some((up, rect));
+          }
         }
       }
-      for (part, ..) in rows {
-        if let Some(rect) = bounds.get_mut(part) {
-          [rect[0], rect[2]] = [across[0], across[1] - across[0]];
-        }
+      if let Some((node, all)) = group {
+        place(bounds, node, all);
       }
     }
   }
@@ -1096,9 +1174,25 @@ impl Hooks for DomBox {
     super::effects::transform::reach(&self.local, &self.style, &self.units, size, corners)
   }
 
+  // A transform draws the boxes inside where it moves the corners of their reach, if none is behind the eye.
+  // Frames move a composited transform without a prepaint, and planes in 3D can draw in another order.
+  fn paint_reach(&self, reach: Rect<Pixels>) -> Option<Rect<Pixels>> {
+    if self.drawn || self.effects.is_some() && self.style_flags & STYLE_FILTER != 0 {
+      return None;
+    }
+    let Some(matrix) = self.placed.get().1 else {
+      return Some(reach);
+    };
+    if self.transformed || self.space.joins || self.space.preserves {
+      return None;
+    }
+    super::effects::transform::bounds(&matrix, reach)
+  }
+
   fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     let parts: Vec<_> = cx.fragments().collect();
     let (exact, baselines, unscrolled, fits) = (cx.exact, cx.baselines, cx.unscroll, cx.fits);
+    let (tracks, area, laid, laid_margin) = (cx.tracks, cx.area, cx.inset, cx.margin);
     let anchored = cx.style.anchored.as_deref();
     let window = &mut *cx.window;
     let mut bounds = exact;
@@ -1110,15 +1204,11 @@ impl Hooks for DomBox {
       None => self.inset,
     };
     if let Some(sticky) = &self.sticky {
-      let Sticky {
-        scroll,
-        border,
-        block,
-      } = &**sticky;
-      let (mut viewport, room) = (scroll.bounds(), scroll.room());
-      viewport.origin += point(px(border[3]) + room.left, px(border[0]) + room.top);
-      viewport.size.width -= px(border[1] + border[3]) + room.left + room.right;
-      viewport.size.height -= px(border[0] + border[2]) + room.top + room.bottom;
+      let Sticky { scroll, block } = &**sticky;
+      let (mut viewport, room) = (scroll.view(), scroll.room());
+      viewport.origin += point(room.left, room.top);
+      viewport.size.width -= room.left + room.right;
+      viewport.size.height -= room.top + room.bottom;
       if let Some(left) = self.inset[3] {
         offset.x = (viewport.left() + px(left) - bounds.left()).max(px(0.));
       }
@@ -1149,14 +1239,15 @@ impl Hooks for DomBox {
           height - top - bottom,
         ])
       }) {
+        // Warning: like Chrome, the containing block stops a sticky box but never pulls in one that is outside it.
         offset.x = offset
           .x
-          .min(px(x + width) - bounds.right())
-          .max(px(x) - bounds.left());
+          .min((px(x + width) - bounds.right()).max(px(0.)))
+          .max((px(x) - bounds.left()).min(px(0.)));
         offset.y = offset
           .y
-          .min(px(y + height) - bounds.bottom())
-          .max(px(y) - bounds.top());
+          .min((px(y + height) - bounds.bottom()).max(px(0.)))
+          .max((px(y) - bounds.top()).min(px(0.)));
       }
       bounds.origin += offset;
     }
@@ -1324,6 +1415,7 @@ impl Hooks for DomBox {
         .map(|part| window.transformed_bounds(*part + (bounds.origin - exact.origin)))
         .collect();
       let view = &*self.view;
+      let reread;
       let flags = {
         let mut store = view.store.borrow_mut();
         let latest = (self.ends.is_some())
@@ -1337,8 +1429,8 @@ impl Hooks for DomBox {
           .unwrap_or_default();
         let (doc, dom, _) = store.page_parts(view.id);
         // Grid tracks are sized before transforms, so they compare with the untransformed box.
-        if let Some(axes) = dom.layout.flexed_grids.get(&self.id)
-          && axes
+        let regrid = dom.layout.flexed_grids.get(&self.id).is_some_and(|axes| {
+          axes
             .iter()
             .zip([bounds.size.width, bounds.size.height])
             .any(|(axis, size)| {
@@ -1347,8 +1439,22 @@ impl Hooks for DomBox {
                 gap.is_nan() || gap > 0.5
               })
             })
-        {
-          // The boxes around must not become spacers before a build places the items at this size.
+        });
+        // An item builds again for a new area, and for a new height only when it reads one.
+        let tall = (dom.layout.cull.info.get(self.id))
+          .is_some_and(|info| info.flags & crate::render::layout::cull::READS_HEIGHT != 0);
+        reread = self.reads_area
+          && area.is_some_and(|area| {
+            dom.layout.areas.insert(self.id, area).is_none_or(|old| {
+              (old[0] - area[0]).abs() > 0.5 || tall && (old[1] - area[1]).abs() > 0.5
+            })
+          });
+        if let Some(area) = area.filter(|_| !self.reads_area) {
+          dom.layout.areas.insert(self.id, area);
+        }
+        if regrid || reread {
+          // The boxes around must not become spacers before a build places the items at this size, and the boxes
+          // in an item not before a build gives them its new area.
           let mut at = doc.and_then(|doc| doc.nodes[self.id].parent);
           while let Some(id) = at {
             if let Some(placed) = dom.layout.cull.placed.get_mut(id) {
@@ -1359,8 +1465,15 @@ impl Hooks for DomBox {
           window.redraw();
         }
         self.mirror(dom, window_bounds, shape, bounds.size, &parts);
+        if let Some(tracks) = tracks {
+          dom.layout.note_tracks(self.id, tracks);
+        }
         let width = f32::from(bounds.size.width);
-        let [top, right, bottom, left] = self.margin;
+        let margin = std::array::from_fn(|side| match self.margin[side].is_nan() {
+          true => f32::from(laid_margin[side]),
+          false => self.margin[side],
+        });
+        let [top, right, bottom, left] = margin;
         let cell = self
           .cell
           .and_then(|grid| {
@@ -1377,11 +1490,15 @@ impl Hooks for DomBox {
         if cull.placed.len() <= self.id {
           cull.placed.resize(self.id + 1, Default::default());
         }
-        cull.placed[self.id] = (self.revision, cell, self.margin);
-        let inner = [
-          width - self.sides[0],
-          f32::from(bounds.size.height) - self.sides[1],
-        ];
+        cull.placed[self.id] = (self.revision, cell, margin);
+        let sides = match self.sides[0].is_nan() {
+          true => {
+            let [top, right, bottom, left] = laid.map(f32::from);
+            [right + left, top + bottom]
+          }
+          false => self.sides,
+        };
+        let inner = [width - sides[0], f32::from(bounds.size.height) - sides[1]];
         cull.widths.insert(self.id, inner);
         let flags = cull.info.get(self.id).map_or(0, |info| info.flags);
         view
@@ -1401,12 +1518,13 @@ impl Hooks for DomBox {
             window.redraw();
           }
         }
-        if dom
-          .layout
-          .containers
-          .get(&self.id)
-          .is_some_and(|size| (size[0] - inner[0]).abs() > 0.5)
+        if let Some(&[old, height]) = dom.layout.containers.get(&self.id)
+          && (old - inner[0]).abs() > 0.5
         {
+          let inner = match self.style.get(Prop::CONTAINER_TYPE) == Some("inline-size") {
+            true => [inner[0], height],
+            false => inner,
+          };
           dom.layout.containers.insert(self.id, inner);
           window.redraw();
         }
@@ -1448,8 +1566,21 @@ impl Hooks for DomBox {
       window.scope(renderer::Scope::Clip(clip), |window| {
         window.scope(renderer::Scope::Offset(offset), |window| inner(window))
       });
+      if reread {
+        let mut store = view.store.borrow_mut();
+        let (doc, dom, _) = store.page_parts(view.id);
+        if let Some(doc) = doc {
+          let mut pending = doc.nodes[self.id].children.clone();
+          while let Some(id) = pending.pop() {
+            if let Some(placed) = dom.layout.cull.placed.get_mut(id) {
+              placed.0 = 0;
+            }
+            pending.extend(&doc.nodes[id].children);
+          }
+        }
+      }
       self.reached(window_bounds, flags);
-      self.unions();
+      self.unions(tracks);
     };
     match matrix {
       _ if self.drawn => {
@@ -1476,6 +1607,10 @@ impl Hooks for DomBox {
       None => prepaint(window),
     }
     self.placed.set((bounds, matrix));
+    #[cfg(debug_assertions)]
+    if tracks.is_some() {
+      crate::render::layout::grid::oracle(&self.view, self.id, window.text_system());
+    }
     self.offset.set(offset);
   }
   // A drawn box is a snapshot that the page reads, a composited box has layers that frames patch, and filters
@@ -1662,6 +1797,7 @@ impl Hooks for DomBox {
       true => cx.fragments().collect(),
       false => Vec::new(),
     };
+    let tracks = cx.tracks;
     if moved {
       // A kept box has its size, so its transform only turns about the new place.
       if matrix.is_some() {
@@ -1699,7 +1835,7 @@ impl Hooks for DomBox {
       window.scope(renderer::Scope::Offset(offset), |window| inner(window));
       self.reached(window_bounds, flags);
       if moved {
-        self.unions();
+        self.unions(tracks);
       }
     };
     match matrix {

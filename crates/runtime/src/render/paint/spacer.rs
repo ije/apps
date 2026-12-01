@@ -8,20 +8,36 @@ use std::{cell::Cell, rc::Rc};
 pub(crate) fn spacer(
   run: Run,
   path: crate::render::element::Path,
-  [left, width]: [f32; 2],
+  (left, parent, wrap): (f32, Option<(usize, f32)>, bool),
   zone: Rc<Zone>,
   view: Rc<super::super::ViewState>,
+  item: Option<Rc<super::super::layout::cull::Item>>,
+  missed: Rc<Cell<u8>>,
 ) -> Child {
   let Run {
     members,
+    tops,
     top,
     height,
     width: size,
+    contents,
     margins,
     watch,
     clear,
   } = run;
-  let parent = path.last().unwrap_or_default();
+  renderer::count!(Spacers);
+  let key = renderer::NodeKey(1 << 63 | members[0] as u64);
+  let stand = renderer::StandIn {
+    sizes: contents,
+    room: parent.map_or(f32::NAN, |(_, width)| width),
+    guess: [size, height],
+    missed: missed.clone(),
+    places: members
+      .iter()
+      .map(|&id| renderer::NodeKey::from(id))
+      .zip(tops)
+      .collect(),
+  };
   let (first, last) = (Cell::new(None), Cell::new(([left, top], None::<[f32; 2]>)));
   // It wakes the blocks that it stands for, and moves their places, so each move prepares it again.
   let mut spacer = renderer::canvas_watching(
@@ -35,19 +51,26 @@ pub(crate) fn spacer(
       let dom = &mut page.state;
       let [low, high] = zone.visible(&dom.geometry.mirror, window);
       let y = f32::from(bounds.top());
-      let x = dom.geometry.mirror.get(&parent).map(|rect| {
-        rect[0]
-          + dom.geometry.scroll.get(&parent).map_or(0., |handle| {
-            f32::from(crate::dom::geometry::painted_offset(handle, window.scale_factor()).x)
-          })
-      });
+      let x = match parent {
+        None => Some(f32::from(bounds.left())),
+        Some((parent, _)) => dom.geometry.mirror.get(&parent).map(|rect| {
+          rect[0]
+            + dom.geometry.scroll.get(&parent).map_or(0., |handle| {
+              f32::from(crate::dom::geometry::painted_offset(handle, window.scale_factor()).x)
+            })
+        }),
+      };
+      // Warning: an item that a grid gives another size lays out the boxes in it at that size.
       let resized = x.is_none()
-        || dom
-          .layout
-          .cull
-          .widths
-          .get(&parent)
-          .is_none_or(|now| (now[0] - width).abs() > 0.01);
+        || match parent {
+          Some((id, width)) => {
+            (dom.layout.cull.widths.get(&id)).is_none_or(|now| (now[0] - width).abs() > 0.01)
+          }
+          None => (dom.geometry.mirror.get(&members[0])).is_none_or(|rect| {
+            (rect[2] - f32::from(bounds.size.width)).abs() > 0.5
+              || (rect[3] - f32::from(bounds.size.height)).abs() > 0.5
+          }),
+        };
       let reflowed = watch.iter().any(|&(id, width)| {
         dom
           .layout
@@ -56,14 +79,38 @@ pub(crate) fn spacer(
           .get(id)
           .is_none_or(|placed| (placed.1[0] - width).abs() > 0.01)
       });
+      // Warning: the spacers of the boxes in them would answer with the sizes of the old layout too.
+      let stale = resized || reflowed || missed.get() != 0;
+      if stale {
+        // Warning: a box that missed a question keeps its record, or it stands in again before its layout answered it.
+        if missed.get() == 0 {
+          for id in &members {
+            dom.layout.cull.spaced.remove(id);
+          }
+        }
+        if resized || reflowed {
+          renderer::count!(Wakes);
+          dom.layout.cull.woke.extend(&members);
+        }
+        let mut pending = members.clone();
+        while let Some(id) = pending.pop() {
+          if let Some(placed) = dom.layout.cull.placed.get_mut(id) {
+            placed.0 = 0;
+          }
+          pending.extend(&page.doc.nodes[id].children);
+        }
+      }
       let at = [x.unwrap_or(left), y];
       let moved = first.get().is_some_and(|first| first != at);
       first.set(first.get().or(Some(at)));
       let near = f32::from(window.viewport_size().height) / 2.;
-      let shown = resized || reflowed || y < high && y + height > low;
+      let shown = stale || y < high && y + height > low;
       if shown || moved && y < high + near && y + height > low - near {
-        dom.layout.cull.off |= resized || reflowed;
         wake(view, &path, shown, window);
+      }
+      // Warning: a frame must not show or report the old sizes, also when a settle pass gave the boxes a new size.
+      if stale {
+        window.rebar();
       }
       // The shift of a box around it already moved these blocks in the mirror.
       let place = members.iter().find_map(|id| {
@@ -99,11 +146,28 @@ pub(crate) fn spacer(
     },
     |_, _, _| {},
   )
-  .w(px(size))
-  .h(px(height))
-  .mt(px(margins[0]))
-  .mb(px(margins[1]))
-  .flex_shrink_0();
+  .stand_in(stand)
+  // Warning: the key keeps the place of the spacer from the last layout, which scroll anchors read, also when a change
+  // before it adds or removes other spacers.
+  .id(key);
+  spacer.style().scroll_anchor = renderer::ScrollAnchor::STANDS_IN;
+  if let Some(item) = item {
+    let style = spacer.style();
+    let (cell, [margin, padding], border, [size, min_size, max_size], overflow, aligns) = &*item;
+    (style.cell, style.margin, style.padding) = (cell.clone(), *margin, *padding);
+    (style.border_widths, style.overflow) = (*border, *overflow);
+    (style.size, style.min_size, style.max_size) = (*size, *min_size, *max_size);
+    [style.align_self, style.justify_self] = *aligns;
+    return spacer.into();
+  }
+  if wrap {
+    spacer = spacer.w(px(size));
+  }
+  let mut spacer = spacer
+    .h(px(height))
+    .mt(px(margins[0]))
+    .mb(px(margins[1]))
+    .flex_shrink_0();
   // Like the blocks it stands for, floats don't move it, and only clearance does.
   spacer.style().flow = renderer::Flow::BLOCK | clear;
   spacer.into()

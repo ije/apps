@@ -181,14 +181,24 @@ pub(super) fn starts_line(build: &Build<'_>, id: usize) -> bool {
   })
 }
 
-pub(super) fn insets(styles: &ComputedStyles, node: usize, padding: bool, width: f32) -> [f32; 4] {
+pub(super) fn insets(doc: &Document, styles: &ComputedStyles, node: usize, width: f32) -> [f32; 4] {
   let (style, units) = (&styles.values[node], &styles.lengths[node]);
-  let borders = units.borders(style, width);
-  if !padding {
-    return borders;
-  }
-  let padding = units.edges(style, css::properties::PADDING, width);
-  std::array::from_fn(|side| padding[side] + borders[side])
+  let (padding, borders) = (
+    units.edges(style, css::properties::PADDING, width),
+    units.borders(style, width),
+  );
+  let mut insets: [f32; 4] = std::array::from_fn(|side| padding[side] + borders[side]);
+  insets[0] += crate::render::layout::size::band(doc, styles, node).unwrap_or(0.);
+  insets
+}
+
+pub(super) fn unscrolled_legend(doc: &Document, styles: &ComputedStyles, id: usize) -> bool {
+  doc.nodes[id].tag == "legend"
+    && doc.nodes[id].parent.is_some_and(|fieldset| {
+      crate::render::layout::size::band(doc, styles, fieldset).is_some()
+        && crate::render::layout::size::legend(doc, styles, fieldset)
+          .is_some_and(|(legend, ..)| legend == id)
+    })
 }
 
 pub(super) fn backdrop(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<(usize, u32)> {
@@ -398,7 +408,7 @@ pub(crate) fn positioner(
 }
 
 // Find the scroll container by style, not by handle, since scripts make handles for any box. `escape` is the state
-// of the walk when it reaches the first ancestor, as `escape_step` gives it.
+// of the walk when it reaches the first ancestor, as `escape_step` gives it, or 3 to skip that ancestor.
 pub(crate) fn scroller(
   doc: &Document,
   styles: &ComputedStyles,
@@ -407,6 +417,10 @@ pub(crate) fn scroller(
 ) -> usize {
   ancestors
     .find(|&ancestor| {
+      if escape == SKIP_FIRST {
+        escape = 0;
+        return false;
+      }
       let Some(next) = escape_step(styles, ancestor, escape) else {
         return false;
       };
@@ -423,6 +437,9 @@ pub(crate) fn scroller(
     })
     .unwrap_or(0)
 }
+
+// Warning: this state skips the first ancestor of the walk, which must be the fieldset of a rendered legend.
+pub(crate) const SKIP_FIRST: u8 = 3;
 
 // Past an absolute (1) or fixed (2) box, only its containing block chain scrolls it. Returns `None` when the walk
 // skips `node`, else the state after it.
@@ -448,6 +465,7 @@ pub(crate) fn escape_step(styles: &ComputedStyles, node: usize, escape: u8) -> O
 // A read as the parent of `id` holds it: the scroller walk of a box inside `id` goes through `id`.
 pub(super) fn passed(styles: &ComputedStyles, id: usize, query: Query, below: bool) -> Query {
   match query {
+    Query::Scroller(SKIP_FIRST) if below => Query::Scroller(0),
     Query::Scroller(escape) if below => {
       Query::Scroller(escape_step(styles, id, escape).unwrap_or(escape))
     }

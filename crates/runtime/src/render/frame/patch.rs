@@ -14,6 +14,10 @@ pub(super) fn patch(build: &Build, window: &mut Window) {
     let field = Build {
       ancestors: patch.ancestors,
       flex_parent: patch.flex_parent,
+      grid_parent: patch.grid_parent,
+      area: patch.area,
+      sized_parent: patch.sized_parent,
+      sized_area: patch.sized_area,
       columned: patch.columned,
       space: patch.space,
       perspective: patch.perspective,
@@ -183,7 +187,7 @@ pub(super) fn place(
       plan: Default::default(),
       ..*build
     };
-    let fresh = element(&full, 0, size, size, None);
+    let fresh = renderer::muted!(element(&full, 0, size, size, None));
     build.prints.borrow_mut().truncate(printed);
     build.reads.borrow_mut().truncate(mark);
     element::oracle::same_in_place(&fresh, &placed, build.tree);

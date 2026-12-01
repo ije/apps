@@ -728,6 +728,8 @@ pub(super) fn computed(
       state
         .layout
         .content_size(id)
+        // The band of a legend is in the content height of a fieldset.
+        .filter(|_| doc.nodes[id].tag != "fieldset")
         .map(|inner| {
           let sides = edges(style, &units, block[2], true);
           [
@@ -1010,6 +1012,53 @@ pub(super) fn computed(
           .collect::<Vec<_>>()
           .join(", ")
       }
+      // Like Chrome, a fieldset is not a grid itself: its anonymous content box is.
+      ("grid-template-columns" | "grid-template-rows", _) if doc.nodes[id].tag == "fieldset" => {
+        value
+      }
+      // Like Chrome, a subgrid gives a name list for each line of its area, and a grid that is not a subgrid gives
+      // `none`.
+      ("grid-template-columns" | "grid-template-rows", _)
+        if value.starts_with("subgrid")
+          && size.is_some()
+          && style
+            .get(Prop::DISPLAY)
+            .is_some_and(|display| display.ends_with("grid")) =>
+      {
+        let box_parent = std::iter::successors(start, |&node| doc.nodes[node].parent)
+          .find(|&node| styles.values[node].get(Prop::DISPLAY) != Some("contents"));
+        let subgrid = box_parent.is_some_and(|parent| {
+          style::role(&styles, parent) == 0
+            && (styles.values[parent].get(Prop::DISPLAY))
+              .is_some_and(|display| display.ends_with("grid"))
+        }) && !matches!(position, "absolute" | "fixed")
+          && style.get(Prop::CONTAIN).is_none_or(|value| {
+            !["layout", "paint", "strict", "content"]
+              .iter()
+              .any(|kind| value.contains(kind))
+          })
+          && (style.get(Prop::CONTAINER_TYPE))
+            .is_none_or(|value| !matches!(value, "size" | "inline-size"))
+          && (style.get(Prop::CONTENT_VISIBILITY)).is_none_or(|value| value == "visible");
+        let Some(tracks) = state.layout.tracks(id).filter(|_| subgrid) else {
+          return if subgrid { value } else { "none".to_owned() };
+        };
+        let count = tracks.0[usize::from(name == "grid-template-rows")].len() + 1;
+        let (mut lists, fill) = css::value::subgrid_lists(&value);
+        if let Some((at, repeated)) = fill {
+          let times = count.saturating_sub(lists.len()) / repeated.len().max(1);
+          let at = at.min(lists.len());
+          lists.splice(at..at, (0..times).flat_map(|_| repeated.iter().copied()));
+        }
+        lists.resize(count, "");
+        let mut out = String::from("subgrid");
+        for list in lists {
+          out.push_str(" [");
+          out.push_str(&list.split_whitespace().collect::<Vec<_>>().join(" "));
+          out.push(']');
+        }
+        out
+      }
       // Like Chrome, a rendered grid gives its used tracks, with the line names of explicit ones.
       ("grid-template-columns" | "grid-template-rows", _)
         if size.is_some()
@@ -1021,20 +1070,27 @@ pub(super) fn computed(
         let Some(tracks) = state.layout.tracks(id) else {
           return value;
         };
-        let used = &tracks[usize::from(name == "grid-template-rows")];
-        let mut used = used.iter().map(|&track| {
+        let axis = usize::from(name == "grid-template-rows");
+        let mut used = tracks.0[axis].iter().map(|&track| {
           format!(
             "{}px",
             css::value::tokens::number(f64::from((track / zoom * 64.).round() / 64.))
           )
         });
-        // `repeat()` with a count gives its tracks and names that many times.
+        // `repeat()` gives its tracks and names as many times as it repeats: its count, or the repetitions of
+        // `auto-fill` and `auto-fit` in the last layout.
         let mut parts = Vec::new();
         for part in css::value::tokens::components(&value, ' ') {
           let repeat = part
             .strip_prefix("repeat(")
             .and_then(|inner| inner.strip_suffix(')')?.split_once(','))
-            .and_then(|(count, body)| Some((count.trim().parse::<usize>().ok()?, body.trim())));
+            .and_then(|(count, body)| {
+              let count = match count.trim() {
+                "auto-fill" | "auto-fit" => usize::from(tracks.1[axis]),
+                count => count.parse::<usize>().ok()?,
+              };
+              Some((count, body.trim()))
+            });
           match repeat {
             Some((count, body)) => {
               for _ in 0..count.min(1000) {

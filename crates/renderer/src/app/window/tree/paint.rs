@@ -40,6 +40,10 @@ impl Tree {
         })
     {
       if slot.listed == listed {
+        #[cfg(debug_assertions)]
+        if self.copied.is_empty() {
+          crate::count!(Culls);
+        }
         window.cull();
         self.slots[index as usize].culled = self.paints.0;
       }
@@ -97,6 +101,13 @@ impl Tree {
     let copy = copy.filter(|(chunk, _)| !window.reads_removed(&chunk.span));
     // Debug builds paint the box to check the copy, unless the boxes inside have old places.
     let lagged = self.slots[index as usize].lag != Point::default();
+    #[cfg(debug_assertions)]
+    if self.copied.is_empty() {
+      match copy.is_some() {
+        true => crate::count!(Copies),
+        false => crate::count!(Paints),
+      }
+    }
     if (cfg!(not(debug_assertions)) || lagged)
       && let Some((chunk, moved)) = copy
       && let Some(span) = window.replay(&chunk.span, moved)
@@ -151,6 +162,7 @@ impl Tree {
         }
       }
       self.unshift = true;
+      crate::count!(Restarts);
       window.restart_frame();
       return;
     }
@@ -355,10 +367,13 @@ impl Tree {
               exact: slot.exact,
               unscroll: slot.unscroll,
               inset: inset(&slot.layout, scale),
+              margin: margins(&slot.layout, scale),
               baselines: self.baselines(index, scale),
               fits: None,
               text: &slot.text,
               style,
+              tracks: None,
+              area: None,
               state: slot.state.as_ref(),
               split: slot.split.as_deref(),
             };

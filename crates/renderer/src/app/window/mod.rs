@@ -617,6 +617,8 @@ pub struct Window {
   controls: (Vec<crate::NativeControl>, Option<crate::ControlSink>),
   dirty: bool,
   drawing: bool,
+  // A layout for a script read, not a frame.
+  reading: bool,
   // `again`: the page asked for another pass while one was built. `settling`: this is that extra pass.
   again: bool,
   settling: bool,
@@ -625,6 +627,8 @@ pub struct Window {
   rebars: u8,
   // `rebars` can come to this in a frame.
   most_rebars: u8,
+  // The widths of the atoms of the text that layout measures, see `atoms`.
+  atoms: Vec<f32>,
   // The marks that texts placed in this prepaint.
   marks: Vec<(u64, Point<Pixels>, Option<bool>)>,
   restart: bool,
@@ -710,11 +714,13 @@ impl Window {
       controls: Default::default(),
       dirty: false,
       drawing: false,
+      reading: false,
       again: false,
       settling: false,
       rebar: false,
       rebars: 0,
       most_rebars: REBARS,
+      atoms: Vec::new(),
       marks: Vec::new(),
       restart: false,
       restarts: 0,
@@ -742,6 +748,13 @@ impl Window {
 
   pub fn text_system(&self) -> &Rc<TextSystem> {
     &self.text_system
+  }
+
+  /// The widths of the boxes with [`crate::Style::atom`] of the text that a measure function measures without a
+  /// width, in CSS pixels: their min-content widths for a min-content measure of text that wraps, else their
+  /// max-content widths.
+  pub fn atoms(&self) -> &[f32] {
+    &self.atoms
   }
 
   /// Includes the zoom.
@@ -839,6 +852,10 @@ impl Window {
 
   pub fn redrawing(&self) -> bool {
     self.settling
+  }
+
+  pub fn reading(&self) -> bool {
+    self.reading
   }
 
   // The CoreGraphics id of the display that shows the window, on macOS.
@@ -1232,6 +1249,10 @@ impl Window {
     self.drawn_at = Instant::now();
     self.frames_drawn += 1;
     loop {
+      crate::count!(Passes);
+      if self.settling {
+        crate::count!(Settles);
+      }
       let mut observed = false;
       self.dirty = false;
       self.drawing = true;
@@ -1367,6 +1388,8 @@ impl Window {
     }
     self.update_cursor(app);
     self.with_view(app, |view, window, app| view.drawn(snapshots, window, app));
+    #[cfg(debug_assertions)]
+    crate::trace::print();
   }
 
   // The view runs its scripts, which can lay out the window, so this is no longer a draw while it does.
@@ -1385,6 +1408,7 @@ impl Window {
     mut render: impl FnMut(&Tree, &mut Self, &mut App) -> Child,
   ) -> Option<taffy::NodeId> {
     loop {
+      crate::count!(Builds);
       tree.begin(self.scale_factor, self.text_system.cleared());
       let child = render(tree, self, app);
       let root = tree.commit_root(child, self.viewport_size, self.scale_factor);
@@ -1405,7 +1429,7 @@ impl Window {
     if self.drawing {
       return;
     }
-    self.drawing = true;
+    (self.drawing, self.reading) = (true, true);
     let mut again;
     loop {
       self.clear_pending();
@@ -1430,7 +1454,7 @@ impl Window {
       self.rebars += u8::from(rebar);
       self.settling = true;
     }
-    self.drawing = false;
+    (self.drawing, self.reading) = (false, false);
     self.settling = false;
     self.rebars = 0;
     self.most_rebars = REBARS;
@@ -1439,15 +1463,20 @@ impl Window {
     }
   }
 
-  fn update_cursor(&mut self, app: &mut App) {
+  /// The cursor of the regions under the pointer.
+  pub fn cursor(&self) -> Cursor {
     let hovered = &self.under[..self.hovered];
-    let cursor = self
+    self
       .live
       .by_depth(&self.live.cursors, 0)
       .iter()
       .rev()
       .find_map(|(key, cursor)| hovered.contains(key).then_some(*cursor))
-      .unwrap_or_default();
+      .unwrap_or_default()
+  }
+
+  fn update_cursor(&mut self, app: &mut App) {
+    let cursor = self.cursor();
     if self.cursor != Some(cursor) && self.platform.is_active() {
       self.cursor = Some(cursor);
       app.platform.set_cursor(cursor);

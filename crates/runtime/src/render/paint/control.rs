@@ -110,7 +110,7 @@ pub(crate) struct Look {
 
 pub(crate) fn layer(id: usize, look: Look, view: Rc<super::super::ViewState>) -> Child {
   let drawn = std::cell::Cell::new([0u32; 3]);
-  renderer::canvas(
+  renderer::canvas_within(
     |_, _| (),
     move |bounds, _, window| {
       let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];

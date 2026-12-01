@@ -140,8 +140,9 @@ impl Measurements {
     self.find_mut(key).grid = Some(std::rc::Rc::new(grid));
   }
 
-  /// Like CSS, each run of text nodes in a flex or grid container is one anonymous item. Its first node builds it
-  /// with the text of all. `again` notes the runs of `children` also when this build noted them.
+  /// Like Chrome, each run of text nodes and `<br>` elements in a flex or grid container is one anonymous item. Its
+  /// first text node, or else its first `<br>`, builds it with the text of all. `again` notes the runs of `children` also when this build noted
+  /// them.
   pub(crate) fn note_runs(
     &mut self,
     doc: &Document,
@@ -153,46 +154,56 @@ impl Measurements {
     if !self.noted.insert(container) && !again {
       return;
     }
+    let tag = |node: usize| doc.nodes[node].tag.as_str();
     let mut at = 0;
     while at < children.len() {
-      if doc.nodes[children[at]].tag != "#text" {
+      if !matches!(tag(children[at]), "#text" | "br") {
         at += 1;
         continue;
       }
       let end = at
         + children[at..]
           .iter()
-          .take_while(|&&node| matches!(doc.nodes[node].tag.as_str(), "#text" | "#comment"))
+          .take_while(|&&node| matches!(tag(node), "#text" | "#comment" | "br"))
           .count();
       let run: Vec<usize> = children[at..end]
         .iter()
         .copied()
-        .filter(|&node| doc.nodes[node].tag == "#text")
+        .filter(|&node| tag(node) != "#comment")
         .collect();
-      if let [first, rest @ ..] = &run[..]
-        && !rest.is_empty()
-      {
-        let text = run
-          .iter()
-          .any(|&node| !doc.nodes[node].text.trim_ascii().is_empty());
-        self.joined.insert(*first, Some(text));
-        self.joined.extend(rest.iter().map(|&node| (node, None)));
-        self.texts.insert(
-          *first,
-          crate::render::inline::inline_text(doc, styles, *first, rest, &[], [true; 2])
-            .map(std::rc::Rc::new),
-        );
-      } else {
-        self.joined.remove(&children[at]);
+      // A run of only `<br>` elements is an item too, which its first one builds.
+      match (run.iter().find(|&&node| tag(node) == "#text")).or(run.first()) {
+        Some(&first) if run.len() > 1 => {
+          let text = run
+            .iter()
+            .any(|&node| tag(node) == "br" || !doc.nodes[node].text.trim_ascii().is_empty());
+          self.joined.insert(first, Some(text));
+          self.joined.extend(
+            run
+              .iter()
+              .filter(|&&node| node != first)
+              .map(|&node| (node, None)),
+          );
+          self.texts.insert(
+            first,
+            crate::render::inline::inline_text(doc, styles, first, &run, &[], [true; 2])
+              .map(std::rc::Rc::new),
+          );
+        }
+        _ => {
+          for node in &run {
+            self.joined.remove(node);
+          }
+        }
       }
       at = end;
     }
   }
 
-  /// Whether a text child of a flex or grid container makes an item: not for a later node of a run, and for
+  /// Whether a text or `<br>` child of a flex or grid container makes an item: not for a later node of a run, and for
   /// white space only with `preserve` or other text in its run.
   pub(crate) fn text_item(&self, doc: &Document, child: usize, preserve: bool) -> bool {
-    let blank = doc.nodes[child].text.trim_ascii().is_empty();
+    let blank = doc.nodes[child].tag == "#text" && doc.nodes[child].text.trim_ascii().is_empty();
     match self.joined.get(&child) {
       Some(None) => false,
       Some(&Some(text)) => text || preserve || !blank,

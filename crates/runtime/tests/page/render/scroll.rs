@@ -72,6 +72,69 @@ fn scroll_anchors_keep_the_content_in_view() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn a_layout_that_clamps_the_offset_keeps_the_scroll_anchor_where_it_shows_like_chrome() {
+  run_hidden(
+    r#"
+        await load('page.html');
+        const step = async code => { const out = await run(code); for (let i = 0; i < 4; i++) await win.webContents.capturePage(); return out; };
+        await step(`document.getElementById('s').scrollTop = 100; scrollTo(0, 1000)`);
+        await step(`document.getElementById('c').style.height = '200px'; document.getElementById('p').style.height = '600px'`);
+        const clamped = await run(`[document.getElementById('s').scrollTop, scrollY].join()`);
+        const end = await run(`document.documentElement.scrollHeight - innerHeight`);
+        if (clamped !== '80,' + end) fail('clamped: ' + clamped + ', the end of the page at ' + end);
+        await step(`for (const box of [document.getElementById('s'), document.body]) box.append(Object.assign(document.createElement('div'), { style: 'height:60px' }))`);
+        const grown = await run(`[document.getElementById('s').scrollTop, scrollY].join()`);
+        if (grown !== clamped) fail('content added below: ' + grown + ' instead of ' + clamped);
+        const events = await run(`events.toSorted().join()`);
+        if (events !== `p1000,p${end},s100,s80`) fail('scroll events: ' + events);
+        "#,
+    &[(
+      "page.html",
+      "<body style='margin:0'><div id=s style='width:200px;height:120px;overflow:auto'><div id=c style='height:2000px'></div></div>\
+             <div id=p style='height:3000px'></div><script>globalThis.events = []; const s = document.getElementById('s');\
+             s.addEventListener('scroll', () => events.push('s' + s.scrollTop)); addEventListener('scroll', () => events.push('p' + scrollY));</script></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn layouts_before_a_frame_do_not_clamp_the_offset_for_good_like_chrome() {
+  // An absolute box turns static and back at the end of the page. The read of the static box clamps the offset for
+  // the shorter page (the span), and the first pass after the box turns absolute again doesn't have its static
+  // place yet (the div). As in Chrome, the offset that a later pass before the frame can take again comes back.
+  run_hidden(
+    r#"
+        await load('page.html');
+        const got = await run(`(async () => {
+            const out = [];
+            for (const tag of ['div', 'span']) {
+              await new Promise(resolve => setTimeout(resolve, 0));
+              document.body.innerHTML = "<div style='height:700px'></div><div id=p style='height:30px'></div><table><tr>"
+                + "<td>cell<td>two <" + tag + " id=t class=s style='width:50px;height:45px'></" + tag + "></table>";
+              scrollTo(0, 0);
+              const t = document.getElementById('t'), D = document.documentElement;
+              const read = () => [t.getBoundingClientRect().y, D.scrollWidth, D.scrollHeight, scrollY];
+              read(); scrollTo(0, 150); read();
+              document.getElementById('p').style.height = '90px'; read();
+              scrollTo(0, 9999); read();
+              t.style.position = 'static'; t.getBoundingClientRect(); t.style.position = '';
+              const [y, , height, offset] = read();
+              out.push([height, offset + innerHeight, y + offset].join());
+            }
+            return out.join(' ');
+          })()`);
+        if (got !== '866,866,821 846,846,801') fail('the scroll height, the end of the view and the box: ' + got);
+        "#,
+    &[(
+      "page.html",
+      "<style>body{margin:8px;font:16px/20px Helvetica}.s{position:absolute}</style><body></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn pages_scroll_sideways_from_their_start() {
   run_hidden(
     r#"
@@ -504,6 +567,67 @@ fn long_lists_keep_their_rows_while_they_scroll() {
     built(&text, "focus").contains(&"r1500"),
     "a focused box is never culled: {text}"
   );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn scroll_anchors_hold_when_spacers_in_view_build_again() {
+  // As in Chrome, the box at the top of the view stays there when a new window width gives the rows other heights,
+  // in a list of blocks and in a grid of cards, where the rows above are spacers. In the grid, the first card of the
+  // row is the anchor.
+  let words =
+    "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ".repeat(3);
+  let rows: String = (0..300)
+    .map(|index| {
+      format!(
+        "<p id=r{index}>{} {index}</p>",
+        &words[..(index % 5 + 1) * 40]
+      )
+    })
+    .collect();
+  let cards: String = (0..300)
+    .map(|index| {
+      format!(
+        "<div class=c id=r{index}><b>{index}</b><p>{}</p></div>",
+        &words[..(index % 7 + 1) * 12]
+      )
+    })
+    .collect();
+  let style = "<style>body{margin:0;font:14px sans-serif}p{margin:0}#g{display:grid;\
+     grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}.c{padding:4px}</style>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            for (const [name, id] of [['list.html', 'r250'], ['grid.html', 'r249']]) {{
+                const top = () => run(`Math.round(document.getElementById('${{id}}').getBoundingClientRect().top)`);
+                win.setContentSize(800, 300);
+                await wait(100);
+                await load(name);
+                await run("document.getElementById('r250').scrollIntoView()");
+                for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+                const tops = [await top()];
+                for (const width of [500, 800]) {{
+                    win.setContentSize(width, 300);
+                    await wait(100);
+                    for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+                    tops.push(await top());
+                }}
+                console.log('TOPS ' + name + ' ' + tops.join());
+            }}
+            "#
+    ),
+    &[
+      ("list.html", &format!("{style}<body>{rows}</body>")),
+      (
+        "grid.html",
+        &format!("{style}<body><main id=g>{cards}</main></body>"),
+      ),
+    ],
+  );
+  for name in ["list.html", "grid.html"] {
+    let line = (text.lines()).find_map(|line| line.strip_prefix(&format!("TOPS {name} ") as &str));
+    assert_eq!(line, Some("0,0,0"), "{text}");
+  }
 }
 
 #[test]
@@ -992,4 +1116,105 @@ fn scrollend_fires_when_each_kind_of_scroll_ends() {
              s.addEventListener('scroll', () => log.push('s' + s.scrollTop)); s.addEventListener('scrollend', () => log.push('end' + s.scrollTop));</script></body>",
     )],
   );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn a_scroll_and_a_new_width_of_the_page_in_one_task_move_no_scroll_anchor() {
+  // As in Chrome, the style change of the root between the anchor and the view suppresses the adjustment of that
+  // frame, also when the spacers above build again in a later pass of the frame, whose layout is not the place to
+  // choose an anchor from.
+  let rows: String = (0..300)
+    .map(|index| {
+      let words = vec!["lorem ipsum dolor"; index % 5 + 1].join(" ");
+      format!("<p class=r id=r{index}>{words} row {index}</p>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px Helvetica}}p{{margin:0}}.r{{border-bottom:1px solid #ccc}}</style><body><div>{rows}</div></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            win.setContentSize(800, 300);
+            await wait(100);
+            await load('rows.html');
+            await run("scrollTo(0, document.getElementById('r250').offsetTop)");
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            await run("{{scrollTo(0, document.getElementById('r250').offsetTop); document.documentElement.style.width = '400px'; requestAnimationFrame(() => {{ globalThis.read = scrollY + ' ' + document.getElementById('r250').getBoundingClientRect().top; }})}}");
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            console.log('READ ' + await run('globalThis.read'));
+            "#
+    ),
+    &[("rows.html", &page)],
+  );
+  // Chrome's numbers.
+  let read = text.lines().find_map(|line| line.strip_prefix("READ "));
+  assert_eq!(read, Some("4250 1600"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn a_scroll_and_a_change_above_in_one_task_keep_the_scroll_anchor_where_spacers_were() {
+  // As in Chrome, a task that scrolls and changes the content above takes the anchor from the places of the last
+  // layout: a box that it built, or a box that a spacer stood for there, in a list and in a grid of cards.
+  let lines: String = (0..300)
+    .map(|index| format!("<p id=l{index}>line {index}</p>"))
+    .collect();
+  let words = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ";
+  let cards: String = (0..300)
+    .map(|index| {
+      format!(
+        "<div class=c id=c{index}><b>{index}</b><p>{}</p></div>",
+        &words[..((index % 7 + 1) * 12).min(words.len())]
+      )
+    })
+    .collect();
+  let style = "<style>body{margin:0;font:14px Helvetica}p{margin:0}#g{display:grid;\
+     grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}.c{padding:4px}</style>";
+  let insert = |id: &str| {
+    format!(
+      "const d = document.createElement('div'); d.style.height = '300px'; document.getElementById('{id}').before(d);"
+    )
+  };
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const read = async (name, page, codes) => {{
+                await load(page);
+                const ys = [];
+                for (const code of codes) {{
+                    ys.push(await run(`{{${{code}}; Math.round(scrollY)}}`));
+                    for (let n = 0; n < 2; n++) await win.webContents.capturePage();
+                    ys.push(await run('Math.round(scrollY)'));
+                }}
+                console.log('READ ' + name + ' ' + ys.join());
+            }};
+            win.setContentSize(800, 300);
+            await wait(100);
+            const near = "scrollTo(0, 2400); document.getElementById('l10').style.height = '500px'";
+            await read('near', 'list.html', ['scrollTo(0, 2000)', near, "document.getElementById('l20').remove()"]);
+            await read('far', 'list.html', ['scrollTo(0, 2000)', "document.getElementById('l250').scrollIntoView(); {}"]);
+            await read('grid', 'grid.html', ['scrollTo(0, 2000)', "document.getElementById('c280').scrollIntoView(); {}"]);
+            "#,
+      insert("l10"),
+      insert("c10")
+    ),
+    &[
+      ("list.html", &format!("{style}<body>{lines}</body>")),
+      (
+        "grid.html",
+        &format!("{style}<body><main id=g>{cards}</main></body>"),
+      ),
+    ],
+  );
+  // Chrome's numbers.
+  for (name, ys) in [
+    ("near", "2000,2000,2884,2884,2868,2868"),
+    ("far", "2000,2000,4300,4300"),
+    ("grid", "2000,2000,5972,5972"),
+  ] {
+    let line = (text.lines()).find_map(|line| line.strip_prefix(&format!("READ {name} ") as &str));
+    assert_eq!(line, Some(ys), "{text}");
+  }
 }

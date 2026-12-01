@@ -73,6 +73,14 @@ pub(crate) struct Build<'a> {
   pub(super) view: &'a Rc<ViewState>,
   pub(super) ancestors: Path,
   pub(super) flex_parent: bool,
+  // The parent is a grid that the renderer lays out.
+  pub(super) grid_parent: bool,
+  // The box is in an item of such a grid.
+  pub(super) area: bool,
+  // The parent takes its width from layout, as a function of its content sizes.
+  pub(super) sized_parent: bool,
+  // A box around it takes its width so, and no grid item is between them.
+  pub(super) sized_area: bool,
   pub(super) measured: &'a RefCell<super::layout::measure::Measurements>,
   pub(super) perspective: Option<(f32, String)>,
   pub(super) siblings: &'a RefCell<HashMap<usize, Rc<Siblings>>>,
@@ -98,7 +106,7 @@ pub(crate) struct Build<'a> {
   pub(super) reads: &'a RefCell<Vec<Read>>,
   pub(super) epoch: u64,
   #[cfg(debug_assertions)]
-  pub(super) prints: &'a RefCell<Vec<u64>>,
+  pub(super) prints: &'a RefCell<Vec<(renderer::NodeKey, u64)>>,
   #[cfg(debug_assertions)]
   pub(super) checking: bool,
   #[cfg(debug_assertions)]
@@ -158,8 +166,10 @@ impl<'a> Build<'a> {
       Query::Margins => {
         let mut units = styles.lengths[id];
         units.container = Some(container);
+        let [top, _, bottom, _] =
+          margins(self, id, &units, width, self.flex_parent, cell.is_some());
         hashed((
-          margins(self, id, &units, width, self.flex_parent, cell.is_some()).map(f32::to_bits),
+          [top, bottom].map(f32::to_bits),
           bounded_end(self, id, width, Some(container)).is_some(),
         ))
       }
@@ -176,12 +186,10 @@ impl<'a> Build<'a> {
         let (padding, rtl) = padding_start(styles, parent, width);
         (padding.to_bits(), rtl)
       })),
-      Query::StickyParent => hashed(self.ancestors.last().map(|parent| {
-        (
-          parent,
-          insets(styles, parent, true, width).map(f32::to_bits),
-        )
-      })),
+      Query::StickyParent => hashed(
+        (self.ancestors.last())
+          .map(|parent| (parent, insets(doc, styles, parent, width).map(f32::to_bits))),
+      ),
       Query::Break => hashed(starts_line(self, id)),
       Query::UserSelect => hashed(styles.user_select[id].0 as u8),
       Query::Positioner(fixed) => hashed(positioner(
@@ -200,11 +208,7 @@ impl<'a> Build<'a> {
         } else {
           scroller(doc, styles, ancestors, escape)
         };
-        hashed((
-          scroller,
-          insets(styles, scroller, false, width).map(f32::to_bits),
-          handles.contains_key(&scroller),
-        ))
+        hashed((scroller, handles.contains_key(&scroller)))
       }
       Query::Editable => hashed(content_editable(doc, id).is_some()),
       Query::Cell => hashed(cell.map(|size| size.map(f32::to_bits))),
@@ -219,8 +223,17 @@ impl<'a> Build<'a> {
         dom.and_then(|dom| dom.geometry.scroll.get(&(node as usize))),
       )),
       Query::Width(node) => hashed(
+        (dom.and_then(|dom| dom.layout.cull.widths.get(&(node as usize)))).map(
+          |&[width, height]| {
+            let inline =
+              styles.values[node as usize].get(Prop::CONTAINER_TYPE) == Some("inline-size");
+            [width, if inline { 0. } else { height }].map(f32::to_bits)
+          },
+        ),
+      ),
+      Query::Area(node) => hashed(
         dom
-          .and_then(|dom| dom.layout.cull.widths.get(&(node as usize)))
+          .and_then(|dom| dom.layout.areas.get(&(node as usize)))
           .map(|size| size.map(f32::to_bits)),
       ),
       Query::Track(node, axis) => {
@@ -271,6 +284,11 @@ impl<'a> Build<'a> {
         hashed(row_fill(doc, styles, id).map(|fill| fill.to_array().map(f32::to_bits)))
       }
       Query::Collapse => hashed(collapses(doc, styles, id)),
+      Query::Lane => hashed(
+        box_parent(doc, styles, id)
+          .filter(|&parent| crate::style::table_box(crate::style::role(styles, parent)))
+          .map(|_| create::grid::table_cell(doc, styles, id)),
+      ),
       Query::Value(node) => hashed(&doc.nodes[node as usize].value),
       Query::Viewport => hashed(self.port.map(f32::to_bits)),
       Query::Theme => hashed(crate::native::theme_state() & 1),
@@ -340,6 +358,7 @@ pub(crate) fn element(
   container: [f32; 2],
   slot: Option<([f32; 4], super::layout::grid::Grid)>,
 ) -> Child {
+  renderer::count!(Elements);
   let info = build.info[id];
   let depth = build.ancestors.len();
   let mark = build.reads.borrow().len();
@@ -358,13 +377,27 @@ pub(crate) fn element(
       == 0;
   let call = Call {
     subtree: info.subtree,
-    containing: if info.flags & cull::READS_HEIGHT != 0 {
-      containing
-    } else {
-      [containing[0], 0.]
+    // Warning: a read of the containing block or the viewport at build that no flag marks keeps a stale value.
+    containing: {
+      let [block, outside] = [
+        info.flags & cull::READS_BLOCK != 0,
+        !(build.grid_parent || build.area),
+      ];
+      let reads = [
+        block || outside && info.flags & cull::READS_EDGES != 0,
+        (block || outside) && info.flags & cull::READS_HEIGHT != 0,
+      ];
+      [0, 1].map(|axis| if reads[axis] { containing[axis] } else { 0. })
     },
-    container,
+    container: match info.flags & cull::READS_VIEWPORT {
+      0 => [0.; 2],
+      _ => container,
+    },
     flex_parent: build.flex_parent,
+    grid_parent: build.grid_parent,
+    area: build.area,
+    sized_parent: build.sized_parent,
+    sized_area: build.sized_area,
     columned: build.columned,
     space: build.space,
     cell: slot.as_ref().map(|(_, grid)| {
@@ -399,8 +432,9 @@ pub(crate) fn element(
       break 'keep None;
     };
     let cell = slot.as_ref().map(|(bounds, _)| [bounds[2], bounds[3]]);
-    // A float is never culled, so it stays kept far from the view.
+    // A float is never culled, so it stays kept far from the view, and so is an item of a grid of the renderer.
     if !record.culled
+      && !build.grid_parent
       && float_side(&build.styles.values[id]).is_none()
       && let Some(zone) = &build.zone
     {
@@ -468,7 +502,7 @@ pub(crate) fn element(
       break 'keep None;
     }
     record.epoch.set(build.epoch);
-    record.containing.set(containing);
+    record.containing.set([containing, container]);
     if record.culled {
       build.culls.set(build.culls.get() + 1);
     }
@@ -486,25 +520,29 @@ pub(crate) fn element(
         ..*read
       }));
     #[cfg(debug_assertions)]
-    build.prints.borrow_mut().push(match inside {
-      true => record.seen.get(),
-      false => {
-        if !build.checking {
-          record.seen.set(record.print);
+    build.prints.borrow_mut().push((
+      record.key,
+      match inside {
+        true => record.seen.get(),
+        false => {
+          if !build.checking {
+            record.seen.set(record.print);
+          }
+          record.print
         }
-        record.print
-      }
-    });
+      },
+    ));
     // A record with culled boxes can come from a debug build in a zone, which a check without a zone can't
     // repeat. The zone checks of `plan` cover such boxes.
-    Some(close || inside || record.culled)
+    Some((close || inside || record.culled, record.key))
   };
-  if let Some(_close) = keep {
+  if let Some((_close, key)) = keep {
     #[cfg(debug_assertions)]
     if !_close && !build.view.around.borrow().contains(&id) {
       check(build, id, containing, container, slot, mark, printed);
     }
-    return Child::Kept(id.into());
+    renderer::count!(Kept);
+    return Child::Kept(key);
   }
   let culls = build.culls.get();
   #[cfg(debug_assertions)]
@@ -522,6 +560,10 @@ pub(crate) fn element(
     container,
     slot: slot.clone(),
     flex_parent: build.flex_parent,
+    grid_parent: build.grid_parent,
+    area: build.area,
+    sized_parent: build.sized_parent,
+    sized_area: build.sized_area,
     columned: build.columned,
     space: build.space,
     perspective: build.perspective.clone(),
@@ -572,8 +614,12 @@ pub(crate) fn element(
     }
     reads
   };
+  let key = match &child {
+    Child::Node(node) => node.element_id().unwrap_or(id.into()),
+    Child::Kept(key) | Child::Placed(key, _) => *key,
+  };
   #[cfg(debug_assertions)]
-  let print = print(build, printed, &child);
+  let print = print(build, printed, key, field, &child);
   if let Some(patch) = patch.filter(|_| !checking) {
     match field {
       true => build.view.patches.borrow_mut().insert(id, patch),
@@ -591,9 +637,10 @@ pub(crate) fn element(
             reads,
             ancestors: build.ancestors.clone(),
             epoch: build.epoch.into(),
-            containing: containing.into(),
+            containing: [containing, container].into(),
             culled: build.culls.get() != culls,
             slot: cell,
+            key,
             #[cfg(debug_assertions)]
             print,
             #[cfg(debug_assertions)]
@@ -613,16 +660,19 @@ pub(crate) fn element(
 
 pub(crate) fn repaint(build: &Build<'_>, id: usize) -> Option<renderer::Node> {
   let old = build.view.kept.borrow_mut().remove(&id)?;
-  let (ancestors, containing, container, flex_parent) = (
+  let (ancestors, [containing, container], flex_parent) = (
     old.ancestors.clone(),
     old.containing.get(),
-    old.call.container,
     old.call.flex_parent,
   );
   let mark = build.reads.borrow().len();
   let place = Build {
     ancestors: ancestors.clone(),
     flex_parent,
+    grid_parent: old.call.grid_parent,
+    area: old.call.area,
+    sized_parent: old.call.sized_parent,
+    sized_area: old.call.sized_area,
     columned: old.call.columned,
     space: old.call.space,
     perspective: None,

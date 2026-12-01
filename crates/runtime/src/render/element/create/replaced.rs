@@ -57,6 +57,21 @@ pub(super) fn replaced(
     let mut presented = picture(crate::render::paint::Source::Presented)
       .child(picture(crate::render::paint::Source::Drawn).absolute());
     presented.style().aspect_ratio = *natural_ratio;
+    // The content sizes of a canvas without a width are its natural width. The box has no height and is never
+    // wider than its room, so it can't overflow.
+    if let Some([width, _]) = *natural {
+      let least = match [Prop::WIDTH, Prop::MAX_WIDTH]
+        .into_iter()
+        .any(|prop| style.get(prop).is_some_and(|value| value.contains('%')))
+      {
+        true => 0.,
+        false => width,
+      };
+      presented = presented.child(crate::render::paint::field::natural_width(
+        px(width),
+        px(least),
+      ));
+    }
     content_layers.push(presented.into());
   }
   if node.tag == "terminal" {
@@ -90,7 +105,7 @@ pub(super) fn replaced(
         look: scrollbar::Look::new(style, None, &units, Some(look.background())),
         axes: [false, true],
         reserved: [0.; 2],
-        borders: insets(styles, id, false, containing[0]),
+        borders: styles.lengths[id].borders(&styles.values[id], containing[0]),
         origin: [0.; 2],
         quiet: true,
       });
@@ -102,7 +117,7 @@ pub(super) fn replaced(
             view: view.clone(),
             terminals: state.media.terminals.clone(),
             look: Rc::new(look),
-            edges: insets(styles, id, true, containing[0]),
+            edges: insets(doc, styles, id, containing[0]),
           })
           .into(),
       );
@@ -166,6 +181,9 @@ pub(super) fn replaced(
     if image.is_none() && natural_ratio.is_some() {
       let mut sized = renderer::node().size_full();
       sized.style().aspect_ratio = *natural_ratio;
+      if let Some(natural) = natural.filter(|_| reader.grid_parent || reader.flex_parent) {
+        sized = natural_measure(sized, natural, style);
+      }
       el = el.child(sized);
     } else if natural.is_none() && !sizeless {
       for (name, prop, horizontal) in [
@@ -273,4 +291,39 @@ pub(super) fn paint_broken_icon(
   };
   let bounds = Rect::new(origin, size(px(16.), px(16.)));
   window.draw_image(bounds, bounds, px(0.), image, false);
+}
+
+/// Gives the box of the content of a replaced grid or flex item its natural size as its content sizes, for a width
+/// that its box doesn't fix. Warning: in other boxes, layout resolves a percent width against the room of a box that
+/// shrinks to fit, so the natural size there would make such a box as wide as its room. As in Chrome, a percentage
+/// width or max-width makes its min-content width 0.
+pub(super) fn natural_measure(
+  mut node: renderer::Node,
+  [width, height]: [f32; 2],
+  style: &crate::css::properties::Style,
+) -> renderer::Node {
+  let least = match [Prop::WIDTH, Prop::MAX_WIDTH]
+    .into_iter()
+    .any(|prop| style.get(prop).is_some_and(|value| value.contains('%')))
+  {
+    true => 0.,
+    false => width,
+  };
+  // The measure keeps the ratio: a ratio of the box would give a min-content width from a known height.
+  node.style().aspect_ratio = None;
+  node.measure(
+    [least, width, height],
+    |&[least, width, height], _, known, available, _| {
+      let min = available.width == renderer::AvailableSpace::MinContent;
+      let side = known.width.unwrap_or_else(|| match known.height {
+        Some(tall) if height > 0. && !(min && least == 0.) => px(f32::from(tall) * width / height),
+        _ => px(if min { least } else { width }),
+      });
+      let tall = known.height.unwrap_or(match width > 0. {
+        true => px(f32::from(side) * height / width),
+        false => px(height),
+      });
+      (renderer::size(side, tall), None)
+    },
+  )
 }

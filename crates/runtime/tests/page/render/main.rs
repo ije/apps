@@ -57,6 +57,9 @@ fn run_app(main: &str, pages: &[(&str, &str)], hooks: bool) -> String {
   if main.contains("BUILT") {
     command.env("APPS_TRACE_BUILDS", "1");
   }
+  if main.contains("LAYOUT_COUNTS") {
+    command.env("APPS_TRACE_LAYOUT", "1");
+  }
   if main.contains("FORCE_P3") {
     command.env("APPS_FORCE_COLOR_PROFILE", "display-p3");
   }

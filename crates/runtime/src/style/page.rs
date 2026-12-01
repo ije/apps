@@ -496,12 +496,20 @@ impl Styles {
           let mut flattened = Vec::new();
           for &child in children {
             if contents(child) {
-              flattened.extend(
-                result
-                  .children
-                  .get(&child)
-                  .unwrap_or(&doc.nodes[child].children),
-              );
+              let kids = result
+                .children
+                .get(&child)
+                .unwrap_or(&doc.nodes[child].children);
+              // A row or row group without nodes stays in its table, which lists it. White space and comments in it
+              // make no boxes.
+              let empty = kids.iter().all(|&kid| {
+                let node = &doc.nodes[kid];
+                node.tag == "#comment" || node.tag == "#text" && node.text.trim_ascii().is_empty()
+              });
+              match empty && (super::ROW..=super::FOOTER).contains(&(result.flags[child] >> 8)) {
+                true => flattened.push(child),
+                false => flattened.extend(kids),
+              }
             } else {
               flattened.push(child);
             }

@@ -425,6 +425,10 @@ impl renderer::Hooks for Bars {
   fn shift_inside(&self, by: Point<Pixels>, exact: Rect<Pixels>, window: &mut Window) {
     self.shift(by, exact, window);
   }
+  // The bars draw inside their scroll container.
+  fn paint_reach(&self, reach: Rect<Pixels>) -> Option<Rect<Pixels>> {
+    Some(reach.union(self.0.handle.bounds()))
+  }
   fn paint(&self, cx: &mut renderer::NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     inner(cx.window);
     let bars = self.1.borrow().clone();

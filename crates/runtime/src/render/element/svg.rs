@@ -252,294 +252,297 @@ pub(super) fn svg_layer(
   padding: [f32; 4],
 ) -> Child {
   let geometry = view.clone();
-  renderer::canvas(
-    move |bounds, window| {
-      let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-      if !inline || width <= 0. || height <= 0. {
-        return;
-      }
-      let mut store = geometry.store.borrow_mut();
-      let state = store.state(geometry.id);
-      if let Some(source) = state.media.svg_sources.get(&id)
-        && let Some(entry) = state.rasters.svg_boxes.get_mut(&id)
-      {
-        if entry.0 != *source {
-          // Drop stale svg_trees entries here: repeated draws can skip paint and leave old sources
-          // cached.
-          state.rasters.svg_trees.remove(&id);
-          let (size, content, boxes, painted) = match state.rasters.svg_cache.get(source) {
-            Some((geometry, _)) => geometry.clone(),
-            None => {
-              let tree = super::super::raster::svg::svg_tree(source).ok();
-              let geometry = tree
-                .as_ref()
-                .map(super::super::raster::svg::svg_boxes)
-                .unwrap_or_default();
-              if let Some(tree) = tree {
-                state.rasters.svg_trees.insert(id, tree);
-                // Bound the cache here: this is the only place that adds sources.
-                if state.rasters.svg_cache.len() >= 256 {
-                  for image in state
-                    .rasters
-                    .svg_cache
-                    .drain()
-                    .flat_map(|(_, entry)| entry.1)
-                  {
-                    if Arc::strong_count(&image) == 1 {
-                      window.release_image(image);
-                    }
-                  }
-                }
-                state
+  let prepaint = move |bounds: Rect<renderer::Pixels>, window: &mut renderer::Window| {
+    let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+    if !inline || width <= 0. || height <= 0. {
+      return;
+    }
+    let mut store = geometry.store.borrow_mut();
+    let state = store.state(geometry.id);
+    if let Some(source) = state.media.svg_sources.get(&id)
+      && let Some(entry) = state.rasters.svg_boxes.get_mut(&id)
+    {
+      if entry.0 != *source {
+        // Drop stale svg_trees entries here: repeated draws can skip paint and leave old sources
+        // cached.
+        state.rasters.svg_trees.remove(&id);
+        let (size, content, boxes, painted) = match state.rasters.svg_cache.get(source) {
+          Some((geometry, _)) => geometry.clone(),
+          None => {
+            let tree = super::super::raster::svg::svg_tree(source).ok();
+            let geometry = tree
+              .as_ref()
+              .map(super::super::raster::svg::svg_boxes)
+              .unwrap_or_default();
+            if let Some(tree) = tree {
+              state.rasters.svg_trees.insert(id, tree);
+              // Bound the cache here: this is the only place that adds sources.
+              if state.rasters.svg_cache.len() >= 256 {
+                for image in state
                   .rasters
                   .svg_cache
-                  .insert(source.clone(), (geometry.clone(), Vec::new()));
-              }
-              geometry
-            }
-          };
-          let names = &entry.1;
-          entry.2 = size;
-          entry.4 = content;
-          entry.5 = painted;
-          entry.3 = boxes
-            .into_iter()
-            .filter_map(|(name, canvas, object)| {
-              let node = match name.strip_prefix("apps-") {
-                Some(mark) => names.get(mark.parse::<usize>().ok()?)?.1,
-                None => names.iter().find(|(other, _)| *other == name)?.1,
-              };
-              Some((node, canvas, object))
-            })
-            .collect();
-          entry.0 = source.clone();
-        }
-        let [scale_x, scale_y] =
-          [0, 1].map(|axis| [width, height][axis] / entry.2[axis].max(f32::EPSILON));
-        let [x, y, w, h] = entry.5;
-        let reach = (-x * scale_x)
-          .max(-y * scale_y)
-          .max((x + w) * scale_x - width)
-          .max((y + h) * scale_y - height);
-        // Like the cull margin of a box shadow.
-        let far = spill && reach >= f32::from(window.viewport_size().height);
-        if far != state.layout.cull.spills.contains(&id) {
-          match far {
-            true => state.layout.cull.spills.insert(id),
-            false => state.layout.cull.spills.remove(&id),
-          };
-          state.layout.cull.swapped.push(id);
-          state.layout.cull.respilled.push(id);
-          window.redraw();
-        }
-        for &(node, [x, y, w, h], _) in &entry.3 {
-          let rect = window.transformed_bounds(Rect::new(
-            point(
-              bounds.left() + px(x * scale_x),
-              bounds.top() + px(y * scale_y),
-            ),
-            size(px(w * scale_x), px(h * scale_y)),
-          ));
-          state.geometry.shapes.remove(&node);
-          state.geometry.mirror.insert(
-            node,
-            [
-              rect.origin.x.into(),
-              rect.origin.y.into(),
-              rect.size.width.into(),
-              rect.size.height.into(),
-            ],
-          );
-        }
-      }
-    },
-    move |bounds, _, window| {
-      let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-      if width <= 0. || height <= 0. {
-        return;
-      }
-      let scale = window.scale_factor();
-      let view = &*view;
-      let mut store = view.store.borrow_mut();
-      let state = store.state(view.id);
-      // The painted area in the box, in CSS pixels on device pixel edges. A long spill or a large box
-      // paints only near the content mask, in steps, so it keeps the device scale.
-      let mask = window.content_mask().bounds;
-      let mut cut = false;
-      let area = match state.rasters.svg_boxes.get(&id) {
-        Some((_, _, [sw, sh], _, _, [x, y, w, h], _)) => {
-          let mut edges = [0., 0., width, height];
-          if spill {
-            let [kx, ky] = [width / sw.max(f32::EPSILON), height / sh.max(f32::EPSILON)];
-            edges = [
-              (x * kx).min(0.),
-              (y * ky).min(0.),
-              ((x + w) * kx).max(width),
-              ((y + h) * ky).max(height),
-            ];
-          }
-          // Above 4 MB of pixels.
-          let large = (edges[2] - edges[0]) * (edges[3] - edges[1]) * scale * scale > 1024. * 1024.;
-          if (spill || large) && mask.size.width < px(1e5) {
-            const STEP: f32 = 256.;
-            let [left, top] = [mask.left() - bounds.left(), mask.top() - bounds.top()]
-              .map(|at| ((f32::from(at) - STEP) / STEP).floor() * STEP);
-            let [right, bottom] = [mask.right() - bounds.left(), mask.bottom() - bounds.top()]
-              .map(|at| ((f32::from(at) + STEP) / STEP).ceil() * STEP);
-            let near = [
-              edges[0].max(left),
-              edges[1].max(top),
-              edges[2].min(right),
-              edges[3].min(bottom),
-            ];
-            cut = near != edges;
-            edges = near;
-          }
-          if !spill && !cut {
-            [0., 0., width, height]
-          } else {
-            let [left, top] = [edges[0], edges[1]].map(|at| (at * scale).floor() / scale);
-            let [right, bottom] = [edges[2], edges[3]].map(|at| (at * scale).ceil() / scale);
-            [left, top, right - left, bottom - top]
-          }
-        }
-        _ => [0., 0., width, height],
-      };
-      if cut {
-        window.paint_volatile();
-      }
-      if area[2] <= 0. || area[3] <= 0. {
-        return;
-      }
-      let target = Rect::new(
-        point(bounds.left() + px(area[0]), bounds.top() + px(area[1])),
-        size(px(area[2]), px(area[3])),
-      );
-      // A box outside the content mask keeps no raster.
-      if target.intersect(mask).is_empty() {
-        window.cull();
-        if let Some((_, old)) = state.rasters.svgs.remove(&id)
-          && Arc::strong_count(&old) == 1
-        {
-          window.release_image(old);
-        }
-        return;
-      }
-      let moved = area != [0., 0., width, height];
-      // A transform that shows the box smaller gets fewer pixels. A raster with up to twice the pixels it
-      // shows stays, so an animated transform doesn't draw it again in each frame.
-      let shown = window.transform_scale().clamp(1. / 8., 1.);
-      let kept = state
-        .rasters
-        .svgs
-        .get(&id)
-        .map(|(_, image)| image.size().width as f32 / (area[2] * scale).max(1.));
-      let ratio = match kept {
-        Some(kept) if kept >= shown && kept <= shown * 2. && kept < 1. => kept,
-        _ => (shown * 8.).ceil() / 8.,
-      };
-      let raster =
-        [area[2], area[3]].map(|extent| (extent * scale * ratio).ceil().clamp(1., 4096.) as u32);
-      let source = if inline {
-        state.media.svg_sources.get(&id).cloned()
-      } else {
-        state
-          .media
-          .svg_images
-          .get(&id)
-          .map(|(source, _)| source.clone())
-      };
-      let Some(source) = source else { return };
-      if state.rasters.svgs.get(&id).is_none_or(|(old, image)| {
-        !inline && *old != source
-          || (image.size().width as u32) != raster[0]
-          || (image.size().height as u32) != raster[1]
-      }) || moved
-        && state
-          .rasters
-          .svg_boxes
-          .get(&id)
-          .is_some_and(|entry| entry.6 != area)
-      {
-        let shared = state
-          .rasters
-          .svg_cache
-          .get(&source)
-          .filter(|_| inline && !moved)
-          .and_then(|(_, images)| {
-            images
-              .iter()
-              .find(|image| [image.size().width as u32, image.size().height as u32] == raster)
-          })
-          .cloned();
-        // A box far outside the window makes no raster, but draws the one it has, as a copy of its last paint
-        // does, until `forget` drops it. The layout mirror places boxes in layers too, which paint without the
-        // clips around them. A far box paints again in each frame, so it rasters when it comes near.
-        if shared.is_none() && far(&state.geometry.mirror, id, window.viewport_size(), 1.) {
-          window.paint_volatile();
-          return;
-        }
-        if let Some(entry) = state.rasters.svg_boxes.get_mut(&id) {
-          entry.6 = area;
-        }
-        let image = match (
-          &shared,
-          state.rasters.svg_trees.remove(&id).filter(|_| inline),
-        ) {
-          (Some(image), _) => Ok(image.clone()),
-          (_, Some(tree)) if !moved => {
-            super::super::raster::svg::render_svg(&tree, raster[0], raster[1], None)
-          }
-          (_, tree) if moved => tree
-            .map_or_else(|| super::super::raster::svg::svg_tree(&source), Ok)
-            .and_then(|tree| {
-              let [kx, ky] = [raster[0] as f32 / area[2], raster[1] as f32 / area[3]];
-              super::super::raster::svg::render_svg(
-                &tree,
-                raster[0],
-                raster[1],
-                Some((
-                  [width * kx, height * ky],
-                  [1., 0., 0., 1., -area[0] * kx, -area[1] * ky],
-                )),
-              )
-            }),
-          _ => super::super::raster::svg::svg(&source, raster[0], raster[1]),
-        };
-        match image {
-          Ok(image) => {
-            if inline
-              && shared.is_none()
-              && raster[0] <= 96
-              && raster[1] <= 96
-              && !moved
-              && let Some((_, images)) = state.rasters.svg_cache.get_mut(&source)
-            {
-              // Keep the rasters of the last few sizes, so a resized icon doesn't grow the list.
-              if images.len() >= 4 {
-                let old = images.remove(0);
-                if Arc::strong_count(&old) == 1 {
-                  window.release_image(old);
+                  .drain()
+                  .flat_map(|(_, entry)| entry.1)
+                {
+                  if Arc::strong_count(&image) == 1 {
+                    window.release_image(image);
+                  }
                 }
               }
-              images.push(image.clone());
+              state
+                .rasters
+                .svg_cache
+                .insert(source.clone(), (geometry.clone(), Vec::new()));
             }
-            if let Some((_, old)) = state.rasters.svgs.insert(id, (source, image))
-              && Arc::strong_count(&old) == 1
-            {
-              window.release_image(old);
-            }
+            geometry
           }
-          Err(error) => eprintln!("apps: SVG: {error}"),
+        };
+        let names = &entry.1;
+        entry.2 = size;
+        entry.4 = content;
+        entry.5 = painted;
+        entry.3 = boxes
+          .into_iter()
+          .filter_map(|(name, canvas, object)| {
+            let node = match name.strip_prefix("apps-") {
+              Some(mark) => names.get(mark.parse::<usize>().ok()?)?.1,
+              None => names.iter().find(|(other, _)| *other == name)?.1,
+            };
+            Some((node, canvas, object))
+          })
+          .collect();
+        entry.0 = source.clone();
+      }
+      let [scale_x, scale_y] =
+        [0, 1].map(|axis| [width, height][axis] / entry.2[axis].max(f32::EPSILON));
+      let [x, y, w, h] = entry.5;
+      let reach = (-x * scale_x)
+        .max(-y * scale_y)
+        .max((x + w) * scale_x - width)
+        .max((y + h) * scale_y - height);
+      // Like the cull margin of a box shadow.
+      let far = spill && reach >= f32::from(window.viewport_size().height);
+      if far != state.layout.cull.spills.contains(&id) {
+        match far {
+          true => state.layout.cull.spills.insert(id),
+          false => state.layout.cull.spills.remove(&id),
+        };
+        state.layout.cull.swapped.push(id);
+        state.layout.cull.respilled.push(id);
+        window.redraw();
+      }
+      for &(node, [x, y, w, h], _) in &entry.3 {
+        let rect = window.transformed_bounds(Rect::new(
+          point(
+            bounds.left() + px(x * scale_x),
+            bounds.top() + px(y * scale_y),
+          ),
+          size(px(w * scale_x), px(h * scale_y)),
+        ));
+        state.geometry.shapes.remove(&node);
+        state.geometry.mirror.insert(
+          node,
+          [
+            rect.origin.x.into(),
+            rect.origin.y.into(),
+            rect.size.width.into(),
+            rect.size.height.into(),
+          ],
+        );
+      }
+    }
+  };
+  let paint = move |bounds: Rect<renderer::Pixels>, _: &(), window: &mut renderer::Window| {
+    let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+    if width <= 0. || height <= 0. {
+      return;
+    }
+    let scale = window.scale_factor();
+    let view = &*view;
+    let mut store = view.store.borrow_mut();
+    let state = store.state(view.id);
+    // The painted area in the box, in CSS pixels on device pixel edges. A long spill or a large box
+    // paints only near the content mask, in steps, so it keeps the device scale.
+    let mask = window.content_mask().bounds;
+    let mut cut = false;
+    let area = match state.rasters.svg_boxes.get(&id) {
+      Some((_, _, [sw, sh], _, _, [x, y, w, h], _)) => {
+        let mut edges = [0., 0., width, height];
+        if spill {
+          let [kx, ky] = [width / sw.max(f32::EPSILON), height / sh.max(f32::EPSILON)];
+          edges = [
+            (x * kx).min(0.),
+            (y * ky).min(0.),
+            ((x + w) * kx).max(width),
+            ((y + h) * ky).max(height),
+          ];
+        }
+        // Above 4 MB of pixels.
+        let large = (edges[2] - edges[0]) * (edges[3] - edges[1]) * scale * scale > 1024. * 1024.;
+        if (spill || large) && mask.size.width < px(1e5) {
+          const STEP: f32 = 256.;
+          let [left, top] = [mask.left() - bounds.left(), mask.top() - bounds.top()]
+            .map(|at| ((f32::from(at) - STEP) / STEP).floor() * STEP);
+          let [right, bottom] = [mask.right() - bounds.left(), mask.bottom() - bounds.top()]
+            .map(|at| ((f32::from(at) + STEP) / STEP).ceil() * STEP);
+          let near = [
+            edges[0].max(left),
+            edges[1].max(top),
+            edges[2].min(right),
+            edges[3].min(bottom),
+          ];
+          cut = near != edges;
+          edges = near;
+        }
+        if !spill && !cut {
+          [0., 0., width, height]
+        } else {
+          let [left, top] = [edges[0], edges[1]].map(|at| (at * scale).floor() / scale);
+          let [right, bottom] = [edges[2], edges[3]].map(|at| (at * scale).ceil() / scale);
+          [left, top, right - left, bottom - top]
         }
       }
-      let image = state.rasters.svgs.get(&id).map(|(_, image)| image.clone());
-      drop(store);
-      if let Some(image) = image {
-        window.draw_image(target, target, renderer::Corners::default(), image, false);
+      _ => [0., 0., width, height],
+    };
+    if cut {
+      window.paint_volatile();
+    }
+    if area[2] <= 0. || area[3] <= 0. {
+      return;
+    }
+    let target = Rect::new(
+      point(bounds.left() + px(area[0]), bounds.top() + px(area[1])),
+      size(px(area[2]), px(area[3])),
+    );
+    // A box outside the content mask keeps no raster.
+    if target.intersect(mask).is_empty() {
+      window.cull();
+      if let Some((_, old)) = state.rasters.svgs.remove(&id)
+        && Arc::strong_count(&old) == 1
+      {
+        window.release_image(old);
       }
-    },
-  )
+      return;
+    }
+    let moved = area != [0., 0., width, height];
+    // A transform that shows the box smaller gets fewer pixels. A raster with up to twice the pixels it
+    // shows stays, so an animated transform doesn't draw it again in each frame.
+    let shown = window.transform_scale().clamp(1. / 8., 1.);
+    let kept = state
+      .rasters
+      .svgs
+      .get(&id)
+      .map(|(_, image)| image.size().width as f32 / (area[2] * scale).max(1.));
+    let ratio = match kept {
+      Some(kept) if kept >= shown && kept <= shown * 2. && kept < 1. => kept,
+      _ => (shown * 8.).ceil() / 8.,
+    };
+    let raster =
+      [area[2], area[3]].map(|extent| (extent * scale * ratio).ceil().clamp(1., 4096.) as u32);
+    let source = if inline {
+      state.media.svg_sources.get(&id).cloned()
+    } else {
+      state
+        .media
+        .svg_images
+        .get(&id)
+        .map(|(source, _)| source.clone())
+    };
+    let Some(source) = source else { return };
+    if state.rasters.svgs.get(&id).is_none_or(|(old, image)| {
+      !inline && *old != source
+        || (image.size().width as u32) != raster[0]
+        || (image.size().height as u32) != raster[1]
+    }) || moved
+      && state
+        .rasters
+        .svg_boxes
+        .get(&id)
+        .is_some_and(|entry| entry.6 != area)
+    {
+      let shared = state
+        .rasters
+        .svg_cache
+        .get(&source)
+        .filter(|_| inline && !moved)
+        .and_then(|(_, images)| {
+          images
+            .iter()
+            .find(|image| [image.size().width as u32, image.size().height as u32] == raster)
+        })
+        .cloned();
+      // A box far outside the window makes no raster, but draws the one it has, as a copy of its last paint
+      // does, until `forget` drops it. The layout mirror places boxes in layers too, which paint without the
+      // clips around them. A far box paints again in each frame, so it rasters when it comes near.
+      if shared.is_none() && far(&state.geometry.mirror, id, window.viewport_size(), 1.) {
+        window.paint_volatile();
+        return;
+      }
+      if let Some(entry) = state.rasters.svg_boxes.get_mut(&id) {
+        entry.6 = area;
+      }
+      let image = match (
+        &shared,
+        state.rasters.svg_trees.remove(&id).filter(|_| inline),
+      ) {
+        (Some(image), _) => Ok(image.clone()),
+        (_, Some(tree)) if !moved => {
+          super::super::raster::svg::render_svg(&tree, raster[0], raster[1], None)
+        }
+        (_, tree) if moved => tree
+          .map_or_else(|| super::super::raster::svg::svg_tree(&source), Ok)
+          .and_then(|tree| {
+            let [kx, ky] = [raster[0] as f32 / area[2], raster[1] as f32 / area[3]];
+            super::super::raster::svg::render_svg(
+              &tree,
+              raster[0],
+              raster[1],
+              Some((
+                [width * kx, height * ky],
+                [1., 0., 0., 1., -area[0] * kx, -area[1] * ky],
+              )),
+            )
+          }),
+        _ => super::super::raster::svg::svg(&source, raster[0], raster[1]),
+      };
+      match image {
+        Ok(image) => {
+          if inline
+            && shared.is_none()
+            && raster[0] <= 96
+            && raster[1] <= 96
+            && !moved
+            && let Some((_, images)) = state.rasters.svg_cache.get_mut(&source)
+          {
+            // Keep the rasters of the last few sizes, so a resized icon doesn't grow the list.
+            if images.len() >= 4 {
+              let old = images.remove(0);
+              if Arc::strong_count(&old) == 1 {
+                window.release_image(old);
+              }
+            }
+            images.push(image.clone());
+          }
+          if let Some((_, old)) = state.rasters.svgs.insert(id, (source, image))
+            && Arc::strong_count(&old) == 1
+          {
+            window.release_image(old);
+          }
+        }
+        Err(error) => eprintln!("apps: SVG: {error}"),
+      }
+    }
+    let image = state.rasters.svgs.get(&id).map(|(_, image)| image.clone());
+    drop(store);
+    if let Some(image) = image {
+      window.draw_image(target, target, renderer::Corners::default(), image, false);
+    }
+  };
+  // Without a spill, the drawing stays in the box.
+  match spill {
+    true => renderer::canvas(prepaint, paint),
+    false => renderer::canvas_within(prepaint, paint),
+  }
   .absolute()
   .top(px(padding[0]))
   .right(px(padding[1]))

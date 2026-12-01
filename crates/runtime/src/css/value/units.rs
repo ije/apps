@@ -482,10 +482,9 @@ impl Math<'_> {
 // The value has a viewport unit, in any case.
 pub(crate) fn reads_viewport(value: &str) -> bool {
   let bytes = value.as_bytes();
-  bytes.iter().enumerate().any(|(index, &byte)| {
-    byte.eq_ignore_ascii_case(&b'v')
-      && (bytes.get(index + 1))
-        .is_some_and(|next| matches!(next.to_ascii_lowercase(), b'w' | b'h' | b'i' | b'b' | b'm'))
+  memchr::memchr2_iter(b'v', b'V', bytes).any(|index| {
+    (bytes.get(index + 1))
+      .is_some_and(|next| matches!(next.to_ascii_lowercase(), b'w' | b'h' | b'i' | b'b' | b'm'))
       && bytes[..index]
         .iter()
         .rev()

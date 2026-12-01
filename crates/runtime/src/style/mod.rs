@@ -21,7 +21,9 @@ mod ua;
 mod used;
 mod vars;
 pub(crate) use cascade::computed::*;
-pub(crate) use cascade::{Shadows, Slots, StyleCache, StyleContext, compute_styles, span};
+pub(crate) use cascade::{
+  Shadows, Slots, StyleCache, StyleContext, compute_styles, section, sections, span, table_rows,
+};
 pub(crate) use chunked::Chunked;
 pub(crate) use fonts::{FONT_NAMES, font_lists, font_names};
 pub(crate) use page::{Page, ShadowWalk, Styles};

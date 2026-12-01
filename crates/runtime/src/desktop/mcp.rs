@@ -180,7 +180,9 @@ impl Desktop {
       let view = &self.views[&id];
       let state = view.handle.and_then(|handle| {
         cx.update_window(handle, |window, _| {
-          state_json(&window.window_state(), window.is_active())
+          let mut state = state_json(&window.window_state(), window.is_active());
+          state["cursor"] = format!("{:?}", window.cursor()).into();
+          state
         })
       });
       list.push(json!({

@@ -268,6 +268,193 @@ fn new_nodes_read_styles_like_a_full_pass_before_the_first_frame() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn grid_items_build_again_only_when_they_read_a_new_area_or_window_height() {
+  // An item builds again for a new area only when a box in it reads the area at build: here the keyword size of
+  // `r`. Percent margins and padding of the boxes in `p` are for layout. A new window height builds only the boxes
+  // that read it.
+  let page = "<body style='margin:0'><div id=g style='display:grid;grid-template-columns:1fr 1fr;width:400px'>\
+       <div id=p><div id=pc style='margin-left:10%;padding:0 5%'><i id=pi style='display:block;margin-right:20%;height:5px'></i></div></div>\
+       <div id=r><div id=rc style='width:fit-content'>fit</div></div><div id=v style='height:10vh'></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('grid.html');
+            await step('width', () => run("document.getElementById('g').style.width = '300px'"));
+            await step('height', async () => {{ const [width, height] = win.getContentSize(); win.setContentSize(width, height - 100); await wait(100); }});
+            "#
+    ),
+    &[("grid.html", page)],
+  );
+  if cfg!(debug_assertions) {
+    let width = built(&text, "width");
+    assert!(
+      width.contains(&"rc") && !width.iter().any(|id| id.starts_with('p')),
+      "width builds {width:?}"
+    );
+    let height = built(&text, "height");
+    assert!(
+      height.contains(&"v")
+        && !height
+          .iter()
+          .any(|id| ["p", "pc", "pi", "r", "rc"].contains(id)),
+      "height builds {height:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn grid_items_keep_their_boxes_when_only_an_unread_area_height_changes() {
+  // `p` reads its area for the keyword width of `pc`, but nothing in it reads its height: a plain percent basis is
+  // for layout, and the units of an inline-size container take no height from it. So a taller row builds none of
+  // its boxes.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=g style='display:grid;grid-template-columns:1fr 1fr;width:400px'>\
+       <div id=p style='container-type:inline-size'><div id=pc style='width:fit-content'>fit</div>\
+       <div id=pf style='display:flex'><i id=pi style='flex:1;height:5px'></i></div><i id=pq style='display:block;font-size:5cqw'>q</i></div>\
+       <div id=s style='height:50px'></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            await load('grid.html');
+            await step('height', () => run("document.getElementById('s').style.height = '80px'"));
+            "#
+    ),
+    &[("grid.html", page)],
+  );
+  if cfg!(debug_assertions) {
+    let height = built(&text, "height");
+    assert!(
+      !height.iter().any(|id| id.starts_with('p')),
+      "height builds {height:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn subgrid_items_size_the_parent_tracks_in_layout_without_builds() {
+  // A new width of the parent and a new size of an item in a subgrid lay out the tracks again. Only the changed
+  // item builds again, and the kept subgrid and its other items take the new tracks.
+  let page = "<body style='margin:0'><div class=w><div id=g style='display:grid;grid-template-columns:auto auto 1fr;width:400px'>\
+       <div id=s style='display:grid;grid-column:1/-1;grid-template-columns:subgrid'>\
+       <i id=a style='display:block;width:40px;height:10px'></i><i id=b style='display:block;width:20px;height:10px'></i>\
+       <i id=c style='display:block;height:10px'></i></div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('grid.html');
+            await step('width', () => run("document.getElementById('g').style.width = '300px'"));
+            await step('item', () => run("document.getElementById('a').style.width = '60px'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("grid.html", page)],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["s", "b", "c"].map(|id| &*rects[id]),
+    ["0,0,300,10", "60,0,20,10", "80,0,220,10"],
+    "{text}"
+  );
+  if cfg!(debug_assertions) {
+    let width = built(&text, "width");
+    assert!(
+      !width.iter().any(|id| ["s", "a", "b", "c"].contains(id)),
+      "width builds {width:?}"
+    );
+    let item = built(&text, "item");
+    assert!(
+      item.contains(&"a") && !item.iter().any(|id| ["b", "c"].contains(id)),
+      "item builds {item:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn kept_subgrids_place_their_items_by_the_new_names_of_their_parent() {
+  // The parent changes its line names and its areas, and the kept subgrids place their items by them, as on a fresh
+  // page in Chrome.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><style>.g{display:grid;width:400px}</style>\
+       <div class=w><div class=g id=a style='grid-template-columns:[a] 100px [b] 100px [c] 100px [d]'>\
+       <div class=g id=s style='grid-column:1/-1;grid-template-columns:subgrid'><div id=s1 style='grid-column:b'>b</div>\
+       <div id=s2 style='grid-column:c/d'>c</div></div></div></div>\
+       <div class=w><div class=g id=m style='grid-template-columns:100px 100px 100px;grid-template-areas:\"x y z\"'>\
+       <div class=g id=n style='grid-column:1/-1;grid-template-columns:subgrid'><div id=n1 style='grid-column:y'>y</div></div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('grid.html');
+            await step('names', () => run("document.getElementById('a').style.gridTemplateColumns = '[b] 100px [a] 100px [d] 100px [c]'; document.getElementById('m').style.gridTemplateAreas = '\"y x z\"'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("grid.html", page)],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["s1", "s2", "n1"].map(|id| &*rects[id]),
+    ["0,0,100,20", "200,0,100,20", "0,0,100,20"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn grid_items_with_positioned_boxes_and_controls_keep_their_boxes_on_a_new_area() {
+  // Layout resolves the percent insets of an absolute box against its parent and the percent width of a button, so
+  // a new area builds none of these items again. The places are Chrome's.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=g class=w style='display:grid;grid-template-columns:1fr 1fr 1fr;width:600px'>\
+       <div id=a style='position:relative;height:40px'><i id=ai style='position:absolute;left:50%;top:10%;width:10px;height:5px'></i></div>\
+       <div id=b><button id=bb style='width:100%;padding:0;border:0;font:inherit'>x</button></div><div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('grid.html');
+            await step('width', () => run("document.getElementById('g').style.width = '300px'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("grid.html", page)],
+  );
+  let rects = rects(&text);
+  assert_eq!(
+    ["ai", "bb"].map(|id| &*rects[id]),
+    ["50,4,10,5", "100,0,100,20"],
+    "{text}"
+  );
+  if cfg!(debug_assertions) {
+    let width = built(&text, "width");
+    assert!(
+      !width.iter().any(|id| ["a", "ai", "b", "bb"].contains(id)),
+      "width builds {width:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn boxes_that_read_no_viewport_keep_their_sizes_over_a_new_window_height() {
+  // A `calc-size()` height and a float shape keep their records over a new window height, so their keys must not
+  // hold it. Debug builds check each kept box against a fresh build.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=g style='display:grid;grid-template-columns:100px 1fr'>\
+       <div id=h style='height:calc-size(auto, size * 0.5 + 10px)'>a<br>b</div>\
+       <div><div id=f style='float:left;width:30px;height:30px;shape-outside:inset(0 round 50%);border-radius:50%'></div>text</div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('grid.html');
+            await step('height', async () => {{ const [width, height] = win.getContentSize(); win.setContentSize(width, height - 100); await wait(100); }});
+            console.log('FRAMED ' + await run("document.getElementById('h').getBoundingClientRect().height"));
+            "#
+    ),
+    &[("grid.html", page)],
+  );
+  assert!(text.contains("FRAMED 25"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn grid_items_build_in_place_when_only_their_paint_changes() {
   let page = r#"<style>
         body { margin: 0; }
@@ -519,6 +706,327 @@ fn far_tiles_place_the_items_of_a_flexed_grid_at_its_new_size() {
     line("FAR ").is_some() && line("FAR ") == line("NEAR "),
     "the item of a far tile takes the new size of its grid: {text}"
   );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn spacers_in_items_sized_by_their_content_give_the_items_a_new_window_width() {
+  // Far blocks in a grid item and in a flex item are spacers, whose width is the content of the item.
+  let style = "<style>body{margin:0;font:14px sans-serif}p{margin:0}#g{display:grid;grid-template-columns:1fr 1fr;\
+     grid-auto-rows:200px;gap:10px}.t{display:flex;flex-direction:column}</style>";
+  let tiles: String = (0..30)
+    .map(|index| format!("<article class=t id=t{index}><div>tile</div></article>"))
+    .collect();
+  let rows: String = (0..200)
+    .map(|index| format!("<p>row {index}</p>"))
+    .collect();
+  let grid = format!("{style}<body><main id=g>{tiles}</main><i id=m></i></body>");
+  let flex = format!(
+    "{style}<body><div style='display:flex'><div id=m style='flex:1'>{rows}</div></div></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const read = () => run("(document.getElementById('g') ? getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' : '') + document.getElementById('m').parentNode.firstChild.getBoundingClientRect().width");
+            for (const name of ['grid.html', 'flex.html']) {{
+                win.setContentSize(800, 300);
+                await wait(100);
+                await load(name);
+                await win.webContents.capturePage();
+                win.setContentSize(400, 300);
+                await wait(100);
+                for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+                console.log('RESIZED ' + name + ' ' + await read());
+                await load(name);
+                console.log('FRESH ' + name + ' ' + await read());
+            }}
+            "#
+    ),
+    &[("grid.html", &grid), ("flex.html", &flex)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("FRESH grid.html "), Some("195px 195px 400"), "{text}");
+  assert_eq!(line("FRESH flex.html "), Some("400"), "{text}");
+  for name in ["grid.html ", "flex.html "] {
+    assert_eq!(
+      line(&format!("RESIZED {name}")),
+      line(&format!("FRESH {name}")),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_are_spacers_that_keep_the_tracks() {
+  // Far items of a grid with content-sized columns are spacers, so a new item builds the grid and visits only the
+  // near items, and the tracks stay those of a fresh load, also after a far item changes and when the view comes to
+  // it.
+  let cards: String = (0..240)
+    .map(|index| {
+      let text = match index {
+        200 => "Supercalifragilisticexpialidocious_wide".to_owned(),
+        _ => format!("card {index} text"),
+      };
+      format!("<div class=c id=i{index}><b>{index}</b><p>{text}</p></div>")
+    })
+    .collect();
+  let add = "document.getElementById('g').append(Object.assign(document.createElement('div'), { className: 'c', id: 'i240', textContent: 'new' }))";
+  let page = |script: &str| {
+    format!(
+      "<style>body{{margin:0;font:14px sans-serif}}p{{margin:0}}.c{{padding:4px}}#g{{display:grid;\
+       grid-template-columns:auto auto auto}}</style><body><main id=g>{cards}</main><script>{script}</script></body>"
+    )
+  };
+  let far = "document.getElementById('i230').lastChild.textContent = 'Supercalifragilisticexpialidocious_far_and_wider'";
+  let (start, end) = (page(""), page(&format!("{add}; {far}")));
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' + JSON.stringify(document.getElementById('i231').getBoundingClientRect())");
+            await load('start.html');
+            await step('settle', () => {{}});
+            console.log('LAYOUT_COUNTS');
+            await step('add', () => run({add:?}));
+            await step('far', () => run({far:?}));
+            console.log('CHANGED ' + await read());
+            await step('near', () => run("document.getElementById('i231').scrollIntoView()"));
+            console.log('NEAR ' + await read());
+            await load('end.html');
+            await run("document.getElementById('i231').scrollIntoView()");
+            await win.webContents.capturePage();
+            console.log('FRESH ' + await read());
+            "#
+    ),
+    &[("start.html", &start), ("end.html", &end)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  let fresh = line("FRESH ").unwrap_or_else(|| panic!("{text}"));
+  assert_eq!(line("NEAR "), Some(fresh), "{text}");
+  let columns = |line: Option<&str>| {
+    line
+      .and_then(|line| line.split(" {").next())
+      .map(str::to_owned)
+  };
+  assert_eq!(columns(line("CHANGED ")), columns(Some(fresh)), "{text}");
+  if cfg!(debug_assertions) {
+    let lines: Vec<_> = text
+      .lines()
+      .skip_while(|line| *line != "STEP add")
+      .take_while(|line| *line != "DONE add")
+      .filter(|line| line.starts_with("LAYOUT "))
+      .collect();
+    let elements: u32 = (lines.iter())
+      .filter_map(|line| {
+        line
+          .split(" Elements=")
+          .nth(1)?
+          .split(' ')
+          .next()?
+          .parse::<u32>()
+          .ok()
+      })
+      .sum();
+    assert!(
+      !lines.is_empty() && elements < 240,
+      "far items are visited: {elements} {lines:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_wake_for_questions_that_their_last_layout_did_not_answer() {
+  // A grid that fits asks its items only for their max-content widths. When a near item and then a deep box in a far
+  // item make it ask for min-content widths, the far items answer with their boxes, so the tracks are those of a
+  // fresh load, for each kind of content-sized track.
+  let long = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore";
+  let near = format!("document.querySelector('#i1 p').textContent = '{long}'");
+  let deep = "document.querySelector('#i200 b').className = 'wide'";
+  let cards: String = (0..240)
+    .map(|index| {
+      format!("<div class=c id=i{index}><b>card {index}</b><p>lorem ipsum {index}</p></div>")
+    })
+    .collect();
+  for track in [
+    "auto",
+    "min-content",
+    "minmax(min-content,1fr)",
+    "fit-content(200px)",
+  ] {
+    let page = |script: &str| {
+      format!(
+        "<style>body{{margin:0;font:14px Helvetica}}p{{margin:0}}.c{{border:1px solid;padding:4px}}\
+         .wide{{display:inline-block;width:300px}}#g{{display:grid;grid-template-columns:repeat(3,{track})}}</style>\
+         <body><main id=g>{cards}</main><script>{script}</script></body>"
+      )
+    };
+    let (start, one, two) = (page(""), page(&near), page(&format!("{near}; {deep}")));
+    run_hidden(
+      &format!(
+        r#"{STEPS}
+            win.setContentSize(800, 300);
+            await wait(100);
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' + document.documentElement.scrollHeight");
+            // The first page can lay out before the window has its size.
+            await load('start.html');
+            await load('start.html');
+            await run({near:?});
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            const near = await read();
+            await run({deep:?});
+            await win.webContents.capturePage();
+            await win.webContents.capturePage();
+            const deep = await read();
+            await load('one.html');
+            if (near !== await read()) fail({track:?} + ' near: ' + near + ' against ' + await read());
+            await load('two.html');
+            if (deep !== await read()) fail({track:?} + ' deep: ' + deep + ' against ' + await read());
+            "#
+      ),
+      &[
+        ("start.html", &start),
+        ("one.html", &one),
+        ("two.html", &two),
+      ],
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_that_keep_their_size_stay_spacers_in_a_resize() {
+  // A narrower window gives the far items of a `1fr` column another width, so only they build again. The far items of
+  // a fixed column keep their size and stay spacers, and the page lays out as a fresh load, in debug builds also as
+  // the exact relayout does with the clipped wide item.
+  let cards: String = (0..240)
+    .map(|index| {
+      let text = match index {
+        201 => "W".repeat(60),
+        _ => format!("lorem ipsum {index}"),
+      };
+      format!("<div class=c id=i{index}><b>card {index}</b><p>{text}</p></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px sans-serif}}p{{margin:0}}.c{{overflow:hidden;border:1px solid;padding:4px}}\
+     #g{{display:grid;grid-template-columns:200px 1fr}}</style><body><main id=g>{cards}</main></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            // BUILT
+            win.setContentSize(800, 300);
+            await wait(100);
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateRows.length + ' ' + document.documentElement.scrollHeight + ' ' + JSON.stringify(document.getElementById('i239').getBoundingClientRect())");
+            await load('page.html');
+            await step('settle', () => {{}});
+            await step('resize', () => win.setContentSize(500, 300));
+            console.log('RESIZED ' + await read());
+            await load('page.html');
+            console.log('FRESH ' + await read());
+            "#
+    ),
+    &[("page.html", &page)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("RESIZED "), line("FRESH "), "{text}");
+  if cfg!(debug_assertions) {
+    let built: Vec<usize> = text
+      .lines()
+      .skip_while(|line| *line != "STEP resize")
+      .take_while(|line| *line != "DONE resize")
+      .filter_map(|line| line.strip_prefix("BUILT i")?.parse().ok())
+      .collect();
+    assert!(
+      built.iter().all(|index| index % 2 == 1 || *index < 40) && built.contains(&239),
+      "{built:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_answer_with_sizes_of_the_new_pixel_ratio() {
+  // A zoom gives the page another pixel ratio, so far items answer with the sizes of boxes that laid out at it, and
+  // the tracks are those of a fresh load at that zoom.
+  let cards: String = (0..240)
+    .map(|index| {
+      format!("<div class=c id=i{index}><b>card {index}</b><p>lorem ipsum {index}</p></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px sans-serif}}p{{margin:0}}.c{{border:1px solid;padding:4px}}\
+     #g{{display:grid;grid-template-columns:auto auto auto}}</style><body><main id=g>{cards}</main></body>"
+  );
+  run_hidden(
+    &format!(
+      r#"{STEPS}
+            win.setContentSize(800, 300);
+            await wait(100);
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' + document.documentElement.scrollHeight");
+            await load('page.html');
+            for (const zoom of [1.25, 1]) {{
+              win.webContents.setZoomFactor(zoom);
+              await win.webContents.capturePage();
+              await run("document.querySelector('#i1 p').textContent += ' and more words'");
+              await win.webContents.capturePage();
+              const changed = await read();
+              await load('page.html');
+              await run("document.querySelector('#i1 p').textContent += ' and more words'");
+              await win.webContents.capturePage();
+              if (changed !== await read()) fail(zoom + ': ' + changed + ' against ' + await read());
+              await load('page.html');
+            }}
+            "#
+    ),
+    &[("page.html", &page)],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn spacers_give_the_content_widths_of_their_blocks_and_wake_only_for_their_own_room() {
+  // A `flex: 1` item with far blocks takes the room that a wider sibling leaves, as in Chrome. In a grid column of a
+  // fixed width, far blocks don't build again when the window gets narrower.
+  let style = "<style>body{margin:0;font:14px sans-serif}p{margin:0}</style>";
+  let rows = |prefix: &str| -> String {
+    (0..200)
+      .map(|index| format!("<p id={prefix}{index}>row {index}</p>"))
+      .collect()
+  };
+  let sibling = format!(
+    "{style}<body><div style='display:flex'><div id=m style='flex:1'>{}</div><aside id=a style='width:100px'>side</aside></div></body>",
+    rows("s")
+  );
+  let fixed = format!(
+    "{style}<body><div style='display:grid;grid-template-columns:300px 1fr'><div id=f>{}</div><div>text</div></div></body>",
+    rows("p")
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            win.setContentSize(800, 300);
+            await wait(100);
+            await load('sibling.html');
+            await step('wide', () => run("document.getElementById('a').style.width = '500px'"));
+            console.log('SIBLING ' + await run("document.getElementById('m').getBoundingClientRect().width"));
+            await load('fixed.html');
+            await step('settle', () => {{}});
+            await step('narrow', async () => {{ win.setContentSize(600, 300); await wait(100); }});
+            console.log('FIXED ' + await run("document.getElementById('f').getBoundingClientRect().width"));
+            "#
+    ),
+    &[("sibling.html", &sibling), ("fixed.html", &fixed)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("SIBLING "), Some("300"), "{text}");
+  assert_eq!(line("FIXED "), Some("300"), "{text}");
+  let far: Vec<_> = (built(&text, "narrow").into_iter())
+    .filter(|id| id[1..].parse::<usize>().is_ok_and(|index| index >= 50))
+    .collect();
+  assert!(far.is_empty(), "far blocks build again: {text}");
 }
 
 #[test]
@@ -965,4 +1473,950 @@ fn counter_texts_that_a_recount_changes_draw_like_a_fresh_load() {
         "#,
     &[("changed.html", &pages[0]), ("fresh.html", &pages[1])],
   );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn content_keyword_widths_stay_kept_over_a_new_window_width() {
+  // The sizing function of a `fit-content` width doesn't read the window, so a box in a container of a fixed width
+  // stays kept, and the debug check builds it the same way.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div class=w><form style='container-type:inline-size;\
+       display:flex;flex-direction:column;width:300px'><label id=l style='width:fit-content'>Save card</label></form></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('form.html');
+            await step('width', async () => {{ const [width, height] = win.getContentSize(); win.setContentSize(width - 40, height); await wait(100); }});
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("form.html", page)],
+  );
+  // Chrome's numbers.
+  assert_eq!(rects(&text)["l"], "0,0,72.04,20", "{text}");
+  if cfg!(debug_assertions) {
+    let built = built(&text, "width");
+    assert!(!built.contains(&"l"), "width builds {built:?}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_far_below_the_view_follow_moved_rows_and_row_heights() {
+  // Rows and row groups are not boxes, so a spacer that stands for a far table must see their changes.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div style='height:1700px'></div><div class=w>\
+       <table id=t><tbody id=g1><tr id=r1><td id=a rowspan=3>span</td><td id=b>b</td></tr><tr id=r2><td id=c>c</td></tr>\
+       </tbody><tbody id=g2><tr id=r3><td id=d>d</td></tr></tbody></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('move', () => run("document.getElementById('g2').prepend(document.getElementById('r2'))"));
+            await step('height', () => run("document.getElementById('r1').style.height = '60px'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["t", "a", "b", "c", "d"].map(|id| &*rects[id]),
+    [
+      "0,0,53.59,112",
+      "2,2,36.7,60",
+      "40.7,2,10.9,60",
+      "2,64,36.7,22",
+      "2,88,36.7,22"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn inserted_table_rows_get_a_box_also_on_node_numbers_of_hidden_nodes() {
+  // The new row takes the number of a removed text node of a hidden box, whose hidden flag must not hide the row.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div class=w><table id=t><tr id=r1><td id=a>a</td>\
+       <td id=b>b</td></tr></table></div><pre id=o style='display:none'>one</pre></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('hidden', () => run("const o = document.getElementById('o'); for (let i = 0; i < 8; i++) o.textContent = 'x' + i"));
+            await step('row', () => run("const r = document.createElement('tr'); r.id = 'n'; r.innerHTML = '<td id=n1>new</td><td>row</td>'; document.getElementById('r1').before(r)"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  // Chrome's numbers.
+  assert_eq!(rects(&text)["n"], "2,2,61.13,22", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn table_cells_build_alone_when_their_text_rows_or_spans_change() {
+  // A cell of a table is an item of a renderer grid: a new text, a new row before it, a new span of a sibling and a
+  // new column width lay out the table again, and build only the cells that changed.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div class=w><table id=t><colgroup><col id=k><col></colgroup>\
+       <tr id=r1><td id=a>a</td><td id=b>b</td></tr><tr id=r2><td id=c>c</td><td id=d>d</td></tr></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('text', () => run("document.getElementById('a').textContent = 'a much longer text'"));
+            await step('row', () => run("const r = document.createElement('tr'); r.innerHTML = '<td id=n>new</td>'; document.getElementById('r1').before(r)"));
+            await step('span', () => run("document.getElementById('c').colSpan = 2; document.getElementById('d').remove()"));
+            await step('col', () => run("document.getElementById('k').style.width = '150px'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["n", "a", "b", "c"].map(|id| &*rects[id]),
+    [
+      "2,2,150,22",
+      "2,26,150,22",
+      "154,26,10.9,22",
+      "2,50,162.9,22"
+    ],
+    "{text}"
+  );
+  if cfg!(debug_assertions) {
+    for (step, own) in [("text", "a"), ("row", "n"), ("span", "c")] {
+      let built = built(&text, step);
+      let others = ["a", "b", "c", "d"].iter().filter(|id| **id != own);
+      assert!(
+        !others.clone().any(|id| built.contains(id)),
+        "{step} builds {built:?}"
+      );
+    }
+    let col = built(&text, "col");
+    assert!(
+      !["a", "b", "c", "n"].iter().any(|id| col.contains(id)),
+      "col builds {col:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn percent_atoms_fit_their_line_and_give_their_natural_size_to_boxes_that_shrink() {
+  // A percent size resolves against the block, and counts as `auto` in what the atom gives a box that shrinks to fit.
+  let src =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='20'/%3E";
+  let page = format!(
+    "<body style='margin:8px;font:14px/1.4 Helvetica'><style>td{{padding:2px}}img{{max-width:100%}}.w>div{{margin-bottom:4px}}</style><div class=w>\
+       <div style='width:60px'>aa <img id=a1 src=\"{src}\"> bb</div>\
+       <div style='display:flex;width:80px'><div>aa <img id=a2 src=\"{src}\"> bb</div></div>\
+       <div style='display:grid;grid-template-columns:1fr;width:80px'><div>aa <img id=a3 src=\"{src}\"></div></div>\
+       <div><table style='width:50px'><tr><td>aa <img id=a4 src=\"{src}\"></td></tr></table></div>\
+       <div style='width:60px'><span style='display:inline-block'>aa <img id=a5 src=\"{src}\"></span></div>\
+       <div style='width:300px;overflow:hidden'><div style='float:left;width:50px'>aa <img id=a6 src=\"{src}\"></div></div>\
+       <div style='width:300px'><table><tr><td>aa <img id=b1 alt=''></td></tr></table></div>\
+       <div style='width:300px'><span style='display:inline-block'>aa <img id=b2 alt=''></span></div>\
+       <div style='width:300px'><table><tr><td>aa <img id=b3 alt='' style='width:50%'></td></tr></table></div>\
+       <div style='width:300px'><table><tr><td>aa <span id=b4 style='display:inline-block;width:50%'>ib</span></td></tr></table></div>\
+       </div></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('atoms.html');
+            await step('load', () => run(`Promise.all(['b1', 'b2', 'b3'].map(id => {{
+              const img = document.getElementById(id); img.src = "{src}"; return img.decode();
+            }}))`));
+            await step('settle', () => wait(100));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("atoms.html", &page)],
+  );
+  let rects = rects(&text);
+  // Chrome's widths.
+  for (id, width) in [
+    ("a1", 60.),
+    ("a2", 80.),
+    ("a3", 80.),
+    ("a4", 42.),
+    ("a5", 60.),
+    ("a6", 50.),
+    ("b1", 150.),
+    ("b2", 150.),
+    ("b3", 84.73),
+    ("b4", 15.2),
+  ] {
+    let got: f32 = rects[id].split(',').nth(2).unwrap().parse().unwrap();
+    assert!((got - width).abs() < 0.3, "{id}: {got} {text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn atoms_below_the_window_give_their_new_size_to_their_line() {
+  // The blocks above shrink when their images change, so the last one comes up from far below the window. Its boxes
+  // and the far block, grid and table must not stay spacers with the height of the image before.
+  let img = "<img class=i width=150 height=20 style='max-width:100%;height:auto'>";
+  let blocks = [
+    "<div style='width:60px'>aa # bb</div>",
+    "<p style='width:120px;margin:0'>Lorem ipsum dolor # sit amet consectetur</p>",
+    "<div style='display:flex;width:80px'><div>aa # bb</div></div>",
+    "<div style='display:flex;width:80px'><div style='min-width:0'>aa # bb</div></div>",
+    "<div style='display:grid;grid-template-columns:auto;width:80px'><div>aa #</div></div>",
+    "<div style='display:grid;grid-template-columns:1fr;width:80px'><div>aa #</div></div>",
+    "<div style='display:grid;grid-template-columns:minmax(0,1fr);width:80px'><div>aa #</div></div>",
+    "<div style='width:300px'><table><tr><td>aa #</td></tr></table></div>",
+    "<div style='width:300px'><table style='width:50px'><tr><td>aa #</td></tr></table></div>",
+    "<table style='width:80px;table-layout:fixed'><tr><td>aa #</td><td>b</td></tr></table>",
+    "<div style='width:300px'><span style='display:inline-block'>aa #</span></div>",
+    "<div style='width:60px'><span style='display:inline-block'>aa #</span></div>",
+    "<div style='width:300px'><span id=o style='display:inline-block'><table><tr><td>aa <span id=n style='display:inline-block'>bb #</span></td></tr></table></span></div>",
+  ]
+  .map(|block| format!("<section>{}</section>", block.replace('#', img)))
+  .concat()
+    + &format!(
+      "<div style='height:3000px'></div><div id=b style='width:60px'>aa {img} bb</div><div id=g style='display:grid;\
+       grid-template-columns:1fr 1fr;width:160px'><div>aa {img}</div><div>x</div></div><table id=t><tr><td>aa {img}</td></tr></table>"
+    );
+  let page = format!(
+    "<body style='margin:8px;font:14px/1.4 Helvetica'><style>td{{padding:2px}}div,p,table{{margin-bottom:4px}}</style><div class=w>{blocks}</div></body>"
+  );
+  let src = |[width, height]: [u32; 2]| {
+    format!(
+      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'/%3E"
+    )
+  };
+  let set = |size| {
+    format!(
+      r#"await step('src', () => run(`Promise.all([...document.querySelectorAll('.i')].map(img => {{ img.src = "{}"; return img.decode(); }}))`));
+            await step('settle', () => wait(100));"#,
+      src(size)
+    )
+  };
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('far.html');
+            {}
+            {}
+            {}
+            console.log('RECTS ' + await rects());
+            "#,
+      set([150, 20]),
+      set([40, 30]),
+      set([300, 20])
+    ),
+    &[("far.html", &page)],
+  );
+  let rects = rects(&text);
+  // Chrome's heights.
+  assert_eq!(
+    ["o", "n", "b", "g", "t"].map(|id| rects[id].split(',').nth(3).unwrap().to_string()),
+    ["31.59", "19.59", "58.78", "43.19", "27.59"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn atoms_give_boxes_that_shrink_the_content_widths_of_their_layout() {
+  // A cell around nested inline-blocks takes their content widths of the same layout, so it is right in the frame of
+  // each change, and it doesn't keep a width of the last frame.
+  let src =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='20'/%3E";
+  let long = "a much longer text in the box";
+  let page = format!(
+    "<body style='margin:8px;font:14px/1.4 Helvetica'><style>td{{padding:2px}}div,table{{margin-bottom:4px}}</style>\
+       <div class='w o' style='width:300px'><span style='display:inline-block'><table><tr><td id=ibt>aa <span \
+       style='display:inline-block'>bb <span class=t style='display:inline-block'>x</span></span></td></tr></table></span></div>\
+       <div class='w o' style='width:300px'><span style='display:inline-block'><table><tr><td id=img>aa <span \
+       style='display:inline-block'>bb <img alt=''></span></td></tr></table></span></div>\
+       <div class='w o' style='width:400px'><table><tr><td id=deep>a <span style='display:inline-block'>b <span \
+       style='display:inline-block'>c <span style='display:inline-block'>d <span class=t style='display:inline-block'>x\
+       </span></span></span></span></td></tr></table></div>\
+       <div class=w style='width:300px'><table><tr><td id=minmax>aa <span style='display:inline-block;min-width:120px;\
+       max-width:160px'>{long} and more words</span></td></tr></table></div>\
+       <div class=w style='width:60px'><span id=ib60 style='display:inline-block'>aa <span style='display:inline-block'>\
+       {long}</span></span></div>\
+       <div class=w style='width:300px'><table><tr><td id=pct>aa <span style='display:inline-block'>bb <span \
+       style='display:inline-block;width:50%'>{long}</span></span></td></tr></table></div></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('atoms.html');
+            const widths = async () => Object.entries(JSON.parse(await rects())).map(([id, rect]) => id + ' ' + rect.split(',')[2]).join(' ');
+            const change = async code => {{ await run(code); await win.webContents.capturePage(); return widths(); }};
+            console.log('W0 ' + await widths());
+            console.log('W1 ' + await change(`for (const t of document.querySelectorAll('.t')) t.textContent = '{long}'; document.querySelector('img').src = "{src}"`));
+            console.log('W2 ' + await change(`for (const o of document.querySelectorAll('.o')) o.style.width = '150px'`));
+            console.log('W3 ' + await change(`for (const o of document.querySelectorAll('.o')) o.style.width = '420px'`));
+            console.log('W4 ' + await change(`for (const t of document.querySelectorAll('.t')) t.textContent = 'short'`));
+            "#
+    ),
+    &[("atoms.html", &page)],
+  );
+  let widths = |name: &str| {
+    let line = text
+      .lines()
+      .find_map(|line| line.strip_prefix(name))
+      .unwrap_or_else(|| panic!("{text}"));
+    let words: Vec<_> = line.split_whitespace().collect();
+    let widths: Vec<(&str, f32)> = words
+      .chunks(2)
+      .map(|pair| (pair[0], pair[1].parse().unwrap()))
+      .collect();
+    widths
+  };
+  // Chrome's widths after each change.
+  for (name, chrome) in [
+    ("W0 ", [49.9, 42.9, 56.9]),
+    ("W1 ", [222.7, 192.9, 229.7]),
+    ("W2 ", [146., 154., 146.]),
+    ("W3 ", [222.7, 192.9, 229.7]),
+    ("W4 ", [74.1, 192.9, 81.1]),
+  ] {
+    let got = widths(name);
+    for (id, width) in ["ibt", "img", "deep"].into_iter().zip(chrome) {
+      let found = got.iter().find(|(key, _)| *key == id).unwrap().1;
+      assert!((found - width).abs() < 0.3, "{name}{id}: {found} {text}");
+    }
+    for (id, width) in [("minmax", 183.5), ("ib60", 60.), ("pct", 222.7)] {
+      let found = got.iter().find(|(key, _)| *key == id).unwrap().1;
+      assert!((found - width).abs() < 0.3, "{name}{id}: {found} {text}");
+    }
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn images_that_load_in_cells_and_inline_blocks_widen_them() {
+  // The line measures an image with its size of the last frame, which must not be bound by the old width of the box.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:3px}td{padding:2px;vertical-align:top}</style>\
+       <div class=w><table><tr><td id=c><img id=a alt=''>t</td><td>x</td></tr></table>\
+       <div id=e style='display:inline-block'><img id=b alt=''>t</div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('load', () => run(`(() => {{
+              const src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="150" height="30"/>');
+              return Promise.all(['a', 'b'].map(id => {{ const img = document.getElementById(id); img.src = src; return img.decode(); }}));
+            }})()`));
+            await step('settle', () => wait(100));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's widths.
+  assert_eq!(rects["c"].split(',').nth(2), Some("157.89"), "{text}");
+  assert_eq!(rects["e"].split(',').nth(2), Some("153.89"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn rows_without_cells_are_rows_and_empty_row_groups_have_a_box() {
+  // A `<tr>` without cells takes its height and a row that spans rows, and a group that lost its only row is empty.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><style>table{border-spacing:3px}td{padding:2px}</style>\
+       <div class=w><table><tr><td id=s rowspan=3>span</td><td>a</td></tr><tr id=e style='height:40px'></tr>\
+       <tr><td>c</td></tr></table><table><tbody id=g><tr id=r><td>moved</td></tr></tbody><tbody><tr><td>b</td></tr>\
+       </tbody></table><table id=o><tr><td>other</td></tr></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('move', () => run("document.getElementById('o').append(document.getElementById('r'))"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["s", "e", "g", "r"].map(|id| rects[id].as_str()),
+    [
+      "3,3,34.36,93.19",
+      "3,29.59,49.15,40",
+      "3,99.19,11.79,0",
+      "3,158.38,46.02,23.59"
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn row_groups_with_only_white_space_have_a_box() {
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><div class=w><table><tbody id=a> </tbody><tbody><tr><td>q</td></tr>\
+       </tbody><tbody id=b>\n<!-- c --></tbody></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's numbers.
+  assert_eq!(
+    ["a", "b"].map(|id| rects[id].as_str()),
+    ["2,0,9.79,0", "2,23.59,9.79,0"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn lifted_baseline_cells_lay_out_the_same_in_the_exact_layout() {
+  // Debug builds lay out each frame again from scratch: a text block, a nested table and a scroller in cells that a
+  // taller line moves to its baseline must land in the same places.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><style>td{padding:2px;vertical-align:baseline}</style>\
+       <div class=w><table><tr><td style='font-size:30px'>A</td><td><div id=d>b</div></td><td><table><tr><td id=n>n</td>\
+       </tr></table></td><td><div id=s style='overflow:auto;height:40px'><p id=p style='margin:4px 0'>s</p></div></td>\
+       </tr></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('text', () => run("document.getElementById('d').textContent = 'bb'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let rects = rects(&text);
+  // Chrome's places from the top of the table, which the step doesn't change.
+  let top = |id: &str| rects[id].split(',').nth(1).unwrap().to_owned();
+  assert_eq!(
+    ["d", "n", "s", "p"].map(top),
+    ["20.5", "18.5", "16.5", "20.5"],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_tables_follow_rows_with_viewport_heights_when_the_window_resizes() {
+  // Rows are not boxes of their own, so their table reads the viewport for them.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><div style='height:3000px'></div><div class=w><table>\
+       <tr id=r style='height:10vh'><td>a</td></tr><tr><td id=b>b</td></tr></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            const size = async (width, height) => {{ win.setContentSize(width, height); await wait(100); await win.webContents.capturePage(); await win.webContents.capturePage(); }};
+            await size(400, 600);
+            await load('table.html');
+            await size(400, 300);
+            console.log('RESIZED ' + await rects());
+            await load('table.html');
+            console.log('FRESH ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  let line = |name: &str| {
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("{text}")).to_owned()
+  };
+  assert_eq!(line("RESIZED "), line("FRESH "), "{text}");
+  assert!(line("FRESH ").contains("\"r\":\"2,2,9.79,30\""), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn table_cells_take_a_width_that_a_script_sets_on_them() {
+  // `td.width` reflects the `width` attribute, which sizes the column.
+  let page = "<body style='margin:8px;font:14px/1.4 Helvetica'><div class=w><table><tr><td id=n width=40>w</td><td>x</td></tr>\
+       <tr><td>abc</td><td>y</td></tr></table></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('table.html');
+            await step('wide', () => run("document.getElementById('n').width = '200'"));
+            await step('narrow', () => run("document.getElementById('n').width = '10'"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("table.html", page)],
+  );
+  // Chrome's numbers.
+  assert_eq!(rects(&text)["n"], "2,2,24.58,21.59", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn absolute_boxes_in_kept_scrollers_keep_the_clip_of_their_containing_block() {
+  // The containing block of the absolute box is outside the scroll container, so the scroll doesn't clip it, as
+  // in Chrome. Debug builds check that kept frames list the box with the clip of a full prepaint.
+  let page = "<body style='margin:8px'><div style='position:relative;width:240px;height:180px'>\
+       <div id=s style='width:160px;height:120px;overflow:auto'><div><div id=a style='position:absolute;top:20px;width:220px;height:16px;background:rgb(0,0,255)'></div>\
+       </div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            await load('clip.html');
+            for (let index = 0; index < 6; index++) console.log('FAR ' + index + ' ' + await pixel(200, 36));
+            await step('color', () => run("document.body.style.background = 'rgb(255, 255, 0)'"));
+            for (let index = 0; index < 6; index++) console.log('FAR ' + index + ' ' + await pixel(200, 36));
+            "#
+    ),
+    &[("clip.html", page)],
+  );
+  let far: Vec<_> = text
+    .lines()
+    .filter(|line| line.starts_with("FAR "))
+    .collect();
+  assert_eq!(far.len(), 12, "{text}");
+  // Bitmaps are BGRA.
+  assert!(far.iter().all(|line| line.ends_with(" 255,0,0")), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn absolute_boxes_keep_the_clip_of_the_scroller_that_contains_them() {
+  // The scroller is the containing block and the stacking context of the absolute box, so a scroll moves the box but
+  // not its clip. Debug builds check that kept frames list the box with the clip of a full prepaint.
+  let page = "<body style='margin:8px;height:900px'><div style='position:relative;width:300px;height:200px'>\
+       <div id=s style='position:relative;z-index:0;width:160px;height:120px;overflow:auto'><div style='height:400px'>\
+       <div style='position:absolute;top:40px;z-index:1;width:220px;height:16px;background:rgb(0,0,255)'></div></div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            win.setContentSize(600, 400);
+            await load('clip.html');
+            const s = "document.getElementById('s')";
+            for (const code of [`${{s}}.scrollTop = 30`, "document.body.style.background = 'rgb(255, 255, 200)'", `${{s}}.scrollTop = 70`, 450, `${{s}}.scrollTop = 10`, 600, 'document.scrollingElement.scrollTop = 20', "document.body.style.color = 'rgb(1, 1, 1)'"]) {{
+              await step('change', () => typeof code === 'number' ? (win.setContentSize(code, 400), wait(50)) : run(code));
+            }}
+            console.log('PIXELS ' + await pixel(100, 26) + ' ' + await pixel(100, 40));
+            "#
+    ),
+    &[("clip.html", page)],
+  );
+  // Bitmaps are BGRA: the box is at y 18 to 34.
+  assert!(text.contains("PIXELS 255,0,0 200,255,255"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn links_in_mixed_text_that_moves_keep_their_hit_regions_on_the_text() {
+  // Text with a bold run is measured by its hook. When a change above moves it, the cursor region of its link
+  // moves with it. Debug builds also check the regions against a full prepaint.
+  let page = "<body style='margin:0;font:14px/18px Helvetica'><div id=top style='height:20px'></div>\
+       <p style='width:220px;margin:0'>some words <b>bold</b> and a <a href='#x' id=l style='cursor:pointer'>link</a> in it</p></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const post = (tool, body) => fetch(MCP + '/' + tool, {{ method: 'POST', body: JSON.stringify(body) }});
+            await load('text.html');
+            for (const height of [70, 20, 45]) {{
+              await step('move', () => run(`document.getElementById('top').style.height = '${{height}}px'`));
+              for (let index = 0; index < 4; index++) await win.webContents.capturePage();
+              const [x, y] = JSON.parse(await run("(r => JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]))(document.getElementById('l').getBoundingClientRect())"));
+              await post('input', {{ window: win.id, action: 'move', x, y }});
+              await win.webContents.capturePage();
+              const list = await (await post('windows', {{}})).json();
+              console.log('CURSOR ' + list.find(view => view.id === win.id).state.cursor);
+            }}
+            "#
+    ),
+    &[("text.html", page)],
+  );
+  let cursors: Vec<_> = text
+    .lines()
+    .filter_map(|line| line.strip_prefix("CURSOR "))
+    .collect();
+  assert_eq!(cursors, ["Pointer"; 3], "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn kept_turned_boxes_keep_their_turn_when_their_parent_builds_again() {
+  // The removed child builds the vertical parent again, and the horizontal box in it stays kept with its frame.
+  let page = "<body style='margin:0'><div class=w><div id=v style='writing-mode:vertical-rl;height:80px;width:50%'>\
+       <div id=h style='writing-mode:horizontal-tb'><b id=k style='display:block;width:100px;height:20px;background:blue'></b></div>\
+       <i id=t style='display:none'></i></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('turn.html');
+            await step('remove', () => run("document.getElementById('t').remove()"));
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("turn.html", page)],
+  );
+  // Chrome's numbers.
+  assert_eq!(rects(&text)["k"], "100,0,100,20", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn turned_boxes_take_no_shared_style() {
+  // The second text builds the horizontal box again with the inputs of its first build. Debug builds check that a
+  // box that takes a shared style keeps it.
+  let page = "<body style='margin:8px;font:14px/18px Helvetica'><div class=w><div id=v style='writing-mode:vertical-rl;width:60%'>\
+       <div id=h style='writing-mode:horizontal-tb'>horizontal text in a vertical box</div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('turn.html');
+            for (const words of ['other horizontal text in a vertical box', 'horizontal text in a vertical box']) {{
+              await step('text', () => run(`document.getElementById('h').textContent = '${{words}}'`));
+            }}
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("turn.html", page)],
+  );
+  // Chrome's numbers: 42.08,0,188.32,18.
+  let rect: Vec<f32> = rects(&text)["h"]
+    .split(',')
+    .map(|value| value.parse().unwrap())
+    .collect();
+  assert!(
+    (rect[0] - 42.08).abs() < 0.1 && rect[1..] == [0., 188.32, 18.],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn turned_boxes_build_again_over_a_new_window_size() {
+  // A horizontal box in a vertical box takes the window height as its room, and percentages of its parent.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div class=w><div id=v style='writing-mode:vertical-rl;width:50%'>\
+       <div id=h style='writing-mode:horizontal-tb'>long horizontal words that go on and on and wrap at some place in the room</div></div>\
+       <div style='writing-mode:vertical-rl;width:50%;height:120px'><div id=g style='writing-mode:horizontal-tb;height:50%'>words</div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            win.setContentSize(400, 300);
+            await load('turn.html');
+            await step('size', async () => {{ win.setContentSize(300, 200); await wait(100); }});
+            console.log('RESIZED ' + await rects());
+            await load('turn.html');
+            console.log('FRESH ' + await rects());
+            "#
+    ),
+    &[("turn.html", page)],
+  );
+  let line = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+  assert!(line("FRESH ").is_some(), "{text}");
+  assert_eq!(line("RESIZED "), line("FRESH "), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn boxes_that_read_no_block_width_keep_their_records_over_a_new_window_width() {
+  // The boxes in a card of a fixed width read neither the window nor their containing block, so a new window
+  // width keeps them, and layout moves the card. A percentage in `round()`, percent padding, the percent padding of
+  // a pseudo-element and the boxes that their vertical parent turns are resolved at build, so these boxes build
+  // again, as a fresh load at the new width shows. Debug builds check each kept box against a fresh build.
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><style>.m{display:flex}.m::before{content:'';display:flex;padding-left:25%}</style><div class=w>\
+       <div id=c style='width:300px;margin:0 auto'><p id=p style='margin:0'>words that wrap in a card</p><a id=a href='#x'>link</a></div>\
+       <div id=f style='width:50%'><div id=r style='width:round(down, 68%, 10px);height:10px'></div>\
+       <p id=q style='margin:0;padding-left:10%'>pad</p></div><p id=m class=m style='margin:0'><span id=s>after</span></p>\
+       <div id=v style='writing-mode:vertical-rl;height:60px;width:50%'><div id=h style='writing-mode:horizontal-tb'>horizontal words</div>\
+       <div id=g style='writing-mode:horizontal-tb;width:50%'>half</div></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}{RECTS}
+            await load('card.html');
+            await step('width', async () => {{ const [width, height] = win.getContentSize(); win.setContentSize(width - 40, height); await wait(100); }});
+            console.log('RECTS ' + await rects());
+            await load('card.html');
+            console.log('FRESH ' + await rects());
+            "#
+    ),
+    &[("card.html", page)],
+  );
+  // Chrome's numbers in a 360px window.
+  let rects = rects(&text);
+  assert_eq!(rects["c"], "30,0,300,40", "{text}");
+  assert_eq!(rects["r"], "0,40,120,10", "{text}");
+  assert_eq!(rects["q"], "0,50,180,20", "{text}");
+  assert_eq!(rects["s"], "90,70,32.02,20", "{text}");
+  assert_eq!(rects["h"], "63.5,90,116.5,20", "{text}");
+  let fresh = text.lines().find_map(|line| line.strip_prefix("FRESH "));
+  assert_eq!(
+    Some(rects),
+    fresh.map(|line| serde_json::from_str(line).unwrap()),
+    "{text}"
+  );
+  if cfg!(debug_assertions) {
+    let built = built(&text, "width");
+    assert!(
+      !built.contains(&"p")
+        && !built.contains(&"a")
+        && ["r", "q", "m", "h", "g"]
+          .iter()
+          .all(|id| built.contains(id)),
+      "width builds {built:?}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn a_new_page_keeps_no_box_of_the_last_page_under_the_same_id() {
+  // The new page reuses the node IDs of the last one. Its first build must not take the boxes of the last page as
+  // the boxes of its nodes, here the share of the width of a field in a line of its parent. Debug builds check each
+  // kept box against a fresh build.
+  let first = "<style>body{margin:8px;font:14px/1.4 Helvetica}.g{border:8px solid #999;border-image:linear-gradient(90deg,#f00,#00f) 1}\
+       .p::before{content:'before';display:inline-block;width:80px;height:30px;border:6px solid #999}\
+       .p::after{content:'after';display:block;height:20px;border:6px solid #999}button,input{margin:6px}td{padding:6px}</style>\
+       <div class=p style='height:90px;width:200px'>pseudo</div><p>text <span class=g>inline span</span> more</p>\
+       <button class=g>button</button><input class=g value=input><img class=g width=40 height=30>\
+       <table style='border-collapse:separate'><tr><td class=g>cell</td><td>plain</td></tr></table>\
+       <ul><li class=g style='width:200px'>list item</li></ul><div style='display:flex;gap:8px'><div class=g style='width:60px;height:30px'>flex</div>\
+       <div class=g style='width:60px;height:30px;transform:rotate(10deg)'>rotate</div><div class=g style='width:60px;height:30px;opacity:.5'>opacity</div></div>\
+       <div style='height:60px;overflow:auto;width:200px;margin-top:10px'><div class=g style='height:100px'>scroll child</div></div>\
+       <div class=g style='height:60px;overflow:auto;width:200px;margin-top:10px'><div style='height:100px'>scroller itself</div></div>";
+  let second = "<style>body{margin:8px;font:12px/1.3 Helvetica}.c{display:inline-block;vertical-align:top;width:180px;margin:0 8px 8px 0}\
+       .l{float:left;width:50px;height:40px}</style><div class=w>\
+       <div class=c id=c4><div class=l style='width:30%'></div><div class=l style='width:30%'></div><div class=l style='width:30%'></div><div class=l style='width:30%'></div></div>\
+       <div class=c id=c5><label class=l style='width:60px;height:auto'>Name</label><div style='overflow:hidden'><input style='width:100%;box-sizing:border-box' id=in></div></div></div>";
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            win.setContentSize(800, 600);
+            await load('first.html');
+            await load('second.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[("first.html", first), ("second.html", second)],
+  );
+  // Chrome's numbers.
+  assert_eq!(rects(&text)["in"], "248,0,120,21.5", "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_with_boxes_that_read_their_area_stay_boxes() {
+  // The build gives a percentage in `round()` against the area of the last layout, so the content sizes of such an
+  // item change with its area, and no spacer can answer for them. The tracks and the far boxes follow a new window
+  // width as in a fresh load.
+  let cards: String = (0..300)
+    .map(|index| {
+      format!("<div class=c id=i{index}><b>card {index}</b><div id=r{index} class=r>r</div></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px Helvetica}}.c{{border:1px solid;padding:4px}}.r{{width:round(down,50%,10px)}}\
+     #g{{display:grid;grid-template-columns:1fr 1fr}}</style><body><main id=g>{cards}</main></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' + ['r0', 'r150', 'r299'].map(id => document.getElementById(id).getBoundingClientRect().width).join()");
+            win.setContentSize(800, 300);
+            await wait(100);
+            await load('cards.html');
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            win.setContentSize(500, 300);
+            await wait(100);
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            console.log('RESIZED ' + await read());
+            await load('cards.html');
+            console.log('FRESH ' + await read());
+            "#
+    ),
+    &[("cards.html", &page)],
+  );
+  let line = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+  // Chrome's numbers.
+  assert_eq!(line("FRESH "), Some("250px 250px 120,120,120"), "{text}");
+  assert_eq!(line("RESIZED "), line("FRESH "), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_that_a_new_width_woke_stay_kept_boxes_over_the_next_width() {
+  // A new window width gives the far items of `1fr` columns another size, so they build again. They stay boxes then,
+  // and the next new width lays them out as kept boxes, without a build, until a scroll makes them spacers again.
+  let cards: String = (0..240)
+    .map(|index| {
+      format!("<div class=c id=i{index}><b>card {index}</b><p>lorem ipsum {index}</p></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px sans-serif}}p{{margin:0}}.c{{border:1px solid;padding:4px}}\
+     #g{{display:grid;grid-template-columns:1fr 1fr}}</style><body><main id=g>{cards}</main></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            // BUILT
+            win.setContentSize(800, 300);
+            await wait(100);
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' + document.documentElement.scrollHeight + ' ' + JSON.stringify(document.getElementById('i239').getBoundingClientRect())");
+            await load('page.html');
+            await step('settle', () => {{}});
+            await step('one', () => win.setContentSize(700, 300));
+            await step('rest', () => {{}});
+            await step('two', () => win.setContentSize(600, 300));
+            console.log('RESIZED ' + await read());
+            await load('page.html');
+            console.log('FRESH ' + await read());
+            "#
+    ),
+    &[("page.html", &page)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("RESIZED "), line("FRESH "), "{text}");
+  if cfg!(debug_assertions) {
+    let built = |name: &str| -> Vec<usize> {
+      text
+        .lines()
+        .skip_while(|line| *line != format!("STEP {name}"))
+        .take_while(|line| *line != format!("DONE {name}"))
+        .filter_map(|line| line.strip_prefix("BUILT i")?.parse().ok())
+        .collect()
+    };
+    assert!(built("one").contains(&239), "{text}");
+    assert!(
+      built("two").iter().all(|&index| index < 40),
+      "{:?}",
+      built("two")
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_take_their_new_height_in_the_frame_of_a_new_window_width() {
+  // As in Chrome, the first frame at a new window width shows the far items at their new height: the items that
+  // the new rows stretch wake in a later pass of the same frame, not in the next frame.
+  let cards: String = (0..240)
+    .map(|index| {
+      let text = match index {
+        200 => "W".repeat(25),
+        _ => format!("lorem ipsum {index}"),
+      };
+      format!("<div class=c id=i{index}><b>card {index}</b><p>{text}</p></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px Helvetica}}p{{margin:0}}.c{{background:#eef;border:1px solid #99a;padding:4px}}</style>\
+     <body><main id=g style='display:grid;grid-template-columns:1fr 1fr 1fr'>{cards}</main></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            win.setContentSize(800, 300);
+            await wait(100);
+            await load('cards.html');
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            await run(`{{globalThis.seen = []; const tick = () => {{ const a = document.getElementById('i200').getBoundingClientRect(), b = document.getElementById('i239').getBoundingClientRect(); const s = innerWidth + ':' + Math.round(a.height) + ',' + Math.round(b.height); if (seen.at(-1) !== s) seen.push(s); requestAnimationFrame(tick); }}; requestAnimationFrame(tick); 1}}`);
+            await win.webContents.capturePage();
+            win.setContentSize(500, 300);
+            await wait(100);
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            console.log('SEEN ' + await run('seen.join(" ")'));
+            "#
+    ),
+    &[("cards.html", &page)],
+  );
+  // Chrome's heights: 42 at 800 px, 58 at 500 px.
+  let seen = text.lines().find_map(|line| line.strip_prefix("SEEN "));
+  assert_eq!(seen, Some("800:42,42 500:58,58"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn a_near_text_change_after_the_fonts_load_gives_the_auto_tracks_of_far_items_like_chrome() {
+  // A font load clears the sizes that spacers keep, so the change comes after `document.fonts.ready` and a few
+  // frames: the far items are spacers that answer with the sizes that their boxes kept.
+  let cards: String = (0..240)
+    .map(|index| {
+      format!("<div class=c id=i{index}><b>card {index}</b><p>lorem ipsum {index}</p></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px Helvetica}}p{{margin:0}}.c{{background:#eef;border:1px solid #99a;padding:4px}}</style>\
+     <body><main id=g style='display:grid;grid-template-columns:auto auto auto'>{cards}</main></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            win.setContentSize(800, 300);
+            await wait(100);
+            await load('cards.html');
+            await run('document.fonts.ready.then(() => 1)');
+            for (let n = 0; n < 3; n++) await win.webContents.capturePage();
+            await run("document.querySelector('#i1 p').textContent = 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua'; 1");
+            for (let n = 0; n < 2; n++) await win.webContents.capturePage();
+            console.log('WIDTHS ' + await run("['i0', 'i1', 'i2'].map(id => Math.round(document.getElementById(id).getBoundingClientRect().width * 10) / 10).join()"));
+            "#
+    ),
+    &[("cards.html", &page)],
+  );
+  // Chrome's widths.
+  let widths = text.lines().find_map(|line| line.strip_prefix("WIDTHS "));
+  assert_eq!(widths, Some("113.5,573,113.5"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_grid_items_that_a_new_width_woke_stay_kept_boxes_over_a_scroll_while_the_width_changes() {
+  // A window whose width keeps changing keeps the far items that a new width woke as boxes, also over a scroll of
+  // half a view between two widths, so the next width lays them out without a build.
+  let cards: String = (0..240)
+    .map(|index| {
+      format!("<div class=c id=i{index}><b>card {index}</b><p>lorem ipsum {index}</p></div>")
+    })
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px sans-serif}}p{{margin:0}}.c{{border:1px solid;padding:4px}}\
+     #g{{display:grid;grid-template-columns:1fr 1fr}}</style><body><main id=g>{cards}</main></body>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            // BUILT
+            win.setContentSize(800, 300);
+            await wait(100);
+            const read = () => run("getComputedStyle(document.getElementById('g')).gridTemplateColumns + ' ' + document.documentElement.scrollHeight + ' ' + scrollY + ' ' + JSON.stringify(document.getElementById('i239').getBoundingClientRect())");
+            await load('page.html');
+            await step('settle', () => {{}});
+            await step('one', () => win.setContentSize(700, 300));
+            await step('scroll', () => run('scrollBy(0, 200)'));
+            await step('two', () => win.setContentSize(600, 300));
+            console.log('RESIZED ' + await read());
+            await load('page.html');
+            await run('scrollBy(0, 200)');
+            console.log('FRESH ' + await read());
+            "#
+    ),
+    &[("page.html", &page)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(line("RESIZED "), line("FRESH "), "{text}");
+  if cfg!(debug_assertions) {
+    let built = |name: &str| -> Vec<usize> {
+      text
+        .lines()
+        .skip_while(|line| *line != format!("STEP {name}"))
+        .take_while(|line| *line != format!("DONE {name}"))
+        .filter_map(|line| line.strip_prefix("BUILT i")?.parse().ok())
+        .collect()
+    };
+    assert!(built("one").contains(&239), "{text}");
+    assert!(
+      built("two").iter().all(|&index| index < 60),
+      "{:?}",
+      built("two")
+    );
+  }
 }

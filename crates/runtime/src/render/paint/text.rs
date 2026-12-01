@@ -1082,6 +1082,12 @@ pub(crate) struct Prepainted {
 
 pub(crate) struct AtomSlot {
   pub(crate) size: [f32; 3],
+  // The min-content and max-content contributions of a replaced atom with percent sizes.
+  pub(crate) fit: Option<[f32; 2]>,
+  // Percent sizes resolve against the block.
+  pub(crate) percent: bool,
+  // The atom is not replaced, so it wraps in the room of its line, and its layout gives its contributions.
+  pub(crate) bound: bool,
   pub(crate) align: Option<AlignItems>,
   pub(crate) at: std::cell::Cell<Point<Pixels>>,
 }
@@ -1099,6 +1105,10 @@ pub(crate) struct MarkBox {
 
 impl renderer::Hooks for MarkBox {
   fn cached(&self) -> bool {
+    true
+  }
+
+  fn bounded(&self) -> bool {
     true
   }
 
@@ -1131,6 +1141,10 @@ impl renderer::Hooks for AtomRest {
     true
   }
 
+  fn bounded(&self) -> bool {
+    true
+  }
+
   fn prepaint(&self, cx: &mut renderer::NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     self.0.set(cx.exact.size.width);
     inner(cx.window);
@@ -1139,6 +1153,10 @@ impl renderer::Hooks for AtomRest {
 
 impl renderer::Hooks for AtomBox {
   fn cached(&self) -> bool {
+    true
+  }
+
+  fn bounded(&self) -> bool {
     true
   }
 
@@ -1162,13 +1180,17 @@ impl renderer::Hooks for AtomBox {
       .any(|(old, new)| (old - new).abs() > 0.01)
     {
       let view = &*self.view;
-      view
-        .store
-        .borrow_mut()
-        .state(view.id)
-        .layout
-        .atoms
-        .insert(self.node, size);
+      let mut store = view.store.borrow_mut();
+      let (doc, dom, _) = store.page_parts(view.id);
+      dom.layout.atoms.insert(self.node, size);
+      // The boxes around must not become spacers before a build gives the line this size.
+      let mut at = doc.map(|_| self.node & ((1 << 30) - 1));
+      while let Some(id) = at {
+        if let Some(placed) = dom.layout.cull.placed.get_mut(id) {
+          placed.0 = 0;
+        }
+        at = doc.and_then(|doc| doc.nodes[id].parent);
+      }
       cx.window.redraw();
     }
   }
@@ -1176,7 +1198,7 @@ impl renderer::Hooks for AtomBox {
 
 fn with_atoms(
   data: &crate::render::inline::InlineText,
-  sizes: impl Fn(usize) -> f32,
+  mut sizes: impl FnMut(usize) -> f32,
   runs: &mut Rc<[renderer::TextRun]>,
 ) {
   if data.first_line.is_some() || data.atoms.is_empty() {
@@ -1184,8 +1206,9 @@ fn with_atoms(
   }
   let mut sized = runs.to_vec();
   for (index, atom) in data.atoms.iter().enumerate() {
+    let size = sizes(index);
     if let Some(run) = sized.get_mut(atom.run) {
-      run.inset[1] += px(sizes(index));
+      run.inset[1] += px(size);
     }
   }
   *runs = sized.into();
@@ -1193,10 +1216,13 @@ fn with_atoms(
 
 type MeasuredSize = ((bool, Option<Pixels>), renderer::Size<Pixels>);
 
+// The used size, alignment and contributions of an atom, and whether layout gives its contributions.
+type AtomSize = ([f32; 3], Option<AlignItems>, Option<[f32; 2]>, bool);
+
 struct Measured {
   data: Rc<crate::render::inline::InlineText>,
   margins: f32,
-  atoms: Box<[([f32; 3], Option<AlignItems>)]>,
+  atoms: Box<[AtomSize]>,
   styled: std::cell::RefCell<Option<renderer::TextStyle>>,
   measured: std::cell::Cell<[Pixels; 2]>,
   cached: std::cell::Cell<Option<MeasuredSize>>,
@@ -1227,7 +1253,7 @@ impl From<InlineText> for renderer::Node {
           atoms: text
             .atoms
             .iter()
-            .map(|slot| (slot.size, slot.align))
+            .map(|slot| (slot.size, slot.align, slot.fit, slot.bound))
             .collect(),
           styled: Default::default(),
           measured: Default::default(),
@@ -1277,9 +1303,11 @@ impl From<InlineText> for renderer::Node {
             *kept_floats.borrow_mut() = floats.clone();
           }
           let kept = *kept_floats.borrow() == floats;
+          // Without a room, the widths of atoms from layout can change.
+          let fresh = room.is_none() && atoms.iter().any(|atom| atom.3);
           if let Some((_, size)) = cached
             .get()
-            .filter(|(cached, _): &(_, renderer::Size<Pixels>)| kept && *cached == key)
+            .filter(|(cached, _): &(_, renderer::Size<Pixels>)| kept && *cached == key && !fresh)
           {
             measured.set([width.unwrap_or_default(), size.width]);
             return (size, Some(kept_baselines.get()));
@@ -1287,7 +1315,16 @@ impl From<InlineText> for renderer::Node {
           let system = window.text_system().clone();
           let wrap = if min_content { Some(px(0.)) } else { width };
           let (text, mut runs) = first_line(data, wrap, font_size, &system);
-          with_atoms(data, |index| atoms[index].0[0], &mut runs);
+          let mut laid = window.atoms().iter().filter(|_| room.is_none());
+          with_atoms(
+            data,
+            |index| match (atoms[index], room) {
+              ((.., Some(fit), _), None) => fit[usize::from(!min_content)],
+              ((.., true), None) => laid.next().copied().unwrap_or(atoms[index].0[0]),
+              _ => atoms[index].0[0],
+            },
+            &mut runs,
+          );
           let mut size = renderer::Size::<Pixels>::default();
           let lines = system.shape_beside(
             &text,
@@ -1336,7 +1373,7 @@ impl From<InlineText> for renderer::Node {
               .atoms
               .iter()
               .zip(atoms.iter())
-              .map(|(atom, &(size, align))| (atom.at, size, align))
+              .map(|(atom, &(size, align, ..))| (atom.at, size, align))
               .collect::<Vec<_>>(),
             strut,
             &system,
@@ -1553,7 +1590,6 @@ impl renderer::Hooks for InlineText {
     self.shift(by, exact, window);
   }
 
-  // The layouts go back into the mirror, which each frame clears.
   fn shifts(&self) -> bool {
     true
   }
@@ -2068,7 +2104,6 @@ impl renderer::Hooks for InlineText {
     let Prepainted {
       hitboxes,
       rows,
-      layouts,
       rects,
       origin: at,
       shaped_at,
@@ -2082,7 +2117,12 @@ impl renderer::Hooks for InlineText {
       *shaped_at = origin;
     }
     let window = &mut *cx.window;
-    let places: Vec<_> = match &layout {
+    let shaped = self.shaped.borrow();
+    let places: Vec<_> = match shaped
+      .as_ref()
+      .map(|(shaped, _)| shaped)
+      .or(layout.as_ref())
+    {
       Some(layout) if moved => self
         .cursors(layout, rows, bounds)
         .map(|(rect, _)| rect)
@@ -2108,9 +2148,6 @@ impl renderer::Hooks for InlineText {
           part[1] += y;
         }
       }
-    }
-    for (id, entry) in layouts.iter() {
-      dom.layout.text_layouts.insert(*id, entry.clone());
     }
   }
 

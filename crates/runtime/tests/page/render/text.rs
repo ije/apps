@@ -2,6 +2,35 @@ use super::*;
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn text_rects_follow_scrolls_and_leave_with_their_boxes() {
+  // Text layouts stay from frame to frame, so they must move with scrolls and go when their box goes.
+  run_hidden(
+    r#"
+        await load('page.html');
+        const rect = id => run(`(r => (r.selectNodeContents(document.getElementById('${id}').firstChild), [...r.getClientRects()].map(r => Math.round(r.top)).join()))(document.createRange())`);
+        await win.webContents.capturePage();
+        const [a, b] = [await rect('a'), await rect('b')];
+        await run('scrollTo(0, 300); 0');
+        await win.webContents.capturePage();
+        const [c, d] = [await rect('a'), await rect('b')];
+        if (c !== String(a - 300) || d !== String(b - 300)) fail('after a scroll: ' + [a, b, c, d]);
+        const top = () => run("document.getElementById('b').getBoundingClientRect().top");
+        const was = d - await top();
+        await run("document.getElementById('a').style.display = 'none'; document.getElementById('b').firstChild.data = 'new'; 0");
+        await win.webContents.capturePage();
+        const [e, f] = [await rect('a'), await rect('b')];
+        if (e !== '' || f - await top() !== was || f === d) fail('after a change: ' + [e, f, d, was]);
+        "#,
+    &[(
+      "page.html",
+      "<body style='margin:0;font:16px/20px Helvetica;height:3000px'><p id=a style='margin:100px 0'>alpha</p>\
+             <p id=b>beta</p></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn positioned_inline_boxes_contain_the_boxes_in_them_from_their_first_to_their_last_line() {
   run_hidden(
     r#"

@@ -2,11 +2,12 @@ use crate::css::{properties::BORDERS, properties::Prop, properties::Style};
 use crate::dom::Document;
 use crate::style::cascade::TreeWalk;
 use crate::style::cascade::computed::{
-  CAPTION, CELL, ComputedStyles, DISPLAY_CONTENTS, DISPLAY_NONE, HEADER, ROW,
+  CAPTION, CELL, ComputedStyles, DISPLAY_CONTENTS, DISPLAY_NONE, FOOTER, HEADER, ROW, role,
 };
 use crate::style::cascade::memo::StyleRef;
 use crate::style::used::border_spacing;
 use crate::style::{Chunked, Shadows, StyleCache};
+use renderer::Slots;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
 
@@ -46,59 +47,63 @@ pub(crate) fn span(node: &crate::dom::Node, name: &str) -> usize {
   }
 }
 
-// The columns of the cells of a table, row by row.
-#[derive(Default)]
-pub(crate) struct Slots {
-  // The columns that cells of rows above take, and the row after these cells.
-  taken: Vec<[usize; 3]>,
-  fresh: Vec<[usize; 3]>,
-  row: usize,
-  next: usize,
-  column: usize,
-  // Cells start in the columns before `dense` and in `starts`.
-  dense: usize,
-  starts: Vec<usize>,
+// The header or footer group of a node of a table: the node itself, its row or its row group.
+pub(crate) fn section(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<usize> {
+  std::iter::successors(Some(id), |&node| doc.nodes[node].parent)
+    .take(3)
+    .find(|&node| matches!(role(styles, node), HEADER | FOOTER))
 }
 
-impl Slots {
-  pub(crate) fn place(&mut self, row: usize, columns: usize, rows: usize) -> usize {
-    if row != self.row {
-      self.taken.retain(|run| run[2] > row);
-      for run in self.fresh.drain(..).filter(|run| run[2] > row) {
-        let at = self.taken.partition_point(|taken| taken[0] < run[0]);
-        self.taken.insert(at, run);
-      }
-      (self.row, self.next, self.column) = (row, 0, 0);
+// Like Chrome, the first header group of a table goes first and its first footer group last. The others are bodies.
+pub(crate) fn sections(
+  doc: &Document,
+  styles: &ComputedStyles,
+  table: usize,
+) -> [Option<usize>; 2] {
+  let mut firsts = [None; 2];
+  for &child in &doc.nodes[table].children {
+    if let Some(group) = section(doc, styles, child) {
+      let at = usize::from(role(styles, group) == FOOTER);
+      firsts[at] = firsts[at].or(Some(group));
     }
-    while let Some(run) = self
-      .taken
-      .get(self.next)
-      .filter(|run| run[0] <= self.column)
-    {
-      self.column = self.column.max(run[1]);
-      self.next += 1;
-    }
-    let column = self.column;
-    self.column += columns;
-    if rows > 1 {
-      self.fresh.push([column, self.column, row + rows]);
-    }
-    if column == self.dense {
-      self.dense += 1;
-    } else if column > self.dense
-      && let Err(at) = self.starts.binary_search(&column)
-    {
-      self.starts.insert(at, column);
-    }
-    column
   }
+  firsts
+}
 
-  // Like Chrome, columns past `kept` where no cell starts are no columns of their own.
-  pub(crate) fn merge(mut self, kept: usize) -> impl Fn(usize) -> usize {
-    let kept = kept.max(self.dense);
-    self.starts.retain(|&start| start >= kept);
-    move |column| column.min(kept) + self.starts.partition_point(|&start| start < column)
+/// Each row of a table in the order of its sections with its row group, and each row group without nodes twice. The
+/// composed children of a table are its cells, and the rows and row groups that hold no nodes.
+pub(crate) fn table_rows(doc: &Document, styles: &ComputedStyles, table: usize) -> Vec<[usize; 2]> {
+  let role = |id: usize| role(styles, id);
+  let up = |id: usize| {
+    doc.nodes[id]
+      .parent
+      .filter(|&up| (ROW..=FOOTER).contains(&role(up)))
+  };
+  let mut rows: Vec<[usize; 2]> = Vec::new();
+  for &child in &doc.nodes[table].children {
+    let part = match role(child) {
+      ROW => [child, up(child).unwrap_or(table)],
+      5..=FOOTER => [child; 2],
+      // Cells in a row group without a row make a row of the group.
+      _ => match up(child) {
+        Some(row) if role(row) == ROW => [row, up(row).unwrap_or(table)],
+        Some(group) if role(child) == CELL => [group, table],
+        _ => continue,
+      },
+    };
+    if rows.last() != Some(&part) {
+      rows.push(part);
+    }
   }
+  let firsts = sections(doc, styles, table);
+  if firsts != [None; 2] {
+    rows.sort_by_key(|&[part, _]| match section(doc, styles, part) {
+      group if group.is_some() && group == firsts[0] => -1,
+      group if group.is_some() && group == firsts[1] => 1,
+      _ => 0,
+    });
+  }
+  rows
 }
 
 impl StyleCache {

@@ -1,6 +1,8 @@
 mod columns;
 mod flex;
 mod flow;
+mod grid;
+pub use grid::Slots;
 mod intern;
 mod layout;
 mod paint;
@@ -140,6 +142,13 @@ struct Slot {
   banded: bool,
   // A layout beside floats emptied the cache, so the caches of the parents can still be full.
   uncached: bool,
+  // The table around the box keeps its content sizes, which only a change in the box makes stale.
+  noted: bool,
+  // Like `noted`, for the content widths that a box with a content keyword width or `Style::spaced` keeps in
+  // `Cold::contents`.
+  contents: bool,
+  // A layout of a box in it ran after the last layout of this box, so that layout is not in the boxes any more.
+  unlaid: bool,
   // Whether a layout boundary waits for a layout of its own.
   held: bool,
 }
@@ -147,9 +156,13 @@ struct Slot {
 // The tree keeps a slot for each box, so the size of a slot is the size of the tree.
 const _: () = assert!(mem::size_of::<Slot>() <= 1080);
 
+type Contents = (taffy::Size<Option<f32>>, [f32; 10]);
+
 #[derive(Default)]
 struct Cold {
   escaped: Option<Clip<Pixels>>,
+  // The place of the containing block of an escaped box in `blocks` plus one, 0 for the viewport, `u32::MAX` for none.
+  block: u32,
   // An out-of-flow box that escapes its parent: the room its containing block gave it in the last layout.
   room: Option<[f32; 2]>,
   // The near and far corners that `far` found, from the origin of the box. Cleared up the tree when a box changes.
@@ -162,10 +175,19 @@ struct Cold {
   fits: Option<bool>,
   // The content height of a box with floats, and what it depends on, for one layout.
   natural: Option<(Vec<f32>, f32)>,
+  // The content heights of a box with sizing functions, apart from its sized results under the same inputs.
+  naturals: Option<Box<(taffy::Size<Option<f32>>, Cache)>>,
+  // The min-content and max-content widths of a box with a content width function, or NaN, and the parent size
+  // they are for. A box with `Style::spaced` keeps its min-content and max-content widths, its width in the last
+  // definite room that it measured in with that room, and the last three widths that it measured at with its heights.
+  contents: Option<Box<Contents>>,
   // The boxes inside that the box listed in the stacking context around it, which a skip of the box lists again.
   listing: Box<[u32]>,
   // The content mask of the box where it was listed.
   list_mask: Clip<Pixels>,
+  grid: Option<Box<grid::GridState>>,
+  // A table cell that aligns on the baseline of its row moves the boxes in it down by this.
+  lift: f32,
 }
 
 // Prepaint reads only the passes and `translates` of most chunks, so they come first.
@@ -256,6 +278,9 @@ impl Slot {
       floats: false,
       banded: false,
       uncached: false,
+      noted: false,
+      contents: false,
+      unlaid: false,
       held: false,
       calm: 0,
       since: 0,
@@ -327,6 +352,8 @@ impl Slot {
     self.floats = false;
     self.banded = false;
     self.uncached = false;
+    self.noted = false;
+    self.contents = false;
     self.held = false;
     self.skipped = 0;
     self.region = None;
@@ -414,7 +441,7 @@ pub(crate) struct Styled {
   style: Style,
   taffy: taffy::Style,
   // The scaled bounds that calc handles of `taffy` point to.
-  _bounds: Box<[crate::Bound]>,
+  scaled: Box<[crate::Bound]>,
   relative: bool,
 }
 
@@ -518,6 +545,9 @@ pub struct Tree {
   paints: (u32, Option<u32>),
   // The scroll containers of the last prepaint, which can choose a scroll anchor.
   anchoring: Vec<(u64, u32)>,
+  // The scroll containers whose last layout found no anchor yet, as it showed boxes that a later layout places.
+  unchosen: Vec<(u64, u32)>,
+  grids: Vec<grid::Scratch>,
 }
 
 pub(crate) fn identity(id: Option<NodeKey>, scope: u64) -> u64 {
@@ -586,6 +616,55 @@ impl Tree {
 
   pub fn contains(&self, id: impl Into<NodeKey>) -> bool {
     self.index(id.into()).is_some()
+  }
+
+  /// The used tracks of a grid of [`Style::grid`] after its last layout.
+  pub fn tracks(&self, id: impl Into<NodeKey>) -> Option<&crate::GridTracks> {
+    let slot = &self.slots[self.index(id.into())? as usize];
+    slot.style.grid.as_ref()?;
+    Some(&slot.cold.as_ref()?.grid.as_ref()?.tracks)
+  }
+
+  // The size of the grid area of an item of a grid of [`Style::grid`], or the content box of a parent whose width
+  // is a function of its content sizes, in CSS pixels.
+  pub(super) fn area(&self, index: u32) -> Option<[f32; 2]> {
+    let parent = self.slots.get(self.slots[index as usize].parent as usize)?;
+    if parent.style.grid.is_none() {
+      parent.style.sizing.as_ref()?.width.as_ref()?;
+      let taffy::Layout {
+        size,
+        padding,
+        border,
+        ..
+      } = parent.layout;
+      let scale = self.measured_with.0;
+      return Some([
+        (size.width - padding.left - padding.right - border.left - border.right) / scale,
+        (size.height - padding.top - padding.bottom - border.top - border.bottom) / scale,
+      ]);
+    }
+    let tracks = &parent.cold.as_ref()?.grid.as_ref()?.tracks;
+    let at = (tracks.areas)
+      .binary_search_by_key(&index, |&(node, _)| node)
+      .ok()?;
+    Some(tracks.areas[at].1)
+  }
+
+  /// The min-content and max-content widths of a box with [`Style::spaced`] in its last layout, its width in the last
+  /// definite room that it measured in and that room, and the last three widths that it measured at, each with its
+  /// height there, in CSS pixels. NaN where that layout didn't measure it or a change in the box made it stale.
+  pub fn contents(&self, id: impl Into<NodeKey>) -> [f32; 10] {
+    let slot = self
+      .index(id.into())
+      .map(|index| &self.slots[index as usize]);
+    match slot.filter(|slot| slot.contents && slot.style.spaced && slot.style.sizing.is_none()) {
+      Some(slot) => (slot.cold.as_ref())
+        .and_then(|cold| cold.contents.as_ref())
+        .map_or([f32::NAN; 10], |kept| {
+          kept.1.map(|width| width / self.measured_with.0)
+        }),
+      None => [f32::NAN; 10],
+    }
   }
 
   pub fn style_of(&self, id: impl Into<NodeKey>) -> Option<&Style> {
@@ -863,7 +942,11 @@ impl Tree {
           || slot.style.outside != styled.outside
           || slot.style.sizing != styled.sizing
           || slot.style.follow != styled.follow
-          || slot.style.anchored != styled.anchored);
+          || slot.style.anchored != styled.anchored
+          || (slot.style.grid.as_ref().map(Rc::as_ptr) != styled.grid.as_ref().map(Rc::as_ptr)
+            && slot.style.grid != styled.grid)
+          || slot.style.cell != styled.cell
+          || slot.style.turn != styled.turn);
     let relaid = outer || !same_measure || relisted;
     if !same_measure {
       match measurement {
@@ -928,7 +1011,12 @@ impl Tree {
       FlexDirection::Row | FlexDirection::RowReverse
     );
     let (wide, tall) = match slot.taffy().display {
-      _ if slot.taffy().aspect_ratio.is_some() => (false, false),
+      _ if slot.taffy().aspect_ratio.is_some()
+        || slot.style.turn.is_some()
+        || (slot.style.sizing.as_ref()).is_some_and(|sizing| sizing.ratio.is_some()) =>
+      {
+        (false, false)
+      }
       taffy::Display::Grid => (false, false),
       taffy::Display::Flex => (
         row || slot.taffy().flex_wrap == taffy::FlexWrap::NoWrap,
@@ -961,6 +1049,10 @@ impl Tree {
       outer = true;
     }
     if relaid || outer {
+      // A box that changed can be another box than a table cell now, and lays out again.
+      if outer && let Some(cold) = &mut slot.cold {
+        cold.lift = 0.;
+      }
       self.dirty(index, outer);
     }
     NodeId::from(index as usize)
@@ -1008,6 +1100,22 @@ impl Tree {
     while index != NONE {
       let slot = &mut self.slots[index as usize];
       let parent = slot.parent;
+      slot.noted = false;
+      slot.contents = false;
+      if let Some(cold) = &mut slot.cold {
+        cold.naturals = None;
+      }
+      // Warning: a text measures with the content widths of its atoms, so a change of an atom makes its text stale.
+      if slot.style.atom && parent != NONE {
+        let text = (self.slots[parent as usize].children.iter())
+          .map(|&child| usize::from(child))
+          .take_while(|&child| child != index as usize)
+          .find(|&child| self.slots[child].measure.is_some());
+        if let Some(text) = text {
+          self.slots[text].cache.clear();
+        }
+      }
+      let slot = &mut self.slots[index as usize];
       if !outer && slot.inputs().is_some() && slot.boundary() {
         slot.cache.clear();
         if !mem::replace(&mut slot.held, true) {
@@ -1354,9 +1462,25 @@ fn changed(slots: &mut [Slot], index: usize) {
   }
 }
 
+fn margins(layout: &Layout, scale: f32) -> [Pixels; 4] {
+  let sides = layout.margin;
+  [sides.top, sides.right, sides.bottom, sides.left].map(|side| Pixels(side / scale))
+}
+
 fn inset(layout: &Layout, scale: f32) -> [Pixels; 4] {
   let sides = layout.padding + layout.border;
   [sides.top, sides.right, sides.bottom, sides.left].map(|side| Pixels(side / scale))
+}
+
+fn inner(exact: Rect<Pixels>, layout: &Layout, scale: f32) -> Rect<Pixels> {
+  let [top, right, bottom, left] = inset(layout, scale);
+  Rect::new(
+    exact.origin + point(left, top),
+    size(
+      exact.size.width - left - right,
+      exact.size.height - top - bottom,
+    ),
+  )
 }
 
 fn scroll_of(slot: &Slot) -> Option<ScrollRef> {
@@ -1387,6 +1511,7 @@ fn text_measurement(state: TextState) -> (Rc<dyn Any>, Box<MeasureFn>) {
   (
     state,
     Box::new(move |_, known, available, window| {
+      crate::count!(Text);
       kept.measure(
         known,
         available,
@@ -1399,7 +1524,10 @@ fn text_measurement(state: TextState) -> (Rc<dyn Any>, Box<MeasureFn>) {
 
 struct LayoutTree<'a> {
   slots: &'a mut [Slot],
-  window: &'a mut Window,
+  // Only unit tests lay out without a window, and without text.
+  window: Option<&'a mut Window>,
+  // The vectors of grid layouts, one for each grid that lays out at the same time.
+  grids: &'a mut Vec<grid::Scratch>,
   scale: f32,
   exact: bool,
   // The margin boxes `[left, top, right, bottom, right side]` of the floats in the formatting context, from the
@@ -1417,10 +1545,16 @@ struct LayoutTree<'a> {
   natural: bool,
   // The boxes that keep their natural height for this layout.
   naturals: Vec<u32>,
+  // The box that lays out measures its min-content width, so its children give their min-content contributions.
+  contributing: bool,
+  // The questions that stand-in boxes had no answer for in this pass, so the boxes around them keep no content sizes.
+  guesses: u32,
   joined: bool,
   // Line boxes that keep their line in this Taffy pass: the box, its overflow and its style with that much less
   // right margin.
   hung: Vec<(NodeId, f32, taffy::Style)>,
+  // The inner width of the last layout of each flex row in this pass.
+  rows: rustc_hash::FxHashMap<u32, f32>,
   // The size of the viewport, the initial containing block.
   viewport: [f32; 2],
   // The boxes that took the room of their containing block in this layout.
@@ -1449,6 +1583,18 @@ fn relative_height(style: &taffy::Style) -> bool {
       taffy::CompactLength::AUTO_TAG | taffy::CompactLength::LENGTH_TAG
     )
   })
+}
+
+/// The padding and borders that layout adds to the sizes of a box with `box-sizing: content-box`.
+fn adjust(style: &taffy::Style, basis: Option<f32>) -> taffy::Size<f32> {
+  use taffy::ResolveOrZero;
+  let calc = |value, basis| crate::style::resolve_calc(value, basis);
+  match style.box_sizing {
+    taffy::BoxSizing::ContentBox => (style.padding.resolve_or_zero(basis, calc)
+      + style.border.resolve_or_zero(basis, calc))
+    .sum_axes(),
+    taffy::BoxSizing::BorderBox => taffy::Size::ZERO,
+  }
 }
 
 fn plain(child: &taffy::Style) -> bool {
@@ -1503,6 +1649,10 @@ fn finish(
     },
   });
   output
+}
+
+fn table(slot: &Slot) -> bool {
+  (slot.style.grid.as_deref()).is_some_and(|grid| grid.table.is_some())
 }
 
 fn cache_input(free: [bool; 2], relative: bool, input: &LayoutInput) -> LayoutInput {
@@ -1618,13 +1768,23 @@ impl LayoutTree<'_> {
     let index = usize::from(node);
     let sizing = self.slots[index].style.sizing.clone().unwrap();
     let (active, scale, ratio) = (self.active, self.scale, sizing.ratio);
+    // Warning: a cache holds results of one sizing mode, so a table, whose own layout leaves out its size, measures
+    // in the mode of its layout. Else each layout empties its cache, and the cells measure again.
+    let mode = match table(&self.slots[index]) {
+      true => inputs.sizing_mode,
+      false => taffy::SizingMode::ContentSize,
+    };
     // Boxes with floats measure to another height than they lay out, and floats reach the boxes after them.
     let floating = active || self.slots[index].floats;
     let outer = active.then(|| (self.floats.clone(), self.origin, self.ceiling, self.reach));
     let calc = |value, basis| crate::style::resolve_calc(value, basis);
     let style = self.slots[index].taffy();
-    let [min, max] =
-      [style.min_size, style.max_size].map(|size| size.maybe_resolve(inputs.parent_size, calc));
+    let adjust = adjust(style, inputs.parent_size.width);
+    let [min, max] = [style.min_size, style.max_size].map(|size| {
+      size
+        .maybe_resolve(inputs.parent_size, calc)
+        .maybe_add(adjust)
+    });
     // The content sizes of a box are without its own limits.
     let natural = |tree: &mut Self, inputs: LayoutInput| {
       let vertical = inputs.axis != taffy::RequestedAxis::Horizontal;
@@ -1656,10 +1816,20 @@ impl LayoutTree<'_> {
       }
       tree.natural = true;
       tree.active = active;
+      // Warning: the cache holds the sized results under the same inputs, so the content sizes have their own. A
+      // change in the box drops them (`dirty()`), and they are old when the cache was emptied or for another parent
+      // size, which their keys can leave out.
+      let slot = &mut tree.slots[index];
+      let empty = slot.cache.is_empty();
+      let mut naturals = slot.cold_mut().naturals.take().unwrap_or_default();
+      let cache = mem::replace(&mut slot.cache, mem::take(&mut naturals.1));
+      if empty || naturals.0 != inputs.parent_size {
+        slot.cache.clear();
+      }
       let output = tree.compute(
         node,
         LayoutInput {
-          sizing_mode: taffy::SizingMode::ContentSize,
+          sizing_mode: mode,
           run_mode: match floating && vertical {
             true => RunMode::PerformLayout,
             false => RunMode::ComputeSize,
@@ -1668,6 +1838,11 @@ impl LayoutTree<'_> {
         },
         None,
       );
+      *naturals = (
+        inputs.parent_size,
+        mem::replace(&mut tree.slots[index].cache, cache),
+      );
+      tree.slots[index].cold_mut().naturals = Some(naturals);
       if let Some((floats, origin, ceiling, reach)) = &outer {
         tree.floats.clone_from(floats);
         (tree.origin, tree.ceiling, tree.reach) = (*origin, *ceiling, *reach);
@@ -1675,10 +1850,9 @@ impl LayoutTree<'_> {
       if !vertical {
         return output.size.width;
       }
-      let height = output
-        .size
-        .height
-        .max(ratio.map_or(0., |ratio| output.size.width / ratio));
+      let height = output.size.height.max(ratio.map_or(0., |ratio| {
+        (output.size.width - adjust.width).max(0.) / ratio + adjust.height
+      }));
       if floating {
         tree.naturals.push(index as u32);
         tree.slots[index].cold_mut().natural = Some((key, height));
@@ -1687,27 +1861,119 @@ impl LayoutTree<'_> {
     };
     let mut parent_size = inputs.parent_size;
     parent_size.height = None;
+    // Like Chrome, the automatic minimum of a flex item is the min-content size of its content, without its width,
+    // but its min-content contribution to a box that measures its own min-content width keeps the width.
+    let content_size = inputs.sizing_mode == taffy::SizingMode::ContentSize && !self.contributing;
     if let Some((content, size)) = &sizing.width
       && inputs.known_dimensions.width.is_none()
+      && !(content_size && inputs.available_space.width == taffy::AvailableSpace::MinContent)
     {
-      let mut available = inputs.available_space;
-      match content {
-        crate::ContentWidth::Min => available.width = taffy::AvailableSpace::MinContent,
-        crate::ContentWidth::Max => available.width = taffy::AvailableSpace::MaxContent,
-        crate::ContentWidth::Fit => {}
+      // Like Chrome, the content widths don't depend on the room or the height, and a change in the box or a new
+      // parent size, which only the own edges of a relative box read, makes them stale.
+      let key = match self.slots[index].style.relative {
+        true => inputs.parent_size,
+        false => taffy::Size::NONE,
+      };
+      let known = (self.slots[index].taffy().aspect_ratio).and(inputs.known_dimensions.height);
+      let slot = &mut self.slots[index];
+      if !mem::replace(&mut slot.contents, true)
+        || (slot.cold_mut().contents.as_ref()).is_none_or(|kept| kept.0 != key)
+      {
+        slot.cold_mut().contents = Some(Box::new((key, [f32::NAN; 10])));
       }
-      let found = natural(
-        self,
-        LayoutInput {
-          axis: taffy::RequestedAxis::Horizontal,
-          available_space: available,
-          run_mode: RunMode::ComputeSize,
-          ..inputs
+      // Warning: a ratio and a known height give other content widths, so they must not be kept.
+      let keep = known.is_none() && !self.exact;
+      let width = |tree: &mut Self, at: usize| {
+        let kept = (tree.slots[index].cold.as_ref())
+          .and_then(|cold| cold.contents.as_ref())
+          .map_or(f32::NAN, |kept| kept.1[at]);
+        if !kept.is_nan() && keep {
+          return kept;
+        }
+        let space = [
+          taffy::AvailableSpace::MinContent,
+          taffy::AvailableSpace::MaxContent,
+        ][at];
+        let guesses = tree.guesses;
+        let found = natural(
+          tree,
+          LayoutInput {
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size {
+              width: None,
+              height: known,
+            },
+            available_space: taffy::Size {
+              width: space,
+              height: taffy::AvailableSpace::MaxContent,
+            },
+            run_mode: RunMode::ComputeSize,
+            ..inputs
+          },
+        );
+        if keep
+          && tree.guesses == guesses
+          && let Some(kept) = &mut tree.slots[index].cold_mut().contents
+        {
+          kept.1[at] = found;
+        }
+        found
+      };
+      let found = match (content, inputs.available_space.width) {
+        (crate::ContentWidth::Min, _)
+        | (crate::ContentWidth::Fit, taffy::AvailableSpace::MinContent) => width(self, 0),
+        (crate::ContentWidth::Max, _)
+        | (crate::ContentWidth::Fit, taffy::AvailableSpace::MaxContent) => width(self, 1),
+        (crate::ContentWidth::Fit, taffy::AvailableSpace::Definite(room)) => match width(self, 1) {
+          max if max <= room => max,
+          _ => room.max(width(self, 0)),
         },
-      );
+      };
       let width = (size(found / scale) * scale).maybe_clamp(min.width, max.width);
       inputs.known_dimensions.width = Some(width);
       inputs.known_dimensions_are_definite.width = true;
+    }
+    // Like Chrome, a box with a ratio and an `auto` width takes its width from a known height, like a stretched one,
+    // but its min-content width stays the one of its content.
+    if let (Some(ratio), None, Some(height), None) = (
+      ratio,
+      inputs.known_dimensions.width,
+      inputs.known_dimensions.height,
+      &sizing.width,
+    ) && self.slots[index].taffy().size.width.is_auto()
+      && inputs.available_space.width != taffy::AvailableSpace::MinContent
+    {
+      let width = (height - adjust.height).max(0.) * ratio + adjust.width;
+      inputs.known_dimensions.width = Some(width.maybe_clamp(min.width, max.width));
+    }
+    let style = self.slots[index].taffy();
+    if let (Some(_), Some(width), Some(aspect), true, None, None) = (
+      &sizing.width,
+      inputs.known_dimensions.width,
+      style.aspect_ratio,
+      style.size.height.is_auto(),
+      inputs.known_dimensions.height,
+      &sizing.height,
+    ) && (inputs.run_mode == RunMode::PerformLayout
+      || inputs.axis != taffy::RequestedAxis::Horizontal)
+    {
+      let content = natural(
+        self,
+        LayoutInput {
+          axis: taffy::RequestedAxis::Vertical,
+          parent_size,
+          available_space: taffy::Size {
+            height: taffy::AvailableSpace::MaxContent,
+            ..inputs.available_space
+          },
+          ..inputs
+        },
+      );
+      inputs.known_dimensions.height = Some(
+        ((width - adjust.width).max(0.) / aspect + adjust.height)
+          .max(content)
+          .maybe_clamp(min.height, max.height),
+      );
     }
     if let Some(size) = &sizing.height
       && inputs.known_dimensions.height.is_none()
@@ -1736,9 +2002,14 @@ impl LayoutTree<'_> {
       active,
       inputs.run_mode,
       inputs.known_dimensions.width,
-      inputs.known_dimensions.height,
+      (inputs.known_dimensions.height)
+        .or((inputs.axis == taffy::RequestedAxis::Horizontal).then_some(0.)),
     ) {
       return LayoutOutput::from_outer_size(taffy::Size { width, height });
+    }
+    // Like Chrome, the height of a box with a ratio is definite, also where the parent gives it.
+    if ratio.is_some() && inputs.known_dimensions.height.is_some() {
+      inputs.known_dimensions_are_definite.height = true;
     }
     (self.natural, self.active) = (true, active);
     self.compute(node, inputs, block)
@@ -1750,11 +2021,28 @@ impl LayoutTree<'_> {
     mut inputs: LayoutInput,
     block: Option<&mut BlockContext<'_>>,
   ) -> LayoutOutput {
+    let guesses = self.guesses;
+    match inputs.run_mode {
+      RunMode::PerformLayout => crate::count!(Perform),
+      RunMode::ComputeSize => crate::count!(Size),
+      RunMode::PerformHiddenLayout => crate::count!(Hidden),
+    }
     if self.slots[usize::from(node)].style.sizing.is_some()
       && !mem::take(&mut self.natural)
       && inputs.run_mode != RunMode::PerformHiddenLayout
     {
-      return self.sized(node, inputs, block);
+      // Beside floats, the result depends on them. The key keeps the parent size, which percentages read.
+      let index = usize::from(node);
+      if self.active || self.slots[index].floats || inputs.run_mode != RunMode::ComputeSize {
+        return self.sized(node, inputs, block);
+      }
+      if let Some(output) = self.slots[index].cache.get(&inputs) {
+        crate::count!(Cached);
+        return output;
+      }
+      let output = self.sized(node, inputs, block);
+      self.slots[index].cache.store(&inputs, output.clone());
+      return output;
     }
     let joined = mem::take(&mut self.active);
     if inputs.run_mode == RunMode::PerformHiddenLayout {
@@ -1830,6 +2118,47 @@ impl LayoutTree<'_> {
         return LayoutOutput::from_outer_size(size);
       }
     }
+    // Taffy gives a known size of a box with a ratio the other size of the ratio of its border box, also over the
+    // size of its style. Like Chrome, the ratio of a content box gives it, and only where the style size is `auto`.
+    if let Some(ratio) = style.aspect_ratio
+      && style.box_sizing == taffy::BoxSizing::ContentBox
+    {
+      use taffy::{MaybeMath, MaybeResolve};
+      let calc = |value, basis| crate::style::resolve_calc(value, basis);
+      let parent = inputs.parent_size;
+      let adjust = adjust(style, parent.width);
+      let [min, max] = [style.min_size, style.max_size]
+        .map(|size| size.maybe_resolve(parent, calc).maybe_add(adjust));
+      let own = match inputs.sizing_mode {
+        taffy::SizingMode::InherentSize => style.size.maybe_resolve(parent, calc).maybe_add(adjust),
+        taffy::SizingMode::ContentSize => taffy::Size::NONE,
+      };
+      let known = inputs.known_dimensions;
+      let mut size = known.or(own.maybe_clamp(min, max));
+      let definite = inputs.known_dimensions_are_definite;
+      let definite = [
+        known.width.is_none() || definite.width,
+        known.height.is_none() || definite.height,
+      ];
+      let filled = match (size.width, size.height) {
+        (Some(width), None) => {
+          let height = (width - adjust.width).max(0.) / ratio + adjust.height;
+          size.height = Some(height.maybe_clamp(min.height, max.height));
+          Some([definite[0]; 2])
+        }
+        (None, Some(height)) => {
+          let width = (height - adjust.height).max(0.) * ratio + adjust.width;
+          size.width = Some(width.maybe_clamp(min.width, max.width));
+          Some([definite[1]; 2])
+        }
+        (Some(_), Some(_)) if known.width.is_some() != known.height.is_some() => Some(definite),
+        _ => None,
+      };
+      if let Some([width, height]) = filled {
+        inputs.known_dimensions = size;
+        inputs.known_dimensions_are_definite = taffy::Size { width, height };
+      }
+    }
     // Taffy treats measured absolute heights as definite. With auto height and no paired insets, child
     // percentage heights must stay auto.
     if style.position == taffy::Position::Absolute
@@ -1855,8 +2184,15 @@ impl LayoutTree<'_> {
       tree.joined = joined;
       let slot = &tree.slots[usize::from(node)];
       let leaf = slot.children.is_empty();
+      let contributing = mem::replace(
+        &mut tree.contributing,
+        inputs.available_space.width == taffy::AvailableSpace::MinContent,
+      );
       let mut output = match slot.taffy().display {
         taffy::Display::None => taffy::compute_hidden_layout(tree, node),
+        // A grid without items still has its tracks.
+        taffy::Display::Grid if slot.style.grid.is_some() => tree.grid(node, inputs),
+        _ if slot.style.turn.is_some() => tree.turned(node, inputs),
         _ if leaf => tree.measure(usize::from(node), inputs),
         taffy::Display::Flex => tree
           .stack(node, inputs)
@@ -1865,6 +2201,7 @@ impl LayoutTree<'_> {
         taffy::Display::Grid => taffy::compute_grid_layout(tree, node, inputs),
         _ => taffy::compute_block_layout(tree, node, inputs, block),
       };
+      tree.contributing = contributing;
       if tree.slots[usize::from(node)].style.columns.is_some() {
         output = tree.columns(node, inputs, output);
       }
@@ -2011,7 +2348,9 @@ impl LayoutTree<'_> {
       // layout without floats must not find a result from before them.
       self.slots[index].cache.clear();
       self.slots[index].uncached = true;
-      layout(self, node, inputs)
+      let output = layout(self, node, inputs);
+      self.laid(node, &inputs);
+      output
     } else {
       taffy::compute_cached_layout(self, node, inputs, layout)
     };
@@ -2022,6 +2361,43 @@ impl LayoutTree<'_> {
       if !self.exact {
         changed(self.slots, usize::from(node));
       }
+    }
+    let slot = &mut self.slots[usize::from(node)];
+    let (known, axis) = (inputs.known_dimensions, inputs.axis);
+    if slot.style.spaced
+      && !self.exact
+      && self.guesses == guesses
+      && let Some((at, values)) = match (known.width, known.height, inputs.available_space.width) {
+        (None, _, _) if axis == taffy::RequestedAxis::Vertical => None,
+        (None, _, taffy::AvailableSpace::MinContent) => Some((0, [output.size.width; 2])),
+        (None, _, taffy::AvailableSpace::MaxContent) => Some((1, [output.size.width; 2])),
+        (None, _, taffy::AvailableSpace::Definite(room)) => Some((2, [output.size.width, room])),
+        (Some(width), None, _) if axis != taffy::RequestedAxis::Horizontal => {
+          Some((4, [width, output.size.height]))
+        }
+        _ => None,
+      }
+    {
+      let fresh = !mem::replace(&mut slot.contents, true);
+      let kept = &mut (slot.cold_mut().contents)
+        .get_or_insert_with(|| Box::new((taffy::Size::NONE, [f32::NAN; 10])))
+        .1;
+      if fresh {
+        *kept = [f32::NAN; 10];
+      }
+      // Warning: a grid asks an item for its height at more than one width in a layout.
+      let at = match at {
+        4 => (4..10)
+          .step_by(2)
+          .find(|&at| kept[at] == values[0])
+          .unwrap_or_else(|| {
+            kept.copy_within(4..8, 6);
+            4
+          }),
+        at => at,
+      };
+      let len = if at < 2 { 1 } else { 2 };
+      kept[at..at + len].copy_from_slice(&values[..len]);
     }
     output
   }
@@ -2089,10 +2465,17 @@ impl LayoutPartialTree for LayoutTree<'_> {
         }
       }
     }
+    let parent = self.slots[index].parent;
+    if parent != NONE
+      && let Some(lift) = (self.slots[parent as usize].cold.as_ref()).map(|cold| cold.lift)
+      && lift != 0.
+      && self.slots[index].taffy().position != taffy::Position::Absolute
+    {
+      layout.location.y += lift;
+    }
     let old = mem::replace(&mut self.slots[index].layout, layout);
     // Floats outside the parent can move a float or a box beside floats, so prepaint must visit it also when
     // its parent stays.
-    let parent = self.slots[index].parent;
     let beside = self.slots[index].style.flow & Flow::FLOAT != 0
       || parent != NONE && self.slots[parent as usize].uncached;
     if !self.exact
@@ -2109,7 +2492,11 @@ impl LayoutPartialTree for LayoutTree<'_> {
     }
   }
 
-  fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
+  fn compute_child_layout(&mut self, node: NodeId, mut inputs: LayoutInput) -> LayoutOutput {
+    let slot = &self.slots[usize::from(node)];
+    if inputs.parent_size.width.is_none() && slot.style.relative {
+      inputs.parent_size.width = self.rows.get(&slot.parent).copied();
+    }
     let mut output = self.compute(node, inputs, None);
     let slot = &self.slots[usize::from(node)];
     if slot.style.align_self == Some(AlignItems::LastBaseline) && slot.parent != NONE {
@@ -2143,14 +2530,35 @@ impl LayoutContainingBlock for LayoutTree<'_> {
   fn add_hoisted_children(&mut self, _: NodeId, _: &[NodeId]) {}
 }
 
+impl LayoutTree<'_> {
+  // Warning: a layout writes the places of the boxes in the box, so a cached layout of a box around it, which
+  // skips them, would keep these places. The sizing passes of flex and grid lay out boxes at other sizes.
+  fn laid(&mut self, node: NodeId, input: &LayoutInput) {
+    if input.run_mode == RunMode::PerformLayout {
+      let mut at = self.slots[usize::from(node)].parent;
+      while at != NONE && !self.slots[at as usize].unlaid {
+        self.slots[at as usize].unlaid = true;
+        at = self.slots[at as usize].parent;
+      }
+      self.slots[usize::from(node)].unlaid = false;
+    }
+  }
+}
+
 impl CacheTree for LayoutTree<'_> {
   fn cache_get(&mut self, node: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
     let slot = &mut self.slots[usize::from(node)];
     let relative = self.exact || slot.style.relative;
-    slot.cache.get(&cache_input(slot.free, relative, input))
+    let output = (slot.cache.get(&cache_input(slot.free, relative, input)))
+      .filter(|_| !(slot.unlaid && input.run_mode == RunMode::PerformLayout));
+    if output.is_some() {
+      crate::count!(Cached);
+    }
+    output
   }
 
   fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
+    self.laid(node, input);
     let slot = &mut self.slots[usize::from(node)];
     let relative = self.exact || slot.style.relative;
     slot.uncached = false;
@@ -2233,5 +2641,7 @@ impl LayoutGridContainer for LayoutTree<'_> {
   }
 }
 
+#[cfg(test)]
+mod grid_tests;
 #[cfg(test)]
 mod tests;
