@@ -684,11 +684,21 @@ impl LayoutTree<'_> {
         self.origin,
         self.ceiling,
         self.reach,
+        mem::take(&mut self.shaped_floats),
       );
       (self.ceiling, self.reach) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
       outer
     });
     let origin = if joined { self.origin } else { [0.; 2] };
+    let outer_prune = self.prune_below;
+    if floating {
+      if !joined {
+        self.prune_below = f32::INFINITY;
+      } else if let Some(limit) = fixed.or(max.height) {
+        // Descendants can overflow this block and pass floats that its next sibling must still clear.
+        self.prune_below = self.prune_below.min(origin[1] + limit);
+      }
+    }
     let edges = [origin[0] + inset.left, origin[0] + width - inset.right];
     let inner = width - cross;
     let line = (width - cross).max(0.);
@@ -700,6 +710,7 @@ impl LayoutTree<'_> {
     );
     let perform = run_mode == RunMode::PerformLayout;
     let mut total = inset.top;
+    let mut float_group = None;
     let (mut items, mut hypothetical, mut contents, mut grows, mut shrinks) =
       (0, 0., 0., false, false);
     let mut first = None;
@@ -828,7 +839,78 @@ impl LayoutTree<'_> {
           width + margin.left + margin.right,
           output.size.height + margin.top + margin.bottom,
         ];
-        let [x, y] = self.place(edges, size, origin[1] + total, bits, child);
+        let flow_top = origin[1] + total;
+        if flow_top >= self.ceiling {
+          self
+            .floats
+            .retain(|float| float.rect[3] > flow_top.min(self.prune_below));
+        }
+        let mut source_top = flow_top;
+        let mut text_start = flow_top;
+        let mut source = None;
+        let (until, target) = *float_group.get_or_insert_with(|| {
+          let children = &self.slots[index].children;
+          let end = children[order + 1..]
+            .iter()
+            .position(|&kid| self.slots[usize::from(kid)].style.flow & Flow::FLOAT == 0)
+            .map_or(children.len(), |after| order + 1 + after);
+          let target = children.get(end).and_then(|&kid| {
+            let slot = &self.slots[usize::from(kid)];
+            if slot.style.float_offsets.is_some() {
+              Some(kid)
+            } else if slot.style.inline == Inline::Lines {
+              slot
+                .children
+                .iter()
+                .copied()
+                .find(|&item| self.slots[usize::from(item)].style.float_offsets.is_some())
+            } else {
+              None
+            }
+          });
+          (end, target)
+        });
+        if let Some(target) = target
+          && let Some(at) = self.slots[usize::from(target)]
+            .style
+            .float_offsets
+            .as_ref()
+            .and_then(|points| points.len().checked_sub(until - order).map(|i| points[i]))
+            .filter(|&at| at != 0)
+        {
+          let system = self
+            .window
+            .as_ref()
+            .expect("floats need a window")
+            .text_system()
+            .clone();
+          source = Some((index_of(target), at));
+          let bands = self.text_bands(target, [edges[0], flow_top], line);
+          self.active = true;
+          let probe = input(
+            RunMode::PerformLayout,
+            taffy::RequestedAxis::Both,
+            Some(line),
+            taffy::AvailableSpace::Definite(line),
+          );
+          let [y, h, free, prefix] = system.probe_float(at as usize, || {
+            system.beside(bands, || self.compute(target, probe, None));
+          });
+          source_top += y * self.scale;
+          if free * self.scale < size[0] {
+            source_top += h * self.scale;
+          } else if prefix > 0.
+            && (self.slots[usize::from(child)].style.outside.is_some()
+              || self.shaped_floats && self.beside(edges, source_top, h * self.scale).0 == edges)
+          {
+            // Chrome keeps a full-width source row when a shape affects the exclusion search.
+            text_start = source_top + h * self.scale;
+          }
+        }
+        if order + 1 >= until {
+          float_group = None;
+        }
+        let [x, y] = self.place(edges, size, source_top, bits, child, (text_start, source));
         if perform {
           let mut layout = Layout::with_order(order as u32);
           layout.size = taffy::Size {
@@ -925,8 +1007,13 @@ impl LayoutTree<'_> {
           }
         }
         let y = origin[1] + top;
-        self.floats.retain(|float| float[3] > y);
-        let beside = !self.floats.is_empty();
+        if y >= self.ceiling {
+          self
+            .floats
+            .retain(|float| float.rect[3] > y.min(self.prune_below));
+        }
+        let beside = !self.floats.is_empty()
+          && (y <= self.prune_below || self.floats.iter().any(|float| float.rect[3] > y));
         // `plain` keeps auto margins and other alignments out of the other columns.
         let share = |free: f32| match (auto_left, auto_right, align) {
           (true, true, _) => free.max(0.) / 2.,
@@ -965,37 +1052,7 @@ impl LayoutTree<'_> {
             ];
             let span =
               within - own_padding.left - own_padding.right - own_border.left - own_border.right;
-            let scale = self.scale;
-            let mut floats: Vec<[f32; 4]> = Vec::new();
-            let mut band = |[left, top, right, bottom]: [f32; 4], side: f32| {
-              let sides = if side % 2. == 0. {
-                [(right - content[0]).max(0.), 0.]
-              } else {
-                [0., (content[0] + span - left).max(0.)]
-              };
-              if sides != [0.; 2] && bottom > content[1] {
-                let [top, bottom] = [top - content[1], bottom - content[1]];
-                floats.push([top, bottom, sides[0], sides[1]].map(|value| value / scale));
-              }
-            };
-            for &[left, top, right, bottom, side] in &self.floats {
-              let shape = (side >= 2.)
-                .then(|| self.slots[(side / 2.) as usize - 1].style.outside.as_ref())
-                .flatten();
-              let Some(shape) = shape else {
-                band([left, top, right, bottom], side);
-                continue;
-              };
-              let size = [(right - left) / scale, (bottom - top) / scale];
-              let end = side % 2. != 0.;
-              for &[above, below, x] in shape.rows(size, end, 1. / scale).iter() {
-                let x = left + x * scale;
-                let [above, below] = [above, below].map(|y| top + y * scale);
-                let (from, to) = if end { (x, right) } else { (left, x) };
-                band([from, above, to, below], side);
-              }
-            }
-            let floats = (!floats.is_empty()).then(|| Rc::from(floats));
+            let floats = self.text_bands(target, content, span);
             let system = (self.window.as_ref().expect("floats need a window"))
               .text_system()
               .clone();
@@ -1032,14 +1089,24 @@ impl LayoutTree<'_> {
                 last: output.baselines.last.map(|base| base + shift),
               };
               let (contain, first) = (row.taffy().contain, row.baselines.first);
-              let size = taffy::Size {
-                width,
-                height: output.size.height
-                  + own_margin.top
-                  + own_margin.bottom
-                  + outer.top
-                  + outer.bottom,
-              };
+              let mut height =
+                output.size.height + own_margin.top + own_margin.bottom + outer.top + outer.bottom;
+              if let Some(size) = row
+                .style
+                .sizing
+                .as_ref()
+                .and_then(|sizing| sizing.height.as_deref())
+              {
+                let style = row.taffy();
+                let add = match style.box_sizing {
+                  taffy::BoxSizing::ContentBox => outer.top + outer.bottom,
+                  taffy::BoxSizing::BorderBox => 0.,
+                };
+                let [min, max] = [style.min_size.height, style.max_size.height]
+                  .map(|size| size.maybe_resolve(tall, calc).maybe_add(add));
+                height = content_height(size, height, self.scale).maybe_clamp(min, max);
+              }
+              let size = taffy::Size { width, height };
               let mut output = finish(size, border, contain, first);
               output.baselines = self.slots[usize::from(child)].baselines;
               if perform {
@@ -1186,14 +1253,21 @@ impl LayoutTree<'_> {
       shrinks |= shrink > 0.;
       items += 1;
     }
-    if let Some((floats, outer, ceiling, low)) = context {
+    self.prune_below = outer_prune;
+    if let Some((floats, outer, ceiling, low, shaped)) = context {
       // Like a formatting context root, the box holds its floats.
       let reach = self.reach - inset.top - contents;
       if reach > 0. {
         contents += reach;
         hypothetical += reach;
       }
-      (self.floats, self.origin, self.ceiling, self.reach) = (floats, outer, ceiling, low);
+      (
+        self.floats,
+        self.origin,
+        self.ceiling,
+        self.reach,
+        self.shaped_floats,
+      ) = (floats, outer, ceiling, low, shaped);
     }
     let gaps = if items <= 1 {
       0.
@@ -1346,6 +1420,67 @@ impl LayoutTree<'_> {
     }
   }
 
+  fn text_bands(
+    &self,
+    target: NodeId,
+    content: [f32; 2],
+    span: f32,
+  ) -> Option<Rc<crate::FloatBands>> {
+    let scale = self.scale;
+    let mut floats = crate::FloatBands::default();
+    let mut band = |[left, top, right, bottom]: [f32; 4], side: f32| {
+      let sides = if side % 2. == 0. {
+        [(right - content[0]).max(0.), 0.]
+      } else {
+        [0., (content[0] + span - left).max(0.)]
+      };
+      if sides != [0.; 2] && bottom > content[1] {
+        let [top, bottom] = [top - content[1], bottom - content[1]];
+        floats
+          .rows
+          .push([top, bottom, sides[0], sides[1]].map(|value| value / scale));
+      }
+    };
+    for &PlacedFloat {
+      rect: [left, top, right, bottom],
+      side,
+      text_start,
+      source,
+    } in &self.floats
+    {
+      let at = source
+        .filter(|&(node, _)| node == index_of(target))
+        .map_or(0, |(_, at)| at);
+      let text_start = if at == 0 { top } else { text_start };
+      let side_bit = if side % 2. == 0. { 1 } else { 2 };
+      if bottom > content[1] {
+        floats
+          .clearance
+          .push((at, (bottom - content[1]) / scale, side_bit));
+      }
+      let shape = (side >= 2.)
+        .then(|| self.slots[(side / 2.) as usize - 1].style.outside.as_ref())
+        .flatten();
+      let Some(shape) = shape else {
+        if bottom > text_start {
+          band([left, top.max(text_start), right, bottom], side);
+        }
+        continue;
+      };
+      let size = [(right - left) / scale, (bottom - top) / scale];
+      let end = side % 2. != 0.;
+      for &[above, below, x] in shape.rows(size, end, 1. / scale).iter() {
+        let x = left + x * scale;
+        let [above, below] = [above, below].map(|y| top + y * scale);
+        let (from, to) = if end { (x, right) } else { (left, x) };
+        if below > text_start {
+          band([from, above.max(text_start), to, below], side);
+        }
+      }
+    }
+    (!floats.clearance.is_empty()).then(|| Rc::new(floats))
+  }
+
   /// Places a float with its margin box `size` at or below `y`, between `edges`, like CSS 2 9.5.1.
   fn place(
     &mut self,
@@ -1354,26 +1489,60 @@ impl LayoutTree<'_> {
     mut y: f32,
     bits: u8,
     node: NodeId,
+    (text_start, source): (f32, Option<(u32, u32)>),
   ) -> [f32; 2] {
     let right = bits & Flow::RIGHT != 0;
     let shape = match self.slots[usize::from(node)].style.outside {
       Some(_) => 2. * (usize::from(node) + 1) as f32,
       None => 0.,
     };
-    // The flow only moves down, so floats that ended above it can't touch this one or the boxes after it.
-    self.floats.retain(|float| float[3] > y);
+    self.shaped_floats |= shape > 0.;
     y = y.max(self.ceiling).max(self.cleared(bits));
     loop {
       let (room, low) = self.beside(edges, y, size[1]);
       if room[1] - room[0] >= size[0] - 0.01 || low == f32::INFINITY {
         let x = if right { room[1] - size[0] } else { room[0] };
-        self.floats.push([
-          x,
-          y,
-          x + size[0],
-          y + size[1],
-          f32::from(u8::from(right)) + shape,
-        ]);
+        let rect = [x, y, x + size[0], y + size[1]];
+        // An overflowing block can return to the space that a later float closed above an earlier edge.
+        if (y > self.prune_below || y > text_start)
+          && !self.shaped_floats
+          && size[0] > 0.
+          && let [first, _, ..] = self.floats.as_slice()
+          && self
+            .floats
+            .iter()
+            .all(|f| f.side == first.side && f.rect[2] > f.rect[0])
+        {
+          let prior_right = first.side != 0.;
+          let end = |r: [f32; 4]| if prior_right { -r[0] } else { r[2] };
+          let edge = self
+            .floats
+            .iter()
+            .map(|f| end(f.rect))
+            .fold(f32::NEG_INFINITY, f32::max);
+          if right != prior_right || end(rect) > edge {
+            let mut start = first.rect[1];
+            let mut support: Option<&mut PlacedFloat> = None;
+            for float in self.floats.iter_mut().take_while(|f| f.text_start < y) {
+              if end(float.rect) == edge {
+                if support.as_ref().is_none_or(|f| f.rect[3] <= float.rect[3]) {
+                  support = Some(float);
+                }
+              } else if support.is_none() {
+                start = start.max(float.rect[3]);
+              }
+            }
+            if let Some(float) = support {
+              float.rect[1] = float.rect[1].min(start);
+            }
+          }
+        }
+        self.floats.push(PlacedFloat {
+          rect,
+          side: f32::from(u8::from(right)) + shape,
+          text_start: text_start.max(y),
+          source,
+        });
         (self.ceiling, self.reach) = (self.ceiling.max(y), self.reach.max(y + size[1]));
         return [x, y];
       }
@@ -1387,12 +1556,12 @@ impl LayoutTree<'_> {
       .floats
       .iter()
       .fold((edges, f32::INFINITY), |(room, low), float| {
-        if float[1] < y + height.max(0.01) && float[3] > y {
-          let room = match float[4] % 2. == 0. {
-            true => [room[0].max(float[2]), room[1]],
-            false => [room[0], room[1].min(float[0])],
+        if float.rect[1] < y + height.max(0.01) && float.rect[3] > y {
+          let room = match float.side % 2. == 0. {
+            true => [room[0].max(float.rect[2]), room[1]],
+            false => [room[0], room[1].min(float.rect[0])],
           };
-          (room, low.min(float[3]))
+          (room, low.min(float.rect[3]))
         } else {
           (room, low)
         }
@@ -1402,13 +1571,13 @@ impl LayoutTree<'_> {
   /// The bottom of the floats that `bits` clears.
   fn cleared(&self, bits: u8) -> f32 {
     self.floats.iter().fold(f32::NEG_INFINITY, |bottom, float| {
-      let side = if float[4] % 2. == 0. {
+      let side = if float.side % 2. == 0. {
         Flow::CLEAR_LEFT
       } else {
         Flow::CLEAR_RIGHT
       };
       if bits & side != 0 {
-        bottom.max(float[3])
+        bottom.max(float.rect[3])
       } else {
         bottom
       }
@@ -1920,45 +2089,221 @@ impl LayoutTree<'_> {
       }
       return output;
     }
-    let holder = match self.slots[index].children.is_empty() {
-      true => self.slots[index].parent,
-      false => index as u32,
-    };
-    if inputs.known_dimensions.width.is_none()
-      && !matches!(
-        inputs.available_space.width,
-        taffy::AvailableSpace::Definite(_)
-      )
-      && holder != NONE
-      && let Some(mut widths) =
-        (self.window.as_deref_mut()).map(|window| mem::take(&mut window.atoms))
-    {
-      widths.clear();
-      let width = match self.slots[index].text.white_space {
-        crate::WhiteSpace::Normal => inputs.available_space.width,
-        _ => taffy::AvailableSpace::MaxContent,
+    if self.slots[index].style.inline_atoms {
+      use taffy::{MaybeMath, MaybeResolve, ResolveOrZero};
+      let calc = |value, basis| crate::style::resolve_calc(value, basis);
+      let own = self.slots[index].taffy();
+      let mut line = inputs.available_space.width;
+      taffy::compute_leaf_layout(inputs, own, calc, |_, available| {
+        line = available.width;
+        taffy::Size::ZERO
+      });
+      let room = line.into_option();
+      let parent = taffy::Size {
+        width: room,
+        height: inputs.parent_size.height,
       };
-      for at in 0..self.slots[holder as usize].children.len() {
-        let atom = self.slots[holder as usize].children[at];
-        if self.slots[usize::from(atom)].style.atom {
-          let input = LayoutInput {
-            run_mode: RunMode::ComputeSize,
-            sizing_mode: taffy::SizingMode::ContentSize,
-            axis: taffy::RequestedAxis::Horizontal,
-            known_dimensions: taffy::Size::NONE,
-            parent_size: taffy::Size::NONE,
-            available_space: taffy::Size {
-              width,
-              height: taffy::AvailableSpace::MaxContent,
-            },
-            ..inputs
+      let perform = inputs.run_mode == RunMode::PerformLayout;
+      // Recursive paragraphs use the same window scratch, so hold this paragraph's buffer until all children finish.
+      let mut metrics = mem::take(&mut self.window.as_deref_mut().unwrap().atoms);
+      metrics.clear();
+      let system = self.window.as_ref().unwrap().text_system();
+      let outer = system.has_floats().then(|| system.clone());
+      let input = |known: taffy::Size<Option<f32>>, space, run, axis| LayoutInput {
+        known_dimensions: known,
+        known_dimensions_are_definite: known.map(|value| value.is_some()),
+        parent_size: parent,
+        available_space: taffy::Size {
+          width: space,
+          height: taffy::AvailableSpace::MaxContent,
+        },
+        run_mode: run,
+        axis,
+        sizing_mode: taffy::SizingMode::InherentSize,
+        vertical_margins_are_collapsible: taffy::Line::FALSE,
+      };
+      let mut children = || {
+        for at in 0..self.slots[index].children.len() {
+          let child = self.slots[index].children[at];
+          let slot = &mut self.slots[usize::from(child)];
+          let cacheable = !self.exact
+            && !self.active
+            && !slot.style.spaced
+            && slot.style.sizing.is_none()
+            && slot.style.grid.is_none()
+            && slot.style.turn.is_none()
+            && !slot.floats
+            && !slot.held
+            && !slot.style.relative
+            && slot.taffy().aspect_ratio.is_none();
+          if cacheable
+            && !slot.unlaid
+            && room.is_some()
+            && let Some(used) = slot.atom_sizes().and_then(|sizes| sizes.layout)
+            && used.parent == parent
+          {
+            let full = input(
+              used.known,
+              line,
+              RunMode::PerformLayout,
+              taffy::RequestedAxis::Both,
+            );
+            // A probe can lay the child out again. Its final entry must still match the retained metrics.
+            if slot
+              .cache
+              .get(&cache_input(slot.free, false, &full))
+              .is_some()
+            {
+              metrics.push(used.metrics);
+              if perform && slot.layout.order != at as u32 {
+                let mut layout = slot.layout;
+                layout.order = at as u32;
+                self.set_unrounded_layout(child, &layout);
+              }
+              continue;
+            }
+          }
+          let guesses = self.guesses;
+          let own = slot.taffy();
+          let margin = own.margin.resolve_or_zero(room, calc);
+          let padding = own.padding.resolve_or_zero(room, calc);
+          let border = own.border.resolve_or_zero(room, calc);
+          let edges = (padding + border).sum_axes();
+          let extra = if own.box_sizing == taffy::BoxSizing::ContentBox {
+            edges.width
+          } else {
+            0.
           };
-          let found = self.slots[usize::from(atom)].cache.get(&input);
-          let found = found.unwrap_or_else(|| self.compute(atom, input, None));
-          widths.push(found.size.width / scale);
+          let resolve = |len: taffy::Dimension| len.maybe_resolve(room, calc).maybe_add(extra);
+          let mut width = resolve(own.size.width);
+          let [min, max] = [own.min_size.width, own.max_size.width].map(|n| resolve(n.into()));
+          let sides = margin.left + margin.right;
+          let height = own
+            .size
+            .height
+            .maybe_resolve(parent.height, calc)
+            .maybe_add(if own.box_sizing == taffy::BoxSizing::ContentBox {
+              edges.height
+            } else {
+              0.
+            });
+          let probe =
+            |width, space, run, axis| input(taffy::Size { width, height }, space, run, axis);
+          if width.is_none() {
+            let probe_width = |tree: &mut Self, space| {
+              let at = usize::from(space == taffy::AvailableSpace::MaxContent);
+              let index = usize::from(child);
+              if cacheable
+                && let Some(saved) = tree.slots[index].atom_sizes().map(|sizes| sizes.widths[at])
+                && !saved.is_nan()
+              {
+                return saved;
+              }
+              let guesses = tree.guesses;
+              let width = tree
+                .compute(
+                  child,
+                  probe(
+                    None,
+                    space,
+                    RunMode::ComputeSize,
+                    taffy::RequestedAxis::Horizontal,
+                  ),
+                  None,
+                )
+                .size
+                .width;
+              if cacheable && tree.guesses == guesses {
+                tree.slots[index].keep_atom_sizes().widths[at] = width;
+              }
+              width
+            };
+            let natural = probe_width(
+              self,
+              if line == taffy::AvailableSpace::MinContent {
+                line
+              } else {
+                taffy::AvailableSpace::MaxContent
+              },
+            );
+            let available = room.map(|room| (room - sides).max(0.));
+            width = Some(match available {
+              Some(available) if natural > available => {
+                available.max(probe_width(self, taffy::AvailableSpace::MinContent))
+              }
+              _ => natural,
+            });
+          }
+          let width = width.map(|width| width.maybe_clamp(min, max).max(edges.width));
+          if !perform
+            && room.is_none()
+            && inputs.axis == taffy::RequestedAxis::Horizontal
+            && self.slots[usize::from(child)].style.sizing.is_none()
+            && self.slots[usize::from(child)]
+              .taffy()
+              .aspect_ratio
+              .is_none()
+            && let Some(width) = width
+          {
+            metrics.push([(width + sides) / scale, 0., 0.]);
+            continue;
+          }
+          let output = self.compute(
+            child,
+            probe(
+              width,
+              line,
+              if room.is_some() || perform {
+                RunMode::PerformLayout
+              } else {
+                RunMode::ComputeSize
+              },
+              taffy::RequestedAxis::Both,
+            ),
+            None,
+          );
+          let size = output.size;
+          let mut baseline = output.baselines.first.unwrap_or(size.height);
+          if self.slots[usize::from(child)]
+            .taffy()
+            .overflow
+            .y
+            .is_scroll_container()
+          {
+            baseline = baseline.clamp(0., size.height);
+          }
+          let metric = [
+            (size.width + sides) / scale,
+            (size.height + margin.top + margin.bottom) / scale,
+            (baseline + margin.top) / scale,
+          ];
+          metrics.push(metric);
+          if perform {
+            let mut layout = Layout::with_order(at as u32);
+            layout.size = size;
+            layout.padding = padding;
+            layout.border = border;
+            layout.margin = margin;
+            layout.location = self.slots[usize::from(child)].layout.location;
+            if cacheable && room.is_some() && self.guesses == guesses {
+              self.slots[usize::from(child)].keep_atom_sizes().layout = Some(AtomLayout {
+                parent,
+                known: taffy::Size { width, height },
+                metrics: metric,
+              });
+            }
+            self.set_unrounded_layout(child, &layout);
+          }
         }
+      };
+      if let Some(system) = outer {
+        system.beside(None, children);
+      } else {
+        children();
       }
-      self.window.as_deref_mut().unwrap().atoms = widths;
+      let window = self.window.as_deref_mut().unwrap();
+      window.atoms = metrics;
+      window.final_atoms = perform;
     }
     let mut window = self.window.as_deref_mut();
     let banded = (window.as_ref()).is_some_and(|window| window.text_system().has_floats());
@@ -2071,7 +2416,7 @@ impl LayoutTree<'_> {
         last: bottom,
       };
     }
-    if slot.children.is_empty() {
+    if slot.children.is_empty() || slot.style.inline_atoms {
       let Baselines { first, last } = output.baselines;
       return Baselines {
         first: if baseline == Baseline::Last {

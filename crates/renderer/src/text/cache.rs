@@ -1,4 +1,4 @@
-use super::{FontId, Fonts, Line, SOFT_HYPHEN, Wrapping, breaks::breaks};
+use super::{FontId, Line, SOFT_HYPHEN, Wrapping, breaks::breaks};
 use crate::{Pixels, px};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
@@ -38,6 +38,7 @@ struct Entry {
   text: Rc<str>,
   font_size: Pixels,
   spans: Box<[Span]>,
+  atom_scale: Pixels,
   levels: Option<Box<[u8]>>,
   wrap: Option<Wrapping>,
   line: Rc<Line>,
@@ -76,19 +77,34 @@ impl Cache {
 
   pub(super) fn get(
     &self,
-    fonts: &Fonts,
+    system: &super::TextSystem,
     text: &str,
     font_size: Pixels,
     spans: &[Span],
     levels: Option<&[u8]>,
     wrap: Option<&Wrapping>,
   ) -> Found {
-    let hash = FxBuildHasher.hash_one((text, font_size, spans, levels, wrap));
+    let fonts = &system.fonts;
+    let atom_scale = if spans.iter().any(|span| span.size == px(0.)) && text.contains('\u{fffc}') {
+      px(system.scale.get().max(1.))
+    } else {
+      px(0.)
+    };
+    let key = |wrap: Option<&Wrapping>| {
+      let hash = FxBuildHasher.hash_one((text, font_size, spans, levels, wrap));
+      if atom_scale == px(0.) {
+        hash
+      } else {
+        FxBuildHasher.hash_one((hash, atom_scale))
+      }
+    };
+    let hash = key(wrap);
     {
       let state = &mut *self.0.borrow_mut();
       state.tick += 1;
       if let Some(entry) = state.entries.get(&hash)
         && *entry.text == *text
+        && entry.atom_scale == atom_scale
         && entry.font_size == font_size
         && *entry.spans == *spans
         && entry.levels.as_deref() == levels
@@ -100,7 +116,7 @@ impl Cache {
     }
     let (text, line, breaks) = match wrap {
       Some(wrap) => {
-        let (text, line, _) = self.get(fonts, text, font_size, spans, levels, None);
+        let (text, line, _) = self.get(system, text, font_size, spans, levels, None);
         let mut end = 0;
         let nowrap: Vec<_> = spans
           .iter()
@@ -119,21 +135,28 @@ impl Cache {
           None => fonts.shape(text, font_size, spans),
         };
         // Text with a font size of 0 takes no room, so its glyphs have no advance and no metrics.
-        if spans.iter().any(|span| span.size == px(0.)) {
-          let (mut end, mut zero) = (0, Vec::new());
-          for span in spans {
-            if span.size == px(0.) {
-              zero.push(end as u32..(end + span.len) as u32);
-            }
-            end += span.len;
-          }
+        let mut end = 0;
+        let zero: Vec<_> = spans
+          .iter()
+          .filter_map(|span| {
+            let start = end;
+            end += span.len as u32;
+            (span.size == px(0.)).then_some(start..end)
+          })
+          .collect();
+        let is_zero = |index| {
+          zero
+            .get(zero.partition_point(|range| range.end <= index))
+            .is_some_and(|range| range.contains(&index))
+        };
+        if !zero.is_empty() {
           let mut removed = px(0.);
           for at in 0..line.glyphs.len() {
             let next = line.glyphs.get(at + 1).map_or(line.width, |glyph| glyph.x);
             let glyph = &mut line.glyphs[at];
             let advance = next - glyph.x;
             glyph.x -= removed;
-            if zero.iter().any(|range| range.contains(&glyph.index)) {
+            if is_zero(glyph.index) {
               removed += advance;
             }
           }
@@ -150,13 +173,32 @@ impl Cache {
         }) {
           space(&mut line, text, spans);
         }
+        if atom_scale != px(0.) {
+          // Chrome rounds the text advance between atomic boxes up to a physical layout unit.
+          let units = atom_scale.0 * 64.;
+          let round = |width: Pixels| px((width.0 * units).ceil() / units) - width;
+          let mut start = Some(px(0.));
+          let mut shift = px(0.);
+          for glyph in &mut line.glyphs {
+            if text[glyph.index as usize..].starts_with('\u{fffc}') && is_zero(glyph.index) {
+              if let Some(start) = start.take() {
+                shift += round(glyph.x - start);
+              }
+            } else {
+              start.get_or_insert(glyph.x);
+            }
+            glyph.x += shift;
+          }
+          if let Some(start) = start {
+            shift += round(line.width - start);
+          }
+          line.width += shift;
+        }
         line.sort_check();
         (Rc::<str>::from(text), Rc::new(line), Rc::default())
       }
     };
-    let base = wrap.map(|_| {
-      FxBuildHasher.hash_one((text.as_ref(), font_size, spans, levels, None::<&Wrapping>))
-    });
+    let base = wrap.map(|_| key(None));
     let shared = match base {
       Some(_) => 0,
       None => {
@@ -175,6 +217,7 @@ impl Cache {
     let entry = Entry {
       text: text.clone(),
       font_size,
+      atom_scale,
       spans: spans.into(),
       levels: levels.map(Into::into),
       wrap: wrap.copied(),
@@ -321,7 +364,7 @@ mod tests {
   #[test]
   fn unused_lines_leave_the_cache() {
     let text = crate::TextSystem::new();
-    let (cache, fonts) = (&text.cache, &*text.fonts);
+    let cache = &text.cache;
     let font = text.face(&crate::Font::new("Helvetica"));
     let spans = [Span {
       len: 5,
@@ -332,14 +375,14 @@ mod tests {
       inset: [px(0.); 2],
       nowrap: false,
     }];
-    let (_, first, _) = cache.get(fonts, "hello", px(16.), &spans, None, None);
-    let (_, again, _) = cache.get(fonts, "hello", px(16.), &spans, None, None);
+    let (_, first, _) = cache.get(&text, "hello", px(16.), &spans, None, None);
+    let (_, again, _) = cache.get(&text, "hello", px(16.), &spans, None, None);
     assert!(Rc::ptr_eq(&first, &again));
     let wrap = Wrapping {
       width: Some(px(1.)),
       ..Default::default()
     };
-    cache.get(fonts, "hello", px(16.), &spans, None, Some(&wrap));
+    cache.get(&text, "hello", px(16.), &spans, None, Some(&wrap));
     assert_eq!(cache.0.borrow().entries.len(), 2);
     for _ in 0..=KEEP_FRAMES {
       cache.end_frame();
@@ -363,16 +406,16 @@ mod tests {
   #[test]
   fn wrapped_lines_count_only_their_own_bytes() {
     let text = crate::TextSystem::new();
-    let (cache, fonts) = (&text.cache, &*text.fonts);
+    let cache = &text.cache;
     let word = "word ".repeat(2000);
     let spans = span(word.len(), text.face(&crate::Font::new("Helvetica")));
-    cache.get(fonts, &word, px(16.), &spans, None, None);
+    cache.get(&text, &word, px(16.), &spans, None, None);
     let line = cache.0.borrow().bytes;
     let wrap = Wrapping {
       width: Some(px(100.)),
       ..Default::default()
     };
-    cache.get(fonts, &word, px(16.), &spans, None, Some(&wrap));
+    cache.get(&text, &word, px(16.), &spans, None, Some(&wrap));
     let breaks = cache.0.borrow().bytes - line;
     assert!(line > word.len() && breaks < line / 2, "{line} {breaks}");
   }
@@ -380,11 +423,11 @@ mod tests {
   #[test]
   fn over_the_budget_the_least_recently_used_lines_leave() {
     let text = crate::TextSystem::new();
-    let (cache, fonts) = (&text.cache, &*text.fonts);
+    let cache = &text.cache;
     let spans = span(4008, text.face(&crate::Font::new("Helvetica")));
     let get = |index: usize| {
       let line = format!("{}{index:08}", "x".repeat(4000));
-      cache.get(fonts, &line, px(16.), &spans, None, None).1
+      cache.get(&text, &line, px(16.), &spans, None, None).1
     };
     // Each frame shapes 1.5 MB of new lines and the first line again.
     let count = (3 << 19) / cache_bytes(&text, &get(0));
@@ -433,7 +476,7 @@ mod tests {
   #[test]
   fn a_cache_without_frames_stays_bounded() {
     let text = crate::TextSystem::new();
-    let (cache, fonts) = (&text.cache, &*text.fonts);
+    let cache = &text.cache;
     let font = text.face(&crate::Font::new("Helvetica"));
     let word = "x".repeat(4096);
     let spans = [Span {
@@ -447,7 +490,7 @@ mod tests {
     }];
     for index in 0..256 {
       cache.get(
-        fonts,
+        &text,
         &format!("{word}{index:08}"),
         px(16.),
         &spans,
@@ -458,7 +501,7 @@ mod tests {
     }
     // The newest lines stay.
     let newest = format!("{word}{:08}", 255);
-    let (_, line, _) = cache.get(fonts, &newest, px(16.), &spans, None, None);
+    let (_, line, _) = cache.get(&text, &newest, px(16.), &spans, None, None);
     assert_eq!(Rc::strong_count(&line), 2);
   }
 

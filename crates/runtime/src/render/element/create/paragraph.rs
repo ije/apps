@@ -1,5 +1,4 @@
 use super::super::columns::{column_set, columns};
-use super::super::margin::inline_fade;
 use super::super::query::static_mark;
 use super::super::{Build, element};
 use super::create;
@@ -27,7 +26,6 @@ pub(super) fn paragraph(
     parsed,
     display,
     position,
-    containing,
     container,
     flow,
     multicol,
@@ -72,7 +70,7 @@ pub(super) fn paragraph(
     .atoms
     .iter()
     .zip(&mut atom_elements)
-    .map(|(atom, child)| cx.atom_slot(atom, child, containing[0]))
+    .map(|(atom, child)| cx.atom_slot(atom, child))
     .collect();
   let marks: Rc<[_]> = data.marks.iter().map(|_| Default::default()).collect();
   let text_box = style.get(Prop::TEXT_BOX).unwrap_or("");
@@ -111,12 +109,12 @@ pub(super) fn paragraph(
   }
   // The floats of the paragraph come first, so layout places them before its lines. Out-of-flow boxes
   // that the text leaves out come after it.
+  for &(node, _) in &data.floats {
+    el = el.child(float_box(cx, node, content_box()));
+  }
   let mut placed = Vec::new();
   for &child in flat {
-    if cx.floated(child) {
-      let float = element(build, child, content_box(), container);
-      el = el.child(float);
-    } else if doc.nodes[child].parent == Some(id)
+    if doc.nodes[child].parent == Some(id)
       && styles.values[child].display() != Some(Display::None)
       && crate::render::inline::placed_out_of_flow(&styles.values[child])
       && !top_layer.contains(&child)
@@ -176,6 +174,7 @@ pub(super) fn paragraph(
     paragraph = paragraph.id(("text", data.key));
   }
   paragraph.style().flow = renderer::Flow::BLOCK;
+  paragraph.style().float_offsets = data.float_offsets();
   if last.is_some() || justify[1] || plaintext {
     paragraph.style().flex_grow = 1.;
   }
@@ -184,7 +183,7 @@ pub(super) fn paragraph(
     paragraph = paragraph.w(relative(1.));
   }
   // Text straight in a multi-column box breaks between its rows.
-  let multicol = (flow && data.atoms.is_empty())
+  let multicol = flow
     .then(|| {
       let content = content_box();
       columns(
@@ -197,6 +196,7 @@ pub(super) fn paragraph(
       .map(|set| (set, content))
     })
     .flatten();
+  paragraph = cx.add_atoms(paragraph, &data, atom_elements);
   el = if let Some((set, content)) = multicol {
     let paragraph = paragraph.min_w(px(0.)).flex_shrink(1.);
     el.child(column_set(style, content, set, true, [paragraph]))
@@ -212,19 +212,6 @@ pub(super) fn paragraph(
         .mb(px(-trim_bottom)),
     )
   };
-  for (index, (atom, child)) in data.atoms.iter().zip(atom_elements).enumerate() {
-    let atom_box = cx.atom_box(index, atom, child, &atom_slots, padding);
-    el = el.child(match inline_fade(doc, styles, atom.node, id) {
-      fade if fade < 1. => atom_box.hooks(crate::render::paint::Effected {
-        effect: renderer::PaintEffect {
-          opacity: fade,
-          ..Default::default()
-        },
-        backdrop: None,
-      }),
-      _ => atom_box,
-    });
-  }
   for child in placed {
     // The containing block of a positioned child is the padding box.
     let content = content_box();
@@ -261,10 +248,7 @@ pub(super) fn beside(
     ..
   } = *cx;
   let Build {
-    styles,
-    doc,
-    top_layer,
-    ..
+    styles, top_layer, ..
   } = *build;
   let made = cx.parsed.made;
   let mut children: Vec<renderer::Child> = Vec::new();
@@ -292,22 +276,7 @@ pub(super) fn beside(
     if top_layer.contains(&node) {
       continue;
     }
-    let path: Vec<usize> =
-      std::iter::successors(doc.nodes[node].parent, |&up| doc.nodes[up].parent)
-        .take_while(|&up| up != id)
-        .collect();
-    let lifted = Build {
-      ancestors: (path.into_iter().rev()).fold(build.ancestors.clone(), |path, up| path.push(up)),
-      flex_parent: false,
-      grid_parent: false,
-      perspective: None,
-      zone: None,
-      #[cfg(debug_assertions)]
-      extra: Default::default(),
-      #[cfg(debug_assertions)]
-      plan: Default::default(),
-      ..*build
-    };
+    let lifted = lifted(build, id, node);
     let (content, padding) = (fr.content_box(cx), fr.padding);
     let padded = [
       content[0] + padding[1] + padding[3],
@@ -330,4 +299,37 @@ pub(super) fn beside(
     });
   }
   children
+}
+
+pub(super) fn float_box(cx: &Cx<'_>, node: usize, containing: [f32; 2]) -> renderer::Child {
+  if cx.build.doc.nodes[node].parent == Some(cx.id) {
+    element(cx.build, node, containing, cx.container)
+  } else {
+    element(
+      &lifted(cx.build, cx.id, node),
+      node,
+      containing,
+      cx.container,
+    )
+  }
+}
+
+fn lifted<'a>(build: &Build<'a>, id: usize, node: usize) -> Build<'a> {
+  let path: Vec<usize> = std::iter::successors(build.doc.nodes[node].parent, |&up| {
+    build.doc.nodes[up].parent
+  })
+  .take_while(|&up| up != id)
+  .collect();
+  Build {
+    ancestors: (path.into_iter().rev()).fold(build.ancestors.clone(), |path, up| path.push(up)),
+    flex_parent: false,
+    grid_parent: false,
+    perspective: None,
+    zone: None,
+    #[cfg(debug_assertions)]
+    extra: Default::default(),
+    #[cfg(debug_assertions)]
+    plan: Default::default(),
+    ..*build
+  }
 }

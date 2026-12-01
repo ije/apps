@@ -15,11 +15,19 @@ pub(crate) struct Drawn {
   pub(crate) order: u32,
 }
 
+pub(crate) struct TextTransform {
+  pub transform: Rc<renderer::HitTransform>,
+  pub bounds: [f32; 4],
+  pub parts: Box<[[f32; 4]]>,
+  pub offset: [f32; 2],
+}
+
 #[derive(Default)]
 pub struct Geometry {
   pub mirror: LayoutMirror,
-  // The parts of boxes that columns split, which take pointer events.
+  // Border-box fragments in viewport coordinates, in the order CSSOM returns them.
   pub(crate) fragments: rustc_hash::FxHashMap<usize, Box<[[f32; 4]]>>,
+  pub(crate) text_transforms: rustc_hash::FxHashMap<usize, TextTransform>,
   // The corners of boxes in 3D, which take pointer events inside them. Boxes that show a hidden back have none.
   pub(crate) shapes: rustc_hash::FxHashMap<usize, Box<[renderer::Point<renderer::Pixels>]>>,
   // The parts of spliced inline boxes in each line of text that holds them, by the key of that text.
@@ -54,6 +62,7 @@ impl Geometry {
 
   // After prepaint, the mirror shows the scroll offsets now.
   pub(crate) fn prepainted(&mut self, scale: f32) {
+    self.mirror.fragmented(!self.fragments.is_empty());
     self.mirror_offsets.clear();
     for (&id, handle) in &self.scroll {
       self
@@ -313,6 +322,7 @@ impl Geometry {
   pub(crate) fn forget(&mut self, id: usize) {
     self.mirror.remove(&id);
     self.fragments.remove(&id);
+    self.text_transforms.remove(&id);
     self.shapes.remove(&id);
     self.pieces.remove(&id);
     self.scroll.remove(&id);

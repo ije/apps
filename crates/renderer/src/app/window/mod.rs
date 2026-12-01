@@ -132,7 +132,7 @@ fn device_matrix(mut matrix: [f32; 16], scale: f32) -> [f32; 16] {
 
 /// Composited animations change `local` without a new frame.
 #[derive(Debug, PartialEq)]
-struct HitTransform {
+pub struct HitTransform {
   key: Option<u64>,
   outer: Option<Rc<HitTransform>>,
   // In a plane of a 3D rendering context.
@@ -149,6 +149,29 @@ struct HitTransform {
 }
 
 impl HitTransform {
+  pub fn local_point(&self, point: Point<Pixels>) -> Option<Point<Pixels>> {
+    project(&self.from_window.get(), point)
+  }
+
+  pub fn bounds(&self, bounds: Rect) -> Rect {
+    let to_window = self.to_window.get();
+    let corners = [
+      bounds.origin,
+      bounds.top_right(),
+      bounds.bottom_left(),
+      bounds.bottom_right(),
+    ];
+    let mut mapped = corners.iter().map(|corner| project(&to_window, *corner));
+    let Some(Some(first)) = mapped.next() else {
+      return bounds;
+    };
+    mapped
+      .try_fold((first, first), |(min, max), corner| {
+        corner.map(|corner| (min.min(corner), max.max(corner)))
+      })
+      .map_or(bounds, |(min, max)| Rect::between(min, max))
+  }
+
   // The same transform for content that a scroll moved by `by`. `moved` holds the ones made so far.
   fn shifted(
     self: &Rc<Self>,
@@ -627,8 +650,8 @@ pub struct Window {
   rebars: u8,
   // `rebars` can come to this in a frame.
   most_rebars: u8,
-  // The widths of the atoms of the text that layout measures, see `atoms`.
-  atoms: Vec<f32>,
+  atoms: Vec<[f32; 3]>,
+  final_atoms: bool,
   row_ends: Option<Rc<[Pixels]>>,
   // The marks that texts placed in this prepaint.
   marks: Vec<(u64, Point<Pixels>, Option<bool>)>,
@@ -722,6 +745,7 @@ impl Window {
       rebars: 0,
       most_rebars: REBARS,
       atoms: Vec::new(),
+      final_atoms: false,
       row_ends: None,
       marks: Vec::new(),
       restart: false,
@@ -752,11 +776,9 @@ impl Window {
     &self.text_system
   }
 
-  /// The widths of the boxes with [`crate::Style::atom`] of the text that a measure function measures without a
-  /// width, in CSS pixels: their min-content widths for a min-content measure of text that wraps, else their
-  /// max-content widths.
-  pub fn atoms(&self) -> &[f32] {
-    &self.atoms
+  /// The margin-box width, height and baseline of each child of the paragraph under measurement.
+  pub fn atoms(&self) -> (&[[f32; 3]], bool) {
+    (&self.atoms, self.final_atoms)
   }
 
   /// Gives column layout the bottom of each measured text row in content coordinates.
@@ -2011,26 +2033,15 @@ impl Window {
     result
   }
 
+  pub fn hit_transform(&self) -> Option<&Rc<HitTransform>> {
+    self.hit_transform.as_ref()
+  }
+
   pub fn transformed_bounds(&self, bounds: Rect) -> Rect {
-    let Some(transform) = &self.hit_transform else {
-      return bounds;
-    };
-    let to_window = transform.to_window.get();
-    let corners = [
-      bounds.origin,
-      bounds.top_right(),
-      bounds.bottom_left(),
-      bounds.bottom_right(),
-    ];
-    let mut mapped = corners.iter().map(|corner| project(&to_window, *corner));
-    let Some(Some(first)) = mapped.next() else {
-      return bounds;
-    };
-    mapped
-      .try_fold((first, first), |(min, max), corner| {
-        corner.map(|corner| (min.min(corner), max.max(corner)))
-      })
-      .map_or(bounds, |(min, max)| Rect::between(min, max))
+    self
+      .hit_transform
+      .as_ref()
+      .map_or(bounds, |transform| transform.bounds(bounds))
   }
 
   pub fn with_keyed_hit_transform<R>(

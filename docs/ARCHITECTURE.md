@@ -213,9 +213,11 @@ A scroll container keeps a scroll anchor, as in Chrome. Each scroll drops the an
 
 Margins collapse when the page builds its boxes. As in Chrome, the last margin in a box whose `min-height` or `max-height` can change its height passes out of the box only when the box has the height of its content. Layout finds this, and when it differs from what the build used, the box builds and lays out again in the same frame.
 
-An inline atom is a box in a line of text, such as an inline-block, image, or control. The first build estimates its size from its style. Later builds use its last layout. If this size changes, the line can use another pass in the same frame.
+An inline atom is a box in a line of text, such as an inline-block, an image, or a control. The paragraph measures each atom as a child box. Its width determines where the line breaks. Its height and baseline determine the height of the line.
 
-For intrinsic widths, the renderer can measure an atom in the same layout as its text. A replaced atom with a percentage width or maximum width contributes zero to the minimum width of the line. Its maximum contribution comes from the layout of the atom.
+The renderer uses the same child boxes to measure intrinsic widths. A replaced atom with a percentage width or maximum width contributes zero to the minimum width of the line. The renderer measures its maximum width separately.
+
+Each line gives the position of its text and atoms. A float can change the width of a line from its position in the source. When an inline element spans several fragments, the layout mirror stores their rectangles in source order. Hit tests use these rectangles.
 
 Page scripts read geometry from the layout mirror, a buffer that the page shares with Rust. It has the border box of each node, the scroll offsets, a count of layouts and a count of style changes. A read after a DOM change or a scroll lays out the page first, unless a layout, like the one of a frame, came after the change. A scroll offset needs no layout. Resize observers measure a content box only when its inputs changed: its border box, the width of its parent, its scroll range, the styles or an animation that lays out. A scroll of a box that was no scroll box in the last layout lays out the page first, so a box that can't scroll stays at 0.
 

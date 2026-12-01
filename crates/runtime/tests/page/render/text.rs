@@ -2,6 +2,69 @@ use super::*;
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn wrapped_inline_fragments_drive_geometry_and_hits() {
+  run_hidden(
+    r#"
+      await load('page.html');
+      const state = await run(`(() => {
+        const p = document.querySelector('p'), span = document.querySelector('span');
+        const range = document.createRange();
+        range.selectNodeContents(span);
+        const read = () => {
+          const parts = span.getClientRects(), text = range.getClientRects();
+          return [parts.length, text instanceof DOMRectList && text.item(0).x === parts[0].x,
+            span.offsetLeft, span.offsetWidth, parts[0].width, parts[0].height];
+        };
+        const before = read(), first = span.getClientRects()[0];
+        const hit = document.elementFromPoint(first.x - 2, first.y + 5) === p;
+        p.style.transform = 'scale(1.5)';
+        const after = read();
+        p.style.width = '200px';
+        const last = read();
+        span.remove();
+        return [before,hit,after,last[0],span.getClientRects().length];
+      })()`);
+      const [before,hit,after,wide,removed] = state;
+      if (before[0] !== 3 || !before[1] || !hit || before[2] <= 0
+          || after[0] !== 3 || !after[1] || before[2] !== after[2] || before[3] !== after[3]
+          || Math.abs(before[4]*1.5-after[4]) > 0.1 || Math.abs(before[5]*1.5-after[5]) > 0.1
+          || wide !== 1 || removed) fail(JSON.stringify(state));
+    "#,
+    &[(
+      "page.html",
+      "<style>body{margin:0;font:16px/20px Arial}p{position:relative;transform-origin:top left;margin:0 0 0 10px;width:60px}</style><p>X <span>a b c d e f g h i</span></p>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn text_ranges_keep_glyphs_and_exclude_inline_padding() {
+  run_hidden(
+    r#"
+      await load('edges.html');
+      const result = await run(`(() => {
+        const span = document.querySelector('span'), r = new Range(), t = span.firstChild;
+        r.setStart(t, 2); r.collapse(true);
+        const glyph = r.getBoundingClientRect();
+        r.setStart(t, 1); r.setEnd(t, 3);
+        const whole = r.getBoundingClientRect();
+        r.selectNodeContents(t);
+        const text = r.getBoundingClientRect(), box = span.getClientRects()[0];
+        return [glyph.width > 0 && glyph.x === whole.x && glyph.width === whole.width,
+          Math.round(text.left - box.left), Math.round(box.right - text.right)];
+      })()`);
+      if (JSON.stringify(result) !== '[true,5,5]') fail(JSON.stringify(result));
+    "#,
+    &[(
+      "edges.html",
+      "<body style='margin:0;font:16px Arial'><span style='border:2px solid;padding:0 3px'>A😀B</span></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn text_rects_follow_scrolls_and_leave_with_their_boxes() {
   // Text layouts stay from frame to frame, so they must move with scrolls and go when their box goes.
   run_hidden(
@@ -733,7 +796,9 @@ fn percent_widths_of_inline_boxes_take_the_line_like_chrome() {
          <div>text <i id=text style='width:50%'></i></div>\
          <div><img id=image width=600 height=20 style='max-width:100%'></div>\
          <div><i id=wide style='width:120%'></i></div>\
-         <div style='display:flex'><p style='flex-grow:1;margin:0'><input id=grow style='width:100%'></p><p style='width:100px;margin:0'></p></div></div></body>",
+         <div style='display:flex'><p style='flex-grow:1;margin:0'><input id=grow style='width:100%'></p><p style='width:100px;margin:0'></p></div>\
+         <div><i id=stretch style='width:stretch;margin-inline:3px;vertical-align:top'></i></div>\
+         <div><i id=tall style='height:50%;vertical-align:top'><i id=nested style='height:50%;vertical-align:top'>x</i></i></div></div></body>",
   );
   for (id, rect) in [
     ("alone", "0,0,400,20"),
@@ -748,6 +813,9 @@ fn percent_widths_of_inline_boxes_take_the_line_like_chrome() {
     ("image", "0,240,400,20"),
     ("wide", "0,270,480,20"),
     ("grow", "0,300.75,300,20"),
+    ("stretch", "3,330,394,20"),
+    ("tall", "0,360,7,15"),
+    ("nested", "0,360,7,7.5"),
   ] {
     assert_eq!(rects[id], rect, "{id}, as in Chrome: {text}");
   }
@@ -1136,6 +1204,170 @@ fn lines_beside_a_float_follow_its_new_height_like_chrome() {
   assert!(
     (at(&grown, "s7")[0]).abs() < 0.6 && at(&grown, "s7")[1] >= 60.,
     "below the float the row takes the whole width: {grown:?}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn floats_follow_their_source_line_and_the_height_of_its_atoms_like_chrome() {
+  let output = run_hidden(
+    r#"await load('lines.html');
+      console.log('ROWS ' + await run(`JSON.stringify(['p','q','r'].map(id => {
+        const box = document.getElementById(id), at = box.getBoundingClientRect();
+        const rect = node => {
+          if (node.nodeType === 1) return [node.getBoundingClientRect()];
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          return [...range.getClientRects()];
+        };
+        return [...box.childNodes].flatMap(rect).map(r =>
+          [r.x - at.x, r.y - at.y].map(Math.round).join(',')).join(' ');
+      }))`));"#,
+    &[(
+      "lines.html",
+      "<style>body{margin:0;font:16px/20px monospace}div{width:120px;clear:both}b{float:left;width:48px;height:40px}i{display:inline-block;width:20px;height:45px;vertical-align:top}</style>\
+      <div id=p>one two three four <b></b>five six seven eight end</div>\
+      <div id=q><b></b><i></i> two three four five six seven</div>\
+      <div id=r>one <b></b>two three four five six</div>",
+    )],
+  );
+  let rows = output
+    .lines()
+    .find_map(|line| line.strip_prefix("ROWS "))
+    .unwrap_or_else(|| panic!("{output}"));
+  let rows: Vec<String> = serde_json::from_str(rows).unwrap();
+  assert_eq!(
+    rows,
+    [
+      "0,1 0,21 0,40 48,41 48,61 0,81 0,101",
+      "0,0 48,0 68,1 0,46 0,66 0,86",
+      "48,1 0,0 87,1 48,21 0,41 0,61",
+    ]
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn nested_and_anonymous_runs_keep_their_float_source_order_like_chrome() {
+  let output = run_hidden(
+    r#"await load('nested.html');
+      const rows = () => run(`JSON.stringify(['p','q','r'].map(key => {
+        const box = document.getElementById(key), at = box.getBoundingClientRect();
+        return [at.height, ...[...box.querySelectorAll('b')].map(f => {
+          const r = f.getBoundingClientRect();
+          return [r.x-at.x, r.y-at.y];
+        })];
+      }))`);
+      console.log('FIRST ' + await rows());
+      await run("document.getElementById('p').firstChild.textContent = 'one '");
+      await win.webContents.capturePage();
+      console.log('EDIT ' + await rows());"#,
+    &[(
+      "nested.html",
+      "<style>body{margin:0;font:16px/20px monospace}div{width:120px;clear:both}b{float:left;width:48px;height:40px}aside{height:15px}</style>\
+      <div id=p>one two three <span>four <b></b>five six</span> seven eight end</div>\
+      <div id=q><aside></aside>one two three four <b></b>five six seven eight end<aside></aside></div>\
+      <div id=r>one <b style='float:right;width:30px;height:25px'></b>two three four <b></b>five six seven eight end</div>",
+    )],
+  );
+  assert!(
+    output.contains("FIRST [[120,[0,40]],[150,[0,55]],[120,[90,0],[0,40]]]"),
+    "{output}"
+  );
+  assert!(
+    output.contains("EDIT [[100,[0,20]],[150,[0,55]],[120,[90,0],[0,40]]]"),
+    "{output}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn shaped_floats_keep_their_source_row_like_chrome() {
+  let output = run_hidden(
+    r#"await load('shapes.html');
+      const places = () => run(`JSON.stringify(['p','q','r','s','t'].map(id => {
+        const box = document.getElementById(id), at = box.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(box.firstChild);
+        const r = box.firstChild.nodeType === 3 ? range.getClientRects()[0] : box.firstChild.getBoundingClientRect();
+        return [r.x - at.x, r.width].map(Math.round);
+      }))`);
+      console.log('SHAPES ' + await places());
+      await run("document.querySelector('#p b').style.shapeOutside = 'none'");
+      await win.webContents.capturePage();
+      console.log('SQUARE ' + await places());"#,
+    &[(
+      "shapes.html",
+      "<style>body{margin:0;font:16px/20px monospace}section{display:flow-root}div{width:140px}b{float:left;width:60px;height:50px}aside{height:80px}.shape{shape-outside:circle(50%)}</style>\
+      <section><div id=p>one two <b class=shape></b>three four five six seven</div></section>\
+      <section><b class=shape></b><aside></aside><div id=q><img width=20 height=30><b></b></div></section>\
+      <section><b class=shape></b><aside></aside><div id=r style='display:flow-root'><img width=20 height=30><b></b></div></section>\
+      <section><div id=s style='height:0'><img width=20 height=30><b style='shape-outside:inset(0)'></b></div><div id=t><img width=20 height=30></div></section>",
+    )],
+  );
+  assert!(
+    output.contains("SHAPES [[0,77],[0,20],[60,20],[0,20],[60,20]]"),
+    "{output}"
+  );
+  assert!(
+    output.contains("SQUARE [[60,67],[0,20],[60,20],[0,20],[60,20]]"),
+    "{output}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn anonymous_text_after_a_block_wraps_around_the_shape_of_earlier_floats() {
+  let output = run_hidden(
+    r#"await load('anonymous.html');
+      console.log('LINE ' + await run(`const range = document.createRange();
+        range.selectNodeContents(document.querySelector('section').lastChild);
+        [...range.getClientRects()].map(r => [r.x, r.width].map(Math.round).join(',')).join('|')`));"#,
+    &[(
+      "anonymous.html",
+      "<style>body{margin:0;font:17px/1.4 Helvetica;width:409px}.l{float:left;width:40px;height:30px;shape-outside:circle()}.r{float:right;width:60px;height:50px;margin-top:14px}</style>\
+      <section><div class=l></div><div class=r></div><div style='display:flex'><canvas width=20 height=20></canvas><b>x</b></div>text ab ab ab ab ab ab ab ab ab ab ab ab </section>",
+    )],
+  );
+  assert!(output.contains("LINE 32,311\n"), "{output}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn tables_follow_closed_float_edges_after_an_overflowing_block() {
+  let output = run_hidden(
+    r#"await load('table.html');
+      console.log('TABLE ' + await run(`[[30,30,1],[30,30,0],[60,30,1],[10,20,1]].map(([a,b,last]) => {
+        const page = document.querySelector('article');
+        page.innerHTML = '<section>' + [a,b,30].map((w,i) => '<div style="height:'+(i?200:10)+'px"></div><i style="width:'+w+'px"></i>').join('') +
+          '</section><div style="height:80px"></div>' + (last?'<i></i>':'') + 'text<button>b</button><table><tr><td>x</table>';
+        return page.querySelector('table').getBoundingClientRect().x;
+      }).join(',')`));"#,
+    &[(
+      "table.html",
+      "<style>*{margin:0}article{display:flow-root;width:200px}section{height:0}i{float:left;width:30px;height:40px}table{width:25px;height:40px}</style><article></article>",
+    )],
+  );
+  assert!(output.contains("TABLE 30,0,0,20\n"), "{output}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn siblings_can_clear_floats_that_overflow_a_fixed_height_block() {
+  let output = run_hidden(
+    r#"await load('clear.html');
+      console.log('CLEAR ' + await run("document.querySelector('#next').getBoundingClientRect().top"));
+      await run("document.querySelector('b').style.height = '95px'");
+      console.log('EDIT ' + await run("document.querySelector('#next').getBoundingClientRect().top"));"#,
+    &[(
+      "clear.html",
+      "<style>body{margin:0;font:16px/20px monospace}section{display:flow-root;width:180px}article{height:10px}b{float:right;width:40px;height:70px}aside{clear:both}</style>\
+      <section><article><b></b><aside>first</aside></article><div><aside id=next>next</aside></div></section>",
+    )],
+  );
+  assert!(
+    output.contains("CLEAR 70") && output.contains("EDIT 95"),
+    "{output}"
   );
 }
 

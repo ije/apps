@@ -2,6 +2,144 @@ use super::*;
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn a_grid_item_moved_into_a_line_updates_its_scroll_container() {
+  run_hidden(
+    r#"
+      await load('page.html');
+      const boxes = await run(`(() => {
+        const box = document.querySelector('section'), child = box.firstChild;
+        const measure = () => [child.getBoundingClientRect().left, box.scrollWidth];
+        const before = measure();
+        box.style.cssText = 'display:block;direction:ltr;width:200px';
+        return [before, measure()].join(';');
+      })()`);
+      if (boxes !== '360,400;0,200') fail(boxes);
+    "#,
+    &[(
+      "page.html",
+      "<style>body{margin:0}section{display:grid;direction:rtl;width:400px;height:60px;\
+       grid-template-columns:40px;overflow:auto}canvas{width:40px}</style>\
+       <section><canvas width=300 height=50></canvas></section>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn inline_atoms_stay_in_their_bidi_isolate() {
+  run_hidden(
+    r#"
+      await load('page.html');
+      const values = await run(`(() => {
+        const inner = document.querySelector('bdi'), atom = document.querySelector('i');
+        return [inner.getBoundingClientRect().left, atom.getBoundingClientRect().left,
+          ...[12, 30, 58, 70, 90].map(x => document.elementFromPoint(x, 15).tagName)].join();
+      })()`);
+      const [inner, atom, ...hits] = values.split(',');
+      if (Math.abs(inner - 21.86) > 0.3 || Math.abs(atom - 48.33) > 0.3 ||
+          hits.join() !== 'SPAN,BDI,I,BDI,SPAN') fail(values);
+      const counts = await run(`(() => {
+        const outer = document.querySelector('span'), inner = outer.querySelector('bdi');
+        const read = () => [outer, inner, ...inner.querySelectorAll('*')].map(n => n.getClientRects().length).join();
+        const ordered = Array.from(outer.getClientRects(), r => Math.round(r.left)).join();
+        const atom = read();
+        inner.querySelector('i').style.display = 'inline';
+        const inline = read();
+        inner.innerHTML = 'abc <span dir=rtl>אב <i>12</i> ה</span> גד';
+        return [ordered, atom, inline, read()].join('/');
+      })()`);
+      if (counts !== '81,22,8/3,1,1/6,4,1/6,4,1,1') fail(counts);
+      const fonts = await run(`(() => {
+        const outer = document.querySelector('span'), inner = outer.querySelector('bdi');
+        inner.innerHTML = 'abc <i style="display:inline">12</i> גד';
+        const read = () => [outer, inner].map(n => n.getClientRects().length).join();
+        outer.style.color = 'red'; inner.style.color = 'blue';
+        const colors = read();
+        outer.style.fontSize = '24px'; inner.style.fontSize = '14px';
+        const mixed = read();
+        document.querySelector('p').innerHTML = '<span style="font-size:24px">ab <span style="font-size:14px">abc <i style="display:inline">12</i> de</span> f</span>';
+        const ltr = document.querySelector('span').getClientRects().length;
+        return [colors, mixed, ltr].join('/');
+      })()`);
+      if (fonts !== '6,4/1,4/1') fail(fonts);
+    "#,
+    &[(
+      "page.html",
+      "<style>body{margin:8px;font:14px/1.4 Helvetica}p{margin:0}i{display:inline-block;font-style:normal}</style>\
+       <p><span dir=rtl>אב <bdi dir=ltr>abc <i>12</i> גד</bdi> ה</span></p>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn inline_atoms_wrap_at_the_fractional_layout_width() {
+  run_hidden(
+    r#"
+      await load('page.html');
+      for (const [width, expected] of [[100, 0], [99.984375, 0], [99.96875, 20], [100, 0]]) {
+        const tops = await run(`Array.from(document.querySelectorAll('section'), parent => {
+          parent.style.width = '${width}px';
+          const [a, b] = parent.querySelectorAll('i,b');
+          return b.getBoundingClientRect().top - a.getBoundingClientRect().top;
+        }).join()`);
+        if (tops !== [expected, expected].join()) fail([width, tops, expected].join());
+      }
+    "#,
+    &[(
+      "page.html",
+      "<style>section{font:16px/20px Arial}i,b{display:inline-block;vertical-align:top;height:14px}\
+       i{width:33.3333px}b{width:66.6667px}</style><section><i></i><b></b></section>\
+       <section><div>before</div><i></i><b></b><div>after</div></section>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn text_between_atoms_accumulates_at_layout_precision() {
+  run_hidden(
+    r#"
+      await load('page.html');
+      const tops = await run(`(() => {
+        const row = document.querySelector('p');
+        row.innerHTML = Array.from({length:45}, (_, i) => 'a <img> b <span>' + (i ? 'c' : 'longer atom') + '</span> ').join('');
+        const box = i => row.children[i].getBoundingClientRect();
+        return [box(79).left, box(79).top - box(78).top].join();
+      })()`);
+      if (tops !== '8,15.09375') fail('row break ' + tops);
+    "#,
+    &[(
+      "page.html",
+      "<style>body{margin:8px;font:14px/1.4 Helvetica}p{margin:0;width:500px}img{width:10px;height:10px}span{display:inline-block}</style><p></p>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn an_inline_run_keeps_its_first_atoms_paragraph_separate() {
+  run_hidden(
+    r#"
+      await load('page.html');
+      const width = await run(`(() => {
+        const box = document.querySelector('section');
+        const button = box.querySelector('button');
+        const before = button.getBoundingClientRect().width;
+        box.firstChild.remove();
+        return [before, button.getBoundingClientRect().width].join();
+      })()`);
+      if (width !== '50,50') fail('button width ' + width);
+    "#,
+    &[(
+      "page.html",
+      "<section><input><button style='width:50px'>b</button><div>d</div></section>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn pseudo_elements_report_the_sizes_of_their_boxes() {
   run_hidden(
     r#"
@@ -1065,7 +1203,9 @@ fn replaced_boxes_and_controls_avoid_floats_like_chrome() {
        <span style='display:inline-block;width:30px;height:10px'></span></button></div>\
        <div class=w style='width:70px'><div class=fl></div><img id=f style='display:block;width:50px;height:10px'></div>\
        <div class=w style='width:70px'><div class=fl></div><fieldset id=g style='margin:0;padding:0;border:2px solid'>\
-       <div style='height:10px'></div></fieldset></div></body>";
+       <div style='height:10px'></div></fieldset></div>\
+       <div class=w style='font:13px/1.4 Helvetica'><div class=fl></div><div id=calc style='height:calc-size(auto,size + 6px)'>\
+       <img id=calcImg width=20 height=30></div></div></body>";
   let text = run_hidden(
     &format!(
       r#"{RECTS}
@@ -1089,6 +1229,8 @@ fn replaced_boxes_and_controls_avoid_floats_like_chrome() {
     ("e", "40,0,30,15.5"),
     ("f", "0,20,50,10"),
     ("g", "40,0,30,14"),
+    ("calc", "0,0,400,40.7"),
+    ("calcImg", "40,0,20,30"),
   ];
   for (id, want) in chrome {
     assert_eq!(rects[id], want, "{id}\n{text}");

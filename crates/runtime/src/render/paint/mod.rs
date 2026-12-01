@@ -836,6 +836,9 @@ impl DomBox {
     size: Size<Pixels>,
     parts: &[Rect<Pixels>],
   ) {
+    if !dom.geometry.text_transforms.is_empty() {
+      dom.geometry.text_transforms.remove(&self.id);
+    }
     let mirror = &mut dom.geometry.mirror;
     let [mut top, right, mut bottom, left] = self.shared.unwrap_or_default();
     if let Some([line, above, below]) = self.leading

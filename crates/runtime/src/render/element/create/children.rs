@@ -976,7 +976,7 @@ pub(super) fn children(
       let end = index
         + children[index..]
           .iter()
-          .take_while(|&&kid| cx.in_run(kid))
+          .take_while(|&&kid| cx.in_run(kid) || cx.floated(kid))
           .count();
       tried = end;
       let run = &children[index..end];
@@ -1008,7 +1008,7 @@ pub(super) fn children(
           .atoms
           .iter()
           .zip(&mut atom_elements)
-          .map(|(atom, child)| cx.atom_slot(atom, child, content[0]))
+          .map(|(atom, child)| cx.atom_slot(atom, child))
           .collect();
         let marks: Rc<[_]> = data.marks.iter().map(|_| Default::default()).collect();
         let (justify, last) = crate::style::row_aligns(style, rtl);
@@ -1034,8 +1034,9 @@ pub(super) fn children(
           room: cx.margin_room(&data, id),
         });
         // Text keeps its box when runs come before it, so it can stay a scroll anchor.
-        paragraph = paragraph.id(("text", data.key));
+        paragraph = paragraph.id(("inline-run", data.key));
         paragraph.style().flow = renderer::Flow::BLOCK;
+        paragraph.style().float_offsets = data.float_offsets();
         if last.is_some() || justify[1] || plaintext {
           paragraph.style().flex_grow = 1.;
         }
@@ -1048,30 +1049,25 @@ pub(super) fn children(
         if atom_slots.iter().any(|slot| slot.percent) {
           paragraph = paragraph.w(relative(1.));
         }
+        paragraph = cx.add_atoms(paragraph, &data, atom_elements);
         let mut block = renderer::node()
           .flex()
           .flex_col()
           .child(paragraph.min_w(px(0.)).max_w(relative(1.)).flex_shrink(1.));
-        for (at, (atom, child)) in data.atoms.iter().zip(atom_elements).enumerate() {
-          let atom_box = cx.atom_box(at, atom, child, &atom_slots, [0.; 4]);
-          block = block.child(match fade(atom.node) {
-            fade if fade < 1. => atom_box.hooks(crate::render::paint::Effected {
-              effect: renderer::PaintEffect {
-                opacity: fade,
-                ..Default::default()
-              },
-              backdrop: None,
-            }),
-            _ => atom_box,
-          });
+        block.style().flow = renderer::Flow::BLOCK;
+        if !data.floats.is_empty() {
+          block.style().inline = renderer::Inline::Lines;
         }
         let struts = (
           std::mem::take(&mut carry.strut_due),
           std::mem::take(&mut carry.strut_next),
         );
         // Floats of the line come first, so layout places them before it.
-        for &kid in run.iter().filter(|&&kid| cx.floated(kid)) {
-          place!(element(build, kid, content_box(), container), Some(kid));
+        for &(kid, _) in &data.floats {
+          place!(
+            super::paragraph::float_box(cx, kid, content_box()),
+            Some(kid)
+          );
         }
         place!(
           block.children(super::paragraph::beside(cx, fr, &data, &marks, [0.; 4])),

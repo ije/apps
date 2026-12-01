@@ -269,8 +269,9 @@ pub(crate) fn hit_test(
       path.push((id, clip, None, ring, None));
       // The size of a transformed box and the point in it.
       let local = (!far
-        && (clips || rounded)
+        && (clips || !out)
         && state.geometry.mirror.is_transformed(id)
+        && !state.geometry.text_transforms.contains_key(&id)
         && !node.tag.starts_with('#'))
       .then(|| local_point(&mut path, computed, state, [x, y]))
       .flatten();
@@ -302,7 +303,7 @@ pub(crate) fn hit_test(
       if mode == Hit::Caret && node.tag == "#text" && selectable && height > 0. {
         nearest.push((id, gap([left, top, width, height])));
       }
-      let within = |[left, top, width, height]: [f32; 4]| {
+      let within = |[left, top, width, height]: [f32; 4], x, y| {
         width > 0. && height > 0. && x >= left && x < left + width && y >= top && y < top + height
       };
       // A node without a shape of its own is hidden with the box around it.
@@ -316,24 +317,37 @@ pub(crate) fn hit_test(
         || (path.iter().rev())
           .find_map(|(id, ..)| shape_of(*id))
           .is_none_or(|shape| !shape.is_empty());
+      let hit = || {
+        if let Some(shape) = shape {
+          return in_shape(shape, point);
+        }
+        if let Some(text) = state.geometry.text_transforms.get(&id) {
+          let [dx, dy] = state.geometry.scroll_shift(&state.styles.walk, id);
+          let point = point - renderer::point(renderer::px(dx), renderer::px(dy));
+          return text.transform.local_point(point).is_some_and(|p| {
+            if text.parts.is_empty() {
+              within(text.bounds, p.x.0, p.y.0)
+            } else {
+              text.parts.iter().any(|r| within(*r, p.x.0, p.y.0))
+            }
+          });
+        }
+        if let Some(parts) = state.geometry.fragments.get(&id) {
+          return parts.iter().any(|r| within(*r, x, y));
+        }
+        if local.is_some() {
+          return rect.contains(at);
+        }
+        !out && width > 0. && height > 0.
+      };
       if shown
-                && (mode == Hit::Caret || !node.tag.starts_with('#'))
-                && match state.geometry.fragments.is_empty() {
-                    _ if shape.is_some() => shape.is_some_and(|shape| in_shape(shape, point)),
-                    true => within([left, top, width, height]),
-                    false => state
-                        .geometry.fragments
-                        .get(&id)
-                        .map_or(within([left, top, width, height]), |parts| {
-                            parts.iter().copied().any(within)
-                        }),
-                }
-                // Like Chrome, a point outside the rounded corners misses the box and what it clips.
-                && (node.tag.starts_with('#')
-                    || shape.is_some_and(|shape| shape.len() != 4)
-                    || corners.contains(rect, at))
-                && selectable
-                && drawn != Drawn::Hidden
+        && (mode == Hit::Caret || !node.tag.starts_with('#'))
+        && hit()
+        && (node.tag.starts_with('#')
+          || shape.is_some_and(|shape| shape.len() != 4)
+          || corners.contains(rect, at))
+        && selectable
+        && drawn != Drawn::Hidden
       {
         pending.push(Pending {
           id,
@@ -509,27 +523,14 @@ pub(crate) fn hit_test(
           && (!editing || editable(id))
       })
       .map(|(id, key)| {
-        // A text box that spans the point's height can hold more lines: measure each.
-        let lines = (state.layout.text_layouts.get(&id))
+        let distance = state
+          .geometry
+          .fragments
+          .get(&id)
           .filter(|_| key[0] == 0.)
-          .map(|(layout, text, range, rows, font)| {
-            crate::render::paint::text::text_rects(
-              layout,
-              text,
-              rows,
-              [range.start, range.end],
-              *font,
-            )
-          });
-        (
-          id,
-          lines
-            .into_iter()
-            .flatten()
-            .map(gap)
-            .min_by(order)
-            .unwrap_or(key),
-        )
+          .and_then(|parts| parts.iter().copied().map(gap).min_by(order))
+          .unwrap_or(key);
+        (id, distance)
       })
       .min_by(|a, b| order(&a.1, &b.1))
       .map(|(id, _)| id);

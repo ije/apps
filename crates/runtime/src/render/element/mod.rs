@@ -243,11 +243,6 @@ impl<'a> Build<'a> {
           .and_then(|dom| dom.layout.areas.get(&(node as usize)))
           .map(|size| size.map(f32::to_bits)),
       ),
-      Query::Atom(node) => hashed(
-        dom
-          .and_then(|dom| dom.layout.atoms.get(&(node as usize)))
-          .map(|size| size.map(f32::to_bits)),
-      ),
       Query::Image(node) => {
         let node = node as usize;
         let dom = dom.filter(|_| !broken_image(&doc.nodes[node]));

@@ -2089,6 +2089,34 @@ fn atoms_below_the_window_give_their_new_size_to_their_line() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn atom_layout_reuse_tracks_descendant_size_and_available_width() {
+  let text = run_hidden(
+    r#"await load('atoms.html');
+       console.log('SIZES ' + await run(`(() => {
+         const box = id => document.getElementById(id);
+         const line = box('line'), child = box('child'), sibling = box('sibling');
+         const read = () => [line.getBoundingClientRect().height, sibling.getBoundingClientRect().x,
+           sibling.getBoundingClientRect().y].join('/');
+         const steps = [read()];
+         child.style.height = '40px'; steps.push(read());
+         line.style.width = '110px'; steps.push(read());
+         child.style.width = '20px'; steps.push(read());
+         child.style.height = '10px'; steps.push(read());
+         return steps.join(' ');
+       })()`));"#,
+    &[(
+      "atoms.html",
+      "<style>body{margin:0;font:12px/18px Helvetica}#line{width:120px}span{display:inline-block;vertical-align:top}#child{display:block;width:65px;height:10px}#sibling{width:50px;height:30px}</style><div id=line><span><i id=child></i></span><span id=sibling></span></div>",
+    )],
+  );
+  assert!(
+    text.contains("SIZES 30/65/0 40/65/0 70/0/40 40/20/0 30/20/0"),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn atoms_give_boxes_that_shrink_the_content_widths_of_their_layout() {
   // A cell around nested inline-blocks takes their content widths of the same layout, so it is right in the frame of
   // each change, and it doesn't keep a width of the last frame.

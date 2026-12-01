@@ -37,11 +37,11 @@ pub use platform::{
 pub use platform::{PREFER_X11, clipboard};
 pub use style::*;
 pub use text::{
-  AdjustMetric, Caps, Decoration, DecorationStyle, Embedding, Emphasis, FaceRules, Font, FontId,
-  FontStyle, FontWeight, Glyph, GlyphId, Hyphen, Hyphenation, Indent, InlineEdges, Line, Paragraph,
-  Part, SOFT_HYPHEN, SUBPIXEL_STEPS, SharedString, SizeAdjust, TextAlign, TextLine, TextOverrides,
-  TextRun, TextStyle, TextSystem, TextWrap, WhiteSpace, WordBreak, Wrapping, reorders,
-  right_to_left, warm, widest_piece,
+  AdjustMetric, Caps, Decoration, DecorationStyle, Embedding, Emphasis, FaceRules, FloatBands,
+  Font, FontId, FontStyle, FontWeight, Glyph, GlyphId, Hyphen, Hyphenation, Indent, InlineEdges,
+  Line, Paragraph, Part, SOFT_HYPHEN, SUBPIXEL_STEPS, SharedString, SizeAdjust, TextAlign,
+  TextLine, TextOverrides, TextRun, TextStyle, TextSystem, TextWrap, WhiteSpace, WordBreak,
+  Wrapping, reorders, right_to_left, warm, widest_piece,
 };
 
 /// Counts layout work for `APPS_TRACE_LAYOUT` in debug builds.

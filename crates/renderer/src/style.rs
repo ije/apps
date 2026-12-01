@@ -310,10 +310,10 @@ style! {
     breaks: u8 = 0,
     /// [`Flow`] bits of a box in a block formatting context with floats.
     flow: u8 = 0,
-    /// An inline atom of the text in its parent, or of the text that is its parent. Layout measures its min-content
-    /// and max-content widths, without a parent size, for a measure of that text without a width, see
-    /// [`crate::Window::atoms`].
-    atom: bool = false,
+    float_offsets: Option<Rc<Vec<u32>>> = None,
+    /// The children of a measured paragraph are its inline atoms, in text order.
+    inline_atoms: bool = false,
+    atom_opacities: Option<Rc<Vec<f32>>> = None,
     /// A box that a spacer can stand for when it is far from the view. Its last layout keeps its min-content and
     /// max-content widths, see [`crate::Tree::contents`].
     spaced: bool = false,

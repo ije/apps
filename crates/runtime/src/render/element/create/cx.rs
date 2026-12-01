@@ -1,6 +1,6 @@
 use super::super::Build;
 use super::super::kept::{Query, hashed};
-use super::super::margin::{edge, float_side, run_cuts};
+use super::super::margin::{float_side, run_cuts};
 use super::super::plan::Plan;
 use crate::css::properties::{Display, Position, Prop, Style};
 use crate::css::value::units::Lengths;
@@ -10,7 +10,7 @@ use crate::render::layout::cull;
 use crate::render::layout::size::aspect_ratio;
 use crate::render::paint::text::AtomSlot;
 use crate::style;
-use renderer::{point, px, relative};
+use renderer::{px, relative};
 use std::{cell::RefCell, rc::Rc};
 
 /// The facts of one box that the stages of `create` share.
@@ -409,28 +409,6 @@ impl Cx<'_> {
         .is_some_and(Position::is_absolute)
   }
 
-  fn line_sizes(&self, data: &InlineText) -> bool {
-    let Build { doc, styles, .. } = *self.build;
-    // Warning: sizing a row from the last laid out height of its percent atom feeds that height back into itself.
-    !data.atoms.iter().any(|atom| {
-      atom.pseudo == 0
-        && [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT]
-          .iter()
-          .any(|&prop| {
-            styles.values[atom.node]
-              .get(prop)
-              .is_some_and(|v| v.contains('%'))
-          })
-        && {
-          let definite = super::super::margin::definite_line(doc, styles, atom.node);
-          self
-            .reader
-            .log(Query::LineBase(atom.node as u32), 0, hashed(definite));
-          definite == Some(false)
-        }
-    })
-  }
-
   pub(super) fn inline_text(&self) -> Option<Rc<InlineText>> {
     let Build {
       doc,
@@ -446,9 +424,7 @@ impl Cx<'_> {
       .or_insert_with(|| {
         crate::render::inline::inline_text(doc, styles, id, &[], &[], [true; 2]).map(Rc::new)
       })
-      .as_ref()
-      .filter(|data| self.line_sizes(data))
-      .cloned()
+      .clone()
   }
 
   // Emphasis marks over the first line reach into the margins before it, so the box reads them.
@@ -539,19 +515,7 @@ impl Cx<'_> {
           first_content.is_some_and(|at| (index..end).contains(&at)),
           last_content.is_some_and(|at| (index..end).contains(&at)),
         ];
-        (run.is_empty()
-                    || run.iter().any(|&kid| {
-                        doc.nodes[kid].tag == "#text"
-                            && !doc.nodes[kid].text.trim_ascii().is_empty()
-                    })
-                    // The edges of a spliced box make a line also with only white space.
-                    || parts.iter().any(|&(cut, flags)| {
-                        flags & crate::render::inline::CUT_FIRST != 0 && edge(build, cut, 3)
-                            || flags & crate::render::inline::CUT_LAST != 0 && edge(build, cut, 1)
-                    }))
-        .then(|| crate::render::inline::inline_text(doc, styles, id, run, &parts, ends))
-        .flatten()
-        .map(|mut data| {
+        crate::render::inline::inline_text(doc, styles, id, run, &parts, ends).map(|mut data| {
           // Far above node ids, and unique per parent, so these lines keep their keys.
           if run.is_empty() {
             data.key = !(id << 20 | index);
@@ -560,7 +524,7 @@ impl Cx<'_> {
         })
       })
       .clone();
-    (found.filter(|data| self.line_sizes(data)), parts)
+    (found, parts)
   }
 
   // The runs that start and end the content of a box with spliced boxes.
@@ -615,48 +579,36 @@ impl Cx<'_> {
     })
   }
 
-  // The size of an inline box in a text as of the last frame, or a guess before it has one.
+  pub(super) fn add_atoms(
+    &self,
+    mut paragraph: renderer::Node,
+    data: &InlineText,
+    children: Vec<renderer::Child>,
+  ) -> renderer::Node {
+    let mut opacities = None;
+    for (index, atom) in data.atoms.iter().enumerate() {
+      let opacity =
+        super::super::margin::inline_fade(self.build.doc, self.build.styles, atom.node, self.id);
+      if opacity < 1. {
+        opacities.get_or_insert_with(|| vec![1.; data.atoms.len()])[index] = opacity;
+      }
+    }
+    if let Some(opacities) = opacities {
+      paragraph.style().atom_opacities = Some(Rc::new(opacities));
+    }
+    paragraph.children(children)
+  }
+
   pub(super) fn atom_slot(
     &self,
     atom: &crate::render::inline::Atom,
     child: &mut renderer::Child,
-    containing: f32,
   ) -> AtomSlot {
-    let Build {
-      doc, styles, view, ..
-    } = *self.build;
-    let reader = self.reader;
-    let last = view
-      .store
-      .borrow()
-      .page_state(view.id)
-      .and_then(|dom| dom.layout.atoms.get(&atom.key()).copied());
-    reader.log(
-      Query::Atom(atom.key() as u32),
-      0,
-      hashed(last.map(|size| size.map(f32::to_bits))),
-    );
+    let Build { doc, styles, .. } = *self.build;
     let replaced = atom.pseudo == 0 && {
       let tag = doc.nodes[atom.node].tag.as_str();
       matches!(tag, "img" | "svg" | "input" | "select" | "textarea") || cull::replaced(tag)
     };
-    let line = styles.lengths[atom.node].font.lh;
-    let size = last.unwrap_or_else(|| {
-      let renderer::Child::Node(node) = child else {
-        return [0., line, line * 0.8];
-      };
-      let style = node.style_ref();
-      let pixels = |length| match length {
-        renderer::Length::Px(px) => f32::from(px),
-        renderer::Length::Fraction(share) => share * containing,
-        renderer::Length::Calc(share, px) => share * containing + f32::from(px),
-        _ => 0.,
-      };
-      let width = pixels(style.size.width) + pixels(style.margin.left) + pixels(style.margin.right);
-      let height =
-        pixels(style.size.height) + pixels(style.margin.top) + pixels(style.margin.bottom);
-      [width, height.max(line), line * 0.8]
-    });
     let style = match atom.pseudo {
       0 => &*styles.values[atom.node],
       pseudo => &styles.generated(self.id).unwrap()[usize::from(pseudo - 1)],
@@ -666,63 +618,12 @@ impl Cx<'_> {
       .into_iter()
       .any(percent)
       .then(|| percent(Prop::WIDTH) || percent(Prop::MAX_WIDTH));
-    crate::render::paint::text::AtomSlot {
-      size,
-      fit: percent.filter(|_| replaced),
-      percent: percent.is_some(),
-      bound: !replaced,
+    AtomSlot {
+      compressible: replaced && percent == Some(true),
+      percent: percent.is_some() || self.percent_width(child).is_some(),
       align: self.align_of(child),
-      at: std::cell::Cell::new(point(px(0.), px(0.))),
+      at: Default::default(),
     }
-  }
-
-  // The box that places an inline box where its text puts it, from the padding box of the text's box.
-  pub(super) fn atom_box(
-    &self,
-    index: usize,
-    atom: &crate::render::inline::Atom,
-    child: renderer::Child,
-    slots: &Rc<[AtomSlot]>,
-    padding: [f32; 4],
-  ) -> renderer::Node {
-    let view = self.build.view;
-    // Warning: the room of the line must not bind the size that the hooks read. A box that shrinks to fit its text,
-    // like a cell, gets its room from the atom size of the last frame, so a bound size never grows. An atom with
-    // percent sizes resolves them against the block, and its contributions to the line are in its slot.
-    let mut wrapper = renderer::node()
-      .absolute()
-      .left(px(padding[3]))
-      .top(px(padding[0]))
-      .flex()
-      .flex_row();
-    wrapper.style().align_items = Some(renderer::AlignItems::Baseline);
-    let slot = &slots[index];
-    let rest = (slot.percent).then(Rc::<std::cell::Cell<renderer::Pixels>>::default);
-    // An inline-block wraps in the room of the line, and a replaced atom without percent sizes keeps its own size.
-    if rest.is_some() {
-      wrapper = wrapper.right(px(padding[1]));
-    } else if slot.bound {
-      wrapper = wrapper.max_w(renderer::Length::Calc(1., px(-padding[1] - padding[3])));
-    }
-    wrapper.style().atom = slot.bound || slot.fit.is_some();
-    wrapper = wrapper
-      .hooks(crate::render::paint::text::AtomBox {
-        slots: slots.clone(),
-        index,
-        node: atom.key(),
-        view: view.clone(),
-        rest: rest.clone(),
-      })
-      .child(child);
-    if let Some(rest) = rest {
-      wrapper = wrapper.child(
-        renderer::node()
-          .flex_1()
-          .min_w(px(0.))
-          .hooks(crate::render::paint::text::AtomRest(rest)),
-      );
-    }
-    wrapper
   }
 
   /// Whether an `auto` width fills the containing block.

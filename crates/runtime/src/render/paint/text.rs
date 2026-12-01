@@ -742,13 +742,14 @@ pub(crate) fn text_position(
   let mut position = layout.point_at(index)?;
   let row = ((position.y - layout.bounds().top()) / layout.line_height()).round();
   if let Some(row) = rows.get(row as usize) {
-    let spaces = match row.gap > px(0.) && layout.reordered() {
-      true => {
+    let spaces = match row.gap {
+      gap if gap == px(0.) => 0.,
+      gap if gap > px(0.) && layout.reordered() => {
         let x = position.x - layout.bounds().left();
         let at = ((position.y - layout.bounds().top()) / layout.line_height()).round();
         layout.spaces_before(at as usize, x) as f32
       }
-      false => spaces(text.get(row.start.min(index)..index).unwrap_or("")),
+      _ => spaces(text.get(row.start.min(index)..index).unwrap_or("")),
     };
     position.x += row.shift + row.gap * spaces;
     position.y += row.drop;
@@ -764,6 +765,9 @@ fn text_start(
   end: usize,
 ) -> Option<Point<Pixels>> {
   let at = text_position(layout, text, rows, index)?;
+  if text.as_bytes().get(index) == Some(&b'\n') {
+    return Some(at);
+  }
   // Compare the rows of the layout: rows that moved to other columns are not below in the window.
   let next = text
     .get(index..end)
@@ -771,6 +775,16 @@ fn text_start(
     .and_then(|first| layout.point_at(index + first.len_utf8()))
     .filter(|next| Some(next.y) > layout.point_at(index).map(|at| at.y));
   Some(next.map_or(at, |next| {
+    if layout.reordered()
+      && let Some(end) = text[index..end]
+        .chars()
+        .next()
+        .map(|first| index + first.len_utf8())
+      && let Some((_, top, part)) =
+        visual_parts(layout, rows, &(index..end), false).and_then(|parts| parts.into_iter().next())
+    {
+      return point(if part.odd { part.right } else { part.left }, top);
+    }
     let row = ((next.y - layout.bounds().top()) / layout.line_height()).round();
     let row = rows.get(row as usize);
     point(
@@ -784,7 +798,7 @@ pub(crate) fn text_rects(
   layout: &renderer::Paragraph,
   text: &str,
   rows: &[crate::render::layout::Row],
-  [start, end]: [usize; 2],
+  [start, end, limit]: [usize; 3],
   font: [Pixels; 2],
 ) -> Vec<[f32; 4]> {
   let rect = |a: Point<Pixels>, b: Point<Pixels>| {
@@ -796,9 +810,13 @@ pub(crate) fn text_rects(
     ]
   };
   if start == end {
-    return text_position(layout, text, rows, start)
-      .map(|at| vec![rect(at, at)])
-      .unwrap_or_default();
+    let upstream = start == limit || layout.lines().iter().any(|line| line.preserves());
+    let position = if upstream {
+      text_position(layout, text, rows, start)
+    } else {
+      text_start(layout, text, rows, start, limit)
+    };
+    return position.map(|at| vec![rect(at, at)]).unwrap_or_default();
   }
   if let Some(parts) = visual_parts(layout, rows, &(start..end), true) {
     return parts
@@ -806,32 +824,41 @@ pub(crate) fn text_rects(
       .map(|(_, top, part)| rect(point(part.left, top), point(part.right, top)))
       .collect();
   }
-  let mut starts = Vec::new();
+  let mut rects = Vec::new();
   let mut offset = 0;
   for line in layout.lines().iter() {
-    starts.push(offset);
-    starts.extend((1..line.rows()).map(|row| offset + line.row_index(row)));
-    offset += line.len() + 1;
-  }
-  let mut rects = Vec::new();
-  for (index, &row) in starts.iter().enumerate() {
-    let next = starts.get(index + 1).copied().unwrap_or(text.len());
-    let (from, mut to) = (start.max(row), end.min(next));
-    // As in browsers, the spaces at a soft wrap hang, so a row's rectangle ends before them.
-    if to == next
-      && index + 1 < starts.len()
-      && let Some(row) = text.get(from..to)
-    {
-      to = from + row.trim_end_matches(' ').len();
+    if offset > end {
+      break;
     }
-    if from >= to {
-      continue;
+    let limit = offset + line.len();
+    if limit >= start {
+      for row in line.row_at(start.saturating_sub(offset))..line.rows() {
+        let first = offset + line.row_index(row);
+        if first >= end {
+          break;
+        }
+        let next = offset + line.row_index(row + 1);
+        let (from, mut to) = (start.max(first), end.min(next));
+        let hard = next == limit && end > limit && text.as_bytes().get(limit) == Some(&b'\n');
+        if from > to || from == to && !hard {
+          continue;
+        }
+        let hyphen = if to == next { line.hyphen(row) } else { None };
+        if to == next && row + 1 < line.rows() && !line.preserves() {
+          to = from + text[from..to].trim_end_matches(' ').len();
+        }
+        if (from < to || hard)
+          && let Some((a, b)) =
+            text_start(layout, text, rows, from, to).zip(text_position(layout, text, rows, to))
+        {
+          rects.push(rect(a, b));
+          if let Some(hyphen) = hyphen {
+            rects.push(rect(b, point(b.x + hyphen.line.width, b.y)));
+          }
+        }
+      }
     }
-    if let Some((a, b)) =
-      text_start(layout, text, rows, from, to).zip(text_position(layout, text, rows, to))
-    {
-      rects.push(rect(a, b));
-    }
+    offset = limit + 1;
   }
   rects
 }
@@ -1013,9 +1040,19 @@ fn first_line(
   width: Option<Pixels>,
   font_size: Pixels,
   text_system: &renderer::TextSystem,
+  metrics: &[AtomMetric],
 ) -> (SharedString, Rc<[renderer::TextRun]>) {
+  let runs = if metrics.is_empty() {
+    data.runs.clone()
+  } else {
+    let mut runs = data.runs.to_vec();
+    for (atom, &(_, size, _)) in data.atoms.iter().zip(metrics) {
+      runs[atom.run].inset[1] += px(size[0]);
+    }
+    runs.into()
+  };
   let Some((base, pseudo, mode)) = data.first_line.as_deref() else {
-    return (data.text.clone(), data.runs.clone());
+    return (data.text.clone(), runs);
   };
   let mut text = data.text.to_string();
   let len = text.find('\n').unwrap_or(text.len());
@@ -1026,7 +1063,7 @@ fn first_line(
   let lines = text_system.shape_text(
     &first,
     font_size,
-    &style::restyle(&data.runs, 0..len, base, pseudo),
+    &style::restyle(&runs, 0..len, base, pseudo),
     &renderer::Wrapping {
       width,
       max_lines: Some(2),
@@ -1039,7 +1076,7 @@ fn first_line(
   }
   (
     text.into(),
-    style::restyle(&data.runs, 0..end, base, pseudo).into(),
+    style::restyle(&runs, 0..end, base, pseudo).into(),
   )
 }
 
@@ -1082,13 +1119,8 @@ pub(crate) struct Prepainted {
 }
 
 pub(crate) struct AtomSlot {
-  pub(crate) size: [f32; 3],
-  // A replaced atom with percent sizes contributes its layout width, or zero when compressible at min-content.
-  pub(crate) fit: Option<bool>,
-  // Percent sizes resolve against the block.
+  pub(crate) compressible: bool,
   pub(crate) percent: bool,
-  // The atom is not replaced, so it wraps in the room of its line, and its layout gives its contributions.
-  pub(crate) bound: bool,
   pub(crate) align: Option<AlignItems>,
   pub(crate) at: std::cell::Cell<Point<Pixels>>,
 }
@@ -1124,114 +1156,32 @@ impl renderer::Hooks for MarkBox {
   }
 }
 
-pub(crate) struct AtomBox {
-  pub(crate) slots: Rc<[AtomSlot]>,
-  pub(crate) index: usize,
-  pub(crate) node: usize,
-  pub(crate) view: Rc<super::super::ViewState>,
-  // The width that the atom leaves free in a box as wide as the block, see `AtomRest`.
-  pub(crate) rest: Option<Rc<std::cell::Cell<Pixels>>>,
-}
-
-// Fills the box of an atom with percent sizes. That box is as wide as the block, so the percentages
-// resolve against the block, and the atom is as wide as the box without this filler.
-pub(crate) struct AtomRest(pub(crate) Rc<std::cell::Cell<Pixels>>);
-
-impl renderer::Hooks for AtomRest {
-  fn cached(&self) -> bool {
-    true
-  }
-
-  fn bounded(&self) -> bool {
-    true
-  }
-
-  fn prepaint(&self, cx: &mut renderer::NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
-    self.0.set(cx.exact.size.width);
-    inner(cx.window);
-  }
-}
-
-impl renderer::Hooks for AtomBox {
-  fn cached(&self) -> bool {
-    true
-  }
-
-  fn bounded(&self) -> bool {
-    true
-  }
-
-  fn prepaint(&self, cx: &mut renderer::NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
-    let slot = &self.slots[self.index];
-    let offset = slot.at.get() - cx.bounds.origin;
-    // The filler reports its width in its own prepaint, so the children go first.
-    cx.window
-      .scope(renderer::Scope::Offset(offset), |window| inner(window));
-    let height = f32::from(cx.exact.size.height);
-    let rest = self.rest.as_ref().map_or(px(0.), |rest| rest.get());
-    let size = [
-      f32::from(cx.exact.size.width - rest),
-      height,
-      cx.baselines[0].map_or(height, f32::from),
-    ];
-    if slot
-      .size
-      .iter()
-      .zip(&size)
-      .any(|(old, new)| (old - new).abs() > 0.01)
-    {
-      let view = &*self.view;
-      let mut store = view.store.borrow_mut();
-      let (doc, dom, _) = store.page_parts(view.id);
-      dom.layout.atoms.insert(self.node, size);
-      // The boxes around must not become spacers before a build gives the line this size.
-      let mut at = doc.map(|_| self.node & ((1 << 30) - 1));
-      while let Some(id) = at {
-        if let Some(placed) = dom.layout.cull.placed.get_mut(id) {
-          placed.0 = 0;
-        }
-        at = doc.and_then(|doc| doc.nodes[id].parent);
-      }
-      cx.window.redraw();
-    }
-  }
-}
-
-fn with_atoms(
-  data: &crate::render::inline::InlineText,
-  mut sizes: impl FnMut(usize) -> f32,
-  runs: &mut Rc<[renderer::TextRun]>,
-) {
-  if data.first_line.is_some() || data.atoms.is_empty() {
-    return;
-  }
-  let mut sized = runs.to_vec();
-  for (index, atom) in data.atoms.iter().enumerate() {
-    let size = sizes(index);
-    if let Some(run) = sized.get_mut(atom.run) {
-      run.inset[1] += px(size);
-    }
-  }
-  *runs = sized.into();
-}
-
 type MeasuredSize = ((bool, Option<Pixels>), renderer::Size<Pixels>);
 type RowEnds = Rc<[Pixels]>;
 
 // The used size, alignment and contributions of an atom, and whether layout gives its contributions.
-type AtomSize = ([f32; 3], Option<AlignItems>, Option<bool>, bool);
+type AtomMetric = (usize, [f32; 3], Option<AlignItems>);
+
+struct FinalRows {
+  paragraph: renderer::Paragraph,
+  runs: Rc<[renderer::TextRun]>,
+  extents: Vec<[Pixels; 2]>,
+  banded: bool,
+}
 
 struct Measured {
   row_ends: Option<Box<std::cell::RefCell<Option<RowEnds>>>>,
   data: Rc<crate::render::inline::InlineText>,
   margins: f32,
-  atoms: Box<[AtomSize]>,
+  atoms: Box<[(Option<AlignItems>, bool)]>,
+  used_atoms: std::cell::RefCell<Option<Rc<[AtomMetric]>>>,
   styled: std::cell::RefCell<Option<renderer::TextStyle>>,
   measured: std::cell::Cell<[Pixels; 2]>,
   cached: std::cell::Cell<Option<MeasuredSize>>,
   baselines: std::cell::Cell<[Pixels; 2]>,
+  final_rows: std::cell::RefCell<Option<Rc<FinalRows>>>,
   // The floats beside the lines in the last layout.
-  floats: std::cell::RefCell<Option<Rc<[[f32; 4]]>>>,
+  floats: std::cell::RefCell<Option<Rc<renderer::FloatBands>>>,
 }
 
 impl PartialEq for Measured {
@@ -1246,24 +1196,28 @@ impl PartialEq for Measured {
 impl From<InlineText> for renderer::Node {
   fn from(text: InlineText) -> Self {
     let data = &text.data;
-    if data.first_line.is_none() && !text.mixed {
+    if data.first_line.is_none() && !text.mixed && text.atoms.is_empty() {
       return renderer::text(data.text.clone(), Some(data.runs.clone())).hooks(text);
     }
-    renderer::node()
+    let mut node = renderer::node();
+    node.style().inline_atoms = !text.atoms.is_empty();
+    node
       .measure(
         Measured {
-          row_ends: (text.columned && text.atoms.is_empty()).then(Default::default),
+          row_ends: text.columned.then(Default::default),
           data: data.clone(),
           margins: text.room,
           atoms: text
             .atoms
             .iter()
-            .map(|slot| (slot.size, slot.align, slot.fit, slot.bound))
+            .map(|slot| (slot.align, slot.compressible))
             .collect(),
+          used_atoms: Default::default(),
           styled: Default::default(),
           measured: Default::default(),
           cached: std::cell::Cell::new(None),
           baselines: std::cell::Cell::new([px(0.); 2]),
+          final_rows: Default::default(),
           floats: Default::default(),
         },
         |kept, style, known, available, window| {
@@ -1272,10 +1226,12 @@ impl From<InlineText> for renderer::Node {
             data,
             margins,
             atoms,
+            used_atoms,
             styled,
             measured,
             cached,
             baselines: kept_baselines,
+            final_rows,
             floats: kept_floats,
           } = kept;
           if styled.borrow().as_ref() != Some(style) {
@@ -1309,11 +1265,17 @@ impl From<InlineText> for renderer::Node {
             *kept_floats.borrow_mut() = floats.clone();
           }
           let kept = *kept_floats.borrow() == floats;
-          // Without a room, the widths of atoms from layout can change.
-          let fresh = room.is_none() && atoms.iter().any(|atom| atom.2.is_some() || atom.3);
-          if let Some((_, size)) = cached
-            .get()
-            .filter(|(cached, _): &(_, renderer::Size<Pixels>)| kept && *cached == key && !fresh)
+          let (sizes, final_layout) = window.atoms();
+          let cacheable = kept && (atoms.is_empty() || final_layout);
+          if !window.text_system().wants_float_position()
+            && let Some((_, size)) = cached
+              .get()
+              .filter(|(cached, _): &(_, renderer::Size<Pixels>)| kept && *cached == key)
+            && (atoms.is_empty()
+              || used_atoms
+                .borrow()
+                .as_ref()
+                .is_some_and(|saved| sizes.iter().eq(saved.iter().map(|metric| &metric.1))))
           {
             measured.set([width.unwrap_or_default(), size.width]);
             if let Some(ends) = row_ends.as_ref().and_then(|ends| ends.borrow().clone()) {
@@ -1323,23 +1285,39 @@ impl From<InlineText> for renderer::Node {
           }
           let system = window.text_system().clone();
           let wrap = if min_content { Some(px(0.)) } else { width };
-          let (text, mut runs) = first_line(data, wrap, font_size, &system);
-          let mut laid = window.atoms().iter().filter(|_| room.is_none());
-          with_atoms(
-            data,
-            |index| match (atoms[index], room) {
-              ((.., fit, bound), None) if fit.is_some() || bound => {
-                let width = laid.next().copied().unwrap_or(atoms[index].0[0]);
-                if min_content && fit == Some(true) {
-                  0.
-                } else {
-                  width
-                }
+          let metrics: Vec<_> = data
+            .atoms
+            .iter()
+            .zip(atoms.iter())
+            .zip(sizes)
+            .map(|((atom, &(align, compressible)), &size)| {
+              let mut size = size;
+              if min_content && compressible {
+                size[0] = 0.;
               }
-              _ => atoms[index].0[0],
-            },
-            &mut runs,
+              (atom.at, size, align)
+            })
+            .collect();
+          let (text, runs) = first_line(data, wrap, font_size, &system, &metrics);
+          let scale = window.scale_factor();
+          let strut = (system.face(&style.font()), font_size, line_height);
+          let row_metrics = super::super::layout::line::RowMetrics::new(
+            &runs,
+            &data.line_heights,
+            &metrics,
+            strut,
+            &system,
+            scale,
           );
+          let mut height = |line: &renderer::Line,
+                            glyphs: std::ops::Range<usize>,
+                            offset: usize,
+                            carry: &mut [f32; 2]| {
+            let last = offset + line.len >= text.len() && glyphs.end == line.glyphs.len();
+            let [above, below] =
+              row_metrics.row(&line.glyphs[glyphs], line.font_size, offset, carry, last);
+            f32::from(line_height + above + below)
+          };
           let mut size = renderer::Size::<Pixels>::default();
           let lines = system.shape_beside(
             &text,
@@ -1362,6 +1340,7 @@ impl From<InlineText> for renderer::Node {
             floats
               .as_deref()
               .map(|floats| (floats, f32::from(line_height))),
+            Some((&mut height, [0., *margins * scale])),
           );
           for (index, line) in lines.iter().enumerate() {
             let mut line_size = line.extent(line_height);
@@ -1374,27 +1353,12 @@ impl From<InlineText> for renderer::Node {
           if min_content {
             size.width = renderer::widest_piece(&lines, px(0.), indent);
           }
-          // Rows that moved below floats make the text taller.
-          if let Some(&[.., top]) = lines.last().and_then(|line| line.shifts.last()) {
-            size.height = px(top) + line_height;
+          let extents = row_metrics.rows(&lines, *margins);
+          if system.wants_float_position()
+            && let Some(room) = room
+          {
+            system.float_position(&lines, room, indent, line_height, &extents);
           }
-          let strut = (system.face(&style.font()), font_size, line_height);
-          let scale = window.scale_factor();
-          let extents = super::super::layout::line::row_extents(
-            lines.iter(),
-            &runs,
-            &data.line_heights,
-            &data
-              .atoms
-              .iter()
-              .zip(atoms.iter())
-              .map(|(atom, &(size, align, ..))| (atom.at, size, align))
-              .collect::<Vec<_>>(),
-            strut,
-            &system,
-            scale,
-            *margins,
-          );
           if let Some(rows) = row_ends {
             let ends =
               ((room.is_some() || !wraps) && floats.is_none() && extents.len() > 1).then(|| {
@@ -1406,21 +1370,55 @@ impl From<InlineText> for renderer::Node {
             if let Some(ends) = &ends {
               window.set_row_ends(Rc::clone(ends));
             }
-            if kept {
+            if cacheable {
               *rows.borrow_mut() = ends;
             }
           }
-          for [above, below] in &extents {
-            size.height += *above + *below;
+          if let Some(&[.., top]) = lines.last().and_then(|line| line.shifts.last()) {
+            let [above, below] = extents.last().copied().unwrap_or_default();
+            size.height = px(top) + line_height + above + below;
+          } else {
+            for [above, below] in &extents {
+              size.height += *above + *below;
+            }
           }
           let base = system.baseline(strut.0, font_size, line_height, scale);
           let baselines = [
-            extents.first().map_or(px(0.), |row| row[0]) + base,
+            extents.first().map_or(px(0.), |row| row[0])
+              + base
+              + px(
+                lines
+                  .first()
+                  .and_then(|line| line.shifts.first())
+                  .map_or(0., |row| row[2]),
+              ),
             size.height - extents.last().map_or(px(0.), |row| row[1]) - line_height + base,
           ];
-          if kept {
+          if cacheable {
             cached.set(Some((key, size)));
             kept_baselines.set(baselines);
+            if room.is_some() && (atoms.is_empty() || final_layout) {
+              *final_rows.borrow_mut() = ((floats.is_some() || !atoms.is_empty())
+                && style.text_overflow.is_none()
+                && style.line_clamp.is_none())
+              .then(|| {
+                Rc::new(FinalRows {
+                  paragraph: renderer::Paragraph::from_rows(
+                    lines.into(),
+                    line_height,
+                    size,
+                    baselines,
+                    width,
+                  ),
+                  runs,
+                  extents,
+                  banded: floats.is_some(),
+                })
+              });
+            }
+          }
+          if final_layout && !metrics.is_empty() {
+            *used_atoms.borrow_mut() = Some(metrics.into());
           }
           measured.set([width.unwrap_or_default(), size.width]);
           (size, Some(baselines))
@@ -1592,6 +1590,10 @@ impl InlineText {
 }
 
 impl renderer::Hooks for InlineText {
+  fn atom_position(&self, index: usize) -> Option<Point<Pixels>> {
+    Some(self.atoms.get(index)?.at.get())
+  }
+
   fn overflows_left(&self) -> bool {
     self.rtl
   }
@@ -1643,7 +1645,9 @@ impl renderer::Hooks for InlineText {
   }
 
   fn prepaint(&self, cx: &mut renderer::NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
-    inner(cx.window);
+    if self.atoms.is_empty() {
+      inner(cx.window);
+    }
     {
       let view = &*self.view;
       let layouts = &self.prepainted.borrow().layouts;
@@ -1665,23 +1669,34 @@ impl renderer::Hooks for InlineText {
       )
     };
     let (bounds, exact, style) = (inside(cx.bounds), inside(cx.exact), cx.text.clone());
-    let measured = cx.state::<Measured>().map(|kept| kept.measured.get());
-    let cx_floats = cx
-      .state::<Measured>()
-      .and_then(|kept| kept.floats.borrow().clone());
+    let state = cx.state::<Measured>();
+    let used_atoms = state.and_then(|kept| kept.used_atoms.borrow().clone());
+    let metrics = used_atoms.as_deref().unwrap_or_default();
+    let measured = state.map(|kept| kept.measured.get());
+    let cx_floats = state.and_then(|kept| kept.floats.borrow().clone());
     let node_layout = cx.text_layout().cloned();
+    let final_rows = state.and_then(|kept| kept.final_rows.borrow().clone());
     let window = &mut *cx.window;
-    if let Some(measured) = measured {
-      // Snapped bounds can be narrower than measured text. Do not wrap or truncate again.
-      let wrap = measured
-        .into_iter()
-        .filter(|width| *width >= bounds.size.width && *width - bounds.size.width < px(1.))
-        .fold(bounds.size.width, Pixels::max);
+    let variable_bands = final_rows.as_ref().is_some_and(|rows| rows.banded);
+    if let Some(rows) = &final_rows {
+      rows
+        .paragraph
+        .place(renderer::Rect::new(exact.origin, bounds.size));
+      *self.shaped.borrow_mut() = Some((rows.paragraph.clone(), rows.runs.clone()));
+    } else if let Some(measured) = measured {
+      let wrap = if self.atoms.is_empty() {
+        // Snapped bounds can be narrower than measured text. Do not wrap or truncate again.
+        measured
+          .into_iter()
+          .filter(|width| *width >= bounds.size.width && *width - bounds.size.width < px(1.))
+          .fold(bounds.size.width, Pixels::max)
+      } else {
+        exact.size.width
+      };
       let width = (style.white_space == renderer::WhiteSpace::Normal).then_some(wrap);
       let font_size = style.font_size;
       let system = window.text_system().clone();
-      let (text, mut runs) = first_line(&self.data, width, font_size, &system);
-      with_atoms(&self.data, |index| self.atoms[index].size[0], &mut runs);
+      let (text, runs) = first_line(&self.data, width, font_size, &system, metrics);
       // Like Chromium, text starts at its exact place, and only each row's baseline snaps to a device pixel.
       let placed = renderer::Rect::new(exact.origin, bounds.size);
       let floats = cx_floats;
@@ -1721,22 +1736,29 @@ impl renderer::Hooks for InlineText {
       .unwrap_or(bounds.size.width);
     let indent = style.indent(base);
     let strut = window.text_system().face(&style.font());
-    let extents = super::super::layout::line::row_extents(
-      layout.lines().iter(),
-      runs,
-      &self.data.line_heights,
-      &self
-        .data
-        .atoms
-        .iter()
-        .zip(self.atoms.iter())
-        .map(|(atom, slot)| (atom.at, slot.size, slot.align))
-        .collect::<Vec<_>>(),
-      (strut, style.font_size, layout.line_height()),
-      window.text_system(),
-      window.scale_factor(),
-      self.room,
-    );
+    let placed_extents;
+    let extents: &[[Pixels; 2]] = if let Some(rows) = &final_rows {
+      rows.extents.as_slice()
+    } else if !self.mixed
+      && self.atoms.is_empty()
+      && self.data.first_line.is_none()
+      && runs
+        .first()
+        .is_none_or(|run| window.text_system().face(&run.font) == strut)
+    {
+      &[]
+    } else {
+      placed_extents = super::super::layout::line::RowMetrics::new(
+        runs,
+        &self.data.line_heights,
+        metrics,
+        (strut, style.font_size, layout.line_height()),
+        window.text_system(),
+        window.scale_factor(),
+      )
+      .rows(&layout.lines(), self.room);
+      &placed_extents
+    };
     let view = &*self.view;
     let mut lead_styles = None;
     let mut drop = px(0.);
@@ -1816,7 +1838,11 @@ impl renderer::Hooks for InlineText {
             right: shift + end - left + gap * gaps,
             gap,
             start,
-            drop: drop + above + lowered,
+            drop: if variable_bands {
+              above + lowered
+            } else {
+              drop + above + lowered
+            },
             above,
           });
           drop += above + below;
@@ -1879,7 +1905,13 @@ impl renderer::Hooks for InlineText {
       layout.line_height(),
       window.scale_factor(),
     );
-    for (atom, slot) in self.data.atoms.iter().zip(self.atoms.iter()) {
+    for ((atom, slot), &(_, size, _)) in self
+      .data
+      .atoms
+      .iter()
+      .zip(self.atoms.iter())
+      .zip(metrics.iter())
+    {
       if let Some((a, ..)) = inline_box(
         layout,
         &self.data.text,
@@ -1890,22 +1922,25 @@ impl renderer::Hooks for InlineText {
         window,
       ) {
         let row = rows
-          .iter()
-          .rposition(|row| row.start <= atom.at)
+          .partition_point(|row| row.start <= atom.at)
+          .checked_sub(1)
           .unwrap_or_else(|| {
             ((a.y - layout.bounds().top()) / layout.line_height()).round() as usize
           });
         let [above, below] = extents.get(row).copied().unwrap_or_default();
         let y = match slot.align {
           Some(AlignItems::FlexStart) => a.y - above,
-          Some(AlignItems::FlexEnd) => a.y + layout.line_height() + below - px(slot.size[1]),
-          _ => a.y + base - px(slot.size[2]),
+          Some(AlignItems::FlexEnd) => a.y + layout.line_height() + below - px(size[1]),
+          _ => a.y + base - px(size[2]),
         };
-        slot.at.set(point(a.x, y));
+        slot.at.set(point(a.x, y) - cx.exact.origin);
       }
     }
+    if !self.atoms.is_empty() {
+      inner(window);
+    }
     if !self.data.marks.is_empty() {
-      self.place_marks(layout, &rows, &extents, &style, exact.origin);
+      self.place_marks(layout, &rows, extents, &style, exact.origin);
     }
     let hitboxes = self
       .cursors(layout, &rows, bounds)
@@ -1915,7 +1950,6 @@ impl renderer::Hooks for InlineText {
     let mut store = view.store.borrow_mut();
     let (doc, dom, _) = store.page_parts(view.id);
     let computed = dom.styles.last().cloned();
-    let mut spans: Option<Vec<(usize, Pixels)>> = None;
     unplace(dom, &self.data);
     let (mut layouts, mut rects) = {
       let mut prepainted = self.prepainted.borrow_mut();
@@ -1926,8 +1960,20 @@ impl renderer::Hooks for InlineText {
     };
     layouts.clear();
     rects.clear();
-    let mut boxes = self.data.boxes.iter().peekable();
-    for (at, (id, range)) in self.data.ranges.iter().enumerate() {
+    let reordered = layout.reordered();
+    let mut ends = Vec::new();
+    if !self.data.boxes.is_empty() && !reordered {
+      let mut end = 0;
+      for (at, run) in runs.iter().enumerate() {
+        end += run.len;
+        let inset = run.inset[1] + runs.get(at + 1).map_or(px(0.), |next| next.inset[0]);
+        if inset != px(0.) {
+          ends.push((end, inset));
+        }
+      }
+    }
+    let mut boxes = self.data.boxes.iter().rev().peekable();
+    for (at, (id, range)) in self.data.ranges.iter().enumerate().rev() {
       let boxed = boxes.next_if(|inline| inline.index == at);
       if let Some((mut a, mut b, mut top, mut height)) = inline_box(
         layout,
@@ -1941,22 +1987,38 @@ impl renderer::Hooks for InlineText {
         window,
       ) {
         let font = [top, height];
-        let mut whole: Option<[Pixels; 2]> = None;
+        let end_inset = if boxed.is_none() && !range.is_empty() {
+          ends
+            .binary_search_by_key(&range.end, |&(end, _)| end)
+            .map_or(px(0.), |at| ends[at].1)
+        } else {
+          px(0.)
+        };
+        if end_inset != px(0.) {
+          b.x -= end_inset;
+          dom.layout.text_ends.insert(*id, end_inset);
+        }
+        let mut parts: Vec<[f32; 4]> = Vec::new();
         if let Some(inline) = boxed {
-          for (_, [left, right], _) in box_parts(layout, &rows, at) {
-            let [low, high] = whole.unwrap_or([left, right]);
-            whole = Some([low.min(left), high.max(right)]);
-          }
-          (a.x, b.x) = match whole {
-            Some([left, right]) => (left, right),
-            None if inline.trail.is_nan() => {
-              let left = a.x - px(inline.lead);
-              (left, left + px(inline.edges[1] + inline.edges[3]))
-            }
-            None => (a.x - px(inline.lead), b.x - px(inline.trail)),
-          };
           top -= px(inline.edges[0]);
           height += px(inline.edges[0] + inline.edges[2]);
+          parts.extend(
+            box_parts(layout, &rows, at)
+              .into_iter()
+              .map(|(y, [l, r], _)| [(l + shift.x).0, (y + top + shift.y).0, (r - l).0, height.0]),
+          );
+          if parts.is_empty() {
+            a.x -= px(inline.lead);
+            b.x = if inline.trail.is_nan() {
+              a.x + px(inline.edges[1] + inline.edges[3])
+            } else {
+              b.x - px(inline.trail)
+            };
+          } else {
+            a.x = px(parts[0][0]) - shift.x;
+            let last = parts.last().unwrap();
+            b.x = px(last[0] + last[2]) - shift.x;
+          }
         }
         // A positioned inline box contains the out-of-flow boxes in it: the padding box from the start of its
         // first part to the end of its last, as in Chrome.
@@ -1974,74 +2036,107 @@ impl renderer::Hooks for InlineText {
             ),
           );
         }
-        let (left, width) = if a.y == b.y || whole.is_some() {
-          (a.x, b.x - a.x)
-        } else {
-          let spans = spans.get_or_insert_with(|| {
-            let mut spans = Vec::new();
-            let mut offset = 0;
-            for line in layout.lines().iter() {
-              let glyphs = &line.line.glyphs;
-              let (mut left, mut start) = (px(0.), offset);
-              for (row, boundary) in line.breaks.iter().map(Some).chain([None]).enumerate() {
-                let hyphen = line.hyphen(row).map_or(px(0.), |hyphen| hyphen.line.width);
-                let (x, end, next) = boundary.map_or(
-                  (line.line.width, line.line.width, offset + line.len()),
-                  |&at| {
-                    let glyph = &glyphs[at as usize];
-                    // Search back from the end of the glyph's face and size.
-                    let face = (glyph.font, glyph.size);
-                    let group = glyphs[at as usize..]
-                      .iter()
-                      .position(|other| (other.font, other.size) != face)
-                      .map_or(glyphs.len(), |len| at as usize + len);
-                    let hanging = glyphs[..group]
-                      .iter()
-                      .rev()
-                      .find(|other| other.index < glyph.index)
-                      .filter(|other| {
-                        self.data.text.as_bytes().get(offset + other.index as usize) == Some(&b' ')
-                      });
-                    (
-                      glyph.x,
-                      hanging.map_or(glyph.x, |other| other.x),
-                      offset + glyph.index as usize,
-                    )
-                  },
-                );
-                spans.push((start, end + hyphen - left));
-                (left, start) = (x, next);
-              }
-              offset += line.len() + 1;
+        let mut rect = [
+          (a.x + shift.x).0,
+          (a.y + top + shift.y).0,
+          (b.x - a.x).0,
+          (b.y - a.y + height).0,
+        ];
+        if parts.is_empty() && !range.is_empty() && (a.y != b.y || reordered) {
+          parts = text_rects(
+            layout,
+            &self.data.text,
+            &rows,
+            [range.start, range.end, range.end],
+            [top, height],
+          );
+          for part in &mut parts {
+            part[0] += shift.x.0;
+            part[1] += shift.y.0;
+          }
+          if !reordered && let Some(first) = parts.first_mut() {
+            let lead = boxed.map_or(0., |inline| inline.lead);
+            first[0] -= lead;
+            first[2] += lead;
+            let last = parts.last_mut().unwrap();
+            last[2] -= boxed.map_or(end_inset.0, |inline| inline.trail);
+          }
+        }
+        if boxed.is_none()
+          && reordered
+          && parts.len() > 1
+          && doc.is_some_and(|doc| {
+            if doc.nodes[*id].children.iter().any(|child| {
+              dom
+                .layout
+                .text_layout(*child)
+                .is_some_and(|entry| entry.0.same(layout) && entry.4 != font)
+            }) {
+              return true;
             }
-            spans
+            let atoms = &self.data.atoms;
+            let start = atoms.partition_point(|atom| atom.at < range.start);
+            atoms[start..]
+              .iter()
+              .take_while(|atom| atom.at < range.end)
+              .any(|atom| match atom.pseudo {
+                0 => doc.nodes[atom.node].parent == Some(*id),
+                _ => atom.node == *id,
+              })
+          })
+        {
+          parts.dedup_by(|next, prev| {
+            if next[1] == prev[1] && (prev[0] + prev[2] - next[0]).abs() < 0.001 {
+              prev[2] = next[0] + next[2] - prev[0];
+              true
+            } else {
+              false
+            }
           });
-          let first = spans
-            .partition_point(|&(start, _)| start <= range.start)
-            .saturating_sub(1);
-          let last = spans
-            .partition_point(|&(start, _)| start < range.end)
-            .saturating_sub(1)
-            .max(first);
-          let row_shift = |row: usize| rows.get(row).map_or(px(0.), |row| row.shift);
-          let origin = layout.bounds().left();
-          let (mut low, mut high) = (a.x - origin, b.x - origin);
-          for (row, &(_, width)) in spans.iter().enumerate().take(last + 1).skip(first) {
-            if row > first {
-              low = low.min(row_shift(row));
-            }
-            if row < last {
-              high = high.max(row_shift(row) + width);
+        }
+        // An inline without edges can have a distinct fragment for each child on the same row.
+        if boxed.is_none()
+          && let Some(node) = doc.map(|doc| &doc.nodes[*id])
+          && (node.children.len() > 1 || reordered && !node.children.is_empty())
+          && node.children.iter().all(|child| {
+            dom
+              .layout
+              .text_layout(*child)
+              .is_some_and(|entry| entry.0.same(layout) && entry.4 == font)
+          })
+        {
+          parts.clear();
+          for child in &node.children {
+            if let Some(child) = dom.geometry.text_transforms.get(child) {
+              if child.parts.is_empty() {
+                parts.push(child.bounds);
+              } else {
+                parts.extend_from_slice(&child.parts);
+              }
+            } else if let Some(child_parts) = dom.geometry.fragments.get(child) {
+              parts.extend_from_slice(child_parts);
+            } else if let Some(part) = dom.geometry.mirror.get(child) {
+              parts.push(*part);
             }
           }
-          (origin + low, high - low)
+        }
+        let union = |parts: &[[f32; 4]]| {
+          parts
+            .iter()
+            .copied()
+            .filter(|r| r[2] > 0. && r[3] > 0.)
+            .reduce(|[x, y, w, h], [a, b, c, d]| {
+              let [left, top] = [x.min(a), y.min(b)];
+              [
+                left,
+                top,
+                (x + w).max(a + c) - left,
+                (y + h).max(b + d) - top,
+              ]
+            })
+            .or_else(|| parts.first().copied())
         };
-        let mut rect = [
-          (left + shift.x).into(),
-          (a.y + top + shift.y).into(),
-          width.into(),
-          (b.y - a.y + height).into(),
-        ];
+        rect = union(&parts).unwrap_or(rect);
         if !moves.is_empty()
           && range.is_empty()
           && doc.is_some_and(|doc| doc.nodes[*id].tag == "br")
@@ -2056,37 +2151,44 @@ impl renderer::Hooks for InlineText {
             rect[1] -= f32::from(part.y);
           }
         }
-        // Text in more than one column takes the union of its rows, and pointer events in each.
-        if !moves.is_empty() && a.y != b.y {
-          let parts: Box<[[f32; 4]]> = text_rects(
-            layout,
-            &self.data.text,
-            &rows,
-            [range.start, range.end],
-            font,
-          )
-          .into_iter()
-          .map(|[x, y, width, height]| {
-            [
-              x + f32::from(shift.x),
-              y + f32::from(shift.y),
-              width,
-              height,
-            ]
-          })
-          .collect();
-          if let Some(union) = parts.iter().copied().reduce(|[x, y, w, h], [a, b, c, d]| {
-            let [left, top] = [x.min(a), y.min(b)];
-            [
-              left,
-              top,
-              (x + w).max(a + c) - left,
-              (y + h).max(b + d) - top,
-            ]
-          }) {
-            rect = union;
+        dom
+          .geometry
+          .mirror
+          .transformed(*id, window.hit_transform().is_some());
+        if let Some(transform) = window.hit_transform() {
+          let bounds = rect;
+          let [first_x, first_y, ..] = parts.first().copied().unwrap_or(rect);
+          let mapped = |[x, y, w, h]: [f32; 4]| {
+            let r = transform.bounds(Rect::new(point(px(x), px(y)), size(px(w), px(h))));
+            [r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0]
+          };
+          let local = std::mem::take(&mut parts);
+          parts.extend(local.iter().copied().map(mapped));
+          rect = union(&parts).unwrap_or_else(|| mapped(bounds));
+          dom.geometry.text_transforms.insert(
+            *id,
+            crate::dom::geometry::TextTransform {
+              transform: transform.clone(),
+              bounds,
+              parts: if local.len() > 1 {
+                local.into_boxed_slice()
+              } else {
+                Box::default()
+              },
+              offset: [first_x - rect[0], first_y - rect[1]],
+            },
+          );
+        } else if !dom.geometry.text_transforms.is_empty() {
+          dom.geometry.text_transforms.remove(id);
+        }
+        let split_cut = self.data.cuts.contains(id) && parts.len() > 1;
+        if split_cut {
+          for &part in &parts {
+            place(dom, &self.data, *id, part);
+            rects.push((*id, part));
           }
-          dom.geometry.fragments.insert(*id, parts);
+        } else if parts.len() > 1 {
+          dom.geometry.fragments.insert(*id, parts.into_boxed_slice());
         } else if !dom.geometry.fragments.is_empty() && !self.data.cuts.contains(id) {
           dom.geometry.fragments.remove(id);
         }
@@ -2098,8 +2200,10 @@ impl renderer::Hooks for InlineText {
           place(dom, &self.data, *id, empty);
           rects.push((*id, empty));
         }
-        place(dom, &self.data, *id, rect);
-        rects.push((*id, rect));
+        if !split_cut {
+          place(dom, &self.data, *id, rect);
+          rects.push((*id, rect));
+        }
         let entry = (
           layout.clone(),
           self.data.text.clone(),
@@ -2186,6 +2290,20 @@ impl renderer::Hooks for InlineText {
         rect[0] += x;
         rect[1] += y;
         place(dom, &self.data, *id, *rect);
+        if let Some(text) = dom.geometry.text_transforms.get_mut(id)
+          && let Some(transform) = window.hit_transform()
+        {
+          text.transform = transform.clone();
+          text.bounds[0] += x;
+          text.bounds[1] += y;
+          for part in &mut text.parts {
+            part[0] += x;
+            part[1] += y;
+          }
+        }
+        if self.data.cuts.contains(id) {
+          continue;
+        }
         for part in dom.geometry.fragments.get_mut(id).into_iter().flatten() {
           part[0] += x;
           part[1] += y;

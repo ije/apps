@@ -24,6 +24,7 @@ pub(crate) struct InlineText {
   pub outlines: Vec<usize>,
   pub atoms: Vec<Atom>,
   pub marks: Vec<Mark>,
+  pub floats: Box<[(usize, u32)]>,
   pub cursors: Vec<(usize, renderer::Cursor)>,
   pub shadows: Vec<(f32, f32, f32, renderer::Color)>,
   pub first_line: Option<Box<(renderer::TextRun, renderer::TextRun, Option<String>)>>,
@@ -44,6 +45,14 @@ pub(crate) struct InlineText {
 }
 
 impl InlineText {
+  pub(crate) fn float_offsets(&self) -> Option<Rc<Vec<u32>>> {
+    self
+      .floats
+      .iter()
+      .any(|&(_, at)| at != 0)
+      .then(|| Rc::new(self.floats.iter().map(|&(_, at)| at).collect()))
+  }
+
   /// Like `mixed`, or a glyph from a fallback font grows a row with a normal line height, as in Chrome.
   pub fn mixed(&self, system: &renderer::TextSystem) -> bool {
     self.mixed
@@ -78,13 +87,6 @@ pub(crate) struct Atom {
   pub run: usize,
   /// 1 for `::before` and 2 for `::after` of `node`, else 0.
   pub pseudo: u8,
-}
-
-impl Atom {
-  /// The key of the atom's measured size: the node, or the node with its pseudo-element in the high bits.
-  pub fn key(&self) -> usize {
-    atom_key(self.node, self.pseudo)
-  }
 }
 
 pub(crate) fn atom_key(node: usize, pseudo: u8) -> usize {
@@ -581,6 +583,17 @@ pub(crate) fn splits(style: &Rc<Style>, parent: &Rc<Style>) -> bool {
       .into_iter()
       .any(|prop| style.get(prop) != parent.get(prop))
     || style.iter().any(|(key, value)| {
+      if matches!(
+        key,
+        Prop::PADDING_TOP
+          | Prop::PADDING_RIGHT
+          | Prop::PADDING_BOTTOM
+          | Prop::PADDING_LEFT
+          | Prop::MARGIN_LEFT
+          | Prop::MARGIN_RIGHT
+      ) {
+        return value.contains('%');
+      }
       key.is_known()
         && parent.value(key) != Some(value)
         && !(key == Prop::OPACITY && groups(style))
@@ -624,12 +637,6 @@ pub(crate) fn splits(style: &Rc<Style>, parent: &Rc<Style>) -> bool {
         && !matches!(
           key,
           Prop::WHITE_SPACE
-            | Prop::PADDING_TOP
-            | Prop::PADDING_RIGHT
-            | Prop::PADDING_BOTTOM
-            | Prop::PADDING_LEFT
-            | Prop::MARGIN_LEFT
-            | Prop::MARGIN_RIGHT
             | Prop::BORDER_TOP_WIDTH
             | Prop::BORDER_RIGHT_WIDTH
             | Prop::BORDER_BOTTOM_WIDTH
@@ -954,6 +961,7 @@ pub(crate) fn inline_text(
   let mut leads: Vec<(f32, Option<(usize, f32)>)> = Vec::new();
   // The static places, with the run that comes next and the edges that are open before it.
   let mut marks: Vec<(Mark, usize, f32)> = Vec::new();
+  let mut floats = Vec::new();
   let mark = |key, block, at, runs: &[renderer::TextRun], opening: f32| {
     let trail = runs.last().map_or(0., |run| f32::from(run.inset[1])) + opening;
     let opened = opening > 0.;
@@ -1209,7 +1217,8 @@ pub(crate) fn inline_text(
         && style.get(Prop::FLOAT).is_some_and(|value| value != "none")
         && style.position().is_none_or(|value| !value.is_absolute())
       {
-        if node.parent == Some(id) || run.contains(&child) {
+        if markers || node.parent == Some(id) || run.contains(&child) {
+          floats.push((child, text.len() as u32));
           continue 'nodes;
         }
         return None;
@@ -1248,6 +1257,17 @@ pub(crate) fn inline_text(
           for (mark, ..) in &mut marks {
             mark.at = mark.at.min(text.len());
           }
+        }
+        if opening != 0.
+          && !text.ends_with('\n')
+          && let Some(last) = runs.last_mut()
+        {
+          last.inset[1] += renderer::px(opening);
+          for (inline, (mark, _)) in boxes[led..].iter_mut().zip(&leads[led..]) {
+            inline.lead = opening - mark;
+          }
+          led = boxes.len();
+          opening = 0.;
         }
         ranges.push((child, text.len()..text.len()));
         text.push('\n');
@@ -1433,6 +1453,7 @@ pub(crate) fn inline_text(
       let at = text.len();
       text.push('\u{fffc}');
       let mut run = text_run(parent, &styles.lengths[id], '\u{fffc}'.len_utf8());
+      run.embedding = embedding(doc, styles, node);
       run.underline = None;
       run.strikethrough = None;
       run.overline = None;
@@ -1605,14 +1626,6 @@ pub(crate) fn inline_text(
   if text.is_empty() {
     return None;
   }
-  // A line of element boxes only lays out as boxes. Pseudo-element boxes only exist in the text.
-  if !atoms.is_empty()
-    && marks.is_empty()
-    && atoms.iter().all(|atom| atom.pseudo == 0)
-    && text.chars().all(|c| c == '\u{fffc}' || c.is_whitespace())
-  {
-    return None;
-  }
   // The edges of empty inline boxes at the end of the text take room after its last run.
   if let Some(last) = runs.last_mut().filter(|_| opening > 0.) {
     last.inset[1] += renderer::px(opening);
@@ -1713,6 +1726,16 @@ pub(crate) fn inline_text(
         &text_run(parent, &styles.lengths[id], 0),
         &pseudo_run(letter),
       );
+      if !atoms.is_empty() {
+        let mut atoms = atoms.iter_mut().peekable();
+        let mut offset = 0;
+        for (index, run) in runs.iter().enumerate() {
+          if let Some(atom) = atoms.next_if(|atom| atom.at == offset) {
+            atom.run = index;
+          }
+          offset += run.len;
+        }
+      }
     }
   }
   let ink = parent
@@ -1766,6 +1789,7 @@ pub(crate) fn inline_text(
     boxes,
     outlines,
     atoms,
+    floats: floats.into_boxed_slice(),
     marks,
     cursors,
     shadows,

@@ -406,8 +406,8 @@ impl Tree {
               self.painting.push(index);
             }
             let mark = self.deferred.len();
-            for child in 0..self.slots[index as usize].children.len() {
-              let child = index_of(self.slots[index as usize].children[child]);
+            for at in 0..self.slots[index as usize].children.len() {
+              let child = index_of(self.slots[index as usize].children[at]);
               let slot = &self.slots[child as usize];
               // Text runs into the box of a float with a shape, and paints over it.
               if slot.style.flow & Flow::FLOAT != 0
@@ -415,6 +415,18 @@ impl Tree {
                 && slot.style.outside.is_none()
               {
                 self.deferred.push(child);
+              } else if let Some(&opacity) = style.atom_opacities.as_ref().map(|values| &values[at])
+                && opacity < 1.
+              {
+                window.with_effect(
+                  crate::PaintEffect {
+                    opacity,
+                    ..Default::default()
+                  },
+                  |window| {
+                    self.paint_node(child, false, window);
+                  },
+                );
               } else {
                 self.paint_node(child, false, window);
               }

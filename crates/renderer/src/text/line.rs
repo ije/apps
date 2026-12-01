@@ -579,38 +579,43 @@ impl TextLine {
     }
   }
 
-  pub fn caret(&self, index: usize) -> Option<(usize, Pixels)> {
-    let mut start = 0;
-    for row in 0..self.rows() {
-      let end = self.row_index(row + 1);
-      if index < start {
-        return None;
-      }
-      if index <= end {
-        let left = match row {
-          0 => px(0.),
-          _ => self.row_start(row)?.x,
-        };
-        if self.line.sorted && self.line.levels.is_empty() {
-          return Some((row, self.line.x_at(index) - left));
-        }
-        let hung = self.hung(row);
-        // The spaces of a right-to-left row hang at its left.
-        if self.rtl()
-          && let Some(first) = hung.clone().next()
-          && index >= self.line.glyphs[first].index as usize
-        {
-          let before = hung.take_while(|&at| (self.line.glyphs[at].index as usize) < index);
-          let width = before.fold(px(0.), |width, at| {
-            width + self.line.right_of(at) - self.line.glyphs[at].x
-          });
-          return Some((row, -width));
-        }
-        return Some((row, self.line.x_in(index, self.row_glyphs(row)) - left));
-      }
-      start = end;
+  /// A caret at a soft wrap can use the end of the previous row.
+  pub fn row_at(&self, index: usize) -> usize {
+    match self.extra.as_ref().filter(|extra| extra.logical.is_some()) {
+      Some(extra) => extra
+        .starts
+        .partition_point(|&start| (start as usize) < index),
+      None => self
+        .breaks
+        .partition_point(|&at| (self.line.glyphs[at as usize].index as usize) < index),
     }
-    None
+  }
+
+  pub fn caret(&self, index: usize) -> Option<(usize, Pixels)> {
+    if index > self.len() {
+      return None;
+    }
+    let row = self.row_at(index);
+    let left = match row {
+      0 => px(0.),
+      _ => self.row_start(row)?.x,
+    };
+    if self.line.sorted && self.line.levels.is_empty() {
+      return Some((row, self.line.x_at(index) - left));
+    }
+    let hung = self.hung(row);
+    // The spaces of a right-to-left row hang at its left.
+    if self.rtl()
+      && let Some(first) = hung.clone().next()
+      && index >= self.line.glyphs[first].index as usize
+    {
+      let before = hung.take_while(|&at| (self.line.glyphs[at].index as usize) < index);
+      let width = before.fold(px(0.), |width, at| {
+        width + self.line.right_of(at) - self.line.glyphs[at].x
+      });
+      return Some((row, -width));
+    }
+    Some((row, self.line.x_in(index, self.row_glyphs(row)) - left))
   }
 }
 

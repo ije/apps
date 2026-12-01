@@ -220,10 +220,11 @@ pub(super) fn inline_fade(
   child: usize,
   id: usize,
 ) -> f32 {
-  std::iter::successors(doc.nodes.get(child).and_then(|node| node.parent), |&up| {
-    doc.nodes[up].parent
+  std::iter::successors(Some(child), |&node| {
+    doc.nodes.get(node).and_then(|node| node.parent)
   })
-  .take_while(|&up| up != id)
+  .take_while(|&node| node != id)
+  .skip(1)
   .filter(|&up| {
     !doc.nodes[up].tag.starts_with('#') && styles.values[up].display() != Some(Display::Contents)
   })

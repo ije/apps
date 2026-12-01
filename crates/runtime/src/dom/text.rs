@@ -7,16 +7,23 @@ pub(crate) fn unbullet(value: &str, bullets: usize) -> usize {
 }
 
 pub(crate) fn shown_index(source: &str, shown: &str, offset: usize) -> usize {
-  if source.is_empty() || source == shown {
-    return utf16_index(shown, offset);
-  }
+  shown_edge(source, shown, offset, true)
+}
+
+pub(crate) fn shown_edge(source: &str, shown: &str, offset: usize, trailing: bool) -> usize {
+  let same = source.is_empty() || source == shown;
+  let input = if same { shown } else { source };
   let (mut at, mut units) = (0, 0);
-  for c in source.chars() {
-    if units >= offset {
+  for c in input.chars() {
+    if units >= offset || !trailing && offset < units + c.len_utf16() {
       break;
     }
     units += c.len_utf16();
-    at += shown_len(c, &shown[at..]);
+    at += if same {
+      c.len_utf8()
+    } else {
+      shown_len(c, &shown[at..])
+    };
   }
   at
 }

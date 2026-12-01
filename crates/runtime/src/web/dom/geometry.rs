@@ -313,7 +313,26 @@ pub(super) fn client(
       .display()
       .is_none_or(|value| matches!(value, Display::Inline | Display::Contents))
   {
-    // The last value says that the box is inline, so it has no client box.
+    let projection = state.geometry.text_transforms.get(&id);
+    let [dx, dy, width, height] = projection
+      .map(|text| {
+        [
+          text.offset[0],
+          text.offset[1],
+          text.bounds[2],
+          text.bounds[3],
+        ]
+      })
+      .unwrap_or_else(|| {
+        let first = state
+          .geometry
+          .fragments
+          .get(&id)
+          .and_then(|parts| parts.first())
+          .unwrap_or(&rect);
+        [first[0] - rect[0], first[1] - rect[1], rect[2], rect[3]]
+      });
+
     return Ok(json!([
       0.,
       0.,
@@ -323,11 +342,11 @@ pub(super) fn client(
       0.,
       0.,
       0.,
-      rect[2],
-      rect[3],
-      0.,
-      0.,
-      1.,
+      width,
+      height,
+      dx,
+      dy,
+      if projection.is_some() { 2 } else { 1 },
       units.font.zoom,
       0.
     ]));

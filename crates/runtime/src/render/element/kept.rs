@@ -25,7 +25,6 @@ pub(crate) enum Query {
   Width(u32),
   // The grid area of an item in the last layout.
   Area(u32),
-  Atom(u32),
   Image(u32),
   Look(u32),
   Boxless(u32),
@@ -55,7 +54,6 @@ impl Query {
       Query::Width(node) => Query::Width(at(node)?),
       Query::Area(node) => Query::Area(at(node)?),
       Query::Backdrop(node) => Query::Backdrop(at(node)?),
-      Query::Atom(node) => Query::Atom(at(node)?),
       Query::Image(node) => Query::Image(at(node)?),
       Query::Look(node) => Query::Look(at(node)?),
       Query::Boxless(node) => Query::Boxless(at(node)?),
@@ -77,7 +75,6 @@ impl Query {
         | Query::Scroll(_)
         | Query::Width(_)
         | Query::Area(_)
-        | Query::Atom(_)
         | Query::Image(_)
         | Query::Viewport
         | Query::Theme

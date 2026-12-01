@@ -26,7 +26,7 @@ use macos as sys;
 use windows as sys;
 
 pub use bidi::{Embedding, InlineEdges, reorders, right_to_left};
-pub use breaks::{Indent, Wrapping};
+pub use breaks::{Indent, RowHeight, Wrapping};
 pub use cache::Span;
 pub use draw::TextCanvas;
 pub use hyphen::*;
@@ -50,6 +50,12 @@ use std::{
 };
 
 pub type SharedString = Rc<str>;
+
+#[derive(Default, PartialEq)]
+pub struct FloatBands {
+  pub rows: Vec<[f32; 4]>,
+  pub clearance: Vec<(u32, f32, u8)>,
+}
 
 pub const SUBPIXEL_STEPS: u8 = 4;
 
@@ -485,7 +491,8 @@ pub struct TextSystem {
   /// Device pixels per CSS pixel, or 0 without a window.
   pub(crate) scale: Cell<f32>,
   /// The floats beside the text box that layout measures now, `[top, bottom, left, right]` in its content box.
-  floats: RefCell<Option<Rc<[[f32; 4]]>>>,
+  floats: RefCell<Option<Rc<FloatBands>>>,
+  float_probe: Cell<Option<(usize, [f32; 4])>>,
 }
 
 impl std::ops::Deref for TextSystem {
@@ -508,6 +515,7 @@ impl TextSystem {
       spans: Cell::default(),
       scale: Cell::default(),
       floats: Default::default(),
+      float_probe: Default::default(),
     }
   }
 
@@ -520,11 +528,66 @@ impl TextSystem {
   }
 
   /// Text that `f` measures or lays out runs beside `floats`, `[top, bottom, left, right]` in its content box.
-  pub fn beside<R>(&self, floats: Option<Rc<[[f32; 4]]>>, f: impl FnOnce() -> R) -> R {
-    *self.floats.borrow_mut() = floats;
+  pub fn beside<R>(&self, floats: Option<Rc<FloatBands>>, f: impl FnOnce() -> R) -> R {
+    let previous = self.floats.replace(floats);
     let result = f();
-    *self.floats.borrow_mut() = None;
+    self.floats.replace(previous);
     result
+  }
+
+  pub(crate) fn probe_float(&self, at: usize, layout: impl FnOnce()) -> [f32; 4] {
+    let prior = self.float_probe.replace(Some((at, [0.; 4])));
+    layout();
+    self.float_probe.replace(prior).unwrap().1
+  }
+
+  pub fn wants_float_position(&self) -> bool {
+    self.float_probe.get().is_some()
+  }
+
+  pub fn float_position(
+    &self,
+    lines: &[TextLine],
+    width: Pixels,
+    indent: Indent,
+    height: Pixels,
+    extents: &[[Pixels; 2]],
+  ) {
+    let Some((at, _)) = self.float_probe.get() else {
+      return;
+    };
+    let mut pos = 0;
+    let mut index = 0;
+    let mut top = 0.;
+    for (hard, line) in lines.iter().enumerate() {
+      let logical = line.logical();
+      for row in 0..line.rows() {
+        let end = pos + line.row_index(row + 1);
+        let [above, below] = extents.get(index).copied().unwrap_or_default();
+        let h = f32::from(height + above + below);
+        let [left, right, y] = line.shifts.get(row).copied().unwrap_or([0., 0., top]);
+        top = y + h;
+        index += 1;
+        if end < at && (hard + 1 != lines.len() || row + 1 != line.rows()) {
+          continue;
+        }
+        let span = line.row_glyphs(row);
+        let glyphs = &logical.glyphs[span.clone()];
+        let after = glyphs.partition_point(|glyph| pos + (glyph.index as usize) < at);
+        let x = logical
+          .glyphs
+          .get(span.start + after)
+          .map_or(logical.width, |glyph| glyph.x);
+        let start = glyphs.first().map_or(x, |glyph| glyph.x);
+        let free =
+          f32::from(width - indent.of(hard)[usize::from(row > 0)] - (x - start)) - left - right;
+        self
+          .float_probe
+          .set(Some((at, [y, h, free, f32::from(x - start)])));
+        return;
+      }
+      pos += line.len() + 1;
+    }
   }
 
   pub(crate) fn has_floats(&self) -> bool {
@@ -532,7 +595,7 @@ impl TextSystem {
   }
 
   /// The floats of `beside`.
-  pub fn floats(&self) -> Option<Rc<[[f32; 4]]>> {
+  pub fn floats(&self) -> Option<Rc<FloatBands>> {
     self.floats.borrow().clone()
   }
 
@@ -658,24 +721,21 @@ impl TextSystem {
     runs: &[TextRun],
     wrapping: &Wrapping,
   ) -> Vec<TextLine> {
-    self.shape_beside(text, font_size, runs, wrapping, None)
+    self.shape_beside(text, font_size, runs, wrapping, None, None)
   }
 
   /// Like `shape_text`, with rows beside the floats of `floats` (see `Banded`).
-  pub fn shape_beside(
+  pub fn shape_beside<'a>(
     &self,
     text: &str,
     font_size: Pixels,
     runs: &[TextRun],
     wrapping: &Wrapping,
-    floats: Option<(&[[f32; 4]], f32)>,
+    floats: Option<(&'a FloatBands, f32)>,
+    height: Option<(&'a mut RowHeight<'a>, [f32; 2])>,
   ) -> Vec<TextLine> {
-    let mut banded = floats.map(|(floats, line)| Banded {
-      floats,
-      line,
-      y: 0.,
-      rows: Vec::new(),
-    });
+    let (height, carry) = height.map_or((None, [0.; 2]), |(f, c)| (Some(f), c));
+    let mut banded = floats.map(|(bands, line)| Banded::new(bands, line, height, carry));
     let mut cursor = RunCursor {
       runs,
       at: 0,
@@ -718,7 +778,7 @@ impl TextSystem {
       let levels = bidi::levels(source, pieces);
       let alone = banded.is_none() && hyphens.is_none();
       let (text, line, mut breaks) = self.cache().get(
-        &self.fonts,
+        self,
         source,
         font_size,
         &spans,
@@ -749,7 +809,22 @@ impl TextSystem {
           shifts = mem::take(&mut banded.rows).into();
         }
       } else if let Some(banded) = banded.as_mut() {
-        shifts = banded.rows(breaks.len() + 1);
+        let mut from = 0;
+        shifts = breaks
+          .iter()
+          .map(|&at| at as usize)
+          .chain([line.glyphs.len()])
+          .map(|to| {
+            let height = banded.height.as_mut().map_or(banded.line, |measure| {
+              measure(&line, from..to, banded.offset, &mut banded.carry)
+            });
+            let [left, right] = banded.edges(banded.y, height).0;
+            let y = banded.y;
+            banded.y += height;
+            from = to;
+            [left, right, y]
+          })
+          .collect();
       }
       self.spans.set(spans);
       let line = if source.contains('\t') {
@@ -759,7 +834,14 @@ impl TextSystem {
       };
       rows += breaks.len() + 1;
       // The newline takes one byte of the runs.
-      cursor.take(1, |_, _| {});
+      let mut clear = 0;
+      cursor.take(1, |_, run| clear = run.clear);
+      if let Some(band) = banded.as_mut() {
+        if clear != 0 {
+          band.clear(clear, band.offset + source.len());
+        }
+        band.offset += source.len() + 1;
+      }
       let mut line = TextLine {
         line,
         breaks,

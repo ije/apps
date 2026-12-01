@@ -85,7 +85,7 @@
   const pending = () => { scrolled &&= geometry[2] === scrolledAt; return changes() || scrolled; };
   const layout = () => {
     if ((pending() || geometry[3]) && !observing) { stale = scrolled = false; laid = true; call('dom.reflow'); }
-    if (geometry[0]) { const buffer = host('dom.layout', true), capacity = new F32(buffer, 0, 4)[1]; limit = 4 + capacity * 8; geometry = new F32(buffer, 0, limit); marks = new U8(buffer, limit * 4, capacity); moves = new F32(buffer, limit * 4 + capacity, 3); }
+    if (geometry[0]) { const buffer = host('dom.layout', true), capacity = new F32(buffer, 0, 4)[1]; limit = 4 + capacity * 8; geometry = new F32(buffer, 0, limit); marks = new U8(buffer, limit * 4, capacity); moves = new F32(buffer, limit * 4 + capacity, 4); }
     return geometry;
   };
   // Text that the last layout did not place, like text far from the view, gets a layout when a script reads it.
@@ -142,7 +142,8 @@
   };
   const offset = (node, axis) => {
     if (slot(node) < 0 || node === document.body) return 0;
-    const start = node.getBoundingClientRect()[axis ? 'top' : 'left'] + (marks[node._id] & 128 ? client(node)[10 + axis] : 0), parent = node.offsetParent;
+    const own = (moves[3] || marks[node._id] & 128) && client(node);
+    const start = node.getBoundingClientRect()[axis ? 'top' : 'left'] + (own ? own[10 + axis] : 0), parent = node.offsetParent;
     // Offsets are layout positions, so the scroll offsets of the boxes up to the offset parent don't count.
     let scrolled = 0;
     for (let p = node.parentElement; p && p !== parent; p = p.parentElement) if (marks[p._id] & 2) scrolled += metric(p, 4 + axis);
@@ -151,7 +152,7 @@
     const box = client(parent);
     // Warning: like Chrome, the offsets of an absolute box in a fieldset count from the box below the legend, less the border.
     const band = parent.localName === 'fieldset' && /^(absolute|fixed)$/.test(getComputedStyle(node).position) ? box[axis] + (axis && box[14]) : 0;
-    return Math.round((start - parent.getBoundingClientRect()[axis ? 'top' : 'left'] - box[axis] - band + scrolled) / zoomOf(node));
+    return Math.round((start - parent.getBoundingClientRect()[axis ? 'top' : 'left'] - (own && own[12] === 2 || box[12] ? box[10 + axis] : 0) - box[axis] - band + scrolled) / zoomOf(node));
   };
   const owned = (doc, node) => { if (doc !== document) node._owner = doc; return node; };
   const rootElement = node => node._m.tag === 'html' && node._m.up === records[0];
@@ -1323,7 +1324,7 @@
       return true;
     }
     getBoundingClientRect() { const i = slot(this), m = geometry; return i < 0 ? new DOMRect() : new DOMRect(m[i], m[i + 1], m[i + 2], m[i + 3]); }
-    getClientRects() { if (slot(this) < 0) return listOf(DOMRectList, []); const parts = call('dom.fragments', this._id); return listOf(DOMRectList, parts ? parts.map(part => new DOMRect(...part)) : [this.getBoundingClientRect()]); }
+    getClientRects() { if (slot(this) < 0) return listOf(DOMRectList, []); const parts = moves[3] && call('dom.fragments', this._id); return listOf(DOMRectList, parts ? parts.map(part => new DOMRect(...part)) : [this.getBoundingClientRect()]); }
     get clientWidth() { return rootElement(this) ? Math.round(viewSize()[0]) : Math.round(client(this)[2] / zoomOf(this)); } get clientHeight() { return rootElement(this) ? Math.round(viewSize()[1]) : Math.round(client(this)[3] / zoomOf(this)); }
     get clientLeft() { return Math.round(client(this)[0] / zoomOf(this)); } get clientTop() { return Math.round(client(this)[1] / zoomOf(this)); }
     get scrollTop() { return unzoom(this, scrollOf(this, 5)); } set scrollTop(value) { scrollTo(this, null, Number(value)); }
@@ -2958,9 +2959,23 @@
       this.insertNode(node); node.append(contents); this.selectNode(node);
     }
     createContextualFragment(html) { const node = this.startContainer.nodeType === 1 ? this.startContainer : this.startContainer.parentElement; return parseFragment(html, node && !(node.localName === 'html' && node.namespaceURI === XHTML) ? node : null); }
-    getBoundingClientRect() {const rects=this.getClientRects();if(!rects.length)return new DOMRect();const left=Math.min(...rects.map(rect=>rect.left)),top=Math.min(...rects.map(rect=>rect.top));return new DOMRect(left,top,Math.max(...rects.map(rect=>rect.right))-left,Math.max(...rects.map(rect=>rect.bottom))-top);}
-    // Like the CSSOM spec: the boxes of the elements that the range holds whole, and of its text.
-    getClientRects() {layout();return rangeNodes(this,true).flatMap(({node,start,end})=>node.nodeType===1?[...node.getClientRects()]:textCall('dom.textRect',node._id,start,end).map(rect=>new DOMRect(...rect)));}
+    getBoundingClientRect() {
+      const rects = this.getClientRects();
+      if (!rects.length) return new DOMRect();
+      let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+      for (const rect of rects) if (rect.width && rect.height) {
+        left = Math.min(left, rect.left); top = Math.min(top, rect.top);
+        right = Math.max(right, rect.right); bottom = Math.max(bottom, rect.bottom);
+      }
+      return left === Infinity ? rects[0] : new DOMRect(left, top, right - left, bottom - top);
+    }
+    getClientRects() {
+      layout();
+      const rects = rangeNodes(this, true).flatMap(({node, start, end}) => node.nodeType === 1
+        ? [...node.getClientRects()]
+        : textCall('dom.textRect', node._id, start, end).map(rect => new DOMRect(...rect)));
+      return listOf(DOMRectList, rects);
+    }
     compareBoundaryPoints(how,range){return how===0?comparePoints(this.startContainer,this.startOffset,range.startContainer,range.startOffset):how===1?comparePoints(this.endContainer,this.endOffset,range.startContainer,range.startOffset):how===2?comparePoints(this.endContainer,this.endOffset,range.endContainer,range.endOffset):comparePoints(this.startContainer,this.startOffset,range.endContainer,range.endOffset);}
     isPointInRange(node,offset){if(node.getRootNode()!==this._sc.getRootNode())return false;return comparePoints(node,offset,this.startContainer,this.startOffset)>=0&&comparePoints(node,offset,this.endContainer,this.endOffset)<=0;}
     comparePoint(node,offset){if(node.getRootNode()!==this._sc.getRootNode())throw new DOMException('The node is in another tree','WrongDocumentError');return comparePoints(node,offset,this.startContainer,this.startOffset)<0?-1:comparePoints(node,offset,this.endContainer,this.endOffset)>0?1:0;}

@@ -203,6 +203,10 @@ pub trait Hooks: 'static {
   fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     inner(cx.window)
   }
+  fn atom_position(&self, _index: usize) -> Option<Point<Pixels>> {
+    None
+  }
+
   fn paint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     inner(cx.window)
   }
@@ -329,6 +333,13 @@ impl Chain {
 }
 
 impl Hooks for Chain {
+  fn atom_position(&self, index: usize) -> Option<Point<Pixels>> {
+    self
+      .0
+      .atom_position(index)
+      .or_else(|| self.1.atom_position(index))
+  }
+
   fn release(&self) {
     self.0.release();
     self.1.release();

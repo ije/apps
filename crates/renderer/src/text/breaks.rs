@@ -47,31 +47,57 @@ struct Chance {
   words_end: f32,
 }
 
+pub type RowHeight<'a> = dyn FnMut(&Line, Range<usize>, usize, &mut [f32; 2]) -> f32 + 'a;
+
 /// Floats beside a paragraph: `[top, bottom, left, right]` of each float in its content box, the line
 /// height, the top of the next row, and `[left, right, top]` of each row so far.
 pub struct Banded<'a> {
   pub floats: &'a [[f32; 4]],
+  pub clearance: &'a [(u32, f32, u8)],
   pub line: f32,
   pub y: f32,
   pub rows: Vec<[f32; 3]>,
+  pub height: Option<&'a mut RowHeight<'a>>,
+  pub offset: usize,
+  pub carry: [f32; 2],
+}
+
+impl<'a> Banded<'a> {
+  pub(super) fn new(
+    floats: &'a super::FloatBands,
+    line: f32,
+    height: Option<&'a mut RowHeight<'a>>,
+    carry: [f32; 2],
+  ) -> Self {
+    Self {
+      floats: &floats.rows,
+      clearance: &floats.clearance,
+      line,
+      height,
+      carry,
+      offset: 0,
+      y: 0.,
+      rows: Vec::new(),
+    }
+  }
 }
 
 impl Banded<'_> {
   /// Moves the next row below the floats on the left, bit 1, or the right, bit 2.
-  pub(crate) fn clear(&mut self, sides: u8) {
-    for &[_, bottom, left, right] in self.floats {
-      if sides & 1 != 0 && left > 0. || sides & 2 != 0 && right > 0. {
+  pub(crate) fn clear(&mut self, sides: u8, before: usize) {
+    for &(at, bottom, side) in self.clearance {
+      if at as usize <= before && side & sides != 0 {
         self.y = self.y.max(bottom);
       }
     }
   }
 
   /// The insets of a row at `y`, and the first float bottom below it.
-  pub(crate) fn edges(&self, y: f32) -> ([f32; 2], f32) {
+  pub(crate) fn edges(&self, y: f32, height: f32) -> ([f32; 2], f32) {
     self
       .floats
       .iter()
-      .filter(|float| float[0] < y + self.line && float[1] > y)
+      .filter(|float| float[0] < y + height && float[1] > y)
       .fold(([0.; 2], f32::INFINITY), |(edges, low), float| {
         (
           [edges[0].max(float[2]), edges[1].max(float[3])],
@@ -96,7 +122,7 @@ impl Banded<'_> {
   pub(crate) fn rows(&mut self, count: usize) -> std::rc::Rc<[[f32; 3]]> {
     (0..count)
       .map(|_| {
-        let [left, right] = self.edges(self.y).0;
+        let [left, right] = self.edges(self.y, self.line).0;
         self.y += self.line;
         [left, right, self.y - self.line]
       })
@@ -120,11 +146,10 @@ pub(crate) fn breaks_beside(
     && wrapping.max_lines.is_none()
     && banded.is_none()
     && !text.contains('\t');
-  let mut edges = [0.; 2];
-  if let Some(banded) = banded.as_deref_mut() {
-    edges = banded.edges(banded.y).0;
-    banded.rows.push([edges[0], edges[1], banded.y]);
-  }
+  let mut trial = banded.as_deref().map_or(0., |band| band.line);
+  let mut edges = banded
+    .as_deref()
+    .map_or([0.; 2], |band| band.edges(band.y, trial).0);
   let glyphs = &line.glyphs;
   let mut rows = Vec::new();
   let mut chances = Vec::new();
@@ -144,38 +169,43 @@ pub(crate) fn breaks_beside(
   let whole = matches!(wrapping.word_break, WordBreak::Normal | WordBreak::KeepAll);
   let mut room = width - wrapping.indent.first - px(edges[0] + edges[1]);
   let mut marks = hyphens.iter().peekable();
-  for (at, glyph) in glyphs.iter().enumerate() {
-    let index = glyph.index as usize;
-    let Some(ch) = text[index..].chars().next() else {
-      continue;
-    };
-    if ch == '\n' {
-      continue;
-    }
-    let joined = !nowrap.is_empty() && held(index) && held(previous_index);
-    previous_index = index;
-    let at = at as u32;
-    let class = line_class(ch);
-    let mut mark = None;
-    if !hyphens.is_empty() {
-      while (marks.next_if(|hyphen| (hyphen.at as usize) < index)).is_some() {}
-      mark = marks.next_if(|hyphen| hyphen.at as usize == index);
-    }
-    if let Some(hyphen) = mark
-      && !joined
-      && (chance.is_none() || !hyphen.last || alone)
-      && (chance.is_none() && whole || glyph.x + hyphen.line.width - row_x <= room + px(0.01))
-    {
-      chance = Some((at, glyph.x));
-      alone = hyphen.last;
-      if even {
-        chances.push(Chance {
-          glyph: at,
-          x: glyph.x.0,
-          words_end: words_end + hyphen.line.width.0,
-        });
+  let mut next = 0usize;
+  loop {
+    let glyph = glyphs.get(next);
+    let at = next as u32;
+    next += 1;
+    let mut end = None;
+    if let Some(glyph) = glyph {
+      let index = glyph.index as usize;
+      let Some(ch) = text[index..].chars().next() else {
+        continue;
+      };
+      if ch == '\n' {
+        continue;
       }
-    } else if started
+      let joined = !nowrap.is_empty() && held(index) && held(previous_index);
+      previous_index = index;
+      let class = line_class(ch);
+      let mut mark = None;
+      if !hyphens.is_empty() {
+        while (marks.next_if(|hyphen| (hyphen.at as usize) < index)).is_some() {}
+        mark = marks.next_if(|hyphen| hyphen.at as usize == index);
+      }
+      if let Some(hyphen) = mark
+        && !joined
+        && (chance.is_none() || !hyphen.last || alone)
+        && (chance.is_none() && whole || glyph.x + hyphen.line.width - row_x <= room + px(0.01))
+      {
+        chance = Some((at, glyph.x));
+        alone = hyphen.last;
+        if even {
+          chances.push(Chance {
+            glyph: at,
+            x: glyph.x.0,
+            words_end: words_end + hyphen.line.width.0,
+          });
+        }
+      } else if started
             && ch != ' '
             && !joined
             // A zero width joiner holds the characters on both sides together.
@@ -193,64 +223,112 @@ pub(crate) fn breaks_beside(
                     && !(wrapping.word_break == WordBreak::KeepAll
                         && LETTERS & 1 << line_class(previous) != 0
                         && LETTERS & 1 << class != 0))
-    {
-      chance = Some((at, glyph.x));
-      alone = false;
-      if even {
-        chances.push(Chance {
-          glyph: at,
-          x: glyph.x.0,
-          words_end,
-        });
-      }
-    }
-    started |= ch != ' ';
-    let next_x = glyphs
-      .get(at as usize + 1)
-      .map_or(line.width, |next| next.x);
-    if ch != ' ' {
-      words_end = next_x.0;
-    }
-    // Like Chrome, a row where the first word doesn't fit beside the floats moves below the first of them.
-    while ch != ' '
-      && chance.is_none()
-      && edges != [0.; 2]
-      && next_x - row_x > room + px(0.01)
-      && let Some(banded) = banded.as_deref_mut()
-    {
-      let y = banded.edges(banded.y).1;
-      banded.y = y;
-      room += px(edges[0] + edges[1]);
-      edges = banded.edges(y).0;
-      room -= px(edges[0] + edges[1]);
-      *banded.rows.last_mut().unwrap() = [edges[0], edges[1], y];
-    }
-    if ch != ' '
-      && next_x - row_x > room + px(0.01)
-      && at > row_glyph
-      && (chance.is_some() || !whole && !joined)
-    {
-      if wrapping
-        .max_lines
-        .is_some_and(|max| rows.len() >= max.saturating_sub(1))
       {
+        chance = Some((at, glyph.x));
+        alone = false;
+        if even {
+          chances.push(Chance {
+            glyph: at,
+            x: glyph.x.0,
+            words_end,
+          });
+        }
+      }
+      started |= ch != ' ';
+      let next_x = glyphs
+        .get(at as usize + 1)
+        .map_or(line.width, |next| next.x);
+      if ch != ' ' {
+        words_end = next_x.0;
+      }
+      // Like Chrome, a row where the first word doesn't fit beside the floats moves below the first of them.
+      while ch != ' '
+        && chance.is_none()
+        && edges != [0.; 2]
+        && next_x - row_x > room + px(0.01)
+        && let Some(banded) = banded.as_deref_mut()
+      {
+        let y = banded.edges(banded.y, trial).1;
+        banded.y = y;
+        room += px(edges[0] + edges[1]);
+        edges = banded.edges(y, trial).0;
+        room -= px(edges[0] + edges[1]);
+      }
+      if ch != ' '
+        && next_x - row_x > room + px(0.01)
+        && at > row_glyph
+        && (chance.is_some() || !whole && !joined)
+      {
+        if wrapping
+          .max_lines
+          .is_none_or(|max| rows.len() < max.saturating_sub(1))
+        {
+          end = Some(chance.take().unwrap_or((at, glyph.x)));
+        } else {
+          next = glyphs.len();
+        }
+      }
+      if class != CM {
+        (before_previous, previous) = (previous, ch);
+      }
+      if end.is_none() {
+        continue;
+      }
+    }
+    let stop = end.map_or(glyphs.len(), |(at, _)| at as usize);
+    let measured = banded.as_deref().is_some_and(|b| b.height.is_some());
+    if let Some(band) = banded.as_deref_mut() {
+      let mut carry = band.carry;
+      let height = band.height.as_mut().map_or(band.line, |measure| {
+        measure(line, row_glyph as usize..stop, band.offset, &mut carry)
+      });
+      let actual = band.edges(band.y, height).0;
+      if height > trial && (actual[0] > edges[0] || actual[1] > edges[1]) {
+        trial = height;
+        edges = actual;
+      } else {
+        band.rows.push([actual[0], actual[1], band.y]);
+        band.y += height;
+        band.carry = carry;
+        let Some((from, x)) = end else {
+          break;
+        };
+        rows.push(from);
+        row_glyph = from;
+        row_x = x;
+        trial = band.line;
+        edges = band.edges(band.y, trial).0;
+      }
+      if measured {
+        next = row_glyph as usize;
+        let index = glyphs
+          .get(next)
+          .map_or(text.len(), |glyph| glyph.index as usize);
+        let mut before = text[..index].chars().rev();
+        previous = before.next().unwrap_or('\0');
+        before_previous = before.next().unwrap_or('\0');
+        previous_index = index.saturating_sub(previous.len_utf8());
+        started = false;
+        chance = None;
+        alone = false;
+        marks = hyphens[hyphens.partition_point(|mark| (mark.at as usize) < index)..]
+          .iter()
+          .peekable();
+      }
+    } else {
+      let Some((from, x)) = end else {
         break;
-      }
-      (row_glyph, row_x) = chance.take().unwrap_or((at, glyph.x));
-      rows.push(row_glyph);
-      if let Some(banded) = banded.as_deref_mut() {
-        banded.y += banded.line;
-        edges = banded.edges(banded.y).0;
-        banded.rows.push([edges[0], edges[1], banded.y]);
-      }
-      room = width - wrapping.indent.rest - px(edges[0] + edges[1]);
+      };
+      row_glyph = from;
+      row_x = x;
+      rows.push(from);
     }
-    if class != CM {
-      (before_previous, previous) = (previous, ch);
-    }
-  }
-  if let Some(banded) = banded {
-    banded.y += banded.line;
+    let indent = if rows.is_empty() {
+      wrapping.indent.first
+    } else {
+      wrapping.indent.rest
+    };
+    room = width - indent - px(edges[0] + edges[1]);
   }
   if !even || rows.is_empty() {
     return rows;
@@ -620,6 +698,10 @@ mod tests {
     let floats = [[0., 15., 30., 0.], [0., 35., 0., 20.]];
     let mut banded = Banded {
       floats: &floats,
+      clearance: &[(0, 15., 1), (8, 35., 2)],
+      height: None,
+      offset: 0,
+      carry: [0.; 2],
       line: 10.,
       y: 0.,
       rows: Vec::new(),
@@ -640,13 +722,19 @@ mod tests {
       [[30., 20., 0.], [30., 20., 10.], [0., 20., 20.]]
     );
     assert_eq!(banded.y, 30.);
-    banded.clear(1);
+    banded.clear(1, usize::MAX);
     assert_eq!(banded.y, 30.);
-    banded.clear(2);
+    banded.clear(2, 7);
+    assert_eq!(banded.y, 30.);
+    banded.clear(2, 8);
     assert_eq!(banded.y, 35.);
     // A word wider than the room beside the floats moves below the first float that ends.
     let mut banded = Banded {
       floats: &floats,
+      clearance: &[(0, 15., 1), (8, 35., 2)],
+      height: None,
+      offset: 0,
+      carry: [0.; 2],
       line: 10.,
       y: 0.,
       rows: Vec::new(),
@@ -663,6 +751,35 @@ mod tests {
     assert!(rows.is_empty());
     assert_eq!(banded.rows, [[0., 20., 15.]]);
     assert_eq!(banded.y, 25.);
+  }
+
+  #[test]
+  fn tall_rows_intersect_floats_below_their_top() {
+    let mut height = |_: &Line, row: Range<usize>, _: usize, _: &mut [f32; 2]| {
+      if row.contains(&0) { 30. } else { 10. }
+    };
+    let mut banded = Banded {
+      floats: &[[15., 30., 30., 0.]],
+      clearance: &[],
+      height: Some(&mut height),
+      offset: 0,
+      carry: [0.; 2],
+      line: 10.,
+      y: 0.,
+      rows: Vec::new(),
+    };
+    let text = "ab cd ef";
+    let rows = breaks_beside(
+      &line(text),
+      text,
+      &wrapping(60., TextWrap::Wrap),
+      &[],
+      &[],
+      Some(&mut banded),
+    );
+    assert_eq!(rows, [3]);
+    assert_eq!(banded.rows, [[30., 0., 0.], [0., 0., 30.]]);
+    assert_eq!(banded.y, 40.);
   }
 
   #[test]

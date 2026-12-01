@@ -260,9 +260,9 @@ fn inline_boxes_and_atoms_stay_in_one_text_layout() {
   let doc = Document::parse(
     r#"<style>code { padding: 1px 4px; border: 1px solid red; background: #111 }
             .b { display: inline-block; width: 10px } .n { white-space: nowrap } img { display: inline }
-            .flex { display: flex }</style>
+            .flex { display: flex } #letter::first-letter { color: red }</style>
         <p id="p">a <code id="c">b</code> <span class="b"></span> <span class="n"><img>d</span> e</p>
-        <p id="alone"><span class="b"></span></p><div id="flex" class="flex"><img>text</div>"#,
+        <p id="alone"><span class="b"></span></p><p id="letter">First<span class="b"></span></p><div id="flex" class="flex"><img>text</div>"#,
   );
   let computed = compute_styles(
     &doc,
@@ -296,16 +296,33 @@ fn inline_boxes_and_atoms_stay_in_one_text_layout() {
   assert_eq!(run_of("b").inset[1], renderer::px(5.));
   assert!(run_of("d").nowrap);
   assert!(!run_of("e").nowrap);
-  assert!(
-    inline_text(
-      &doc,
-      &computed,
-      element(&doc, "#alone"),
-      &[],
-      &[],
-      [true; 2]
-    )
-    .is_none()
+  let alone = inline_text(
+    &doc,
+    &computed,
+    element(&doc, "#alone"),
+    &[],
+    &[],
+    [true; 2],
+  )
+  .unwrap();
+  assert_eq!(&*alone.text, "\u{fffc}");
+  assert_eq!(alone.atoms.len(), 1);
+  let letter = inline_text(
+    &doc,
+    &computed,
+    element(&doc, "#letter"),
+    &[],
+    &[],
+    [true; 2],
+  )
+  .unwrap();
+  let atom = letter.atoms[0];
+  assert_eq!(
+    letter.runs[..atom.run]
+      .iter()
+      .map(|run| run.len)
+      .sum::<usize>(),
+    atom.at
   );
   assert!(inline_text(&doc, &computed, element(&doc, "#flex"), &[], &[], [true; 2]).is_none());
 }

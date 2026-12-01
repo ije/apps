@@ -1,6 +1,6 @@
 use super::{
-  RunCursor, SharedString, TextAlign, TextCanvas, TextLine, TextRun, TextStyle, TextSystem,
-  TextWrap, WhiteSpace, WordBreak, Wrapping,
+  FloatBands, RunCursor, SharedString, TextAlign, TextCanvas, TextLine, TextRun, TextStyle,
+  TextSystem, TextWrap, WhiteSpace, WordBreak, Wrapping,
   breaks::{Banded, Indent, breaks_beside},
 };
 use crate::{AvailableSpace, Pixels, Point, Rect, Size, px};
@@ -30,7 +30,7 @@ struct ParagraphState {
   line_height: Pixels,
   top: Pixels,
   wrap_width: Option<Pixels>,
-  floats: Option<Rc<[[f32; 4]]>>,
+  floats: Option<Rc<FloatBands>>,
   // Where the ellipsis starts.
   cut: Option<usize>,
   size: Size<Pixels>,
@@ -52,7 +52,7 @@ pub(crate) struct TextState {
   repaint: Cell<bool>,
   base: RefCell<Option<Base>>,
   // The floats of the last layout, which `fit` keeps.
-  floats: RefCell<Option<Rc<[[f32; 4]]>>>,
+  floats: RefCell<Option<Rc<FloatBands>>>,
 }
 
 type Probe = (Size<Pixels>, [Pixels; 2]);
@@ -136,7 +136,26 @@ impl TextState {
     scale: f32,
   ) -> (Size<Pixels>, Option<[Pixels; 2]>) {
     let floats = system.floats();
-    self.measure_beside(known, available, system, scale, floats)
+    let result = self.measure_beside(known, available, system, scale, floats);
+    if system.wants_float_position()
+      && let Some(inner) = self.layout.0.borrow().as_ref()
+    {
+      let width = known
+        .width
+        .or(match available.width {
+          AvailableSpace::Definite(width) => Some(width),
+          _ => None,
+        })
+        .unwrap_or(inner.size.width);
+      system.float_position(
+        &inner.lines,
+        width,
+        self.style.borrow().indent(width),
+        inner.line_height,
+        &[],
+      );
+    }
+    result
   }
 
   fn measure_beside(
@@ -145,7 +164,7 @@ impl TextState {
     available: Size<AvailableSpace>,
     system: &TextSystem,
     scale: f32,
-    floats: Option<Rc<[[f32; 4]]>>,
+    floats: Option<Rc<FloatBands>>,
   ) -> (Size<Pixels>, Option<[Pixels; 2]>) {
     let Self {
       text,
@@ -207,18 +226,11 @@ impl TextState {
       (lines, reach)
     };
     // Skip truncate_text for a line that fits, or it shapes twice.
-    let banded = |floats| Banded {
-      floats,
-      line: line_height.0,
-      y: 0.,
-      rows: Vec::new(),
-    };
-    // Rows that don't wrap only take the insets of the floats beside them, and truncation takes the room
-    // of the first row.
+    let banded = |floats| Banded::new(floats, line_height.0, None, [0.; 2]);
     let unwrapped = wrap_width.is_none() || truncate.is_some();
     let mut later = floats.as_deref().filter(|_| unwrapped).map(banded);
     let lean = later.as_ref().map_or(px(0.), |later| {
-      let [left, right] = later.edges(0.).0;
+      let [left, right] = later.edges(0., later.line).0;
       px(left + right)
     });
     let mut banded = floats.as_deref().filter(|_| !unwrapped).map(banded);
@@ -296,8 +308,9 @@ impl TextState {
                 wrap: Some(width),
                 shifts: banded.as_mut().map_or_else(Rc::default, |banded| {
                   if clear > 0 {
-                    banded.clear(clear);
+                    banded.clear(clear, banded.offset + line.len());
                   }
+                  banded.offset += line.len() + 1;
                   std::mem::take(&mut banded.rows).into()
                 }),
                 ..line.clone()
@@ -628,6 +641,29 @@ impl Paragraph {
       .unwrap_or_default()
   }
 
+  pub fn from_rows(
+    lines: Rc<[TextLine]>,
+    line_height: Pixels,
+    size: Size<Pixels>,
+    baselines: [Pixels; 2],
+    width: Option<Pixels>,
+  ) -> Self {
+    Self(Rc::new(RefCell::new(Some(ParagraphState {
+      shaped: width.map_or(Shaped::Free, Shaped::Width),
+      lines,
+      line_height,
+      top: px(0.),
+      wrap_width: width,
+      floats: None,
+      cut: None,
+      size,
+      baselines,
+      bounds: None,
+      overflow: Cell::new(None),
+      reach: Cell::new(None),
+    }))))
+  }
+
   pub fn shape(
     text: SharedString,
     runs: Rc<[TextRun]>,
@@ -663,7 +699,7 @@ impl Paragraph {
     }
   }
 
-  pub(crate) fn place(&self, bounds: Rect<Pixels>) {
+  pub fn place(&self, bounds: Rect<Pixels>) {
     if let Some(inner) = self.0.borrow_mut().as_mut() {
       inner.bounds = Some(bounds);
     }

@@ -51,6 +51,7 @@ pub(crate) type UsedTracks = ([Box<[f32]>; 2], [u16; 2]);
 #[derive(Default)]
 pub struct Layout {
   pub(crate) text_layouts: rustc_hash::FxHashMap<usize, TextLayout>,
+  pub(crate) text_ends: rustc_hash::FxHashMap<usize, renderer::Pixels>,
   // The used columns and rows of the last layout of each grid, for `getComputedStyle()`.
   pub(in crate::render) tracks: rustc_hash::FxHashMap<usize, UsedTracks>,
   // The grid area of each grid item at its last layout, for `getComputedStyle()`.
@@ -65,7 +66,6 @@ pub struct Layout {
   // Whether the last margin passes out of each box of `bounded_end`, as its last layout found, its flips while the
   // document stays the same, and the document revision of the last.
   pub(in crate::render) ends: rustc_hash::FxHashMap<usize, (bool, u8, u64)>,
-  pub(in crate::render) atoms: rustc_hash::FxHashMap<usize, [f32; 3]>,
   // The rendered `::before` and `::after` boxes that scripts can read, by their atom key: the place of the border
   // box from the border box of the element in layout, its size, then the padding plus border of each side.
   pub pseudo_boxes: rustc_hash::FxHashMap<usize, [f32; 8]>,
@@ -134,6 +134,9 @@ impl Layout {
         .is_some_and(|entry| entry.0.same(&layout.0) && Rc::ptr_eq(&entry.3, &layout.3))
       {
         self.text_layouts.remove(id);
+        if !self.text_ends.is_empty() {
+          self.text_ends.remove(id);
+        }
       }
     }
   }
@@ -211,6 +214,7 @@ impl Layout {
     self.autos.remove(&id);
     self.cull.widths.remove(&id);
     self.text_layouts.remove(&id);
+    self.text_ends.remove(&id);
     self.cull.offsets.remove(&id);
     if let Some(node) = self.layout_nodes.get_mut(id) {
       *node = None;
@@ -224,11 +228,6 @@ impl Layout {
       .anchors
       .sources
       .retain(|popover, source| ![*popover, *source].contains(&id));
-    for pseudo in 0..3 {
-      self
-        .atoms
-        .remove(&crate::render::inline::atom_key(id, pseudo));
-    }
     if let Some(order) = self.painted.get_mut(id) {
       *order = 0;
     }

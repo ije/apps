@@ -385,6 +385,54 @@ impl Tree {
   }
 
   fn prepaint_box(&mut self, index: u32, style: &Style, covered: bool, window: &mut Window) {
+    if style.inline_atoms {
+      let scale = window.scale_factor();
+      let slot = &self.slots[index as usize];
+      let parent = slot.layout.size;
+      let hooks = slot.hooks.clone().unwrap();
+      let mut moved = false;
+      for at in 0..slot.children.len() {
+        let child = usize::from(self.slots[index as usize].children[at]);
+        if let Some(origin) = hooks.atom_position(at) {
+          let slot = &mut self.slots[child];
+          let style = slot.taffy();
+          let calc = |value, basis| crate::style::resolve_calc(value, basis);
+          use taffy::MaybeResolve;
+          let inset = style.inset;
+          let x = origin.x.0 * scale
+            + slot.layout.margin.left
+            + inset
+              .left
+              .maybe_resolve(Some(parent.width), calc)
+              .or_else(|| {
+                inset
+                  .right
+                  .maybe_resolve(Some(parent.width), calc)
+                  .map(|v| -v)
+              })
+              .unwrap_or(0.);
+          let y = origin.y.0 * scale
+            + slot.layout.margin.top
+            + inset
+              .top
+              .maybe_resolve(Some(parent.height), calc)
+              .or_else(|| {
+                inset
+                  .bottom
+                  .maybe_resolve(Some(parent.height), calc)
+                  .map(|v| -v)
+              })
+              .unwrap_or(0.);
+          let location = taffy::Point { x, y };
+          moved |= slot.layout.location != location;
+          slot.layout.location = location;
+        }
+      }
+      if moved {
+        unfar(&mut self.slots, index as usize);
+        self.atom_moves = self.atom_moves.wrapping_add(1);
+      }
+    }
     let origin = self.slots[index as usize].origin;
     let [bounds, exact] = self.place(index, origin, window);
     let scale = window.scale_factor();
@@ -396,6 +444,11 @@ impl Tree {
       .and_then(|events| events.scroll.clone());
     let needs_hitbox = Events::needs_region(slot.events.as_deref(), style);
     let client = unsnapped(&slot.layout, scale);
+    let atom_moves = self.atom_moves;
+    let frame = (window.frames_drawn(), window.reading());
+    let clamp = |handle: &crate::ScrollRef, content| {
+      handle.clamp(style, [bounds, view], client, content, scale, frame)
+    };
     let content = match &scroll {
       Some(_) if !slot.children.is_empty() => self.content(index, origin, scale),
       _ => client,
@@ -410,14 +463,7 @@ impl Tree {
         Some(handle) => {
           handle.drive(window);
           self.anchor(index, handle, scale);
-          handle.clamp(
-            style,
-            [bounds, view],
-            client,
-            content,
-            scale,
-            (window.frames_drawn(), window.reading()),
-          )
+          clamp(handle, content)
         }
         None => Point::default(),
       };
@@ -447,7 +493,7 @@ impl Tree {
         if scrolls {
           self.scrolled.push(self.scrolled(offset));
         }
-        let interest = scroll.map(|_| (bounds.origin, offset));
+        let interest = scroll.as_ref().map(|_| (bounds.origin, offset));
         let viewport =
           (interest.is_some() && window.opens_interest()).then(|| window.content_mask().bounds);
         let last = mem::replace(&mut self.slots[index as usize].viewport, viewport);
@@ -464,6 +510,17 @@ impl Tree {
             }
           })
         });
+        if let Some(handle) = &scroll
+          && self.atom_moves != atom_moves
+        {
+          let placed = self.content(index, origin, scale);
+          if placed != content {
+            let range = handle.range();
+            if clamp(handle, placed) != offset || handle.range() != range {
+              window.rebar();
+            }
+          }
+        }
         if scrolls {
           self.scrolled.pop();
           self.ports.pop();

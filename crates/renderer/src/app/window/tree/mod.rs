@@ -156,7 +156,26 @@ struct Slot {
 // The tree keeps a slot for each box, so the size of a slot is the size of the tree.
 const _: () = assert!(mem::size_of::<Slot>() <= 1080);
 
-type Contents = (taffy::Size<Option<f32>>, [f32; 10]);
+type ContentSizes = (taffy::Size<Option<f32>>, [f32; 10]);
+
+#[derive(Clone, Copy)]
+struct AtomLayout {
+  parent: taffy::Size<Option<f32>>,
+  known: taffy::Size<Option<f32>>,
+  metrics: [f32; 3],
+}
+
+struct AtomSizes {
+  widths: [f32; 2],
+  layout: Option<AtomLayout>,
+}
+
+enum Contents {
+  Box(ContentSizes),
+  Atom(AtomSizes),
+}
+
+const _: () = assert!(size_of::<Contents>() == size_of::<ContentSizes>());
 
 #[derive(Default)]
 struct Cold {
@@ -227,7 +246,26 @@ struct Output {
   area: Option<Rect<f32>>,
 }
 
-type Spill = (Vec<[f32; 5]>, f32, f32);
+#[derive(Clone, Copy)]
+struct PlacedFloat {
+  rect: [f32; 4],
+  side: f32,
+  text_start: f32,
+  source: Option<(u32, u32)>,
+}
+
+impl PlacedFloat {
+  fn shifted(&self, x: f32, y: f32) -> Self {
+    let [left, top, right, bottom] = self.rect;
+    Self {
+      rect: [left + x, top + y, right + x, bottom + y],
+      text_start: self.text_start + y,
+      ..*self
+    }
+  }
+}
+
+type Spill = (Vec<PlacedFloat>, f32, f32, bool);
 
 type Remains = (
   Option<Box<Events>>,
@@ -383,6 +421,55 @@ impl Slot {
     self.cold.as_ref()?.row_ends.as_deref()
   }
 
+  fn box_sizes(&self) -> Option<&ContentSizes> {
+    match self.cold.as_ref()?.contents.as_deref()? {
+      Contents::Box(sizes) => Some(sizes),
+      Contents::Atom(_) => None,
+    }
+  }
+
+  fn keep_box_sizes(&mut self, key: Option<taffy::Size<Option<f32>>>) -> &mut ContentSizes {
+    let fresh = !mem::replace(&mut self.contents, true);
+    let entry = &mut self.cold_mut().contents;
+    let empty = || Contents::Box((key.unwrap_or(taffy::Size::NONE), [f32::NAN; 10]));
+    let kept = entry.get_or_insert_with(|| Box::new(empty()));
+    if fresh || !matches!(&**kept, Contents::Box(sizes) if key.is_none_or(|key| key == sizes.0)) {
+      **kept = empty();
+    }
+    let Contents::Box(sizes) = &mut **kept else {
+      unreachable!()
+    };
+    sizes
+  }
+
+  fn atom_sizes(&self) -> Option<&AtomSizes> {
+    match self.cold.as_ref()?.contents.as_deref()? {
+      Contents::Atom(sizes) if self.contents => Some(sizes),
+      _ => None,
+    }
+  }
+
+  fn keep_atom_sizes(&mut self) -> &mut AtomSizes {
+    let fresh = !mem::replace(&mut self.contents, true);
+    let empty = || {
+      Contents::Atom(AtomSizes {
+        widths: [f32::NAN; 2],
+        layout: None,
+      })
+    };
+    let kept = self
+      .cold_mut()
+      .contents
+      .get_or_insert_with(|| Box::new(empty()));
+    if fresh || !matches!(&**kept, Contents::Atom(_)) {
+      **kept = empty();
+    }
+    let Contents::Atom(sizes) = &mut **kept else {
+      unreachable!()
+    };
+    sizes
+  }
+
   fn cold_mut(&mut self) -> &mut Cold {
     self.cold.get_or_insert_default()
   }
@@ -508,6 +595,7 @@ pub struct Tree {
   painting: Vec<u32>,
   unbounded: u32,
   prepaints: u32,
+  atom_moves: u32,
   full: bool,
   // A kept box changed what scroll containers take from it, so the places of all boxes must be found again.
   rescoped: bool,
@@ -669,11 +757,9 @@ impl Tree {
       .index(id.into())
       .map(|index| &self.slots[index as usize]);
     match slot.filter(|slot| slot.contents && slot.style.spaced && slot.style.sizing.is_none()) {
-      Some(slot) => (slot.cold.as_ref())
-        .and_then(|cold| cold.contents.as_ref())
-        .map_or([f32::NAN; 10], |kept| {
-          kept.1.map(|width| width / self.measured_with.0)
-        }),
+      Some(slot) => slot.box_sizes().map_or([f32::NAN; 10], |kept| {
+        kept.1.map(|width| width / self.measured_with.0)
+      }),
       None => [f32::NAN; 10],
     }
   }
@@ -935,6 +1021,7 @@ impl Tree {
           || slot.style.baseline_source != styled.baseline_source
           || slot.style.inline != styled.inline
           || slot.style.block != styled.block
+          || slot.style.float_offsets != styled.float_offsets
           || slot.style.flow != styled.flow
           || slot.style.outside != styled.outside
           || slot.style.sizing != styled.sizing
@@ -1106,17 +1193,6 @@ impl Tree {
       if (slot.style.sizing.as_ref()).is_some_and(|sizing| sizing.width_limits.is_some()) {
         self.limits.insert(index);
       }
-      // Warning: a text measures with the content widths of its atoms, so a change of an atom makes its text stale.
-      if slot.style.atom && parent != NONE {
-        let text = (self.slots[parent as usize].children.iter())
-          .map(|&child| usize::from(child))
-          .take_while(|&child| child != index as usize)
-          .find(|&child| self.slots[child].measure.is_some());
-        if let Some(text) = text {
-          self.slots[text].cache.clear();
-        }
-      }
-      let slot = &mut self.slots[index as usize];
       if !outer && slot.inputs().is_some() && slot.boundary() {
         slot.cache.clear();
         if !mem::replace(&mut slot.held, true) {
@@ -1244,7 +1320,7 @@ fn splits(slots: &[Slot], index: usize) -> bool {
   let (style, taffy) = (&slot.style, slot.taffy());
   match slot.kind {
     Kind::Text(_) => slot.children.is_empty(),
-    Kind::Measured => slot.children.is_empty() && slot.row_ends().is_some(),
+    Kind::Measured => (slot.children.is_empty() || style.inline_atoms) && slot.row_ends().is_some(),
     Kind::Box => {
       style.display == Display::Flex
         && (taffy.flex_direction == FlexDirection::Column
@@ -1540,10 +1616,12 @@ struct LayoutTree<'a> {
   exact: bool,
   // The margin boxes `[left, top, right, bottom, right side]` of the floats in the formatting context, from the
   // border box of its root. A float with a shape adds twice its place in `slots`, from 1, to its side.
-  floats: Vec<[f32; 5]>,
+  floats: Vec<PlacedFloat>,
+  shaped_floats: bool,
   // The lowest top and bottom of all floats of the context, also the ones that ended above the current box.
   ceiling: f32,
   reach: f32,
+  prune_below: f32,
   // Where the border box of the box that `stack` lays out next is in the formatting context.
   origin: [f32; 2],
   // The next box that `compute` lays out is beside floats: it skips the cache, and `stack` places it in the
@@ -1604,6 +1682,10 @@ fn adjust(style: &taffy::Style, basis: Option<f32>) -> taffy::Size<f32> {
     .sum_axes(),
     taffy::BoxSizing::BorderBox => taffy::Size::ZERO,
   }
+}
+
+fn content_height(size: &dyn Fn(f32) -> f32, natural: f32, scale: f32) -> f32 {
+  (size(natural / scale) * 64.).round() / 64. * scale
 }
 
 fn fixed_height(style: &taffy::Style, adjustment: f32) -> Option<f32> {
@@ -1794,7 +1876,15 @@ impl LayoutTree<'_> {
     };
     // Boxes with floats measure to another height than they lay out, and floats reach the boxes after them.
     let floating = active || self.slots[index].floats;
-    let outer = active.then(|| (self.floats.clone(), self.origin, self.ceiling, self.reach));
+    let outer = active.then(|| {
+      (
+        self.floats.clone(),
+        self.origin,
+        self.ceiling,
+        self.reach,
+        self.shaped_floats,
+      )
+    });
     let calc = |value, basis| crate::style::resolve_calc(value, basis);
     let style = self.slots[index].taffy();
     let adjust = adjust(style, inputs.parent_size.width);
@@ -1819,10 +1909,17 @@ impl LayoutTree<'_> {
           inputs.parent_size.width.unwrap_or(-1.),
           space,
         ]);
-        if let Some((floats, [x, y], ceiling, reach)) = &outer {
-          key.extend([(ceiling - y).max(0.), (reach - y).max(0.)]);
-          for f in floats.iter().filter(|float| float[3] > *y) {
-            key.extend([f[0] - x, f[1] - y, f[2] - x, f[3] - y, f[4]]);
+        if let Some((floats, [x, y], ceiling, reach, shaped)) = &outer {
+          key.extend([
+            (ceiling - y).max(0.),
+            (reach - y).max(0.),
+            f32::from(*shaped),
+          ]);
+          for f in floats.iter().filter(|float| float.rect[3] > *y) {
+            let f = f.shifted(-x, -y);
+            key.extend(f.rect);
+            let (node, at) = f.source.unwrap_or((NONE, 0));
+            key.extend([f.side, f.text_start, node as f32, at as f32]);
           }
         }
         if let Some(found) =
@@ -1861,9 +1958,10 @@ impl LayoutTree<'_> {
         mem::replace(&mut tree.slots[index].cache, cache),
       );
       tree.slots[index].cold_mut().naturals = Some(naturals);
-      if let Some((floats, origin, ceiling, reach)) = &outer {
+      if let Some((floats, origin, ceiling, reach, shaped)) = &outer {
         tree.floats.clone_from(floats);
-        (tree.origin, tree.ceiling, tree.reach) = (*origin, *ceiling, *reach);
+        (tree.origin, tree.ceiling, tree.reach, tree.shaped_floats) =
+          (*origin, *ceiling, *reach, *shaped);
       }
       if !vertical {
         return output.size.width;
@@ -1894,17 +1992,12 @@ impl LayoutTree<'_> {
       let style = self.slots[index].taffy();
       let known = style.aspect_ratio.and(inputs.known_dimensions.height);
       let height = known.or_else(|| fixed_height(style, adjust.height));
-      let slot = &mut self.slots[index];
-      if !mem::replace(&mut slot.contents, true)
-        || (slot.cold_mut().contents.as_ref()).is_none_or(|kept| kept.0 != key)
-      {
-        slot.cold_mut().contents = Some(Box::new((key, [f32::NAN; 10])));
-      }
+      self.slots[index].keep_box_sizes(Some(key));
       // Warning: a ratio and a known height give other content widths, so they must not be kept.
       let keep = known.is_none() && !self.exact;
       let width = |tree: &mut Self, at: usize| {
-        let kept = (tree.slots[index].cold.as_ref())
-          .and_then(|cold| cold.contents.as_ref())
+        let kept = tree.slots[index]
+          .box_sizes()
           .map_or(f32::NAN, |kept| kept.1[at]);
         if !kept.is_nan() && keep {
           return kept;
@@ -1930,11 +2023,8 @@ impl LayoutTree<'_> {
             ..inputs
           },
         );
-        if keep
-          && tree.guesses == guesses
-          && let Some(kept) = &mut tree.slots[index].cold_mut().contents
-        {
-          kept.1[at] = found;
+        if keep && tree.guesses == guesses {
+          tree.slots[index].keep_box_sizes(Some(key)).1[at] = found;
         }
         found
       };
@@ -2012,7 +2102,7 @@ impl LayoutTree<'_> {
         },
       );
       // Like Chrome, in 64ths of a pixel, so the rounding errors of floats don't add up.
-      let height = (size(found / scale) * 64.).round() / 64. * scale;
+      let height = content_height(size, found, scale);
       let height = height.maybe_clamp(min.height, max.height);
       inputs.known_dimensions.height = Some(height);
       inputs.known_dimensions_are_definite.height = sizing.definite;
@@ -2217,7 +2307,7 @@ impl LayoutTree<'_> {
         {
           tree.turned(turn, *frame, *inner, inputs)
         }
-        _ if leaf => tree.measure(usize::from(node), inputs),
+        _ if leaf || slot.style.inline_atoms => tree.measure(usize::from(node), inputs),
         Display::Flex => tree
           .stack(node, inputs)
           .or_else(|| tree.row(node, inputs))
@@ -2329,8 +2419,13 @@ impl LayoutTree<'_> {
     // A box with floats that no float of its context reaches lays out the same each time: it keeps its cache,
     // and the floats it placed.
     let quiet = joined
+      && self.prune_below.is_infinite()
+      && !self.shaped_floats
       && self.slots[index].floats
-      && self.floats.iter().all(|float| float[3] <= self.origin[1]);
+      && self
+        .floats
+        .iter()
+        .all(|float| float.rect[3] <= self.origin[1]);
     let output = if quiet {
       let [x, y] = self.origin;
       self.floats.clear();
@@ -2342,12 +2437,9 @@ impl LayoutTree<'_> {
             .cold
             .as_ref()
             .and_then(|cold| cold.spill.as_ref());
-          let (floats, ceiling, reach) = spill.unwrap();
-          self.floats.extend(
-            floats
-              .iter()
-              .map(|f| [f[0] + x, f[1] + y, f[2] + x, f[3] + y, f[4]]),
-          );
+          let (floats, ceiling, reach, shaped) = spill.unwrap();
+          self.shaped_floats |= *shaped;
+          self.floats.extend(floats.iter().map(|f| f.shifted(x, y)));
           (self.ceiling, self.reach) = (self.ceiling.max(ceiling + y), self.reach.max(reach + y));
           output
         }
@@ -2355,12 +2447,9 @@ impl LayoutTree<'_> {
           let outer = (self.ceiling, self.reach);
           (self.ceiling, self.reach) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
           let output = layout(self, node, inputs);
-          let floats = self
-            .floats
-            .iter()
-            .map(|f| [f[0] - x, f[1] - y, f[2] - x, f[3] - y, f[4]])
-            .collect();
-          self.slots[index].cold_mut().spill = Some((floats, self.ceiling - y, self.reach - y));
+          let floats = self.floats.iter().map(|f| f.shifted(-x, -y)).collect();
+          self.slots[index].cold_mut().spill =
+            Some((floats, self.ceiling - y, self.reach - y, self.shaped_floats));
           (self.ceiling, self.reach) = (outer.0.max(self.ceiling), outer.1.max(self.reach));
           self.cache_store(node, &inputs, output.clone());
           output
@@ -2401,13 +2490,7 @@ impl LayoutTree<'_> {
         _ => None,
       }
     {
-      let fresh = !mem::replace(&mut slot.contents, true);
-      let kept = &mut (slot.cold_mut().contents)
-        .get_or_insert_with(|| Box::new((taffy::Size::NONE, [f32::NAN; 10])))
-        .1;
-      if fresh {
-        *kept = [f32::NAN; 10];
-      }
+      let kept = &mut slot.keep_box_sizes(None).1;
       // Warning: a grid asks an item for its height at more than one width in a layout.
       let at = match at {
         4 => (4..10)

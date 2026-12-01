@@ -776,22 +776,52 @@ pub(super) fn text_rect(
         renderer::px(args[1].as_f64().unwrap_or(0.) as f32 - dx),
         renderer::px(args[2].as_f64().unwrap_or(0.) as f32 - dy),
       );
+      let position = state
+        .geometry
+        .text_transforms
+        .get(&id)
+        .and_then(|entry| entry.transform.local_point(position))
+        .unwrap_or(position);
       let index = crate::render::paint::text::text_index(layout, text, rows, position, true)
         .unwrap_or_else(|index| index)
         .clamp(range.start, range.end);
       let offset = crate::dom::text::source_offset(source, content, index - range.start);
       return Ok(json!(real(offset)));
     }
+    let indices = [(start, false), (end, true)].map(|(index, trailing)| {
+      range.start + crate::dom::text::shown_edge(source, content, index, trailing)
+    });
     let mut rects = crate::render::paint::text::text_rects(
       layout,
       text,
       rows,
-      [start, end].map(|index| range.start + crate::dom::text::shown_index(source, content, index)),
+      [indices[0], indices[1], range.end],
       *font,
     );
-    rects
-      .iter_mut()
-      .for_each(|rect| (rect[0], rect[1]) = (rect[0] + dx, rect[1] + dy));
+    if indices[1] == range.end
+      && let Some(inset) = state.layout.text_ends.get(&id)
+      && let Some(last) = rects.last_mut()
+    {
+      if indices[0] == indices[1] {
+        last[0] -= inset.0;
+      } else {
+        last[2] = (last[2] - inset.0).max(0.);
+      }
+    }
+    if let Some(entry) = state.geometry.text_transforms.get(&id) {
+      use renderer::{Rect, point, px, size};
+      for rect in &mut rects {
+        let [x, y, w, h] = *rect;
+        let r = entry
+          .transform
+          .bounds(Rect::new(point(px(x), px(y)), size(px(w), px(h))));
+        *rect = [r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0];
+      }
+    }
+    for rect in &mut rects {
+      rect[0] += dx;
+      rect[1] += dy;
+    }
     return Ok(json!(rects));
   }
   // Text that this frame did not lay out, like the text of a block far from the view, lays out with its

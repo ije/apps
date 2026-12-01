@@ -573,7 +573,8 @@ pub(super) fn create(
     && !breaks
     && flat.iter().all(|&child| {
       cx.inline_level(child) || styles.values[child].display() == Some(Display::None)
-    });
+    })
+    && cx.inline_text().is_none_or(|text| text.floats.is_empty());
   cx.all_inline = all_inline;
   // Use the in-flow image's ratio for auto height: Taffy drops a flex-row item's ratio with percentage
   // width.
