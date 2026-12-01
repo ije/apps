@@ -164,53 +164,6 @@ fn patches_replace_kept_boxes_in_place() {
   );
 }
 
-#[test]
-fn placed_boxes_keep_their_subtree_at_a_new_place() {
-  let mut tree = Tree::default();
-  let viewport = size(px(100.), px(100.));
-  let page = |child: Child| node().id(0usize).child(child).into();
-  let place = |x: f32, width: f32| {
-    Child::Placed(
-      1usize.into(),
-      crate::Rect {
-        origin: crate::point(px(x), px(2.)),
-        size: size(px(width), px(8.)),
-      },
-    )
-  };
-  tree.begin(1., 0);
-  let cell = node()
-    .id(1usize)
-    .absolute()
-    .left(px(1.))
-    .top(px(2.))
-    .w(px(4.))
-    .h(px(8.));
-  tree.commit_root(page(cell.child("a").into()), viewport, 1.);
-  let (inner, built) = (
-    slot(&tree, 1).children.clone(),
-    slot(&tree, 1).style.clone(),
-  );
-  tree.begin(1., 0);
-  tree.commit_root(page(place(1., 4.)), viewport, 1.);
-  assert!(
-    std::rc::Rc::ptr_eq(&built, &slot(&tree, 1).style),
-    "the same place keeps the style"
-  );
-  tree.begin(1., 0);
-  tree.commit_root(page(place(10., 30.)), viewport, 1.);
-  let cell = slot(&tree, 1);
-  assert_eq!(
-    [
-      cell.style.inset.left,
-      cell.style.inset.top,
-      cell.style.size.width
-    ],
-    [px(10.).into(), px(2.).into(), px(30.).into()]
-  );
-  assert_eq!(cell.children, inner);
-}
-
 #[cfg(debug_assertions)]
 #[test]
 fn copies_match_their_paint_but_for_rounding() {

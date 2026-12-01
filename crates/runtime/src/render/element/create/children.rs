@@ -1409,7 +1409,7 @@ pub(super) fn children(
           let own = &styles.values[child];
           let Some(built) = (match &child_element {
             renderer::Child::Node(node) => Some(node.style_ref()),
-            renderer::Child::Kept(id) | renderer::Child::Placed(id, _) => build.tree.style_of(*id),
+            renderer::Child::Kept(id) => build.tree.style_of(*id),
           }) else {
             return false;
           };

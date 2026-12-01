@@ -727,35 +727,15 @@ impl Tree {
   }
 
   fn commit(&mut self, child: Child, inherited: &Rc<TextStyle>, scale: f32) -> Option<NodeId> {
-    let (id, place) = match child {
+    let id = match child {
       Child::Node(node) => return Some(self.commit_node(*node, inherited, scale)),
-      Child::Kept(id) => (id, None),
-      Child::Placed(id, place) => (id, Some(place)),
+      Child::Kept(id) => id,
     };
     let index = self.index(id);
     debug_assert!(index.is_some(), "kept box {id:?} is not in the tree");
     let index = index?;
     self.slots[index as usize].seen = self.pass;
     self.inherit(index, inherited, scale);
-    let style = &self.slots[index as usize].style.style;
-    let length = crate::Length::Px;
-    if let Some(placed) = place.map(|place| {
-      (
-        length(place.origin.x),
-        length(place.origin.y),
-        place.size.map(length),
-      )
-    }) && (style.inset.left, style.inset.top, style.size) != placed
-    {
-      let mut style = style.clone();
-      (style.inset.left, style.inset.top, style.size) = placed;
-      let slot = &mut self.slots[index as usize];
-      slot.style = self.styles.styled(style, scale);
-      // The stretched copy holds calc handles into the old style.
-      slot.stretched = None;
-      changed(&mut self.slots, index as usize);
-      self.dirty(index, true);
-    }
     Some(NodeId::from(index as usize))
   }
 

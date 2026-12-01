@@ -90,7 +90,6 @@ impl NodeStyle {
 pub enum Child {
   Node(Box<Node>),
   Kept(NodeKey),
-  Placed(NodeKey, Rect),
 }
 
 impl From<Node> for Child {

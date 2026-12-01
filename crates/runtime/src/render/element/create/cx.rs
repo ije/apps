@@ -287,7 +287,7 @@ impl Cx<'_> {
   pub(super) fn align_of(&self, element: &mut renderer::Child) -> Option<renderer::AlignItems> {
     match element {
       renderer::Child::Node(node) => node.style_ref().align_self,
-      renderer::Child::Kept(id) | renderer::Child::Placed(id, _) => self
+      renderer::Child::Kept(id) => self
         .build
         .tree
         .style_of(*id)
@@ -305,7 +305,7 @@ impl Cx<'_> {
     let build = self.build;
     let style = match element {
       renderer::Child::Node(node) => node.style_ref(),
-      renderer::Child::Kept(id) | renderer::Child::Placed(id, _) => build.tree.style_of(*id)?,
+      renderer::Child::Kept(id) => build.tree.style_of(*id)?,
     };
     // CSS percentages are `Calc` lengths, or bounds that are no such share. A plain fraction is a limit that
     // the box builder sets itself.

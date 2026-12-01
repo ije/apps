@@ -32,7 +32,7 @@ pub(crate) fn same_in_place(fresh: &Child, placed: &[renderer::Node], tree: &ren
     for (fresh, placed) in fresh.kids().iter().zip(placed.kids()) {
       match (fresh, placed) {
         (Child::Node(fresh), Child::Node(placed)) => same(fresh, placed, tree),
-        (Child::Node(fresh), Child::Kept(kept) | Child::Placed(kept, _)) => assert!(
+        (Child::Node(fresh), Child::Kept(kept)) => assert!(
           tree.style_of(*kept) == Some(fresh.style_ref()),
           "box {kept:?} kept in a box built in place has another style than a full build gives"
         ),

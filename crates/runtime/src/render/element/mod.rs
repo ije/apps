@@ -555,7 +555,7 @@ pub(crate) fn element(
   };
   let key = match &child {
     Child::Node(node) => node.element_id().unwrap_or(id.into()),
-    Child::Kept(key) | Child::Placed(key, _) => *key,
+    Child::Kept(key) => *key,
   };
   #[cfg(debug_assertions)]
   let print = print(build, printed, key, field, &child);
@@ -635,7 +635,7 @@ pub(crate) fn repaint(build: &Build<'_>, id: usize) -> Option<renderer::Node> {
   }
   match child {
     Child::Node(node) => Some(*node),
-    Child::Kept(_) | Child::Placed(..) => None,
+    Child::Kept(_) => None,
   }
 }
 

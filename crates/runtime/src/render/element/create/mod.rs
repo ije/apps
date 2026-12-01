@@ -2512,7 +2512,7 @@ pub(super) fn create(
     let key = legend.map(|(legend, ..)| renderer::NodeKey::from(legend));
     let legend = content.iter().position(|child| match child {
       Child::Node(node) => node.element_id() == key,
-      Child::Kept(own) | Child::Placed(own, _) => Some(*own) == key,
+      Child::Kept(own) => Some(*own) == key,
     });
     let legend = legend.map(|at| content.remove(at));
     let (own, it) = (el.style(), inner.style());
