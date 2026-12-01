@@ -124,8 +124,8 @@
   const unzoom = (node, offset) => { const z = zoomOf(node); return z === 1 ? offset : Math.round(offset / z); };
   const extent = (node, axis) => {
     if (rootElement(node)) {
-      const size = viewSize()[axis] + metric(document, 6 + axis);
-      return document.compatMode === 'BackCompat' ? Math.round(size) : Math.floor(size);
+      layout();
+      return host('dom.viewport', axis, document.compatMode === 'BackCompat');
     }
     const box = client(node), i = slot(node), z = zoomOf(node);
     const inner = box[2 + axis] - (axis && box[14] || 0);

@@ -833,6 +833,7 @@ fn scroll_ranges_reach_overflowing_descendants_like_chrome() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn scroll_ranges_snap_to_device_pixels_like_chrome() {
+  let overflow = "<style>*{margin:0}main{width:1600.6px;height:1200.6px}</style><main></main>";
   run_hidden(
     r#"
         await load('scroll.html');
@@ -841,14 +842,25 @@ fn scroll_ranges_snap_to_device_pixels_like_chrome() {
         const dpr = await run('devicePixelRatio');
         const want = { 1: '48,101,100', 2: '48.5,100.5,100' }[dpr];
         if (ends !== want) fail('scroll ends at ' + dpr + 'x: ' + ends);
+        for (const [file, size] of [['standards.html', dpr === 2 ? '1600,1200' : '1601,1201'], ['quirks.html', '1601,1201']]) {
+          await load(file);
+          const dimensions = await run("[document.documentElement.scrollWidth, document.documentElement.scrollHeight].join()");
+          if (dimensions !== size) fail(file + ' at ' + dpr + 'x: ' + dimensions);
+          const smaller = await run("document.querySelector('main').style.cssText = 'width:1600.3px;height:1200.3px'; [document.documentElement.scrollWidth, document.documentElement.scrollHeight].join()");
+          if (smaller !== '1600,1200') fail(file + ' at ' + dpr + 'x: ' + smaller);
+        }
         "#,
-    &[(
-      "scroll.html",
-      "<body style='margin:0'><style>.s{overflow:auto;width:100px}</style>\
+    &[
+      ("standards.html", &format!("<!doctype html>{overflow}")),
+      ("quirks.html", overflow),
+      (
+        "scroll.html",
+        "<body style='margin:0'><style>.s{overflow:auto;width:100px}</style>\
              <div class=s style='height:100.5px;margin-top:10.3px'><div style='height:148.75px'></div></div>\
              <div class=s style='height:100px'><div style='height:200.5px'></div></div>\
              <div class=s style='height:100.25px;padding:3.3px'><div style='height:200.6px'></div></div></body>",
-    )],
+      ),
+    ],
   );
 }
 

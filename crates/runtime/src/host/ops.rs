@@ -881,6 +881,20 @@ impl Host {
       let page = store.pages.get_mut(&id).context("Window is closed")?;
       if op == "dom.viewport" {
         let viewport = store.viewports.get(&id).unwrap_or(&[800., 600.]);
+        if let Some(quirks) = args[1].as_bool() {
+          let axis = usize::from(args[0] == 1);
+          let geometry = &page.state.geometry;
+          let excess = geometry.scroll.get(&0).map_or(0., |scroll| {
+            let range = if quirks {
+              scroll.overflow()
+            } else {
+              scroll.extent()
+            };
+            f32::from(if axis == 0 { range.x } else { range.y })
+          });
+          let size = viewport[axis].round() - geometry.page_bars[1 - axis] + excess;
+          return Ok(json!(if quirks { size.round() } else { size.floor() }));
+        }
         return Ok(json!([
           viewport[0].round(),
           viewport[1].round(),

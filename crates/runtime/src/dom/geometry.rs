@@ -240,11 +240,7 @@ impl Geometry {
   pub(crate) fn sync_scroll(&mut self) {
     for (&id, handle) in &self.scroll {
       let offset = scroll_offset(handle, handle.offset());
-      let max = if id == 0 {
-        handle.extent()
-      } else {
-        handle.overflow()
-      };
+      let max = handle.overflow();
       let [left, top, x, y] = [-offset.x, -offset.y, max.x, max.y].map(f32::from);
       self.mirror.scroll(
         id,
