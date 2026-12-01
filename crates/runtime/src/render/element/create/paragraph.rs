@@ -266,7 +266,7 @@ pub(super) fn beside(
           key: mark.key,
           block: mark.block,
         })
-        .child(static_mark(mark.key, 0., true))
+        .child(static_mark(mark.key, true))
         .into(),
     );
   }

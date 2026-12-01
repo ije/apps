@@ -1,7 +1,7 @@
 use super::super::STACK_LIMIT;
 use super::super::columns::{column_set, columns};
 use super::super::kept::{Query, hashed};
-use super::super::margin::{adjoining, block, clear_bits, in_flow, inline_fade, margins, run_cuts};
+use super::super::margin::{clear_bits, in_flow, inline_fade, run_cuts};
 use super::super::{Build, element};
 use super::create;
 use super::cx::{Carry, Cx, Frame, spread};
@@ -319,7 +319,7 @@ pub(super) fn children(
             {
               return None;
             }
-            cull::member(
+            let (bounds, margins) = cull::member(
               info[child],
               dom
                 .layout
@@ -332,8 +332,15 @@ pub(super) fn children(
               &zone,
               units.viewport[1],
               flexbox,
-            )
-            .map(|(bounds, margins)| (bounds, margins, clear_bits(&styles.values[child])))
+            )?;
+            let block = if flexbox {
+              None
+            } else if build.tree.contains(child) {
+              Some(build.tree.block_margins(child)?)
+            } else {
+              Some(dom.layout.cull.spaced.get(&child)?.block?)
+            };
+            Some((bounds, margins, clear_bits(&styles.values[child]), block))
           },
           gap,
         )
@@ -366,19 +373,6 @@ pub(super) fn children(
           }
         }
       }
-      if !flexbox {
-        let collapsed = |child: usize, side: usize| {
-          let mut units = styles.lengths[child];
-          units.container = Some(container);
-          margins(build, child, &units, content[0], false, false)[side]
-        };
-        for run in runs.iter_mut().flatten() {
-          run.margins = [
-            collapsed(run.members[0], 0),
-            collapsed(run.members[run.members.len() - 1], 2),
-          ];
-        }
-      }
       // The x of the content: the box moves its blocks, and so does its own scroll.
       let x = left + f32::from(dom.geometry.mirror_offset(id).x);
       let cull = &dom.layout.cull;
@@ -395,7 +389,8 @@ pub(super) fn children(
           let kept = match build.tree.contains(member) {
             true => {
               let kept = build.tree.contents(member);
-              spaced.push((member, kept, None));
+              let block = run.block.and_then(|_| build.tree.block_margins(member));
+              spaced.push((member, kept, None, block));
               kept
             }
             false => (cull.spaced.get(&member)).map_or([f32::NAN; 10], |kept| kept.sizes),
@@ -485,7 +480,7 @@ pub(super) fn children(
             [own.align_self, own.justify_self],
           );
           let (kept, item) = (build.tree.contents(child), Rc::new(item));
-          spaced.push((child, kept, Some(item.clone())));
+          spaced.push((child, kept, Some(item.clone()), None));
           Some((kept, item))
         }
         Some(_) => None,
@@ -497,6 +492,7 @@ pub(super) fn children(
       };
       let [_, right, _, left] = placed.2;
       let run = cull::Run {
+        block: None,
         members: vec![child],
         tops: vec![[0., height]],
         top: y,
@@ -594,7 +590,7 @@ pub(super) fn children(
             sizes[7] =
               renderer::to_layout_unit(f32::from_bits(width), reader.pixel_ratio).max(note[0]);
           }
-          spaced.push((child, sizes, None));
+          spaced.push((child, sizes, None, None));
           sizes
         }),
         false => (cull.spaced.get(&child))
@@ -709,6 +705,7 @@ pub(super) fn children(
       };
       row_runs.push(Some((
         cull::Run {
+          block: None,
           tops: (cells.iter())
             .map(|&cell| [mirror(cell)[1] - top, mirror(cell)[3]])
             .collect(),
@@ -754,9 +751,10 @@ pub(super) fn children(
     let checking = false;
     let mut store = view.store.borrow_mut();
     let kept = &mut store.state(view.id).layout.cull.spaced;
-    for (member, sizes, item) in spaced {
+    for (member, sizes, item, block) in spaced {
       let kept = kept.entry(member).or_default();
       kept.sizes = sizes;
+      kept.block = block;
       kept.item = item.or(kept.item.take());
     }
     let mut missed = |member: usize, sizes: &[f32; 10]| {
@@ -895,7 +893,7 @@ pub(super) fn children(
     .map(|run| run.0.members.len() - 1)
     .sum();
   el.reserve(children.len() - replaced);
-  let (mut scanned, mut last_flow, mut seen, mut flowed) = (0, None, 0, false);
+  let (mut seen, mut flowed) = (0, false);
   if children.len() == flat.len() {
     for &(cut, from, to) in cuts {
       let mut at = from;
@@ -1391,31 +1389,7 @@ pub(super) fn children(
           .display()
           .is_some_and(|value| !value.is_inline())
           && !child_style.contains(Prop::INTERNAL_STATIC_INLINE);
-        // Outside a line, a box that was inline starts where a new line would.
-        let pending = if line.is_none() && !all_inline {
-          for &other in &children[scanned..index] {
-            if in_flow(doc, info, other) && !cx.floated(other) {
-              last_flow = Some(other);
-            }
-          }
-          scanned = index;
-          last_flow
-        } else {
-          None
-        };
-        let pending = pending
-          .filter(|&other| self::block(build, other))
-          .map_or(0., |other| {
-            let (_, [positive, negative], empty) =
-              adjoining(build, other, content[0], Some(container));
-            let mut units = styles.lengths[other];
-            units.container = Some(container);
-            let used = margins(build, other, &units, content[0], false, false);
-            // An empty box passes its top margin on too.
-            let used = used[2] + if empty { used[0] } else { 0. };
-            (positive + negative - used).max(0.)
-          });
-        let mut placeholder = super::super::query::static_mark(child, pending, false)
+        let mut placeholder = super::super::query::static_mark(child, false)
           .flex_shrink_0()
           .h(px(
             if block
@@ -1445,10 +1419,9 @@ pub(super) fn children(
         && !out_of_flow
         && crate::render::inline::makes_no_line(doc, styles, child)
       {
-        place!(
-          renderer::node().flex().flex_row().child(child_element),
-          None
-        );
+        let mut row = renderer::node().flex().flex_row().child(child_element);
+        row.style().collapse = renderer::Collapse::EMPTY_LINE;
+        place!(row, None);
       } else if flow && !all_inline && cx.inline_level(child) && !out_of_flow {
         let mut next = match line.take() {
           Some(open) if std::mem::take(&mut line_strut) => {

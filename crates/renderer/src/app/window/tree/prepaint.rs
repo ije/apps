@@ -628,7 +628,9 @@ impl Tree {
         if self.slots[child as usize].style.escape & Escape::OUTLINE == 0 && !self.unscrolled(child)
         {
           let [child_near, child_far] = self.far(child, scale, nested);
-          (near, far) = (near.min(child_near), far.max(child_far));
+          if child_near.x < child_far.x && child_near.y < child_far.y {
+            (near, far) = (near.min(child_near), far.max(child_far));
+          }
         }
       }
     }
@@ -764,22 +766,24 @@ impl Tree {
       {
         continue;
       }
-      // The end padding doesn't follow out-of-flow boxes.
-      let [mut near, mut far] = match child.style.escape {
-        0 => self.far(id, scale, false),
-        _ => [end - origin, start - origin],
-      };
-      if !absolute {
-        far.x += layout.margin.right.max(0.);
-        far.y += layout.margin.bottom.max(0.);
-        near.x -= layout.margin.left.max(0.);
-        near.y -= layout.margin.top.max(0.);
+      if child.style.escape == 0 {
+        let [mut near, mut far] = self.far(id, scale, false);
+        if near.x < far.x && near.y < far.y {
+          if !absolute {
+            far.x += layout.margin.right.max(0.);
+            far.y += layout.margin.bottom.max(0.);
+            near.x -= layout.margin.left.max(0.);
+            near.y -= layout.margin.top.max(0.);
+          }
+          min = min.min(origin + near);
+          max = max.max(origin + far);
+        }
       }
-      let [inner_near, inner_far] = self.far(id, scale, true);
-      far = far.max(point(inner_far.x - own[1], inner_far.y - own[2]));
-      near = near.min(point(inner_near.x + own[3], inner_near.y + own[0]));
-      min = min.min(point(origin.x + near.x, origin.y + near.y));
-      max = max.max(point(origin.x + far.x, origin.y + far.y));
+      let [near, far] = self.far(id, scale, true);
+      if near.x < far.x && near.y < far.y {
+        min = min.min(origin + point(near.x + own[3], near.y + own[0]));
+        max = max.max(origin + point(far.x - own[1], far.y - own[2]));
+      }
     }
     let axis = |reverse: bool, start: f32, end: f32, min: f32, max: f32| match reverse {
       true => end - min.min(end),
@@ -1655,7 +1659,6 @@ impl Tree {
       inset: inset(&slot.layout, scale),
       margin: margins(&slot.layout, scale),
       baselines: self.baselines(index, scale),
-      fits: slot.cold.as_ref().and_then(|cold| cold.fits),
       text: &text,
       style: &style,
       tracks: tracks.as_deref(),

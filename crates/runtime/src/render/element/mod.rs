@@ -11,9 +11,7 @@ pub(crate) mod svg;
 
 use self::create::create;
 use self::kept::{Call, Kept, Patch, Query, Read, hashed};
-use self::margin::{
-  bounded_end, definite_height, definite_line, float_side, margins, shrinks_around,
-};
+use self::margin::{definite_height, definite_line, float_side, shrinks_around};
 #[cfg(debug_assertions)]
 use self::oracle::{TRACE, check, print};
 pub(crate) use self::query::box_parent;
@@ -84,8 +82,6 @@ pub(crate) struct Build<'a> {
   pub(super) siblings: &'a RefCell<HashMap<usize, Rc<Siblings>>>,
   // The index of each child of a parent with a `<br>`.
   pub(super) breaks: &'a RefCell<rustc_hash::FxHashMap<usize, Siblings>>,
-  pub(super) walks: &'a RefCell<rustc_hash::FxHashMap<usize, Used>>,
-  pub(super) adjoins: &'a RefCell<rustc_hash::FxHashMap<usize, Sets>>,
   pub(super) blocks: &'a RefCell<rustc_hash::FxHashMap<usize, [f32; 2]>>,
   pub(super) ids: &'a Rc<super::effects::Ids>,
   pub(super) info: &'a [cull::Info],
@@ -160,23 +156,12 @@ impl<'a> Build<'a> {
     &self,
     id: usize,
     [width, _]: [f32; 2],
-    container: [f32; 2],
     dom: Option<&crate::render::PageState>,
     read: &Read,
   ) -> bool {
     let (doc, styles) = (self.doc, self.styles);
     let below = read.reader != 0;
     let now = match read.query {
-      Query::Margins => {
-        let mut units = styles.lengths[id];
-        units.container = Some(container);
-        let [top, _, bottom, _] =
-          margins(self, id, &units, width, self.flex_parent, self.grid_parent);
-        hashed((
-          [top, bottom].map(f32::to_bits),
-          bounded_end(self, id, width, Some(container)).is_some(),
-        ))
-      }
       Query::Parent(prop) => hashed(parent_style(doc, styles, id, prop)),
       Query::ParentFont => hashed(parent_font(doc, styles, id)),
       Query::BodyOverflow => hashed(margin::viewport_overflow(doc, styles, id)),
@@ -283,14 +268,6 @@ impl<'a> Build<'a> {
 
 // The place of each list item among the list items of its parent.
 pub(super) type Siblings = rustc_hash::FxHashMap<usize, usize>;
-
-pub(super) type Used = Rc<rustc_hash::FxHashMap<usize, [f32; 2]>>;
-
-pub(super) type Sets = ([f32; 2], [f32; 2], bool);
-
-pub(crate) type Adjoined = ((u64, u32, Option<[u32; 2]>), Sets);
-
-pub(crate) type Walked = ((u64, u32, [bool; 2], Option<[u32; 2]>), Used);
 
 thread_local! {
     // The reads that the box being built keeps, so each query is kept once.
@@ -419,9 +396,10 @@ pub(crate) fn element(
       let fresh = record.epoch.get() == build.epoch;
       let store = build.view.store.borrow();
       let dom = store.page_state(build.view.id);
-      record.reads.iter().all(|read| {
-        fresh && !read.query.host() || build.replay(id, containing, container, dom, read)
-      })
+      record
+        .reads
+        .iter()
+        .all(|read| fresh && !read.query.host() || build.replay(id, containing, dom, read))
     };
     #[cfg(debug_assertions)]
     assert!(
@@ -436,7 +414,7 @@ pub(crate) fn element(
           record
             .reads
             .iter()
-            .filter(|read| !build.replay(id, containing, container, dom, read))
+            .filter(|read| !build.replay(id, containing, dom, read))
             .map(|read| read.query)
             .collect::<Vec<_>>()
         )

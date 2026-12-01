@@ -1,5 +1,4 @@
 use super::super::Build;
-use super::super::margin::marker_line;
 use super::super::query::text_indent;
 use super::cx::{Cx, Frame};
 use crate::css;
@@ -143,7 +142,23 @@ pub(super) fn list_marker(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node) -> re
     };
     let mut top = padding[0];
     // Like Chrome, an inside marker before a block is in a line of its own.
-    let alone = marker_line(reader, id);
+    let alone = crate::render::layout::size::inside_marker(styles, id)
+      && cx
+        .flat
+        .iter()
+        .enumerate()
+        .find(|&(_, &child)| {
+          cx.content(child)
+            && !cx.floated(child)
+            && !crate::render::inline::makes_no_line(doc, styles, child)
+        })
+        .is_some_and(|(index, &child)| {
+          !cx.inline_level(child)
+            && !cx.cuts.iter().any(|&(cut, from, to)| {
+              from <= index && super::super::margin::edge(reader, cut, 3)
+                || to <= index && super::super::margin::edge(reader, cut, 1)
+            })
+        });
     // The marker starts the first line, so the content of that line starts after its width.
     let start = |mut el: renderer::Node, width: f32| {
       if alone {

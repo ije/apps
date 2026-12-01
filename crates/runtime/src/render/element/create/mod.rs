@@ -32,7 +32,7 @@ use self::turn::{turn, turn_corners, turn_style};
 use super::border::{bands, border_canvas, inset_shadows, shade_border};
 use super::columns::columns;
 use super::kept::{Query, Read, hashed};
-use super::margin::{definite_line, in_flow, margins, overscroll, viewport_overflow};
+use super::margin::{definite_line, in_flow, overscroll, viewport_overflow};
 use super::query::{
   backdrop, box_parent, content_editable, padding_start, positioner, row_fill, scrolled,
   starts_line,
@@ -231,11 +231,7 @@ pub(super) fn create(
       hashed(positioner),
     );
   }
-  // The margins of the boxes in a block collapse through it by the display of its parent.
-  if position.is_absolute()
-    || matches!(display, Display::Block | Display::ListItem)
-    || order.is_some() && !positioned && !flex_parent
-  {
+  if position.is_absolute() || order.is_some() && !positioned && !flex_parent {
     reader.log(Query::FlatParent, depth, hashed((parent, parent_display)));
   }
   let positioner = positioner.filter(|_| id != 0);
@@ -676,7 +672,7 @@ pub(super) fn create(
         && entry
           .reads
           .iter()
-          .all(|read| reader.replay(id, containing, container, dom, &here(read)))
+          .all(|read| reader.replay(id, containing, dom, &here(read)))
     })?;
     reads
       .borrow_mut()
@@ -877,6 +873,35 @@ pub(super) fn create(
   let boxed = overflow
     .iter()
     .any(|value| !matches!(*value, Overflow::Visible | Overflow::Clip));
+  if hit.is_none()
+    && !cull::replaced(&node.tag)
+    && !matches!(
+      node.tag.as_str(),
+      "img"
+        | "svg"
+        | "audio"
+        | "input"
+        | "button"
+        | "textarea"
+        | "select"
+        | "progress"
+        | "meter"
+        | "terminal"
+    )
+  {
+    el.style().collapse = super::margin::collapse(
+      style,
+      display,
+      !boxed
+        && id != 0
+        && !matches!(node.tag.as_str(), "html" | "fieldset")
+        && style::role(styles, id) == 0
+        && !position.is_absolute()
+        && super::margin::float_side(style).is_none()
+        && !flex_parent
+        && !grid_parent,
+    );
+  }
   let overflow = overflow.map(|value| match value {
     Overflow::Auto | Overflow::Scroll => renderer::Overflow::Scroll,
     Overflow::Hidden => renderer::Overflow::Hidden,
@@ -964,15 +989,7 @@ pub(super) fn create(
       left: px(opposite),
     };
   }
-  let mut margin = margins(build, id, &units, containing[0], flex_parent, grid_parent);
-  // The style of a box of `bounded_end` differs.
-  let bounded = super::margin::bounded_end(build, id, containing[0], units.container).is_some();
-  // Margins collapse only on the block axis.
-  reader.log(
-    Query::Margins,
-    depth,
-    hashed(([margin[0], margin[2]].map(f32::to_bits), bounded)),
-  );
+  let mut margin = units.edges(style, css::properties::MARGIN, containing[0]);
   if hit.is_none() {
     el = el
       .mt(px(margin[0]))
@@ -1054,6 +1071,9 @@ pub(super) fn create(
       .iter()
       .any(|side| matches!(side, renderer::Length::Calc(..)));
   }
+  if hit.is_none() && !grid_parent && !flex_parent && !position.is_absolute() {
+    grid::block_margins(&units, style, el.style());
+  }
   let rtl_parent = !grid_parent && reader.parent(id, Prop::DIRECTION) == Some("rtl");
   if rtl_parent && hit.is_none() {
     el.style().flow |= renderer::Flow::RTL;
@@ -1121,6 +1141,13 @@ pub(super) fn create(
     margin[2] = -below;
     if hit.is_none() {
       el = el.mt(px(margin[0])).mb(px(margin[2]));
+      if extras.generated.is_none()
+        && [1, 3]
+          .into_iter()
+          .all(|side| margin[side] == 0. && padding[side] == 0. && borders[side] == 0.)
+      {
+        el.style().collapse |= renderer::Collapse::EMPTY_LINE;
+      }
       // Like Chrome, an empty inline box with inline margins, padding or borders makes a line, so it
       // takes the line height and its baseline.
       if extras.generated.is_none()
@@ -2563,6 +2590,7 @@ pub(super) fn create(
     it.clip_margin = own.clip_margin.take();
     it.grid = own.grid.take();
     it.columns = own.columns.take();
+    it.collapse = std::mem::take(&mut own.collapse);
     it.gap = std::mem::replace(
       &mut own.gap,
       renderer::Size::new(px(0.).into(), px(0.).into()),

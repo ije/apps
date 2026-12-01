@@ -144,7 +144,7 @@ struct Slot {
   live: bool,
   free: [bool; 2],
   // Floats are in the box, or below it in blocks of its formatting context.
-  floats: bool,
+  flow_state: u8,
   // The last layout broke the lines of the box beside floats.
   banded: bool,
   // A layout beside floats emptied the cache, so the caches of the parents can still be full.
@@ -155,6 +155,11 @@ struct Slot {
 
 // The tree keeps a slot for each box, so the size of a slot is the size of the tree.
 const _: () = assert!(mem::size_of::<Slot>() <= 1080);
+
+const HAS_FLOATS: u8 = 1;
+const ADJOINING: u8 = 2;
+const THROUGH: u8 = 4;
+const MAY_BE_EMPTY: u8 = 8;
 
 type ContentSizes = (taffy::Size<Option<f32>>, [f32; 10]);
 
@@ -192,8 +197,7 @@ struct Cold {
   inputs: Option<LayoutInput>,
   // The floats that the box placed in the context of its parent when no other float reached it, from its origin.
   spill: Option<Spill>,
-  // Whether the height of a box with `Style::fits` was the bottom of its content in its last layout.
-  fits: Option<bool>,
+  margin_sets: Option<Box<[taffy::CollapsibleMarginSet; 2]>>,
   // The content height of a box with floats, and what it depends on, for one layout.
   natural: Option<(Vec<f32>, f32)>,
   // The content heights of a box with sizing functions, apart from its sized results under the same inputs.
@@ -315,7 +319,7 @@ impl Slot {
       reach: None,
       measured: taffy::Size::ZERO,
       split: None,
-      floats: false,
+      flow_state: 0,
       banded: false,
       uncached: false,
       noted: false,
@@ -389,7 +393,7 @@ impl Slot {
     (self.unscroll, self.shift, self.turned) = Default::default();
     self.origin = Point::default();
     (self.bounds, self.painted, self.exact) = Default::default();
-    self.floats = false;
+    self.flow_state = 0;
     self.banded = false;
     self.uncached = false;
     self.noted = false;
@@ -764,6 +768,27 @@ impl Tree {
     }
   }
 
+  pub fn block_margins(&self, id: impl Into<NodeKey>) -> Option<crate::BlockMargins> {
+    let slot = &self.slots[self.index(id.into())? as usize];
+    if !slot.style.spaced {
+      return None;
+    }
+    let [start, end] = slot
+      .cold
+      .as_ref()
+      .and_then(|cold| cold.margin_sets.as_deref())
+      .copied()
+      .unwrap_or([taffy::CollapsibleMarginSet::ZERO; 2]);
+    Some(crate::BlockMargins {
+      edges: [
+        start.collapse_with_margin(slot.layout.margin.top),
+        end.collapse_with_margin(slot.layout.margin.bottom),
+      ],
+      through: slot.flow_state & THROUGH != 0,
+      scale: self.measured_with.0,
+    })
+  }
+
   pub fn style_of(&self, id: impl Into<NodeKey>) -> Option<&Style> {
     Some(&self.slots[self.index(id.into())? as usize].style)
   }
@@ -1021,6 +1046,7 @@ impl Tree {
           || slot.style.baseline_source != styled.baseline_source
           || slot.style.inline != styled.inline
           || slot.style.block != styled.block
+          || slot.style.collapse != styled.collapse
           || slot.style.float_offsets != styled.float_offsets
           || slot.style.flow != styled.flow
           || slot.style.outside != styled.outside
@@ -1125,11 +1151,51 @@ impl Tree {
     });
     let floats = self.slots[index as usize].children.iter().any(|&child| {
       let child = &self.slots[index_of(child) as usize];
-      child.style.flow & Flow::FLOAT != 0 || child.floats && child.style.flow & Flow::BLOCK != 0
+      child.style.flow & Flow::FLOAT != 0
+        || child.flow_state & HAS_FLOATS != 0 && child.style.flow & Flow::BLOCK != 0
     });
+    let adjoining = slot.style.collapse & crate::Collapse::BLOCK != 0
+      && slot.children.iter().any(|&kid| {
+        let kid = &self.slots[usize::from(kid)];
+        let style = kid.taffy();
+        style.position != taffy::Position::Absolute
+          && style.display != taffy::Display::None
+          && kid.style.flow & Flow::FLOAT == 0
+          && (kid.style.collapse & crate::Collapse::STAND_IN != 0
+            || kid.flow_state & ADJOINING != 0
+              && kid.style.collapse & (crate::Collapse::START | crate::Collapse::END) != 0
+            || [style.margin.top, style.margin.bottom]
+              .into_iter()
+              .any(|margin| !margin.is_auto() && margin != taffy::LengthPercentageAuto::length(0.)))
+      });
+    let empty_inline = slot.style.collapse & crate::Collapse::EMPTY_LINE != 0;
+    let may_be_empty = empty_inline && slot.style.inline != crate::Inline::Lines
+      || (empty_inline
+        || slot.style.collapse & (crate::Collapse::START | crate::Collapse::END)
+          == (crate::Collapse::START | crate::Collapse::END))
+        && slot.measure.is_none()
+        && [
+          slot.taffy().size.height.into_raw(),
+          slot.taffy().min_size.height.into_raw(),
+        ]
+        .into_iter()
+        .all(|len| len.tag() != taffy::CompactLength::LENGTH_TAG || len.value() == 0.)
+        && slot.children.iter().all(|&kid| {
+          let kid = &self.slots[usize::from(kid)];
+          kid.style.mark.is_some()
+            || kid.style.position == Position::Absolute
+            || kid.style.display == Display::None
+            || kid.style.flow & Flow::FLOAT != 0
+            || kid.flow_state & MAY_BE_EMPTY != 0
+            || kid.style.collapse & crate::Collapse::STAND_IN != 0
+        });
     let slot = &mut self.slots[index as usize];
     (slot.free, slot.below, slot.lively) = (free, below, lively);
-    if mem::replace(&mut slot.floats, floats) != floats {
+    let state = (slot.flow_state & THROUGH)
+      | (u8::from(adjoining) * ADJOINING)
+      | (u8::from(floats) * HAS_FLOATS)
+      | (u8::from(may_be_empty) * MAY_BE_EMPTY);
+    if mem::replace(&mut slot.flow_state, state) != state {
       outer = true;
     }
     if relaid || outer {
@@ -1684,8 +1750,8 @@ fn adjust(style: &taffy::Style, basis: Option<f32>) -> taffy::Size<f32> {
   }
 }
 
-fn content_height(size: &dyn Fn(f32) -> f32, natural: f32, scale: f32) -> f32 {
-  (size(natural / scale) * 64.).round() / 64. * scale
+fn content_height(css: f32, scale: f32) -> f32 {
+  (css * 64.).round() / 64. * scale
 }
 
 fn fixed_height(style: &taffy::Style, adjustment: f32) -> Option<f32> {
@@ -1875,7 +1941,7 @@ impl LayoutTree<'_> {
       false => taffy::SizingMode::ContentSize,
     };
     // Boxes with floats measure to another height than they lay out, and floats reach the boxes after them.
-    let floating = active || self.slots[index].floats;
+    let floating = active || (self.slots[index].flow_state & HAS_FLOATS != 0);
     let outer = active.then(|| {
       (
         self.floats.clone(),
@@ -2102,7 +2168,7 @@ impl LayoutTree<'_> {
         },
       );
       // Like Chrome, in 64ths of a pixel, so the rounding errors of floats don't add up.
-      let height = content_height(size, found, scale);
+      let height = content_height(size(found / scale), scale);
       let height = height.maybe_clamp(min.height, max.height);
       inputs.known_dimensions.height = Some(height);
       inputs.known_dimensions_are_definite.height = sizing.definite;
@@ -2113,7 +2179,9 @@ impl LayoutTree<'_> {
       inputs.known_dimensions.width,
       (inputs.known_dimensions.height)
         .or((inputs.axis == taffy::RequestedAxis::Horizontal).then_some(0.)),
-    ) {
+    ) && (inputs.axis == taffy::RequestedAxis::Horizontal
+      || inputs.vertical_margins_are_collapsible == taffy::Line::FALSE)
+    {
       return LayoutOutput::from_outer_size(taffy::Size { width, height });
     }
     // Like Chrome, the height of a box with a ratio is definite, also where the parent gives it.
@@ -2142,7 +2210,10 @@ impl LayoutTree<'_> {
     {
       // Beside floats, the result depends on them. The key keeps the parent size, which percentages read.
       let index = usize::from(node);
-      if self.active || self.slots[index].floats || inputs.run_mode != RunMode::ComputeSize {
+      if self.active
+        || (self.slots[index].flow_state & HAS_FLOATS != 0)
+        || inputs.run_mode != RunMode::ComputeSize
+      {
         return self.sized(node, inputs, block);
       }
       if let Some(output) = self.slots[index].cache.get(&inputs) {
@@ -2314,6 +2385,19 @@ impl LayoutTree<'_> {
           .unwrap_or_else(|| tree.flexbox(node, inputs)),
         _ => taffy::compute_block_layout(tree, node, inputs, block),
       };
+      let slot = &tree.slots[usize::from(node)];
+      let collapse = slot.style.collapse;
+      if ((leaf || slot.style.inline == crate::Inline::Lines)
+        && slot.measure.is_none()
+        && collapse & (crate::Collapse::START | crate::Collapse::END)
+          == (crate::Collapse::START | crate::Collapse::END)
+        || collapse & crate::Collapse::EMPTY_LINE != 0)
+        && inputs.vertical_margins_are_collapsible == taffy::Line::TRUE
+        && slot.flow_state & MAY_BE_EMPTY != 0
+        && output.size.height == 0.
+      {
+        output.margins_can_collapse_through = true;
+      }
       tree.contributing = contributing;
       if tree.slots[usize::from(node)].style.columns.is_some() {
         output = tree.columns(node, inputs, output);
@@ -2387,30 +2471,19 @@ impl LayoutTree<'_> {
           taffy::compute_oof_layout(tree, node, &mut output);
         }
         output.baselines = tree.baselines(usize::from(node), &output);
-        if tree.slots[index].style.fits {
-          let calc = |value, basis| crate::style::resolve_calc(value, basis);
-          let bottom = (tree.slots[index].children.iter())
-            .map(|&child| &tree.slots[usize::from(child)])
-            .filter(|slot| {
-              let style = slot.taffy();
-              style.display != taffy::Display::None
-                && style.position != taffy::Position::Absolute
-                && slot.style.flow & Flow::FLOAT == 0
-            })
-            .map(|slot| {
-              let (style, layout) = (slot.taffy(), &slot.layout);
-              let shift = match style.position {
-                taffy::Position::Relative => {
-                  let [top, bottom] = [style.inset.top, style.inset.bottom]
-                    .map(|side| taffy::MaybeResolve::maybe_resolve(side, None, calc));
-                  top.or(bottom.map(|bottom| -bottom)).unwrap_or(0.)
-                }
-                _ => 0.,
-              };
-              layout.location.y - shift + layout.size.height + layout.margin.bottom
-            })
-            .fold(0f32, f32::max);
-          tree.slots[index].cold_mut().fits = Some((output.size.height - bottom).abs() < 0.01);
+        let slot = &mut tree.slots[index];
+        if slot.style.spaced {
+          slot.flow_state = (slot.flow_state & !THROUGH)
+            | (u8::from(output.margins_can_collapse_through) * THROUGH);
+          let edges = [output.top_margin, output.bottom_margin];
+          if edges != [taffy::CollapsibleMarginSet::ZERO; 2] {
+            **slot
+              .cold_mut()
+              .margin_sets
+              .get_or_insert_with(|| Box::new(edges)) = edges;
+          } else if let Some(cold) = &mut slot.cold {
+            cold.margin_sets = None;
+          }
         }
       }
       output
@@ -2421,7 +2494,7 @@ impl LayoutTree<'_> {
     let quiet = joined
       && self.prune_below.is_infinite()
       && !self.shaped_floats
-      && self.slots[index].floats
+      && (self.slots[index].flow_state & HAS_FLOATS != 0)
       && self
         .floats
         .iter()

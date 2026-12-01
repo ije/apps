@@ -161,6 +161,8 @@ The custom page pipeline has four stages:
 
 The runtime owns HTML and CSS behavior. The renderer owns windows and the lower-level box, text, and graphics APIs.
 
+Block layout resolves the vertical margins of the generated boxes. The box tree includes assigned slot content and omits `display: contents` wrappers. Each set of adjoining margins keeps its largest positive value and its most negative value. The renderer adds these values when it places the next box. Empty blocks can pass the set to the next sibling. The used height determines whether the last margin passes to the parent.
+
 The runtime converts grid and table styles to a `GridStyle` for the container and a `GridCell` for each item. The renderer measures the item boxes, sizes the tracks, and places the items. It keeps the placement until the template, items, or cell positions change. `Tree::tracks()` returns the used tracks. [Grid layout](../crates/renderer/src/app/window/tree/grid.rs)
 
 A grid area supplies the percentage base for its item. Plain blocks in an item can resolve percentage padding, side margins, and positioned insets during layout. In a box with a content keyword width, flex items also resolve percentage edges during layout. A flex row supplies its inner width for these measurements. For a content-box size, layout adds the padding and borders.
@@ -169,7 +171,7 @@ For an auto-height grid, percentage rows and row gaps count as `auto` during int
 
 The renderer caches intrinsic widths until the content changes, or until a new parent size changes a percentage edge. It uses these widths for content keyword sizes and width limits. Layout resolves the minimum width of a replaced flex item from its natural size when its width is a percentage.
 
-Some build inputs still depend on the containing block. Examples include percentage block margins, sticky insets, and percentages in `round()`. The runtime marks these boxes and their ancestors with `READS_BLOCK`. The first build of a grid item uses the grid content box. Later builds use the area from the last layout. A child of a box with a content keyword width uses the same rule for its parent's content box.
+Some build inputs still depend on the containing block. Examples include sticky insets and percentages in `round()`. The runtime marks these boxes and their ancestors with `READS_BLOCK`. The first build of a grid item uses the grid content box. Later builds use the area from the last layout. A child of a box with a content keyword width uses the same rule for its parent's content box.
 
 Prepaint records the tracks and item areas for CSSOM. If an area that a box read changes by more than half a pixel, the runtime rebuilds that box in the same frame. Its ancestors and descendants keep their boxes until then. Items that take all their percentages from layout can keep their boxes when their areas change. A cyclic percentage such as `text-indent` can still use the previous area where Chrome uses zero.
 

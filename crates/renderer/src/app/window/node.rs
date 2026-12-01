@@ -134,12 +134,21 @@ pub(crate) enum Content {
 /// of the leaf, so a scroll container that shows the leaf takes one of them as its scroll anchor. A leaf with `table`
 /// is an item of a table that stands for a run of its rows.
 pub struct StandIn {
+  pub block: Option<BlockMargins>,
   pub sizes: [f32; 10],
   pub room: f32,
   pub guess: [f32; 2],
   pub missed: Rc<Cell<u8>>,
   pub places: Rc<[(NodeKey, [f32; 2])]>,
   pub table: Option<Rc<TableRun>>,
+}
+
+/// Warning: the signed edge sets are in layout units at the recorded scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockMargins {
+  pub edges: [taffy::CollapsibleMarginSet; 2],
+  pub through: bool,
+  pub scale: f32,
 }
 
 /// The rows of a table that a [`StandIn`] stands for, in layout units: for each column the min-content and
@@ -153,7 +162,8 @@ pub struct TableRun {
 
 impl PartialEq for StandIn {
   fn eq(&self, other: &Self) -> bool {
-    self.sizes.map(f32::to_bits) == other.sizes.map(f32::to_bits)
+    self.block == other.block
+      && self.sizes.map(f32::to_bits) == other.sizes.map(f32::to_bits)
       && self.room.to_bits() == other.room.to_bits()
       && self.guess.map(f32::to_bits) == other.guess.map(f32::to_bits)
       && Rc::ptr_eq(&self.missed, &other.missed)
@@ -301,7 +311,6 @@ impl Chain {
       inset,
       margin,
       baselines,
-      fits,
       text,
       style,
       tracks,
@@ -319,7 +328,6 @@ impl Chain {
         inset,
         margin,
         baselines,
-        fits,
         text,
         style,
         tracks,
@@ -450,8 +458,6 @@ pub struct NodeCx<'a> {
   /// The margins of the last layout: top, right, bottom and left.
   pub margin: [Pixels; 4],
   pub baselines: [Option<Pixels>; 2],
-  /// For a box with `Style::fits`: whether its last layout gave it the height of its content, without clamps.
-  pub fits: Option<bool>,
   pub text: &'a TextStyle,
   pub style: &'a Style,
   /// The used tracks of a grid of [`Style::grid`].

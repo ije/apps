@@ -190,6 +190,47 @@ fn random_tree_changes_draw_like_full_frames() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn crossing_a_height_bound_resolves_the_last_margin_in_one_layout() {
+  let text = run_hidden(
+    r#"
+      await load('bounds.html');
+      console.log('LAYOUT_COUNTS');
+      for (const id of ['min', 'max']) {
+        for (const height of [40, 20]) {
+          console.error('CHANGE ' + id + height);
+          await run("document.getElementById('" + id + "').firstElementChild.style.height='" + height + "px'");
+          await win.webContents.capturePage();
+          const geometry = await run("(e => [e.offsetHeight, e.nextElementSibling.offsetTop - e.offsetTop - e.offsetHeight].join())(document.getElementById('" + id + "'))");
+          const open = id === 'min' ? height > 30 : height < 30;
+          const expected = open ? height + ',12' : '30,0';
+          if (geometry !== expected) fail(id + height + ' gave ' + geometry);
+        }
+      }
+    "#,
+    &[(
+      "bounds.html",
+      "<!doctype html><style>*{margin:0}section{display:flow-root}i,b{display:block}i{height:20px;margin-bottom:12px}b{height:2px}</style>\
+       <section><div id=min style='min-height:30px'><i></i></div><b></b></section>\
+       <section><div id=max style='max-height:30px'><i></i></div><b></b></section>",
+    )],
+  );
+  if cfg!(debug_assertions) {
+    for change in ["min40", "min20", "max40", "max20"] {
+      let marker = format!("CHANGE {change}");
+      let line = text
+        .lines()
+        .skip_while(|line| *line != marker)
+        .skip(1)
+        .take_while(|line| !line.starts_with("CHANGE "))
+        .find(|line| line.starts_with("LAYOUT "))
+        .unwrap_or_else(|| panic!("missing frame for {change}: {text}"));
+      assert!(line.contains(" Builds=1 Layouts=1 "), "{change}: {line}");
+    }
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn kept_boxes_build_again_when_their_parent_turns_into_contents() {
   // #w turns into `display: contents`, which changes how the margin of the paragraph collapses through #a. Debug
   // builds check each kept box against a fresh build.

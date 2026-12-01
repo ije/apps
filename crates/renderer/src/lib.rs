@@ -11,8 +11,8 @@ mod text;
 pub mod trace;
 
 pub use app::window::node::{
-  Child, Hooks, Node, NodeCx, NodeKey, StandIn, TableRun, canvas, canvas_watching, canvas_within,
-  layers, node, shared, text,
+  BlockMargins, Child, Hooks, Node, NodeCx, NodeKey, StandIn, TableRun, canvas, canvas_watching,
+  canvas_within, layers, node, shared, text,
 };
 pub use app::window::scroll::ScrollEvent;
 pub use app::window::scroll::{ScrollRef, scroll_moves};
@@ -36,6 +36,7 @@ pub use platform::{
 #[cfg(target_os = "linux")]
 pub use platform::{PREFER_X11, clipboard};
 pub use style::*;
+pub use taffy::CollapsibleMarginSet;
 pub use text::{
   AdjustMetric, Caps, Decoration, DecorationStyle, Embedding, Emphasis, FaceRules, FloatBands,
   Font, FontId, FontStyle, FontWeight, Glyph, GlyphId, Hyphen, Hyphenation, Indent, InlineEdges,

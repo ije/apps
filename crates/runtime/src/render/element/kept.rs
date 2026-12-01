@@ -5,7 +5,6 @@ use std::rc::Rc;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub(crate) enum Query {
-  Margins,
   Parent(Prop),
   ParentFont,
   FlatParent,

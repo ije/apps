@@ -136,6 +136,25 @@ pub(super) fn align(value: Option<&str>, justify: bool, rtl: bool) -> Option<ren
   )
 }
 
+pub(super) fn block_margins(
+  units: &crate::css::value::units::Lengths,
+  style: &css::properties::Style,
+  own: &mut renderer::Style,
+) {
+  for prop in [Prop::MARGIN_TOP, Prop::MARGIN_BOTTOM] {
+    if let Some(value) = style.get(prop).filter(|v| v.contains('%'))
+      && let Some(length) =
+        length(units, value, own).filter(|v| !matches!(v, renderer::Length::Px(_)))
+    {
+      if prop == Prop::MARGIN_TOP {
+        own.margin.top = length;
+      } else {
+        own.margin.bottom = length;
+      }
+    }
+  }
+}
+
 /// Percentages of the padding and margins of a grid item are of its grid area, which layout knows, and so are the
 /// ones of the padding and side margins of the boxes in it. `extra` is the padding that scroll bars add on each side.
 pub(super) fn area_edges(

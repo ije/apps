@@ -283,8 +283,8 @@ style! {
     block: bool = false,
     /// Sizes are of the content box, and layout adds the padding and borders, as with `box-sizing: content-box`.
     content_box: bool = false,
-    /// Layout finds whether the height of the box is the bottom of its content, for [`NodeCx::fits`].
-    fits: bool = false,
+    /// [`Collapse`] bits for margins in a CSS block formatting context.
+    collapse: u8 = 0,
     background: Option<Color> = None,
     border_color: Option<Color> = None,
     border_style: BorderStyle = BorderStyle::Solid,
@@ -516,8 +516,6 @@ pub struct GridTracks {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mark {
   pub key: u64,
-  /// How far below the mark the place is.
-  pub drop: Pixels,
   /// A text places the mark in a line, see `Window::place_mark`.
   pub inline: bool,
 }
@@ -731,6 +729,19 @@ impl Outside {
     *self.rows.borrow_mut() = (key, rows.clone());
     rows
   }
+}
+
+pub struct Collapse;
+
+impl Collapse {
+  pub const BLOCK: u8 = 1;
+  pub const START: u8 = 2;
+  pub const END: u8 = 4;
+  pub const TRIM_START: u8 = 8;
+  pub const TRIM_END: u8 = 16;
+  pub const STAND_IN: u8 = 32;
+  pub const EMPTY_LINE: u8 = 64;
+  pub const FIXED_END: u8 = 128;
 }
 
 pub struct Flow;

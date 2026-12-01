@@ -757,8 +757,6 @@ pub(crate) struct DomBox {
   // The padding and borders of each axis, or NaN for the ones of layout.
   pub(crate) sides: [f32; 2],
   pub(crate) margin: [f32; 4],
-  // What `bounded_end` gave the build, which layout checks.
-  pub(crate) ends: Option<bool>,
   pub(crate) parts: Option<Rc<Parts>>,
   pub(crate) shared: Option<[f32; 4]>,
   pub(crate) leading: Option<[f32; 3]>,
@@ -1192,7 +1190,7 @@ impl Hooks for DomBox {
 
   fn prepaint(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
     let parts: Vec<_> = cx.fragments().collect();
-    let (exact, unscrolled, fits) = (cx.exact, cx.unscroll, cx.fits);
+    let (exact, unscrolled) = (cx.exact, cx.unscroll);
     let (tracks, area, laid, laid_margin) = (cx.tracks, cx.area, cx.inset, cx.margin);
     let anchored = cx.style.anchored.as_deref();
     let window = &mut *cx.window;
@@ -1419,15 +1417,6 @@ impl Hooks for DomBox {
       let reread;
       let flags = {
         let mut store = view.store.borrow_mut();
-        let latest = (self.ends.is_some())
-          .then(|| {
-            store
-              .pages
-              .get(&view.id)
-              .map(|page| page.doc.nodes.latest())
-          })
-          .flatten()
-          .unwrap_or_default();
         let (doc, dom, _) = store.page_parts(view.id);
         // An item builds again for a new area, and for a new height only when it reads one.
         let tall = (dom.layout.cull.info.get(self.id))
@@ -1486,19 +1475,6 @@ impl Hooks for DomBox {
           .reaching
           .borrow_mut()
           .push(([f32::INFINITY, f32::NEG_INFINITY], self.reach));
-        // Warning: the answer can move a scroll bar that changes it back, so a box flips at most twice
-        // while the document stays the same.
-        if let (Some(ends), Some(fits)) = (self.ends, fits)
-          && ends != fits
-        {
-          let (_, flips, at) = dom.layout.ends.get(&self.id).copied().unwrap_or_default();
-          let flips = if at == latest { flips + 1 } else { 1 };
-          if flips <= 2 {
-            dom.layout.ends.insert(self.id, (fits, flips, latest));
-            dom.layout.relayout(self.id);
-            window.redraw();
-          }
-        }
         if let Some(size) = dom.layout.containers.get_mut(&self.id) {
           let inner = if self.style.get(Prop::CONTAINER_TYPE) == Some("inline-size") {
             [inner[0], size[1]]

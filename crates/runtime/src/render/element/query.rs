@@ -311,11 +311,10 @@ pub(super) fn inset_axes(style: &css::properties::Style) -> u8 {
 }
 
 // An empty box at the static place of an out-of-flow box, which layout moves there.
-pub(super) fn static_mark(key: usize, drop: f32, inline: bool) -> renderer::Node {
+pub(super) fn static_mark(key: usize, inline: bool) -> renderer::Node {
   let mut mark = renderer::node().w(px(0.)).h(px(0.));
   mark.style().mark = Some(renderer::Mark {
     key: key as u64,
-    drop: px(drop),
     inline,
   });
   mark

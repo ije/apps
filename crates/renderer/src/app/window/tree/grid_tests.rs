@@ -2136,6 +2136,7 @@ fn block_spacers_in_a_column_flex_box_that_does_not_stretch_them_answer_their_he
   let mut sizes = [f32::NAN; 10];
   (sizes[0], sizes[1], sizes[5]) = (100., 100., 50.);
   let stand = crate::StandIn {
+    block: None,
     sizes,
     room: 400.,
     guess: [100., 50.],

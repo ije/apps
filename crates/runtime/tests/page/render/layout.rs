@@ -2447,6 +2447,46 @@ fn negative_empty_and_container_margins_collapse_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn margins_follow_contents_slots_and_overflow_like_chrome() {
+  run_hidden(
+    r#"
+      await load('parents.html');
+      const check = async (change, read, expected) => {
+        const immediate = await run(change + ';' + read);
+        await win.webContents.capturePage();
+        const painted = await run(read);
+        if (immediate !== expected || painted !== expected) fail(change + ' gave ' + [immediate, painted]);
+      };
+      const flattened = "document.querySelector('section').offsetHeight";
+      for (const display of ['block', 'contents', 'block']) {
+        await check("wrapper.style.display = '" + display + "'", flattened, 60);
+      }
+      const slotted = "[para.getBoundingClientRect().top - item.getBoundingClientRect().top, item.offsetHeight].join()";
+      for (const [slot, expected] of [['normal', '0,20'], ['flex', '16,52'], ['grid', '16,52'], ['normal', '0,20']]) {
+        await check("item.slot = '" + slot + "'", slotted, expected);
+      }
+      for (const [overflow, height] of [['visible', 20], ['clip', 20], ['hidden', 52]]) {
+        await check("document.querySelector('article').style.overflow = '" + overflow + "'", "document.querySelector('article').offsetHeight", height);
+      }
+    "#,
+    &[(
+      "parents.html",
+      r#"<!doctype html><style>body{margin:0}section{display:flow-root}header,footer{height:4px}p{height:20px;margin:16px 0}</style>
+        <section><header></header><article><div id=w><p></p></div></article><footer></footer></section>
+        <div id=host><article slot=normal><p></p></article></div>
+        <script>
+        globalThis.wrapper=document.getElementById('w');
+        const host=document.getElementById('host');
+        globalThis.item=host.firstElementChild;
+        globalThis.para=item.firstElementChild;
+        host.attachShadow({mode:'open'}).innerHTML='<div><slot name="normal"></slot></div><div style="display:flex"><slot name="flex"></slot></div><div style="display:grid"><slot name="grid"></slot></div>';
+        </script>"#,
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn content_sized_max_heights_pass_the_last_margin_unless_they_cut_like_chrome() {
   let boxes = [
     "max-height:calc-size(max-content, size)",
@@ -2506,6 +2546,8 @@ fn bounded_heights_pass_the_last_margin_only_at_the_content_height_like_chrome()
     ("min-height:5px", 20., 12.),
     ("min-height:30px", 30., 0.),
     ("max-height:30px;min-height:28px", 28., 0.),
+    ("height:5px;min-height:max-content", 20., 0.),
+    ("height:60px;max-height:max-content", 20., 0.),
   ];
   let page = boxes
     .iter()
@@ -2535,26 +2577,47 @@ fn bounded_heights_pass_the_last_margin_only_at_the_content_height_like_chrome()
   }
 }
 
-// The passed margin brings a scroll bar that narrows the page, so the box cuts its content and holds the margin,
-// and then the bar goes again.
 #[test]
 #[ignore = "requires the macOS window server"]
-fn a_bounded_end_that_moves_a_scroll_bar_settles() {
+fn a_bounded_end_that_moves_a_scroll_bar_settles_like_chrome() {
   let text = "x".repeat(100);
   run_hidden(
     r#"
         await load('page.html');
+        const expected = '40,' + await run('innerHeight') + ',300';
         const state = "[document.getElementById('x').getBoundingClientRect().height, document.documentElement.scrollHeight, document.documentElement.clientWidth].join()";
-        const seen = [];
-        for (let i = 0; i < 6; i++) { await win.webContents.capturePage(); seen.push(await run(state)); }
-        if (new Set(seen.slice(2)).size !== 1) fail('flips: ' + seen.join(' '));
+        for (let i = 0; i < 6; i++) {
+          await win.webContents.capturePage();
+          const actual = await run(state);
+          if (actual !== expected) fail('capture ' + i + ': ' + actual + ' instead of ' + expected);
+        }
         "#,
     &[(
       "page.html",
       &format!(
-        "<style>::-webkit-scrollbar{{width:100px}}body{{margin:0;font:13px/20px monospace}}#x{{max-height:40px}}</style>\
+        "<!doctype html><style>::-webkit-scrollbar{{width:100px}}body{{margin:0;font:13px/20px monospace}}#x{{max-height:40px}}</style>\
                  <div style='height:200px'></div><div id=x><div style='margin-bottom:100px;word-break:break-all'>{text}</div></div>"
       ),
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn empty_border_boxes_leave_the_scroll_range_unchanged_like_chrome() {
+  run_hidden(
+    r#"await load('empty.html');
+       const sizes = await run(`(() => {
+         const pane = document.querySelector('section'), child = pane.firstElementChild;
+         return ['0px', '5px'].flatMap(width => ['0px', '5px'].map(height => {
+           Object.assign(child.style, {width, height});
+           return [pane.scrollWidth, pane.scrollHeight];
+         }));
+       })()`);
+       if (JSON.stringify(sizes) !== '[[100,100],[100,100],[100,100],[185,185]]') fail(JSON.stringify(sizes));"#,
+    &[(
+      "empty.html",
+      "<!doctype html><style>section{overflow:auto;width:100px;height:100px}i{display:block;position:relative;left:180px;top:180px}</style><section><i></i></section>",
     )],
   );
 }

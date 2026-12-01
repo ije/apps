@@ -1410,6 +1410,29 @@ fn blocks_with_margins_beside_a_float_wrap_their_lines_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn floats_use_the_origin_after_child_margins_collapse() {
+  let output = run_hidden(
+    r#"await load('origins.html');
+       console.log('HEIGHTS ' + await run("[...document.querySelectorAll('section')].map(e => e.offsetHeight).join()"));
+       const start = await run(`['clip','hidden'].map(value => {
+         const article = document.querySelector('article');
+         article.style.overflow=value;
+         return article.getBoundingClientRect().left;
+       }).join()`);
+       if (start !== '0,90') fail(start);"#,
+    &[(
+      "origins.html",
+      "<style>*{margin:0}body{font:10px/10px monospace}section{display:flow-root;width:120px}aside{float:left;width:90px;height:40px}p{margin-top:50px;overflow-wrap:anywhere}footer{clear:left;height:1px}</style>\
+       <section><aside></aside><article><p>onetwothreefourfivesix</p></article></section>\
+       <section><article><p>onetwothreefourfivesix</p><aside></aside></article><footer></footer></section>\
+       <section><aside></aside><article><p style='height:10px;margin-top:5px;clear:left'></p></article><footer></footer></section>",
+    )],
+  );
+  assert!(output.contains("HEIGHTS 70,111,51"), "{output}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn inline_boxes_go_back_into_their_lines_without_opacity() {
   let text = run_hidden(
     &format!(

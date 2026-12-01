@@ -244,12 +244,11 @@ impl Tree {
       {
         let layout = slot.layout;
         let marked = &slots[mark as usize];
-        let drop = marked.style.mark.map_or(0., |mark| mark.drop.0 * scale)
-          + if follow.below {
-            marked.layout.size.height
-          } else {
-            0.
-          };
+        let drop = if follow.below {
+          marked.layout.size.height
+        } else {
+          0.
+        };
         let mut place = point(marked.shift.x, marked.shift.y + drop);
         let mut at = mark;
         while at != parent && at != NONE {

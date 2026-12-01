@@ -90,8 +90,6 @@ pub(crate) struct ViewState {
   outs: RefCell<rustc_hash::FxHashMap<usize, element::kept::Patch>>,
   epoch: Cell<(u64, bool)>,
   reads: RefCell<Vec<element::kept::Read>>,
-  walked: RefCell<rustc_hash::FxHashMap<usize, element::Walked>>,
-  adjoined: RefCell<rustc_hash::FxHashMap<usize, element::Adjoined>>,
   kept_frame: RefCell<([f32; 4], Vec<usize>)>,
   mismatched: RefCell<[Mismatches; 2]>,
   // The queued animation frame: true when it can composite, false when it must draw the page again.
@@ -313,8 +311,6 @@ impl ViewState {
       outs: RefCell::default(),
       epoch: Cell::default(),
       reads: RefCell::default(),
-      walked: RefCell::default(),
-      adjoined: RefCell::default(),
       #[cfg(target_os = "macos")]
       canvas: Cell::default(),
       canvas_layers: Cell::default(),

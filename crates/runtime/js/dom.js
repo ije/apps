@@ -123,6 +123,10 @@
   // Like Chrome, a zoomed scroll offset is whole CSS pixels.
   const unzoom = (node, offset) => { const z = zoomOf(node); return z === 1 ? offset : Math.round(offset / z); };
   const extent = (node, axis) => {
+    if (rootElement(node)) {
+      const size = viewSize()[axis] + metric(document, 6 + axis);
+      return document.compatMode === 'BackCompat' ? Math.round(size) : Math.floor(size);
+    }
     const box = client(node), i = slot(node), z = zoomOf(node);
     const inner = box[2 + axis] - (axis && box[14] || 0);
     if (i < 0 || marks[node._id] & 2) return Math.round((inner + (i < 0 ? 0 : geometry[i + 6 + axis])) / z);
@@ -1329,7 +1333,7 @@
     get clientLeft() { return Math.round(client(this)[0] / zoomOf(this)); } get clientTop() { return Math.round(client(this)[1] / zoomOf(this)); }
     get scrollTop() { return unzoom(this, scrollOf(this, 5)); } set scrollTop(value) { scrollTo(this, null, Number(value)); }
     get scrollLeft() { return unzoom(this, scrollOf(this, 4)); } set scrollLeft(value) { scrollTo(this, Number(value), null); }
-    get scrollWidth() { return rootElement(this) ? Math.round(viewSize()[0] + metric(document, 6)) : extent(this, 0); } get scrollHeight() { return rootElement(this) ? Math.round(viewSize()[1] + metric(document, 7)) : extent(this, 1); }
+    get scrollWidth() { return extent(this, 0); } get scrollHeight() { return extent(this, 1); }
     scrollTo(left, top) { let behavior = null; if (typeof left === 'object') ({ left, top, behavior = null } = left ?? {}); scrollTo(this, left ?? null, top ?? null, behavior); }
     scroll(left, top) { this.scrollTo(left, top); }
     scrollBy(left, top) { let behavior = null; if (typeof left === 'object') ({ left, top, behavior = null } = left ?? {}); scrollTo(this, this.scrollLeft + (Number(left) || 0), this.scrollTop + (Number(top) || 0), behavior, 'by'); }

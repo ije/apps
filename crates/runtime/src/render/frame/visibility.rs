@@ -448,8 +448,6 @@ pub(super) fn forget(
     cx.view.kept.borrow_mut().remove(&id);
     cx.view.patches.borrow_mut().remove(&id);
     cx.view.outs.borrow_mut().remove(&id);
-    cx.view.walked.borrow_mut().remove(&id);
-    cx.view.adjoined.borrow_mut().remove(&id);
     cx.view.fields.borrow_mut().remove(&id);
     cx.view
       .decoding
@@ -464,8 +462,6 @@ pub(super) fn forget(
     cx.view.kept.borrow_mut().retain(|&id, _| cx.shown(id));
     cx.view.patches.borrow_mut().retain(|&id, _| cx.shown(id));
     cx.view.outs.borrow_mut().retain(|&id, _| cx.shown(id));
-    cx.view.walked.borrow_mut().retain(|&id, _| cx.shown(id));
-    cx.view.adjoined.borrow_mut().retain(|&id, _| cx.shown(id));
     cx.view.fields.borrow_mut().retain(|&id, _| cx.shown(id));
     cx.view
       .decoding

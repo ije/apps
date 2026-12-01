@@ -706,6 +706,12 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
       None if !own && el.style().size.height != renderer::Length::Auto => {}
       _ => {
         el.style().size.height = renderer::Length::Auto;
+        if style
+          .get(Prop::HEIGHT)
+          .is_some_and(|value| !css::value::auto_size(value))
+        {
+          el.style().collapse |= renderer::Collapse::FIXED_END;
+        }
         tall = Some(Box::new(size) as Box<dyn Fn(f32) -> f32>);
         // Layout knows the content height, but it stretches a flex item of auto height.
         loose |= cx.stretches(1);

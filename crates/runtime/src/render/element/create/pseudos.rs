@@ -171,6 +171,19 @@ pub(super) fn pseudo_elements(
       && (all_inline || display == Display::Inline);
     // In a column, layout places the float. In a line, it goes to its side of the first line.
     let column = !all_inline && display != Display::Inline && !flexbox;
+    decoration.style().collapse = super::super::margin::collapse(
+      pseudo,
+      own,
+      !absolute
+        && floated.is_none()
+        && !flexbox
+        && !display.is_grid()
+        && pseudo
+          .overflow()
+          .into_iter()
+          .flatten()
+          .all(|axis| matches!(axis, Overflow::Visible | Overflow::Clip)),
+    );
     if !absolute {
       decoration.style().flow = clear_bits(pseudo)
         | match floated {
@@ -228,6 +241,9 @@ pub(super) fn pseudo_elements(
           _ => decoration.ml_auto(),
         };
       }
+    }
+    if !absolute && !grid_item && !flexbox {
+      super::grid::block_margins(&pseudo_units, pseudo, decoration.style());
     }
     let pseudo_extra = if pseudo.get(Prop::BOX_SIZING) == Some("border-box") {
       [0.; 2]
@@ -749,7 +765,7 @@ pub(super) fn pseudo_elements(
         && !node.children.is_empty()
         && cx.inline_text().is_none()
       {
-        let mut placeholder = static_mark(key, 0., false).flex_shrink_0();
+        let mut placeholder = static_mark(key, false).flex_shrink_0();
         placeholder.style().align_self = Some(renderer::AlignItems::FlexStart);
         *static_anchor = Some(placeholder);
       }

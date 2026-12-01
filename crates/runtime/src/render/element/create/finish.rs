@@ -1,6 +1,6 @@
 use super::super::Build;
 use super::super::kept::{Query, Read, Shared, hashed};
-use super::super::margin::{bounded_end, clear_bits, float_side};
+use super::super::margin::{clear_bits, float_side};
 use super::super::query::{
   SKIP_FIRST, boxless, collapses, insets, padding_start, scroller, unscrolled_legend,
 };
@@ -287,8 +287,12 @@ pub(super) fn finish(
   }
   // Percent padding and margins that layout resolves give their sizes to the page from layout.
   let relative = |edges: &renderer::Edges<renderer::Length>| {
-    [edges.top, edges.right, edges.bottom, edges.left]
-      .map(|side| matches!(side, renderer::Length::Calc(..)))
+    [edges.top, edges.right, edges.bottom, edges.left].map(|side| {
+      matches!(
+        side,
+        renderer::Length::Calc(..) | renderer::Length::Fraction(_) | renderer::Length::Bound(_)
+      )
+    })
   };
   let laid = relative(&el.style_ref().padding).contains(&true);
   let laid_margin = relative(&el.style_ref().margin);
@@ -297,14 +301,6 @@ pub(super) fn finish(
     true => f32::NAN,
     false => margin[side],
   });
-  let ends = fr
-    .turn
-    .is_none()
-    .then(|| bounded_end(reader, id, containing[0], units.container))
-    .flatten();
-  if ends.is_some() && !el.style_ref().fits {
-    el.style().fits = true;
-  }
   let mut el = match &fr.turn {
     Some(turn) => {
       let mut outer = renderer::node()
@@ -462,7 +458,6 @@ pub(super) fn finish(
       }
     },
     margin: placed_margin,
-    ends,
     shared: (style::role(styles, id) == style::CELL && {
       let table = std::iter::successors(node.parent, |&parent| doc.nodes[parent].parent)
         .find(|&parent| style::table_box(style::role(styles, parent)));
@@ -606,8 +601,9 @@ pub(super) fn finish(
           && (!replaced || matches!(node.tag.as_str(), "progress" | "meter"))
           && !matches!(node.tag.as_str(), "fieldset" | "output")
           && matches!(display, Display::Block | Display::ListItem)
-          && el.style_ref().overflow.x == renderer::Overflow::Visible
-          && el.style_ref().overflow.y == renderer::Overflow::Visible
+          && [el.style_ref().overflow.x, el.style_ref().overflow.y]
+            .into_iter()
+            .all(|axis| matches!(axis, renderer::Overflow::Visible | renderer::Overflow::Clip))
           && (el.style_ref().flex_direction == renderer::FlexDirection::Column
             || el.style_ref().inline == renderer::Inline::Lines)
           && style.get(Prop::CONTAIN).is_none_or(|value| value == "none")

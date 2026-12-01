@@ -125,8 +125,6 @@ impl ViewState {
       self.patches.take();
       self.outs.take();
       self.kept_frame.take();
-      self.walked.take();
-      self.adjoined.take();
       self.svgs.take();
       self.fields.take();
       self.decoding.take();
@@ -491,8 +489,19 @@ impl ViewState {
       dom.layout.cull.resized = dom.layout.cull.frame[..2] != frame[..2];
       dom.layout.cull.enabled = dom.layout.cull.frame[2] == frame[2];
       // Warning: sizes of another pixel ratio or of old fonts are not the sizes of the boxes.
-      if dom.layout.cull.frame[2..] != frame[2..] {
+      if dom.layout.cull.frame[2] != frame[2] {
         dom.layout.cull.spaced.clear();
+      } else if dom.layout.cull.frame[3] != frame[3] {
+        dom.layout.cull.spaced.retain(|_, entry| {
+          if entry.block.is_none() {
+            return false;
+          }
+          entry.sizes.fill(f32::NAN);
+          entry.item = None;
+          entry.built = 0;
+          entry.missed.set(0);
+          true
+        });
       }
       if dom.layout.cull.resized {
         dom.layout.cull.resizing = Some(now);
@@ -613,8 +622,6 @@ impl ViewState {
       perspective: None,
       siblings: &RefCell::default(),
       breaks: &RefCell::default(),
-      walks: &RefCell::default(),
-      adjoins: &RefCell::default(),
       blocks: &RefCell::default(),
       ids: &ids,
       info: &info,

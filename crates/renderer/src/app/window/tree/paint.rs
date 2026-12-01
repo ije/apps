@@ -369,7 +369,6 @@ impl Tree {
               inset: inset(&slot.layout, scale),
               margin: margins(&slot.layout, scale),
               baselines: self.baselines(index, scale),
-              fits: None,
               text: &slot.text,
               style,
               tracks: None,

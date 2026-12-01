@@ -697,17 +697,12 @@ pub(super) fn remeasure(
   let last = dom.layout.cull.frame;
   if last[2] != cx.frame[2] {
     dom.layout.measurements.texts.clear();
-    cx.view.walked.borrow_mut().clear();
-    cx.view.adjoined.borrow_mut().clear();
   } else if last[..2] != cx.frame[..2] {
     let measured = &mut dom.layout.measurements;
-    let (mut walked, mut adjoined) = (cx.view.walked.borrow_mut(), cx.view.adjoined.borrow_mut());
     for (id, _) in
       (info.iter().enumerate()).filter(|(_, info)| info.flags & cull::READS_VIEWPORT != 0)
     {
       measured.texts.remove(&id);
-      walked.remove(&id);
-      adjoined.remove(&id);
     }
   } else if dom.layout.container_pass && !dom.styles.cache.units.is_empty() {
     // Container units change the boxes in the resized containers, and the sizes of the boxes around them.
@@ -726,11 +721,8 @@ pub(super) fn remeasure(
       }
     }
     let measured = &mut dom.layout.measurements;
-    let (mut walked, mut adjoined) = (cx.view.walked.borrow_mut(), cx.view.adjoined.borrow_mut());
     for id in &nodes {
       measured.texts.remove(id);
-      walked.remove(id);
-      adjoined.remove(id);
     }
   }
   let mut around = rustc_hash::FxHashSet::default();

@@ -774,6 +774,40 @@ fn scroll_boxes_reach_content_below_fixed_height_boxes_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn scroll_bounds_include_empty_wrappers_with_visible_children() {
+  run_hidden(
+    r#"
+      await load('empty.html');
+      const sizes = await run(`(() => {
+        const view = document.getElementById('view'), wrapper = view.firstElementChild;
+        const inner = wrapper.firstElementChild, result = [];
+        for (const [width, height, offset, css] of [
+          [0, 0, -160, 'overflow:visible'],
+          [0, 0, -160, 'overflow:hidden'],
+          [90, 0, 5, 'overflow:visible'],
+          [0, 90, -160, 'overflow-x:clip;overflow-y:visible;transform:rotate(30deg)']
+        ]) {
+          wrapper.style.cssText = css;
+          wrapper.style.width = width + 'px';
+          wrapper.style.height = height + 'px';
+          inner.style.left = inner.style.top = offset + 'px';
+          result.push([view.scrollWidth, view.scrollHeight].join('x'));
+        }
+        return result.join();
+      })()`);
+      if (sizes !== '180x180,100x100,270x203,260x258') fail(sizes);
+    "#,
+    &[(
+      "empty.html",
+      "<!doctype html><style>*{margin:0;scrollbar-width:none}#view{width:100px;height:100px;overflow:auto}\
+       #wrapper{position:relative;left:180px;top:180px;transform-origin:0 0}#inner{position:relative;width:0;height:0}\
+       #leaf{width:20px;height:18px}</style><div id=view><div id=wrapper><div id=inner><div id=leaf></div></div></div></div>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn scroll_ranges_reach_overflowing_descendants_like_chrome() {
   let text = run_hidden(
     r#"await load('page.html');
@@ -833,7 +867,7 @@ fn hits_follow_clips_in_transforms_and_containment_like_chrome() {
         await expect('contained', hits([[105, 40], [140, 40], [280, 40], [340, 40], [130, 160]]), 'a,sib,div,html,html');
         await expect('scaled', hits([[205, 135], [212, 142], [255, 160], [261, 155]]), 'sc,btn,btn,sc');
         await expect('layer', hits([[15, 240], [40, 265], [65, 240], [75, 265]]), 'in,in,in,html');
-        await expect('margin', hits([[155, 265], [195, 265], [211, 265]]), 'out,out,html');
+        await expect('margin', hits([[155, 264], [195, 264], [211, 264], [155, 265], [195, 265]]), 'out,out,html,html,html');
         "#,
     &[(
       "hits.html",

@@ -15,6 +15,7 @@ pub(crate) fn spacer(
   table: Option<(Rc<renderer::TableRun>, Rc<renderer::GridCell>)>,
 ) -> Child {
   let Run {
+    block,
     members,
     tops,
     top,
@@ -28,6 +29,7 @@ pub(crate) fn spacer(
   renderer::count!(Spacers);
   let key = renderer::NodeKey(1 << 63 | members[0] as u64);
   let stand = renderer::StandIn {
+    block,
     sizes: contents,
     room: parent.map_or(f32::NAN, |(_, width)| width),
     guess: [size, height],
@@ -64,6 +66,7 @@ pub(crate) fn spacer(
       };
       // Warning: an item that a grid gives another size lays out the boxes in it at that size.
       let resized = x.is_none()
+        || block.is_some_and(|block| block.scale != window.scale_factor())
         || match parent {
           Some((id, width)) => {
             (dom.layout.cull.widths.get(&id)).is_none_or(|now| (now[0] - width).abs() > 0.01)
@@ -172,11 +175,14 @@ pub(crate) fn spacer(
   if wrap {
     spacer = spacer.w(px(size));
   }
-  let mut spacer = spacer
-    .h(px(height))
-    .mt(px(margins[0]))
-    .mb(px(margins[1]))
-    .flex_shrink_0();
+  let mut spacer = spacer.h(px(height)).flex_shrink_0();
+  if let Some(block) = block {
+    if height == 0. || block.edges != [renderer::CollapsibleMarginSet::ZERO; 2] {
+      spacer.style().collapse = renderer::Collapse::STAND_IN;
+    }
+  } else {
+    spacer = spacer.mt(px(margins[0])).mb(px(margins[1]));
+  }
   // Like the blocks it stands for, floats don't move it, and only clearance does.
   spacer.style().flow = renderer::Flow::BLOCK | clear;
   spacer.into()

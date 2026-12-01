@@ -397,7 +397,11 @@ impl LayoutTree<'_> {
 
   // Preserve Taffy's sum order. Columns that can flex, shrink or move items must use Taffy.
   pub(super) fn stack(&mut self, node: NodeId, inputs: LayoutInput) -> Option<LayoutOutput> {
-    use taffy::{AlignContentKeyword, CompactLength, MaybeMath, MaybeResolve, ResolveOrZero};
+    use crate::Collapse;
+    use taffy::{
+      AlignContentKeyword, CollapsibleMarginSet, CompactLength, MaybeMath, MaybeResolve,
+      ResolveOrZero,
+    };
     let LayoutInput {
       known_dimensions: known,
       parent_size,
@@ -410,7 +414,44 @@ impl LayoutTree<'_> {
     let joined = mem::take(&mut self.joined);
     let index = usize::from(node);
     let calc = |value, basis| crate::style::resolve_calc(value, basis);
-    if self.slots[index].floats
+    let flags = self.slots[index].style.collapse;
+    let accepts = inputs.vertical_margins_are_collapsible;
+    let block = self.slots[index].flow_state & ADJOINING != 0
+      || self.slots[index].flow_state & MAY_BE_EMPTY != 0 && (accepts.start || accepts.end);
+    if block && known.width.is_none() && axis != taffy::RequestedAxis::Horizontal {
+      let own = self.slots[index].taffy();
+      let width = (sizing_mode == taffy::SizingMode::InherentSize)
+        .then(|| own.size.width.maybe_resolve(parent_size.width, calc))
+        .flatten()
+        .map(|w| w + super::adjust(own, parent_size.width).width)
+        .unwrap_or_else(|| {
+          self
+            .compute(
+              node,
+              LayoutInput {
+                axis: taffy::RequestedAxis::Horizontal,
+                run_mode: RunMode::ComputeSize,
+                ..inputs
+              },
+              None,
+            )
+            .size
+            .width
+        });
+      self.active = joined;
+      return Some(self.compute(
+        node,
+        LayoutInput {
+          known_dimensions: taffy::Size {
+            width: Some(width),
+            ..known
+          },
+          ..inputs
+        },
+        None,
+      ));
+    }
+    if self.slots[index].flow_state & HAS_FLOATS != 0
       && run_mode == RunMode::ComputeSize
       && axis == taffy::RequestedAxis::Both
       && known.width.is_none()
@@ -493,7 +534,7 @@ impl LayoutTree<'_> {
           .is_none())
       && self.slots[index].taffy().flex_direction == FlexDirection::Column
       && self.slots[index].style.inline != Inline::Lines
-      && (self.slots[index].floats || column())
+      && ((self.slots[index].flow_state & HAS_FLOATS != 0) || column())
     {
       use taffy::ResolveOrZero;
       let style = self.slots[index].taffy();
@@ -548,7 +589,7 @@ impl LayoutTree<'_> {
     let width = known.width?;
     let style = self.slots[index].taffy();
     // Floats lay out the same way in both passes, so the debug check compares only cached results.
-    let floating = joined || self.slots[index].floats;
+    let floating = joined || (self.slots[index].flow_state & HAS_FLOATS != 0);
     let starts = |align: Option<taffy::AlignItems>| {
       align.is_none_or(|align| {
         matches!(
@@ -563,6 +604,7 @@ impl LayoutTree<'_> {
       || style.gap.height.into_raw().tag() != CompactLength::LENGTH_TAG
       || self.slots[index].style.inline == Inline::Lines
       || !floating
+        && !block
         && (self.exact
           || style.direction != taffy::Direction::Ltr
           || style.box_sizing != taffy::BoxSizing::BorderBox
@@ -577,54 +619,57 @@ impl LayoutTree<'_> {
     };
     let content =
       |slot: &Slot| (slot.style.sizing.as_ref()).is_some_and(|sizing| sizing.width.is_some());
-    let simple = self.slots[index].children.iter().all(|&child| {
-      let slot = &self.slots[usize::from(child)];
-      let floated = slot.style.flow & Flow::FLOAT != 0;
-      let child = slot.taffy();
-      match child.position {
-        _ if floating && child.position != taffy::Position::Absolute => {
-          floated || child.box_sizing == taffy::BoxSizing::BorderBox || slot.style.sizing.is_some()
-        }
-        _ if child.display == taffy::Display::None => true,
-        taffy::Position::Absolute => {
-          let align = child.align_self.unwrap_or(style.align_items);
-          align.safety == taffy::AlignmentSafety::Default
-            && matches!(
-              align.keyword,
-              AlignItemsKeyword::Normal
-                | AlignItemsKeyword::Stretch
-                | AlignItemsKeyword::FlexStart
-                | AlignItemsKeyword::Start
-            )
-            && matches!(
-              style.justify_content.keyword(),
-              AlignContentKeyword::Normal
-                | AlignContentKeyword::Start
-                | AlignContentKeyword::FlexStart
-                | AlignContentKeyword::Stretch
-                | AlignContentKeyword::SpaceBetween
-            )
-        }
-        _ if table(slot) || content(slot) => {
-          (starts(child.align_self)
-            || child.align_self.is_some_and(|align| {
-              matches!(
+    let simple = block
+      || self.slots[index].children.iter().all(|&child| {
+        let slot = &self.slots[usize::from(child)];
+        let floated = slot.style.flow & Flow::FLOAT != 0;
+        let child = slot.taffy();
+        match child.position {
+          _ if floating && child.position != taffy::Position::Absolute => {
+            floated
+              || child.box_sizing == taffy::BoxSizing::BorderBox
+              || slot.style.sizing.is_some()
+          }
+          _ if child.display == taffy::Display::None => true,
+          taffy::Position::Absolute => {
+            let align = child.align_self.unwrap_or(style.align_items);
+            align.safety == taffy::AlignmentSafety::Default
+              && matches!(
                 align.keyword,
-                AlignItemsKeyword::FlexStart | AlignItemsKeyword::Start
+                AlignItemsKeyword::Normal
+                  | AlignItemsKeyword::Stretch
+                  | AlignItemsKeyword::FlexStart
+                  | AlignItemsKeyword::Start
               )
-            }))
-            && child.flex_basis.is_auto()
-            && plain(child)
-            && (!table(slot)
-              || (slot.style.grid.as_deref())
-                .and_then(|grid| grid.table.as_deref())
-                .is_some_and(|table| {
-                  matches!(table.height, crate::Length::Auto | crate::Length::Px(_))
-                }))
+              && matches!(
+                style.justify_content.keyword(),
+                AlignContentKeyword::Normal
+                  | AlignContentKeyword::Start
+                  | AlignContentKeyword::FlexStart
+                  | AlignContentKeyword::Stretch
+                  | AlignContentKeyword::SpaceBetween
+              )
+          }
+          _ if table(slot) || content(slot) => {
+            (starts(child.align_self)
+              || child.align_self.is_some_and(|align| {
+                matches!(
+                  align.keyword,
+                  AlignItemsKeyword::FlexStart | AlignItemsKeyword::Start
+                )
+              }))
+              && child.flex_basis.is_auto()
+              && plain(child)
+              && (!table(slot)
+                || (slot.style.grid.as_deref())
+                  .and_then(|grid| grid.table.as_deref())
+                  .is_some_and(|table| {
+                    matches!(table.height, crate::Length::Auto | crate::Length::Px(_))
+                  }))
+          }
+          _ => starts(child.align_self) && child.flex_basis.is_auto() && plain(child),
         }
-        _ => starts(child.align_self) && child.flex_basis.is_auto() && plain(child),
-      }
-    });
+      });
     if !simple {
       return None;
     }
@@ -656,7 +701,7 @@ impl LayoutTree<'_> {
     };
     let ratio = style
       .aspect_ratio
-      .filter(|_| floating && styled.is_none())
+      .filter(|_| (floating || block) && styled.is_none())
       .map(|ratio| (width - adjust.width) / ratio + adjust.height);
     let fixed = known.height.or(definite.or(styled).or(ratio).maybe_max(pb));
     let main = inset.top + inset.bottom;
@@ -664,8 +709,8 @@ impl LayoutTree<'_> {
     // The items of a flex column with a fixed height get definite heights, which this path doesn't give, so
     // percent heights in them need flexbox.
     if run_mode == RunMode::ComputeSize
-      && (fixed.is_some() && !floating || axis == taffy::RequestedAxis::Horizontal)
-      || width.maybe_clamp(min.width, max.width) != width && !floating
+      && (fixed.is_some() && !floating && !block || axis == taffy::RequestedAxis::Horizontal)
+      || width.maybe_clamp(min.width, max.width) != width && !floating && !block
       || fixed.is_some()
         && !floating
         && !self.slots[index].style.block
@@ -709,6 +754,20 @@ impl LayoutTree<'_> {
       style.align_items,
     );
     let perform = run_mode == RunMode::PerformLayout;
+    let open_start = block && accepts.start && flags & Collapse::START != 0 && inset.top == 0.;
+    let open_end = block
+      && accepts.end
+      && flags & Collapse::END != 0
+      && inset.bottom == 0.
+      && (style.size.height.is_auto()
+        || (self.slots[index].style.sizing.as_ref()).is_some_and(|sizing| sizing.height.is_some()))
+      && style.aspect_ratio.is_none();
+    let trim_start = flags & Collapse::TRIM_START != 0;
+    let trim_end = flags & Collapse::TRIM_END != 0;
+    let mut leading = true;
+    let mut cleared_empty = false;
+    let mut pending = CollapsibleMarginSet::ZERO;
+    let mut leading_margin = CollapsibleMarginSet::ZERO;
     let mut total = inset.top;
     let mut float_group = None;
     let (mut items, mut hypothetical, mut contents, mut grows, mut shrinks) =
@@ -716,7 +775,11 @@ impl LayoutTree<'_> {
     let mut first = None;
     // `plain` keeps percent heights out of the other columns.
     let tall = fixed
-      .filter(|_| floating)
+      .filter(|_| {
+        floating
+          || block
+            && (styled.is_some() || ratio.is_some() || inputs.known_dimensions_are_definite.height)
+      })
       .map(|height| (height - main).max(0.));
     // The offsets of a relatively positioned box.
     let shift = |offsets: taffy::Rect<taffy::LengthPercentageAuto>| {
@@ -737,6 +800,16 @@ impl LayoutTree<'_> {
         continue;
       }
       let mut margin = style.margin.resolve_or_zero(Some(inner), calc);
+      if block {
+        for (used, length) in [
+          (&mut margin.top, style.margin.top),
+          (&mut margin.bottom, style.margin.bottom),
+        ] {
+          if *used != 0. && length.into_raw().tag() != CompactLength::LENGTH_TAG {
+            *used = crate::geometry::to_layout_unit(*used, 1.);
+          }
+        }
+      }
       let (offsets, sized_by, self_align) = (style.inset, style.size.width, style.align_self);
       let [auto_left, auto_right] = [style.margin.left.is_auto(), style.margin.right.is_auto()];
       let padding = style.padding.resolve_or_zero(Some(inner), calc);
@@ -761,6 +834,7 @@ impl LayoutTree<'_> {
         style.flex_shrink,
         style.size.height.into_raw(),
       );
+      let collapse_child = block && self.slots[usize::from(child)].style.flow & Flow::FLOAT == 0;
       let input = |run_mode, axis, width: Option<f32>, space| LayoutInput {
         run_mode,
         sizing_mode: taffy::SizingMode::InherentSize,
@@ -781,7 +855,11 @@ impl LayoutTree<'_> {
           width: space,
           height: taffy::AvailableSpace::MaxContent,
         },
-        vertical_margins_are_collapsible: taffy::Line::FALSE,
+        vertical_margins_are_collapsible: if collapse_child {
+          taffy::Line::TRUE
+        } else {
+          taffy::Line::FALSE
+        },
       };
       let (run, requested) = if perform {
         (RunMode::PerformLayout, taffy::RequestedAxis::Both)
@@ -796,7 +874,7 @@ impl LayoutTree<'_> {
           taffy::AvailableSpace::Definite(width),
         )
       };
-      let bits = if floating {
+      let bits = if floating || block {
         self.slots[usize::from(child)].style.flow
       } else {
         0
@@ -839,7 +917,13 @@ impl LayoutTree<'_> {
           width + margin.left + margin.right,
           output.size.height + margin.top + margin.bottom,
         ];
-        let flow_top = origin[1] + total;
+        let flow_top = origin[1]
+          + total
+          + if block && !(leading && (open_start || trim_start)) {
+            pending.resolve()
+          } else {
+            0.
+          };
         if flow_top >= self.ceiling {
           self
             .floats
@@ -931,7 +1015,22 @@ impl LayoutTree<'_> {
       }
       let margins = margin.top + margin.bottom;
       let offset = if items == 0 { 0. } else { gap };
-      let mut top = total + offset + margin.top;
+      let mark = block && self.slots[usize::from(child)].style.mark.is_some();
+      let adjoining = pending.collapse_with_margin(margin.top);
+      let leading_open = leading && (open_start || trim_start);
+      let mut top = total
+        + offset
+        + if block {
+          if mark {
+            pending.resolve()
+          } else if leading_open {
+            0.
+          } else {
+            adjoining.resolve()
+          }
+        } else {
+          margin.top
+        };
       let mut left = inset.left + margin.left;
       let mut width = width;
       let mut drop = 0.;
@@ -941,7 +1040,7 @@ impl LayoutTree<'_> {
       let keyword = content(&self.slots[usize::from(child)]);
       let content = keyword && !table(&self.slots[usize::from(child)]);
       let mut fit = None;
-      if floating
+      if (floating || block)
         && (content
           || sized_by.is_sizing_keyword()
           || sized_by.is_auto()
@@ -974,7 +1073,7 @@ impl LayoutTree<'_> {
           }
         };
       }
-      if keyword && !(floating && content) {
+      if keyword && !((floating || block) && content) {
         let room = (line - margin.left - margin.right).max(0.);
         let probe = input(
           RunMode::ComputeSize,
@@ -984,7 +1083,75 @@ impl LayoutTree<'_> {
         );
         width = self.compute(child, probe, None).size.width;
       }
-      let output = if floating {
+      let child_slot = &self.slots[usize::from(child)];
+      let mut before_floats = None;
+      if block
+        && !leading_open
+        && bits & Flow::BLOCK != 0
+        && child_slot.style.collapse & Collapse::START != 0
+        && child_slot.flow_state & ADJOINING != 0
+        && (child_slot.flow_state & HAS_FLOATS != 0 || !self.floats.is_empty())
+      {
+        // Warning: lines wrap at the block's final position, and outgoing floats keep that same origin.
+        let outer = (
+          mem::take(&mut self.floats),
+          self.origin,
+          self.ceiling,
+          self.reach,
+          self.prune_below,
+          self.shaped_floats,
+        );
+        (
+          self.origin,
+          self.ceiling,
+          self.reach,
+          self.prune_below,
+          self.shaped_floats,
+        ) = (
+          [0.; 2],
+          f32::NEG_INFINITY,
+          f32::NEG_INFINITY,
+          f32::INFINITY,
+          false,
+        );
+        self.active = true;
+        let before = self
+          .compute(
+            child,
+            LayoutInput {
+              axis: taffy::RequestedAxis::Vertical,
+              run_mode: RunMode::ComputeSize,
+              ..sized(width)
+            },
+            None,
+          )
+          .top_margin;
+        (
+          self.floats,
+          self.origin,
+          self.ceiling,
+          self.reach,
+          self.prune_below,
+          self.shaped_floats,
+        ) = outer;
+        let predicted = total + adjoining.collapse_with_set(before).resolve();
+        if predicted != top && !self.floats.is_empty() {
+          before_floats = Some((
+            self.floats.clone(),
+            self.ceiling,
+            self.reach,
+            self.shaped_floats,
+            predicted,
+          ));
+        }
+        top = predicted;
+      }
+      let clear = if floating && bits & (Flow::CLEAR_LEFT | Flow::CLEAR_RIGHT) != 0 {
+        self.cleared(bits) - origin[1]
+      } else {
+        f32::NEG_INFINITY
+      };
+      let mut output = if floating || block {
         let slot = &self.slots[usize::from(child)];
         let (measured, lines) = (slot.measure.is_some(), slot.style.inline == Inline::Lines);
         // A line box of one paragraph, maybe with absolute boxes like the inline-blocks of its lines.
@@ -1000,19 +1167,17 @@ impl LayoutTree<'_> {
             let only = &self.slots[usize::from(only)];
             only.measure.is_some() && only.style.flow & Flow::FLOAT == 0
           });
-        if bits & (Flow::CLEAR_LEFT | Flow::CLEAR_RIGHT) != 0 {
-          let clear = self.cleared(bits) - origin[1];
-          if clear > top {
-            (drop, top) = (clear - top, clear);
-          }
+        if clear > top {
+          (drop, top) = (clear - top, clear);
         }
         let y = origin[1] + top;
-        if y >= self.ceiling {
+        if floating && y >= self.ceiling {
           self
             .floats
             .retain(|float| float.rect[3] > y.min(self.prune_below));
         }
-        let beside = !self.floats.is_empty()
+        let beside = floating
+          && !self.floats.is_empty()
           && (y <= self.prune_below || self.floats.iter().any(|float| float.rect[3] > y));
         // `plain` keeps auto margins and other alignments out of the other columns.
         let share = |free: f32| match (auto_left, auto_right, align) {
@@ -1029,7 +1194,7 @@ impl LayoutTree<'_> {
           margin.left += shift;
         }
         if bits & Flow::BLOCK != 0
-          && (slot.floats || beside)
+          && ((slot.flow_state & HAS_FLOATS != 0) || beside)
           && (measured || leaf.is_some() || !lines)
         {
           if measured || leaf.is_some() {
@@ -1104,7 +1269,8 @@ impl LayoutTree<'_> {
                 };
                 let [min, max] = [style.min_size.height, style.max_size.height]
                   .map(|size| size.maybe_resolve(tall, calc).maybe_add(add));
-                height = content_height(size, height, self.scale).maybe_clamp(min, max);
+                height =
+                  content_height(size(height / self.scale), self.scale).maybe_clamp(min, max);
               }
               let size = taffy::Size { width, height };
               let mut output = finish(size, border, contain, first);
@@ -1206,12 +1372,60 @@ impl LayoutTree<'_> {
       } else {
         self.compute(child, sized(width), None)
       };
+      if let Some((floats, ceiling, reach, shaped, predicted)) = before_floats {
+        let y = clear.max(total + adjoining.collapse_with_set(output.top_margin).resolve());
+        if y != clear.max(predicted) {
+          // Warning: clearance on the first child can hold its margin inside the block.
+          (self.floats, self.ceiling, self.reach, self.shaped_floats) =
+            (floats, ceiling, reach, shaped);
+          self.origin = [origin[0] + left, origin[1] + y];
+          self.active = true;
+          output = self.compute(child, sized(width), None);
+          self.origin = origin;
+        }
+      }
       let height = output.size.height;
       if table(&self.slots[usize::from(child)]) {
         width = width.max(output.size.width);
       }
+      if block && !mark {
+        let start = output.top_margin.collapse_with_margin(margin.top);
+        let end = output.bottom_margin.collapse_with_margin(margin.bottom);
+        let before = pending.collapse_with_set(start);
+        let natural = total + if leading_open { 0. } else { before.resolve() };
+        let clearance = clear.is_finite()
+          && (clear > natural || output.margins_can_collapse_through && clear > total);
+        top = if clearance {
+          clear.max(natural)
+        } else {
+          natural + drop
+        };
+        if leading && !clearance && open_start && !trim_start {
+          leading_margin = leading_margin.collapse_with_set(start);
+          if output.margins_can_collapse_through {
+            leading_margin = leading_margin.collapse_with_set(end);
+          }
+        }
+        if output.margins_can_collapse_through && !clearance {
+          pending = before.collapse_with_set(end);
+        } else {
+          leading = false;
+          total = top + height;
+          cleared_empty = clearance && output.margins_can_collapse_through;
+          if cleared_empty {
+            total -= start.resolve();
+            pending = start.collapse_with_set(end);
+          } else {
+            pending = end;
+          }
+        }
+      }
       // Taffy's content sizes take a fixed height even below the padding, which the box itself doesn't.
-      if !floating && styled.tag() == CompactLength::LENGTH_TAG && styled.value() != height {
+      if !floating
+        && !block
+        && styled.tag() == CompactLength::LENGTH_TAG
+        && styled.value() != height
+      {
         return None;
       }
       if perform {
@@ -1219,7 +1433,7 @@ impl LayoutTree<'_> {
         layout.size = taffy::Size { width, height };
         layout.location = taffy::Point { x: left, y: top };
         // `plain` keeps insets out of the other columns.
-        if floating {
+        if floating || block {
           let [x, y] = shift(offsets);
           (layout.location.x, layout.location.y) = (left + x, top + y);
         }
@@ -1241,6 +1455,10 @@ impl LayoutTree<'_> {
           );
         }
       }
+      if block {
+        items += usize::from(!mark);
+        continue;
+      }
       total += offset + margins + height + drop;
       hypothetical += height + margins + drop;
       contents += drop;
@@ -1252,6 +1470,13 @@ impl LayoutTree<'_> {
       grows |= grow > 0.;
       shrinks |= shrink > 0.;
       items += 1;
+    }
+    if block {
+      contents = total - inset.top;
+      if !(trim_end || open_end && !cleared_empty || leading && (open_start || trim_start)) {
+        contents += pending.resolve();
+      }
+      hypothetical = contents;
     }
     self.prune_below = outer_prune;
     if let Some((floats, outer, ceiling, low, shaped)) = context {
@@ -1269,7 +1494,7 @@ impl LayoutTree<'_> {
         self.shaped_floats,
       ) = (floats, outer, ceiling, low, shaped);
     }
-    let gaps = if items <= 1 {
+    let gaps = if items <= 1 || block {
       0.
     } else {
       gap * (items - 1) as f32
@@ -1296,19 +1521,49 @@ impl LayoutTree<'_> {
         | AlignContentKeyword::FlexStart
         | AlignContentKeyword::Stretch
     );
-    if free != 0. && (!packed || free > 0. && grows || free < 0. && shrinks) && !floating {
+    if free != 0. && (!packed || free > 0. && grows || free < 0. && shrinks) && !floating && !block
+    {
       return None;
     }
+    let natural = contents.max(0.) + main;
+    let same_height = (outer - natural).abs() < 0.01
+      || self.slots[index]
+        .style
+        .sizing
+        .as_ref()
+        .is_some_and(|sizing| sizing.height.is_some())
+        && outer == content_height(natural / self.scale, self.scale);
+    let end_margin =
+      if open_end && !trim_end && !cleared_empty && flags & Collapse::FIXED_END == 0 && same_height
+      {
+        pending
+      } else {
+        CollapsibleMarginSet::ZERO
+      };
+    let through = block
+      && accepts.start
+      && accepts.end
+      && flags & (Collapse::START | Collapse::END) == Collapse::START | Collapse::END
+      && main == 0.
+      && outer == 0.
+      && leading
+      && !trim_start
+      && !trim_end;
     if !perform {
       let width = if axis == taffy::RequestedAxis::Vertical {
         0.
       } else {
         width.max(cross)
       };
-      return Some(LayoutOutput::from_outer_size(taffy::Size {
-        width,
-        height: outer,
-      }));
+      return Some(LayoutOutput {
+        top_margin: leading_margin,
+        bottom_margin: end_margin,
+        margins_can_collapse_through: through,
+        ..LayoutOutput::from_outer_size(taffy::Size {
+          width,
+          height: outer,
+        })
+      });
     }
     let size = taffy::Size {
       width: width.max(cross),
@@ -1370,6 +1625,9 @@ impl LayoutTree<'_> {
     }
     let mut output = finish(size, border, contain, first);
     output.oof_candidates = candidates;
+    output.top_margin = leading_margin;
+    output.bottom_margin = end_margin;
+    output.margins_can_collapse_through = through;
     Some(output)
   }
 
@@ -2070,10 +2328,11 @@ impl LayoutTree<'_> {
       let size = taffy::Size { width, height }
         .maybe_clamp(least, most)
         .maybe_max(edges.map(Some));
-      let output = LayoutOutput {
-        margins_can_collapse_through: size.height == 0. && edges.height == 0.,
-        ..LayoutOutput::from_outer_size(size)
-      };
+      let mut output = LayoutOutput::from_outer_size(size);
+      if let Some(block) = stand.block {
+        [output.top_margin, output.bottom_margin] = block.edges;
+        output.margins_can_collapse_through = block.through;
+      }
       // Warning: the content of a measured box reaches the scroll range, and the boxes that a spacer stands for can
       // be wider than the spacer.
       if inputs.run_mode == RunMode::PerformLayout {
@@ -2132,7 +2391,7 @@ impl LayoutTree<'_> {
             && slot.style.sizing.is_none()
             && slot.style.grid.is_none()
             && slot.style.turn.is_none()
-            && !slot.floats
+            && slot.flow_state & HAS_FLOATS == 0
             && !slot.held
             && !slot.style.relative
             && slot.taffy().aspect_ratio.is_none();

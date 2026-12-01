@@ -373,6 +373,7 @@ pub(crate) struct Cull {
 // of an item, stay here.
 #[derive(Default)]
 pub(crate) struct Spaced {
+  pub(crate) block: Option<renderer::BlockMargins>,
   pub(crate) sizes: [f32; 10],
   pub(crate) item: Option<Rc<Item>>,
   pub(crate) missed: Rc<std::cell::Cell<u8>>,
@@ -440,6 +441,7 @@ impl Zone {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Run {
+  pub(crate) block: Option<renderer::BlockMargins>,
   pub(crate) members: Vec<usize>,
   pub(crate) tops: Vec<[f32; 2]>,
   pub(crate) top: f32,
@@ -776,7 +778,7 @@ pub(crate) fn member(
 pub(crate) fn plan(
   children: &[usize],
   shown: impl Fn(usize) -> bool,
-  mut member: impl FnMut(usize) -> Option<([f32; 4], [f32; 2], u8)>,
+  mut member: impl FnMut(usize) -> Option<([f32; 4], [f32; 2], u8, Option<renderer::BlockMargins>)>,
   gap: f32,
 ) -> (Vec<usize>, Vec<Option<Run>>) {
   let mut slots = vec![0; children.len()];
@@ -786,24 +788,50 @@ pub(crate) fn plan(
     if !shown(index) {
       continue;
     }
-    let Some(([_, y, width, height], margins, clear)) = member(child) else {
+    let Some(([_, y, width, height], margins, clear, block)) = member(child) else {
       open = false;
       continue;
     };
     // A cleared block starts a run, so the spacer of the run can place it below floats.
     match runs.last_mut().and_then(Option::as_mut).filter(|run| {
-      open
-        && clear == 0
-        && (y - run.top - run.height - run.margins[1] - gap - margins[0]).abs() <= 0.5
+      if !open || clear != 0 {
+        return false;
+      }
+      let space = match (run.block, block) {
+        // Warning: the position of a leading empty block depends on the margins before the run.
+        (Some(last), Some(next))
+          if !last.through
+            && last.scale == next.scale
+            && y >= run.top
+            && (next.through || y + height >= run.top + run.height) =>
+        {
+          last.edges[1].collapse_with_set(next.edges[0]).resolve() / last.scale
+        }
+        (None, None) => run.margins[1] + margins[0],
+        _ => return false,
+      };
+      (y - run.top - run.height - gap - space).abs() <= 0.5
     }) {
       Some(run) => {
         run.members.push(child);
         run.tops.push([y - run.top, height]);
-        run.height = y + height - run.top;
+        if !block.is_some_and(|block| block.through) {
+          run.height = y + height - run.top;
+        }
         run.width = run.width.max(width);
         run.margins[1] = margins[1];
+        if let (Some(run), Some(next)) = (&mut run.block, block) {
+          run.edges[1] = if next.through {
+            run.edges[1]
+              .collapse_with_set(next.edges[0])
+              .collapse_with_set(next.edges[1])
+          } else {
+            next.edges[1]
+          };
+        }
       }
       None => runs.push(Some(Run {
+        block,
         members: vec![child],
         tops: vec![[0., height]],
         top: y,
@@ -871,6 +899,7 @@ pub(crate) fn lines(
         run.height = bottom - run.top;
       }
       None => runs.push(Some(Run {
+        block: None,
         tops: ids.clone().map(|_| [0., bottom - top]).collect(),
         members: ids.collect(),
         top,
@@ -1378,7 +1407,7 @@ mod tests {
           .get(&child)
           .copied()
           .filter(|_| child != 7)
-          .map(|bounds| (bounds, [0.; 2], 0))
+          .map(|bounds| (bounds, [0.; 2], 0, None))
       },
       4.,
     );
@@ -1386,6 +1415,7 @@ mod tests {
     let run =
       |members: Vec<usize>, tops: Vec<[f32; 2]>, top: f32, height: f32, width: f32, margins| {
         Some(Run {
+          block: None,
           members,
           tops,
           top,
@@ -1432,7 +1462,7 @@ mod tests {
       |child| {
         spaced
           .get(&child)
-          .map(|&(bounds, margins)| (bounds, margins, 0))
+          .map(|&(bounds, margins)| (bounds, margins, 0, None))
       },
       4.,
     );
@@ -1453,6 +1483,39 @@ mod tests {
     );
     let (slots, runs) = plan(&children, |_| true, |_| None, 0.);
     assert_eq!((slots, runs), (vec![0; 8], Vec::new()));
+  }
+
+  #[test]
+  fn block_runs_keep_signed_edges_across_empty_boxes() {
+    use renderer::{BlockMargins, CollapsibleMarginSet};
+    let edge = |a, b| CollapsibleMarginSet::from_margin(a).collapse_with_margin(b);
+    let blocks = [
+      (997., 0., edge(4., 0.), edge(2., -1.), true),
+      (1000., 20., edge(8., -2.), edge(32., -10.), false),
+      (1030., 20., edge(18., -22.), edge(5., -1.), false),
+      (1054., 0., edge(2., 0.), edge(3., 0.), true),
+      (1054., 10., edge(3., 0.), edge(6., 0.), false),
+    ];
+    let (slots, runs) = plan(
+      &[0, 1, 2, 3, 4],
+      |_| true,
+      |i| {
+        let (y, h, start, end, through) = blocks[i];
+        let block = BlockMargins {
+          edges: [start, end],
+          through,
+          scale: 1.,
+        };
+        Some(([0., y, 100., h], [0.; 2], 0, Some(block)))
+      },
+      0.,
+    );
+    assert_eq!(slots, [1, 2, 2, 2, 2]);
+    let run = runs[1].as_ref().unwrap();
+    assert_eq!(run.block.unwrap().edges, [blocks[1].2, blocks[4].3]);
+    assert_eq!(run.height, 64.);
+    assert_eq!(run.tops[2], [54., 0.]);
+    assert!(runs[0].as_ref().unwrap().block.unwrap().through);
   }
 
   #[test]
