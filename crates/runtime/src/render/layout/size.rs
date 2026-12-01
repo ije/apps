@@ -89,7 +89,7 @@ pub(crate) fn keyword_content(
       _ => match css::value::calc_size(value) {
         Some((basis, size)) => {
           let basis = keyword_content(basis, units, [min, max], space, auto, base, sides)?;
-          let basis = format!("({}px)", basis + sides);
+          let basis = format!("({}px)", (basis + sides) / units.font.zoom);
           let size = css::value::with_size(size, &basis);
           units.resolve(&format!("calc({size})"), base)? - sides
         }

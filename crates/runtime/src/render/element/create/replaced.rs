@@ -181,14 +181,8 @@ pub(super) fn replaced(
     if image.is_none() && natural_ratio.is_some() {
       let mut sized = renderer::node().size_full();
       sized.style().aspect_ratio = *natural_ratio;
-      if let Some(natural) = natural.filter(|_| {
-        reader.grid_parent
-          || reader.flex_parent
-          || style
-            .get(Prop::WIDTH)
-            .is_some_and(|value| value.contains('%'))
-      }) {
-        sized = natural_measure(sized, natural, style);
+      if let Some(natural) = *natural {
+        sized = natural_measure(cx, sized, natural.map(|side| side * units.font.zoom));
       }
       el = el.child(sized);
     } else if natural.is_none() && !sizeless {
@@ -299,15 +293,24 @@ pub(super) fn paint_broken_icon(
   window.draw_image(bounds, bounds, px(0.), image, false);
 }
 
-/// Gives the box of the content of a replaced grid or flex item its natural size as its content sizes, for a width
-/// that its box doesn't fix. Warning: in other boxes, layout resolves a percent width against the room of a box that
-/// shrinks to fit, so the natural size there would make such a box as wide as its room. As in Chrome, a percentage
-/// width or max-width makes its min-content width 0.
 pub(super) fn natural_measure(
+  cx: &Cx<'_>,
   mut node: renderer::Node,
   [width, height]: [f32; 2],
-  style: &crate::css::properties::Style,
 ) -> renderer::Node {
+  let style = cx.style;
+  if !cx.reader.grid_parent
+    && !cx.reader.flex_parent
+    && ![Prop::WIDTH, Prop::MIN_WIDTH, Prop::MAX_WIDTH]
+      .into_iter()
+      .any(|prop| {
+        style.get(prop).is_some_and(|value| {
+          css::value::content_size(value) || prop == Prop::WIDTH && value.contains('%')
+        })
+      })
+  {
+    return node;
+  }
   let least = match [Prop::WIDTH, Prop::MAX_WIDTH]
     .into_iter()
     .any(|prop| style.get(prop).is_some_and(|value| value.contains('%')))

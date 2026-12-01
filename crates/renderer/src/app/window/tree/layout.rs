@@ -68,6 +68,8 @@ impl Tree {
         let Some(limits) = &sizing.width_limits else {
           continue;
         };
+        let style = slot.taffy();
+        let height = fixed_height(style, adjust(style, None).height);
         let old = mem::take(&mut slot.cache);
         tree.contributing = true;
         let widths = [
@@ -79,6 +81,10 @@ impl Tree {
             run_mode: RunMode::ComputeSize,
             sizing_mode: taffy::SizingMode::ContentSize,
             axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size {
+              width: None,
+              height,
+            },
             available_space: taffy::Size {
               width,
               height: taffy::AvailableSpace::MaxContent,

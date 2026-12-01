@@ -1605,6 +1605,15 @@ fn adjust(style: &taffy::Style, basis: Option<f32>) -> taffy::Size<f32> {
   }
 }
 
+fn fixed_height(style: &taffy::Style, adjustment: f32) -> Option<f32> {
+  use taffy::MaybeResolve;
+  style
+    .size
+    .height
+    .maybe_resolve(None, crate::style::resolve_calc)
+    .map(|height| height + adjustment)
+}
+
 fn plain(child: &taffy::Style) -> bool {
   use taffy::CompactLength;
   child.box_sizing == taffy::BoxSizing::BorderBox
@@ -1876,13 +1885,14 @@ impl LayoutTree<'_> {
       && inputs.known_dimensions.width.is_none()
       && !(content_size && inputs.available_space.width == taffy::AvailableSpace::MinContent)
     {
-      // Like Chrome, the content widths don't depend on the room or the height, and a change in the box or a new
-      // parent size, which only the own edges of a relative box read, makes them stale.
+      // Warning: the edges of a relative box make its content widths depend on its parent size.
       let key = match self.slots[index].style.relative {
         true => inputs.parent_size,
         false => taffy::Size::NONE,
       };
-      let known = (self.slots[index].taffy().aspect_ratio).and(inputs.known_dimensions.height);
+      let style = self.slots[index].taffy();
+      let known = style.aspect_ratio.and(inputs.known_dimensions.height);
+      let height = known.or_else(|| fixed_height(style, adjust.height));
       let slot = &mut self.slots[index];
       if !mem::replace(&mut slot.contents, true)
         || (slot.cold_mut().contents.as_ref()).is_none_or(|kept| kept.0 != key)
@@ -1909,7 +1919,7 @@ impl LayoutTree<'_> {
             axis: taffy::RequestedAxis::Horizontal,
             known_dimensions: taffy::Size {
               width: None,
-              height: known,
+              height,
             },
             available_space: taffy::Size {
               width: space,

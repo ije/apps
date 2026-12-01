@@ -2140,6 +2140,27 @@ fn fixed_floats_lay_out_their_content_alone() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn image_width_keywords_use_the_natural_size_and_definite_height_like_chrome() {
+  let (text, rects) = picture_rects(
+    "images.html",
+    "<body style='margin:0'><style>.w{width:320px;line-height:0}</style>\
+     <div class=w><img id=a width=40 height=20 style='width:calc-size(auto,size * 2)'><img id=b width=40 height=20 style='max-width:min-content'></div>\
+     <div class=w><img id=c src='PICTURE' height=20 style='width:calc-size(auto,size * 2)'><img id=d src='PICTURE' style='height:20px;width:10px;min-width:max-content'></div>\
+     <div class=w><img id=e width=40 height=20 style='zoom:2;width:100px;max-width:min-content'></div></body>",
+  );
+  for (id, size) in [
+    ("a", "80,20"),
+    ("b", "40,20"),
+    ("c", "50,20"),
+    ("d", "25,20"),
+    ("e", "80,40"),
+  ] {
+    assert!(rects[id].ends_with(&format!(",{size}")), "{id}: {text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn replaced_elements_and_controls_keep_their_natural_size_as_blocks() {
   let (text, rects) = picture_rects(
     "blocks.html",

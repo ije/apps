@@ -2140,14 +2140,8 @@ pub(super) fn create(
         ),
       });
     image.style().aspect_ratio = natural_ratio;
-    if let Some(natural) = natural.filter(|_| {
-      grid_parent
-        || flex_parent
-        || style
-          .get(Prop::WIDTH)
-          .is_some_and(|value| value.contains('%'))
-    }) {
-      image = natural_measure(image, natural, style);
+    if let Some(natural) = natural {
+      image = natural_measure(&cx, image, natural);
     }
     if !cropped {
       image.style().corner_radii = renderer::Radii {
