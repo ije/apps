@@ -416,7 +416,7 @@ fn paragraphs_with_inline_boxes_shrink_to_fit_like_chrome() {
 fn mixed_text_balances_across_grid_item_columns_like_chrome() {
   let (text, rects) = picture_rects(
     "columns.html",
-    "<style>body{margin:0;display:grid;font:18px Helvetica;grid-template-columns:220px}p{margin:0;columns:2}</style>\
+    "<body class=w><style>body{margin:0;display:grid;font:18px Helvetica;grid-template-columns:220px}p{margin:0;columns:2}</style>\
      <p id=mixed>one two <span style='text-emphasis:dot'>three</span> four five six seven <span id=last>eight</span></p>\
      <p id=marked style='text-emphasis:dot'>one two three four five six seven eight</p>",
   );
