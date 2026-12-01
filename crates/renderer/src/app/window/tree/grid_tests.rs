@@ -1271,6 +1271,18 @@ fn table_rows_take_the_height_of_their_row() {
 }
 
 #[test]
+fn table_rows_past_4096_have_their_own_tracks() {
+  let mut style = columns(Vec::new(), Vec::new());
+  style.table = Some(Box::new(GridTable {
+    rows: (0..5000).map(|row| ([row, 1], px(10.))).collect(),
+    ..GridTable::default()
+  }));
+  let tree = laid_out(grid(style).child(spanned(2, 4999, 1, [1, 1])), 400.);
+  assert_eq!(tracks(&tree)[1].len(), 5000);
+  assert_eq!(place(&tree, 2)[1], 49990.);
+}
+
+#[test]
 fn table_rows_without_cells_are_rows_of_the_grid() {
   let mut style = columns(vec![fixed(50.); 2], Vec::new());
   style.table = Some(Box::new(GridTable {

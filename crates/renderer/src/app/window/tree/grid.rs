@@ -1423,12 +1423,14 @@ impl LayoutTree<'_> {
             span[0] = end.saturating_sub(at[0]).max(1);
           }
         }
-        let mut count = [0, lanes.len().min(4096)];
-        for (at, (_, span)) in at_of.iter().zip(placed.iter()) {
-          for axis in 0..2 {
-            count[axis] = count[axis].max(at[axis] + span[axis]).min(4096);
-          }
-        }
+        let columns = at_of
+          .iter()
+          .zip(placed.iter())
+          .map(|(at, (_, span))| at[0] + span[0])
+          .max()
+          .unwrap_or(0)
+          .min(4096);
+        let count = [columns, lanes.len()];
         cells.clear();
         cells.extend((at_of.iter().zip(placed.iter()).zip(items.iter())).map(
           |((at, (_, span)), item)| match item.flags & GridItem::CAPTION {
@@ -1641,6 +1643,7 @@ impl LayoutTree<'_> {
     for axis in 0..2 {
       let count = match shared[axis] {
         Some(_) => explicit[axis],
+        None if table.is_some() && axis == 1 => count[axis],
         None => count[axis].min(4096),
       };
       let (auto, base) = (&grid.axes[axis].auto, available[axis]);

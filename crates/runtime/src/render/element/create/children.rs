@@ -605,6 +605,7 @@ pub(super) fn children(
       let mut end = start;
       while (rows.get(end)).is_some_and(|row| {
         row.3
+          && end - start < usize::from(u16::MAX)
           && row.1 == rows[start].1
           && row.0 == rows[start].0 + end - start
           && (end == start || next(rows[end - 1].2[0].0, row.2[0].0))
