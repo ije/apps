@@ -512,6 +512,7 @@ impl ViewState {
     let zone = dom.layout.cull.enabled.then(|| {
       let moved = dom.layout.cull.scrolled.get(&0).copied().unwrap_or(0.);
       Rc::new(cull::Zone {
+        reshaped: false,
         top: moved,
         bottom: height + moved,
         clips: Vec::new(),

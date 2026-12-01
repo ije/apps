@@ -158,7 +158,8 @@ pub(super) fn create(
     // Columns move boxes away from their flow, and a spacer for a box could not break between columns.
     zone: zone
       .as_ref()
-      .filter(|_| info[id].flags & (cull::CHANGED | cull::MOVES_CONTENT) == 0)
+      .filter(|_| info[id].flags & cull::MOVES_CONTENT == 0)
+      .filter(|_| info[id].flags & cull::CHANGED == 0 || matches!(display, "block" | "flow-root"))
       .filter(|_| !multicol)
       // The contents of a box that skips them at times keep no spacers: their records could outlive a skip.
       .filter(|_| {
@@ -168,17 +169,26 @@ pub(super) fn create(
             .is_none_or(|value| value == "visible")
       })
       .and_then(|zone| {
+        let reshaped = zone.reshaped || info[id].flags & cull::CHANGED != 0;
         if style
           .get(Prop::OVERFLOW_Y)
           .is_none_or(|value| value == "visible")
         {
-          return Some(zone.clone());
+          return Some(if reshaped == zone.reshaped {
+            zone.clone()
+          } else {
+            Rc::new(cull::Zone {
+              reshaped,
+              ..(**zone).clone()
+            })
+          });
         }
         let store = view.store.borrow();
         let dom = store.page_state(view.id)?;
         let rect = *dom.geometry.mirror.get(&id)?;
         let moved = dom.layout.cull.scrolled.get(&id).copied().unwrap_or(0.);
         Some(Rc::new(cull::Zone {
+          reshaped,
           top: zone.top.max(rect[1]) + moved,
           bottom: zone.bottom.min(rect[1] + rect[3]) + moved,
           clips: zone.clips.iter().copied().chain([id]).collect(),

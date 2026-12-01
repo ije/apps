@@ -417,7 +417,9 @@ impl Cull {
   }
 }
 
+#[derive(Clone)]
 pub(crate) struct Zone {
+  pub(crate) reshaped: bool,
   pub(crate) top: f32,
   pub(crate) bottom: f32,
   pub(crate) clips: Vec<usize>,
@@ -1183,6 +1185,7 @@ mod tests {
   #[test]
   fn members_are_unchanged_solid_boxes_out_of_view() {
     let zone = Zone {
+      reshaped: false,
       top: 0.,
       bottom: 600.,
       clips: Vec::new(),
@@ -1215,13 +1218,7 @@ mod tests {
     assert!(member(viewport, 7, below, false).is_some());
     let resized = Zone {
       resized: true,
-      ..Zone {
-        top: 0.,
-        bottom: 600.,
-        clips: Vec::new(),
-        resized: false,
-        since: u64::MAX,
-      }
+      ..zone.clone()
     };
     let bounds = Some(&below);
     assert!(
@@ -1315,6 +1312,7 @@ mod tests {
       );
     }
     let scrolled = Zone {
+      reshaped: false,
       top: 2000.,
       bottom: 2400.,
       clips: vec![3],

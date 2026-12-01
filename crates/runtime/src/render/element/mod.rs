@@ -389,7 +389,7 @@ pub(crate) fn element(
     if !record.culled
       && !build.grid_parent
       && float_side(&build.styles.values[id]).is_none()
-      && let Some(zone) = &build.zone
+      && let Some(zone) = build.zone.as_ref().filter(|zone| !zone.reshaped)
     {
       let margin = build.styles.lengths[id].viewport[1];
       let reach = build.view.reach.borrow().get(id).copied();

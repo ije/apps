@@ -252,7 +252,9 @@ pub(super) fn children(
   } else {
     Reach::Plain
   };
-  let stack = build.zone.clone().filter(|_| stacks);
+  // Warning: only table row runs verify their column widths after an ancestor changes shape.
+  let stable_zone = build.zone.as_ref().filter(|zone| !zone.reshaped);
+  let stack = stable_zone.cloned().filter(|_| stacks);
   #[cfg(debug_assertions)]
   let checked = build
     .checking
@@ -421,7 +423,7 @@ pub(super) fn children(
   let tracks = [Prop::GRID_TEMPLATE_COLUMNS, Prop::GRID_TEMPLATE_ROWS];
   if build.grid_parent
     && !table
-    && let Some(zone) = &build.zone
+    && let Some(zone) = stable_zone
     && !(tracks.iter()).any(|&prop| style.get(prop).is_some_and(|v| v.starts_with("subgrid")))
     && ![Prop::ALIGN_ITEMS, Prop::JUSTIFY_ITEMS]
       .iter()
@@ -510,16 +512,23 @@ pub(super) fn children(
   // kept of their cells, so only rows that share no cell with other rows qualify, and not the first and last rows,
   // which give the table its baselines, nor cells with a percent width, a min width or a scroll.
   let mut row_runs = Vec::new();
-  let mut row_members: Vec<(usize, usize)> = Vec::new();
+  let mut row_slots = Vec::new();
   // A table with cells that no layout placed yet builds again after its layout, so its far rows can stand in.
-  let mut waits = false;
-  if build.grid_parent
+  let auto_table = build.grid_parent
     && table
     && style.get(Prop::TABLE_LAYOUT) != Some("fixed")
-    && style.get(Prop::BORDER_COLLAPSE) != Some("collapse")
+    && style.get(Prop::BORDER_COLLAPSE) != Some("collapse");
+  let mut waits = auto_table && !build.tree.contains(id);
+  if auto_table
+    && let Some(zone) = &build.zone
+    && let Some(table) = el
+      .style()
+      .grid
+      .as_ref()
+      .and_then(|grid| grid.table.as_ref())
     && let Some(dom) = view.store.borrow().page_state(view.id)
   {
-    let order = style::table_rows(doc, styles, id);
+    let order = &table.rows;
     let (key, cull) = (renderer::NodeKey::from(id), &dom.layout.cull);
     let (mut at, mut from, mut plain, mut waiting) = (0, 0, true, false);
     // For each row: its index, its group, its cells with what the table kept of them, and whether it is far.
@@ -534,7 +543,7 @@ pub(super) fn children(
         continue;
       }
       plain &= spans == [1, 1];
-      while order.get(at).is_some_and(|part| part[0] != row as usize) {
+      while order.get(at).is_some_and(|(part, _)| part[0] != row) {
         at += 1;
       }
       if rows.last().is_none_or(|last| last.0 != at) {
@@ -543,21 +552,30 @@ pub(super) fn children(
         rows.push((at, group, Vec::new(), far));
       }
       let value = &styles.values[child];
-      let fits = (build.zone.as_ref())
-        .and_then(|zone| {
-          let placed = cull.placed.get(child).copied().unwrap_or_default();
-          let mirror = dom.geometry.mirror.get(&child);
-          cull::member(info[child], placed, mirror, zone, units.viewport[1], false)
-        })
+      let placed = cull.placed.get(child).copied().unwrap_or_default();
+      let revision = cull::revision(info[child]);
+      waiting |= placed.0 != revision;
+      let fits = rows.last().unwrap().3
+        && cull::member(
+          info[child],
+          placed,
+          dom.geometry.mirror.get(&child),
+          zone,
+          units.viewport[1],
+          false,
+        )
         .is_some()
         && info[child].flags & cull::READS_BLOCK == 0
         && !cull.woke.contains(&child)
         && value.get(Prop::WIDTH).is_none_or(|v| !v.contains('%'))
         && value.get(Prop::MIN_WIDTH).is_none_or(|v| v == "auto")
         && (value.get(Prop::OVERFLOW_X)).is_none_or(|v| matches!(v, "visible" | "clip"));
-      let column = rows.last().map_or(0, |row| row.2.len());
+      if !fits {
+        rows.last_mut().unwrap().3 = false;
+        continue;
+      }
+      let column = rows.last().unwrap().2.len();
       // Warning: a record holds for the revision of the cell that it was made for, not for a cell of another page.
-      let revision = cull::revision(info[child]);
       let note = match build.tree.contains(child) {
         true => (build
           .tree
@@ -584,9 +602,11 @@ pub(super) fn children(
       }
       .filter(|note| [0, 1, 3, 6].iter().all(|&at| !note[at].is_nan()));
       let last = rows.last_mut().unwrap();
-      last.3 &= fits && note.is_some();
-      waiting |= (cull.placed.get(child)).is_none_or(|placed| placed.0 != revision);
-      last.2.push((child, note.unwrap_or([f32::NAN; 10])));
+      if let Some(note) = note {
+        last.2.push((index, note));
+      } else {
+        last.3 = false;
+      }
     }
     if let Some(last) = rows.last_mut() {
       last.3 = false;
@@ -609,7 +629,7 @@ pub(super) fn children(
           && end - start < usize::from(u16::MAX)
           && row.1 == rows[start].1
           && row.0 == rows[start].0 + end - start
-          && (end == start || next(rows[end - 1].2[0].0, row.2[0].0))
+          && (end == start || next(children[rows[end - 1].2[0].0], children[row.2[0].0]))
       }) {
         end += 1;
       }
@@ -648,9 +668,16 @@ pub(super) fn children(
       if !same {
         continue;
       }
+      if row_slots.is_empty() {
+        row_slots.resize(children.len(), 0);
+      }
       let cells: Vec<usize> = run
         .iter()
-        .flat_map(|row| row.2.iter().map(|kept| kept.0))
+        .flat_map(|row| &row.2)
+        .map(|&(index, _)| {
+          row_slots[index] = row_runs.len() + 1;
+          children[index]
+        })
         .collect();
       let [left, top, ..] = mirror(cells[0]);
       let [x, bottom] = cells.iter().fold([left, top], |[left, bottom], &cell| {
@@ -671,14 +698,13 @@ pub(super) fn children(
           ],
         ],
         flags: 0,
-        table: order[run[0].0].map(|node| node as u32),
+        table: order[run[0].0].0,
         width: renderer::CellWidth::Auto,
       };
       let record = renderer::TableRun {
         columns,
         heights: run.iter().map(|row| row.2[0].1[6]).collect(),
       };
-      row_members.extend(cells.iter().map(|&cell| (cell, row_runs.len())));
       row_runs.push(Some((
         cull::Run {
           tops: (cells.iter())
@@ -698,8 +724,7 @@ pub(super) fn children(
         Rc::default(),
       )));
     }
-    row_members.sort_unstable_by_key(|member| member.0);
-    waits = waiting;
+    waits |= waiting;
   }
   // The debug check of a kept table adds the watcher of the build that it keeps.
   #[cfg(debug_assertions)]
@@ -783,9 +808,13 @@ pub(super) fn children(
         None => {}
       }
     }
-    row_members.retain(|member| row_runs[member.1].is_some());
+    for slot in &mut row_slots {
+      if *slot != 0 && row_runs[*slot - 1].is_none() {
+        *slot = 0;
+      }
+    }
     // A grid that builds again in each frame, like one around an animation, keeps the spacers of its far items.
-    if !checking && let Some(zone) = &build.zone {
+    if !checking && let Some(zone) = stable_zone {
       for (child, far) in &mut far {
         let Some((run, item, _, _, same)) = far else {
           continue;
@@ -806,7 +835,7 @@ pub(super) fn children(
     }
   }
   // Only a box that confines can hold boxes whose changes don't reach it.
-  if build.zone.is_some() {
+  if stable_zone.is_some() || !row_slots.is_empty() {
     let confines = |child: &usize| info[*child].flags & cull::CONFINES != 0;
     let mut set = view.culled.borrow_mut();
     for child in children.iter().filter(|child| confines(child)) {
@@ -822,7 +851,12 @@ pub(super) fn children(
       );
     }
     set.extend(far.iter().map(|far| far.0).filter(confines));
-    set.extend(row_members.iter().map(|member| member.0).filter(confines));
+    set.extend(
+      children
+        .iter()
+        .zip(&row_slots)
+        .filter_map(|(child, &slot)| (slot != 0 && confines(child)).then_some(*child)),
+    );
   }
   macro_rules! place {
     ($element:expr, $child:expr) => {{
@@ -852,7 +886,12 @@ pub(super) fn children(
     && style
       .get(Prop::TEXT_WRAP)
       .is_none_or(|value| !value.contains("nowrap"));
-  el.reserve(children.len());
+  let replaced: usize = row_runs
+    .iter()
+    .flatten()
+    .map(|run| run.0.members.len() - 1)
+    .sum();
+  el.reserve(children.len() - replaced);
   let (mut scanned, mut last_flow, mut seen, mut flowed) = (0, None, 0, false);
   if children.len() == flat.len() {
     for &(cut, from, to) in cuts {
@@ -1133,8 +1172,8 @@ pub(super) fn children(
         }
         continue;
       }
-      if let Ok(at) = row_members.binary_search_by_key(&child, |member| member.0) {
-        if let Some((run, x, table, missed)) = row_runs[row_members[at].1].take()
+      if let Some(&slot) = row_slots.get(index).filter(|&&slot| slot != 0) {
+        if let Some((run, x, table, missed)) = row_runs[slot - 1].take()
           && let Some(zone) = &build.zone
         {
           culls.set(culls.get() + 1);

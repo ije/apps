@@ -781,8 +781,8 @@ fn far_table_rows_stand_in_for_their_cells_and_keep_the_columns_and_rows() {
     .collect();
   let page = |script: &str| {
     format!(
-      "<style>body{{margin:0;font:14px sans-serif}}td{{padding:2px 4px}}</style><body><table id=t \
-       style='border-spacing:5px 3px'><tbody>{rows}</tbody></table><script>{script}</script></body>"
+      "<style>body{{margin:0;font:14px sans-serif}}td{{padding:2px 4px}}</style><body><div id=w style='width:1200px'><table id=t \
+       style='border-spacing:5px 3px'><tbody>{rows}</tbody></table></div><script>{script}</script></body>"
     )
   };
   let wide = "document.getElementById('c250_1').textContent = 'a much longer far text that widens its column'";
@@ -795,6 +795,7 @@ fn far_table_rows_stand_in_for_their_cells_and_keep_the_columns_and_rows() {
             await step('settle', () => {{}});
             console.log('LAYOUT_COUNTS');
             await step('near', () => run("document.getElementById('c1_1').textContent = 'near'"));
+            await step('resize', () => run("document.getElementById('w').style.width='1100px';0"));
             await step('far', () => run({wide:?}));
             await step('back', () => run("document.getElementById('c1_1').textContent = 'word '.repeat(3)"));
             console.log('CHANGED ' + await read());
@@ -847,11 +848,13 @@ fn far_table_rows_stand_in_for_their_cells_and_keep_the_columns_and_rows() {
       })
       .sum();
     assert!(spacers > 0, "{text}");
-    let elements = sum("near", "Elements");
-    assert!(
-      elements > 0 && elements < 600,
-      "far cells are visited: {elements}"
-    );
+    for step in ["near", "resize"] {
+      let elements = sum(step, "Elements");
+      assert!(
+        elements > 0 && elements < 600,
+        "{step} visits {elements} elements"
+      );
+    }
   }
 }
 
