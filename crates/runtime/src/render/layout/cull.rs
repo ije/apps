@@ -255,9 +255,9 @@ pub(crate) fn reads_block(style: &css::properties::Style) -> bool {
           | Prop::MIN_HEIGHT
           | Prop::MAX_HEIGHT
           | Prop::FLEX_BASIS
-      ) && ["content", "calc-size", "stretch", "-webkit-fill"]
-        .iter()
-        .any(|keyword| value.contains(keyword))
+      ) && (value.starts_with("calc-size(")
+        || matches!(value.as_ref(), "stretch" | "-webkit-fill-available")
+        || matches!(prop, Prop::MIN_WIDTH | Prop::MAX_WIDTH) && value.as_ref() == "fit-content")
       // Warning: the build resolves percentages in pixels in math functions other than `calc()`, and other than
       // `min()`, `max()` and `clamp()` of sizes.
       || {
@@ -974,13 +974,15 @@ mod tests {
        <div id=l style='--w:50%;background:linear-gradient(red 10%, blue)'></div>\
        <div id=m style='border-radius:calc(10% + 1px)'></div><div id=n style='border-radius:10%'></div>\
        <div id=o style='width:round(down, 68%, 10px)'></div><div id=p style='width:min(50%, 100px)'></div>\
-       <div id=q style='position:absolute;left:max(10%, 5px)'></div><div id=r style='position:absolute;left:calc(10% + 5px)'></div>",
+       <div id=q style='position:absolute;left:max(10%, 5px)'></div><div id=r style='position:absolute;left:calc(10% + 5px)'></div>\
+       <div id=s style='min-width:min-content;max-width:max-content;height:fit-content'></div>\
+       <div id=t style='min-width:fit-content'></div><div id=u style='width:calc-size(max-content, size + 10%)'></div>",
     );
     for (name, reads) in [
       ("a", false),
       ("b", true),
       ("c", true),
-      ("d", true),
+      ("d", false),
       ("e", true),
       ("f", false),
       ("g", true),
@@ -995,6 +997,9 @@ mod tests {
       ("p", false),
       ("q", true),
       ("r", false),
+      ("s", false),
+      ("t", true),
+      ("u", true),
     ] {
       let node = id(name);
       let flags = super::flags(

@@ -163,7 +163,9 @@ The runtime owns HTML and CSS behavior. The renderer owns windows and the lower-
 
 The runtime converts grid and table styles to a `GridStyle` for the container and a `GridCell` for each item. The renderer measures the item boxes, sizes the tracks, and places the items. It keeps the placement until the template, items, or cell positions change. `Tree::tracks()` returns the used tracks. [Grid layout](../crates/renderer/src/app/window/tree/grid.rs)
 
-A grid area supplies the percentage base for its item. Plain blocks in an item can resolve percentage padding, side margins, and positioned insets during layout. In a box with a content keyword width, flex items also resolve percentage edges during layout. A flex row supplies its inner width for these measurements. For a content-box size, layout adds the padding and borders. For an auto-height grid, percentage rows and row gaps count as `auto` during intrinsic measurement. Their final sizes use the grid height.
+A grid area supplies the percentage base for its item. Plain blocks in an item can resolve percentage padding, side margins, and positioned insets during layout. In a box with a content keyword width, flex items also resolve percentage edges during layout. A flex row supplies its inner width for these measurements. For a content-box size, layout adds the padding and borders.
+
+For an auto-height grid, percentage rows and row gaps count as `auto` during intrinsic measurement. Their final sizes use the grid height.
 
 The renderer caches intrinsic widths until the content changes, or until a new parent size changes a percentage edge. It uses these widths for content keyword sizes and width limits. Layout resolves the minimum width of a replaced flex item from its natural size when its width is a percentage.
 
