@@ -1496,15 +1496,16 @@ impl Hooks for DomBox {
             window.redraw();
           }
         }
-        if let Some(&[old, height]) = dom.layout.containers.get(&self.id)
-          && (old - inner[0]).abs() > 0.5
-        {
-          let inner = match self.style.get(Prop::CONTAINER_TYPE) == Some("inline-size") {
-            true => [inner[0], height],
-            false => inner,
+        if let Some(size) = dom.layout.containers.get_mut(&self.id) {
+          let inner = if self.style.get(Prop::CONTAINER_TYPE) == Some("inline-size") {
+            [inner[0], size[1]]
+          } else {
+            inner
           };
-          dom.layout.containers.insert(self.id, inner);
-          window.redraw();
+          if *size != inner {
+            *size = inner;
+            dom.layout.containers_changed = true;
+          }
         }
         flags
       };

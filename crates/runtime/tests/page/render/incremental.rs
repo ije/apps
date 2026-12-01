@@ -307,6 +307,47 @@ fn grid_items_build_again_only_when_they_read_a_new_area_or_window_height() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn a_resized_grid_container_builds_again_when_its_query_changes() {
+  let page = "<body style='margin:0'><style>#g{display:grid;width:400px;grid-template-columns:1fr 30px;grid-template-rows:80px}\
+       #c{container-type:size}#v{width:90px;height:10px}@container(width < 190px){#v{width:30px}}\
+       @container(height < 60px){#v{height:20px}}</style><div id=g><div id=c><div id=v></div></div></div>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+          console.log('LAYOUT_COUNTS');
+          await load('grid.html');
+          await step('same', () => run("document.getElementById('g').style.width = '220px'"));
+          const size = () => run("(() => {{const v = document.getElementById('v'); return [v.offsetWidth,v.offsetHeight].join()}})()");
+          if (await size() !== '90,10') fail('unchanged queries ' + await size());
+          await step('width', () => run("document.getElementById('g').style.width = '219.75px'"));
+          if (await size() !== '30,10') fail('width query ' + await size());
+          await step('height', () => run("document.getElementById('g').style.gridTemplateRows = '40px'"));
+          if (await size() !== '30,20') fail('height query ' + await size());
+          "#
+    ),
+    &[("grid.html", page)],
+  );
+  if cfg!(debug_assertions) {
+    let same = text
+      .split_once("STEP same")
+      .unwrap()
+      .1
+      .split_once("DONE same")
+      .unwrap()
+      .0;
+    let mut frames = same
+      .lines()
+      .filter(|line| line.starts_with("LAYOUT "))
+      .peekable();
+    assert!(
+      frames.peek().is_some() && frames.all(|line| line.starts_with("LAYOUT Passes=1 Settles=0 ")),
+      "{same}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn grid_items_keep_their_boxes_when_only_an_unread_area_height_changes() {
   let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=g style='display:grid;grid-template-columns:1fr 1fr;width:400px'>\
        <div id=p style='container-type:inline-size'><div id=pc style='width:fit-content'>fit</div>\

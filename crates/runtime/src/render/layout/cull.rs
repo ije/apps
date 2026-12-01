@@ -280,10 +280,6 @@ pub(crate) fn reads_block(style: &css::properties::Style) -> bool {
     && style
       .get(Prop::ASPECT_RATIO)
       .is_some_and(|value| value != "auto")
-    // A new size container takes the size of its containing block for its queries.
-    || style
-      .get(Prop::CONTAINER_TYPE)
-      .is_some_and(|value| matches!(value, "size" | "inline-size"))
     || [Prop::COLUMN_COUNT, Prop::COLUMN_WIDTH]
       .into_iter()
       .any(|prop| style.get(prop).is_some_and(|value| value != "auto"))
@@ -1057,7 +1053,7 @@ mod tests {
       ("c", UNCULLABLE | OUT_OF_FLOW),
       ("d", OUT_OF_FLOW | HIDDEN),
       ("e", UNCULLABLE | PINNED | PLAIN_BLOCK),
-      ("f", UNCULLABLE | PINNED | PLAIN_BLOCK | READS_BLOCK),
+      ("f", UNCULLABLE | PINNED | PLAIN_BLOCK),
       ("s", UNCULLABLE | PLAIN_BLOCK),
       ("t", PLAIN_BLOCK),
       ("g", UNCULLABLE | PINNED),

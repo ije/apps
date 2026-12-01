@@ -204,6 +204,11 @@ pub(super) fn node(
           && let Some(page) = store.pages.get_mut(&data.id)
         {
           let dom = &mut page.state;
+          if std::mem::take(&mut dom.layout.containers_changed) && dom.update_containers(&page.doc)
+          {
+            dom.layout.container_pass = true;
+            window.redraw();
+          }
           dom.geometry.prepainted(dom.pixel_ratio);
           dom.geometry.page_bars = space;
           if snap::update(&page.doc, dom) {

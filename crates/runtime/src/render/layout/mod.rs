@@ -70,6 +70,7 @@ pub struct Layout {
   // box from the border box of the element in layout, its size, then the padding plus border of each side.
   pub pseudo_boxes: rustc_hash::FxHashMap<usize, [f32; 8]>,
   pub(in crate::render) container_pass: bool,
+  pub(in crate::render) containers_changed: bool,
   pub(crate) anchors: crate::render::frame::anchor::Anchors,
   pub(in crate::render) blocks: rustc_hash::FxHashMap<usize, renderer::Rect<renderer::Pixels>>,
   pub(crate) cull: cull::Cull,
