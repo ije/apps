@@ -1071,10 +1071,11 @@ pub(super) fn computed(
           return value;
         };
         let axis = usize::from(name == "grid-template-rows");
+        let units = 64. * state.pixel_ratio.max(1.);
         let mut used = tracks.0[axis].iter().map(|&track| {
           format!(
             "{}px",
-            css::value::tokens::number(f64::from((track * 64.).round() / (64. * zoom)))
+            css::value::tokens::number(f64::from((track * units).round() / (units * zoom)))
           )
         });
         // `repeat()` gives its tracks and names as many times as it repeats: its count, or the repetitions of
