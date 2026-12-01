@@ -2164,6 +2164,28 @@ fn mixed_baselines_size_wrapped_and_single_flex_lines_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn percent_sized_images_keep_their_natural_size_out_of_scroll_extents() {
+  let text = run_hidden(
+    r#"
+      await load('image.html');
+      console.log('EXTENTS ' + await run(`[240, 160].map(width => {
+        const img = document.querySelector('img');
+        img.parentElement.style.width = width + 'px';
+        const rect = img.getBoundingClientRect();
+        return [rect.width, rect.height, document.documentElement.scrollHeight].join('/');
+      }).join(',')`));
+    "#,
+    &[(
+      "image.html",
+      "<body style='margin:0'><div style='height:310px'></div><div style='display:flex;width:240px'>\
+       <img width=200 height=100 style='width:50%;height:auto'><div style='flex:1'>x</div></div>",
+    )],
+  );
+  assert!(text.contains("EXTENTS 120/60/370,80/40/350"), "{text}");
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn image_width_keywords_use_the_natural_size_and_definite_height_like_chrome() {
   let (text, rects) = picture_rects(
     "images.html",

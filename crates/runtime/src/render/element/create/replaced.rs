@@ -326,7 +326,11 @@ pub(super) fn natural_measure(
       let min = available.width == renderer::AvailableSpace::MinContent;
       let side = known.width.unwrap_or_else(|| match known.height {
         Some(tall) if height > 0. && !(min && least == 0.) => px(f32::from(tall) * width / height),
-        _ => px(if min { least } else { width }),
+        _ => match available.width {
+          renderer::AvailableSpace::MinContent => px(least),
+          renderer::AvailableSpace::MaxContent => px(width),
+          renderer::AvailableSpace::Definite(room) => px(width.min(room.0)),
+        },
       });
       let tall = known.height.unwrap_or(match width > 0. {
         true => px(f32::from(side) * height / width),
