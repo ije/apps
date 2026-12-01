@@ -455,6 +455,32 @@ fn boxes_that_read_no_viewport_keep_their_sizes_over_a_new_window_height() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn nested_grids_relayout_their_tracks_when_a_text_item_builds_in_place() {
+  let page = "<body style='margin:0;font:16px/20px Helvetica'><div id=outer style='display:inline-grid;grid-template-columns:max-content 20px'>\
+       <div id=inner style='display:grid;grid-template-columns:max-content 12px'><div id=item>x</div><div id=a></div></div><div id=b></div></div></body>";
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+          await load('grid.html');
+          for (const [name, count] of [['grow', 10], ['shrink', 4]]) {{
+            await step(name, () => run(`document.getElementById('item').textContent = 'x'.repeat(${{count}})`));
+            console.log(name + ' ' + await run("['outer', 'inner', 'a', 'b'].map((id, i) => document.getElementById(id).getBoundingClientRect()[i < 2 ? 'width' : 'x']).join()"));
+          }}
+          "#
+    ),
+    &[("grid.html", page)],
+  );
+  assert!(text.contains("grow 112,92,80,92"), "{text}");
+  assert!(text.contains("shrink 64,44,32,44"), "{text}");
+  if cfg!(debug_assertions) {
+    for step in ["grow", "shrink"] {
+      assert_eq!(built(&text, step), ["item"], "{text}");
+    }
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn grid_items_build_in_place_when_only_their_paint_changes() {
   let page = r#"<style>
         body { margin: 0; }

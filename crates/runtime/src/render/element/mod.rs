@@ -326,7 +326,7 @@ pub(crate) fn element(
   let mark = build.reads.borrow().len();
   #[cfg(debug_assertions)]
   let printed = build.prints.borrow().len();
-  let text = build.doc.nodes[id].tag.starts_with('#');
+  let text = id != 0 && build.doc.nodes[id].tag.starts_with('#');
   let storable = !text
     && build.perspective.is_none()
     && depth < 256
@@ -346,8 +346,8 @@ pub(crate) fn element(
         !(build.grid_parent || build.area),
       ];
       let reads = [
-        block || outside && info.flags & cull::READS_EDGES != 0,
-        (block || outside) && info.flags & cull::READS_HEIGHT != 0,
+        id == 0 || block || outside && info.flags & cull::READS_EDGES != 0,
+        id == 0 || (block || outside) && info.flags & cull::READS_HEIGHT != 0,
       ];
       [0, 1].map(|axis| if reads[axis] { containing[axis] } else { 0. })
     },

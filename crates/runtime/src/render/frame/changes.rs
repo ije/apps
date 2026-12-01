@@ -434,14 +434,30 @@ pub(super) fn detect(
       std::hash::Hasher::finish(&list),
       std::hash::Hasher::finish(&kids),
     );
-    // A box that only paints otherwise, or whose positioned pseudo-elements changed, builds in place.
+    let text_item = placing
+      && !own
+      && old.is_some_and(|old| old.kids != kids)
+      && flags & (cull::OUT_OF_FLOW | cull::HIDDEN) == 0
+      && cx.tree.contains(id)
+      && cx.view.kept.borrow().get(&id).is_some_and(|record| {
+        record.call.grid_parent
+          && record
+            .in_place()
+            .is_some_and(|path| path.last() == node.parent)
+      })
+      && !culled(id)
+      && !node.children.is_empty()
+      && node
+        .children
+        .iter()
+        .all(|&kid| cx.doc.nodes[kid].tag == "#text");
     let repainted = placing
-      && restyled
+      && (restyled || text_item)
       && !resized
       && old.is_some_and(|old| {
         old.attrs == attrs
           && old.out == out
-          && old.kids == kids
+          && (old.kids == kids || text_item)
           && (old.flags, old.marks) == (flags, marks)
       })
       && cx
@@ -471,7 +487,9 @@ pub(super) fn detect(
         list,
         kids,
         out,
-        revision: dom.layout.layout_revision,
+        revision: old
+          .filter(|_| text_item && repainted)
+          .map_or(dom.layout.layout_revision, |old| old.revision),
         geometry: geometry.unwrap_or(dom.layout.layout_revision),
         shell: old
           .filter(|_| !own)
@@ -482,6 +500,7 @@ pub(super) fn detect(
       changed.push(id);
     } else if let Some(old) = &mut dom.layout.layout_nodes[id] {
       old.seen = revision;
+      old.geometry = old.geometry.max(moved);
       if repainted {
         old.style = style.clone();
         old.pseudos = pseudos.cloned();
@@ -723,7 +742,7 @@ pub(super) fn remeasure(
     dom.layout.measurements.texts.remove(&id);
     if dom.layout.layout_nodes[id]
       .as_ref()
-      .is_some_and(|node| node.geometry == node.revision)
+      .is_some_and(|node| node.geometry >= node.revision)
     {
       let mut node = Some(id);
       while let Some(id) = node.filter(|&id| around.insert(id)) {

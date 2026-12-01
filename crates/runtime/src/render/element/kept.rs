@@ -150,7 +150,7 @@ pub(crate) struct Call {
   pub(super) containing: [f32; 2],
   pub(super) container: [f32; 2],
   pub(super) flex_parent: bool,
-  pub(super) grid_parent: bool,
+  pub(crate) grid_parent: bool,
   pub(super) area: bool,
   pub(super) sized_parent: bool,
   pub(super) sized_area: bool,

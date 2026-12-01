@@ -41,7 +41,7 @@ pub(crate) const READS_EDGES: u32 = 2097152;
 pub(crate) fn revision(info: Info) -> u64 {
   match info.flags & CONFINES {
     0 => info.revision,
-    _ => info.subtree,
+    _ => info.revision.max(info.subtree),
   }
 }
 
