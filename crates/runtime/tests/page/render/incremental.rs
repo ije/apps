@@ -2118,7 +2118,7 @@ fn atoms_give_boxes_that_shrink_the_content_widths_of_their_layout() {
             const widths = async () => Object.entries(JSON.parse(await rects())).map(([id, rect]) => id + ' ' + rect.split(',')[2]).join(' ');
             const change = async code => {{ await run(code); await win.webContents.capturePage(); return widths(); }};
             console.log('W0 ' + await widths());
-            console.log('W1 ' + await change(`for (const t of document.querySelectorAll('.t')) t.textContent = '{long}'; document.querySelector('img').src = "{src}"`));
+            console.log('W1 ' + await change(`for (const t of document.querySelectorAll('.t')) t.textContent = '{long}'; const img = document.querySelector('img'); img.src = "{src}"; img.decode()`));
             console.log('W2 ' + await change(`for (const o of document.querySelectorAll('.o')) o.style.width = '150px'`));
             console.log('W3 ' + await change(`for (const o of document.querySelectorAll('.o')) o.style.width = '420px'`));
             console.log('W4 ' + await change(`for (const t of document.querySelectorAll('.t')) t.textContent = 'short'`));
