@@ -2798,7 +2798,7 @@ fn empty_items_clearfix_tables_and_row_boxes_like_chrome() {
 fn blocks_without_a_table_cell_share_an_anonymous_cell() {
   let (text, rects) = picture_rects(
     "table.html",
-    "<body style='margin:0;font:16px/24px Helvetica'><style>.t{display:inline-table;min-height:2px}</style>\
+    "<body class=w style='margin:0;font:16px/24px Helvetica'><style>.t{display:inline-table;min-height:2px}</style>\
      <div>before<div class=t id=empty><div id=e></div><div></div></div>after</div>\
      <div>before<div class=t id=filled><div id=a style='width:20px;height:11px'></div>\
      <div id=b style='width:30px;height:7px'></div></div>after</div>",

@@ -2726,7 +2726,7 @@ impl LayoutTree<'_> {
               last: Some(bottom),
             }
           }
-          Some(_) => {
+          Some(_) if !anonymous => {
             let base = output
               .baselines
               .first
@@ -2736,7 +2736,10 @@ impl LayoutTree<'_> {
               last: Some(output.baselines.last.unwrap_or(base) + lift),
             }
           }
-          None => output.baselines,
+          _ => taffy::Baselines {
+            first: output.baselines.first.map(|base| base + lift),
+            last: output.baselines.last.map(|base| base + lift),
+          },
         };
         if first == Some(i) {
           baselines.first = Some(location.y + own.first.unwrap_or(output.size.height));
