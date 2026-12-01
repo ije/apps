@@ -570,7 +570,8 @@ pub(super) fn children(
           if let Some(renderer::CellWidth::Px(width)) =
             (build.tree.style_of(child)).and_then(|own| Some(own.cell.as_ref()?.width))
           {
-            sizes[7] = renderer::to_layout_unit(f32::from_bits(width), pixel_ratio).max(note[0]);
+            sizes[7] =
+              renderer::to_layout_unit(f32::from_bits(width), reader.pixel_ratio).max(note[0]);
           }
           spaced.push((child, sizes, None));
           sizes

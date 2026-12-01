@@ -1703,12 +1703,14 @@ impl LayoutTree<'_> {
 
   /// Lays out a box whose lines are orthogonal to its parent: the box in its frame, with the axes swapped. Its height
   /// is the width of the lines, from its style or its parent, or else the width that fits its content in its room.
-  pub(super) fn turned(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
+  pub(super) fn turned(
+    &mut self,
+    turn: crate::Turn,
+    frame: NodeId,
+    inner: NodeId,
+    inputs: LayoutInput,
+  ) -> LayoutOutput {
     use taffy::{MaybeMath, MaybeResolve, ResolveOrZero};
-    let index = usize::from(node);
-    let turn = self.slots[index].style.turn.unwrap();
-    let frame = self.slots[index].children[0];
-    let inner = self.slots[usize::from(frame)].children[0];
     let calc = |value, basis| crate::style::resolve_calc(value, basis);
     let parent = taffy::Size {
       width: inputs.parent_size.height,

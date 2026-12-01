@@ -2177,7 +2177,12 @@ impl LayoutTree<'_> {
         Display::None => taffy::compute_hidden_layout(tree, node),
         // A grid without items still has its tracks.
         Display::Grid => tree.grid(node, inputs),
-        _ if slot.style.turn.is_some() => tree.turned(node, inputs),
+        _ if let Some(turn) = slot.style.turn
+          && let [frame] = slot.children.as_slice()
+          && let [inner] = tree.slots[usize::from(*frame)].children.as_slice() =>
+        {
+          tree.turned(turn, *frame, *inner, inputs)
+        }
         _ if leaf => tree.measure(usize::from(node), inputs),
         Display::Flex => tree
           .stack(node, inputs)
