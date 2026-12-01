@@ -438,6 +438,31 @@ fn mixed_text_balances_across_grid_item_columns_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn line_break_rects_use_the_first_fragment_of_a_paragraph_in_columns() {
+  run_hidden(
+    r#"await load('columns.html');
+       const result = await run(`(() => {
+         for (const [id,x,y] of [['first',138.7,20.5],['empty',260.47,.5],['last',148.47,20.5]]) {
+           const e = document.getElementById(id), range = document.createRange();
+           range.selectNode(e);
+           for (const r of [e.getBoundingClientRect(),range.getBoundingClientRect()]) {
+             if (Math.abs(r.x-x)>.05 || Math.abs(r.y-y)>.05) return id+' '+r.x+','+r.y;
+           }
+         }
+         return '';
+       })()`);
+       if (result) fail(result);"#,
+    &[(
+      "columns.html",
+      "<style>body{margin:0;font:16px/20px Helvetica}div,p{widows:1;orphans:1}</style>\
+       <div style='columns:3;width:322px;column-gap:14px'><div>first<br>ab<br>one<br>two</div>\
+       <p style='margin:0'>one<i></i><br id=first>two<i></i><br>three<i id=empty></i><br id=last>four<i></i><br>five</p></div>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn top_aligned_spans_keep_fixed_line_heights_like_chrome() {
   let (text, rects) = picture_rects(
     "top.html",

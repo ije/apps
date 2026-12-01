@@ -1649,7 +1649,11 @@ impl renderer::Hooks for InlineText {
       let layouts = &self.prepainted.borrow().layouts;
       view.store.borrow_mut().state(view.id).layout.unlay(layouts);
     }
-    let moves: Vec<_> = cx.row_moves().collect();
+    let moves: Vec<_> = cx
+      .row_moves()
+      .zip(cx.fragments().skip(1))
+      .map(|((row, by), part)| (row, by, part.origin - cx.exact.origin))
+      .collect();
     let [top, right, bottom, left] = cx.inset;
     let inside = |bounds: Rect<Pixels>| {
       Rect::new(
@@ -1856,7 +1860,7 @@ impl renderer::Hooks for InlineText {
       }
     }
     // Rows in later columns move there.
-    for (at, &(first, by)) in moves.iter().enumerate() {
+    for (at, &(first, by, _)) in moves.iter().enumerate() {
       let end = moves.get(at + 1).map_or(rows.len(), |next| next.0);
       for row in rows.get_mut(first..end).into_iter().flatten() {
         row.shift += by.x;
@@ -1914,7 +1918,7 @@ impl renderer::Hooks for InlineText {
       .collect();
     let shift = exact.origin - bounds.origin;
     let mut store = view.store.borrow_mut();
-    let dom = store.state(view.id);
+    let (doc, dom, _) = store.page_parts(view.id);
     let computed = dom.styles.last().cloned();
     let mut spans: Option<Vec<(usize, Pixels)>> = None;
     unplace(dom, &self.data);
@@ -2043,6 +2047,20 @@ impl renderer::Hooks for InlineText {
           width.into(),
           (b.y - a.y + height).into(),
         ];
+        if !moves.is_empty()
+          && range.is_empty()
+          && doc.is_some_and(|doc| doc.nodes[*id].tag == "br")
+        {
+          let after = moves.partition_point(|(row, _, _)| {
+            rows.get(*row).is_some_and(|row| row.start <= range.start)
+          });
+          if after > 0 {
+            // Chrome reports a line break relative to the first fragment of its paragraph.
+            let part = moves[after - 1].2;
+            rect[0] -= f32::from(part.x);
+            rect[1] -= f32::from(part.y);
+          }
+        }
         // Text in more than one column takes the union of its rows, and pointer events in each.
         if !moves.is_empty() && a.y != b.y {
           let parts: Box<[[f32; 4]]> = text_rects(
