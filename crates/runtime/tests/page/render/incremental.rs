@@ -758,6 +758,217 @@ fn spacers_in_items_sized_by_their_content_give_the_items_a_new_window_width() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn far_table_rows_stand_in_for_their_cells_and_keep_the_columns_and_rows() {
+  // Runs of far rows of a table are spacers, so a near change visits only the near cells, and a far text that widens
+  // its column, a far row height and a scroll there give the boxes of a fresh load.
+  let rows: String = (0..300)
+    .map(|row| {
+      let cells: String = (0..4)
+        .map(|column| {
+          format!(
+            "<td id=c{row}_{column}>{}</td>",
+            "word ".repeat(1 + (row + column) % 4)
+          )
+        })
+        .collect();
+      let tall = if row % 7 == 3 {
+        " style=height:31px"
+      } else {
+        ""
+      };
+      format!("<tr id=r{row}{tall}>{cells}</tr>")
+    })
+    .collect();
+  let page = |script: &str| {
+    format!(
+      "<style>body{{margin:0;font:14px sans-serif}}td{{padding:2px 4px}}</style><body><table id=t \
+       style='border-spacing:5px 3px'><tbody>{rows}</tbody></table><script>{script}</script></body>"
+    )
+  };
+  let wide = "document.getElementById('c250_1').textContent = 'a much longer far text that widens its column'";
+  let (start, end) = (page(""), page(wide));
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const read = () => run("['r150', 'c150_1', 'c280_3', 'r250'].map(id => JSON.stringify(document.getElementById(id).getBoundingClientRect())).join(' ') + ' ' + document.documentElement.scrollHeight");
+            await load('start.html');
+            await step('settle', () => {{}});
+            console.log('LAYOUT_COUNTS');
+            await step('near', () => run("document.getElementById('c1_1').textContent = 'near'"));
+            await step('far', () => run({wide:?}));
+            await step('back', () => run("document.getElementById('c1_1').textContent = 'word '.repeat(3)"));
+            console.log('CHANGED ' + await read());
+            await step('scroll', () => run("document.getElementById('r250').scrollIntoView()"));
+            console.log('NEAR ' + await read());
+            await load('end.html');
+            await run("document.getElementById('r250').scrollIntoView()");
+            await win.webContents.capturePage();
+            console.log('FRESH ' + await read());
+            await run("scrollTo(0, 0)");
+            await win.webContents.capturePage();
+            console.log('TOP ' + await read());
+            "#
+    ),
+    &[("start.html", &start), ("end.html", &end)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  let fresh = line("FRESH ").unwrap_or_else(|| panic!("{text}"));
+  assert_eq!(line("NEAR "), Some(fresh), "{text}");
+  assert_eq!(line("CHANGED "), line("TOP "), "{text}");
+  if cfg!(debug_assertions) {
+    let sum = |step: &str, counter: &str| -> u32 {
+      let (start, done) = (format!("STEP {step}"), format!("DONE {step}"));
+      let counter = format!(" {counter}=");
+      (text.lines())
+        .skip_while(|line| *line != start)
+        .take_while(|line| *line != done)
+        .filter_map(|line| {
+          line
+            .split(&counter)
+            .nth(1)?
+            .split(' ')
+            .next()?
+            .parse::<u32>()
+            .ok()
+        })
+        .sum()
+    };
+    // The table builds again after its first layout, without a change, so its far rows stand in.
+    let spacers: u32 = (text.lines())
+      .take_while(|line| *line != "STEP near")
+      .filter_map(|line| {
+        line
+          .split(" Spacers=")
+          .nth(1)?
+          .split(' ')
+          .next()?
+          .parse::<u32>()
+          .ok()
+      })
+      .sum();
+    assert!(spacers > 0, "{text}");
+    let elements = sum("near", "Elements");
+    assert!(
+      elements > 0 && elements < 600,
+      "far cells are visited: {elements}"
+    );
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_table_rows_keep_rtl_columns_and_distribute_table_height() {
+  let rows: String = (0..130)
+    .map(|_| "<tr><td>one</td><td>two two</td><td>three three three</td></tr>")
+    .collect();
+  let page = format!(
+    "<style>body{{margin:0;font:14px Helvetica}}table{{direction:rtl;border-spacing:0}}td{{padding:0}}tr:nth-child(even) td{{height:32px}}</style><table>{rows}</table>"
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+      win.setContentSize(800, 300);
+      await load('table.html');
+      await step('settle', () => {{}});
+      console.log('COLUMNS ' + await run("let rows = document.querySelector('table').rows; rows[1].cells[0].getBoundingClientRect().left === rows[80].cells[0].getBoundingClientRect().left"));
+      await step('height', () => run("document.querySelector('table').style.height='6000px';0"));
+      console.log('ROWS ' + await run("Math.round(rows[1].getBoundingClientRect().top) + ' ' + Math.round(rows[80].getBoundingClientRect().top)"));
+      await step('settle-height', () => run("rows[1].cells[0].style.color='blue';0"));
+      console.log('KEPT ' + await run("Math.round(rows[1].getBoundingClientRect().top) + ' ' + Math.round(rows[80].getBoundingClientRect().top)"));
+      "#
+    ),
+    &[("table.html", &page)],
+  );
+  for line in ["COLUMNS true", "ROWS 60 3692", "KEPT 60 3692"] {
+    assert!(text.lines().any(|value| value == line), "{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn far_table_rows_that_moved_take_the_heights_of_their_own_cells() {
+  // Far texts that widen and then narrow a column, rows that join, leave, grow and move, and a narrower window: the
+  // far rows keep the heights of their own cells, as in a fresh load.
+  let cells = |row: usize, text: &str| -> String {
+    let words = |at: usize| ["lorem", "ipsum", "dolor", "sit"][..1 + at % 4].join(" ");
+    let text = if text.is_empty() {
+      words(row + 1)
+    } else {
+      text.to_owned()
+    };
+    format!(
+      "<td>{}</td><td id=c{row}>{text}</td><td>{}</td><td>{}</td>",
+      words(row),
+      words(row + 2),
+      words(row + 3)
+    )
+  };
+  let page = |rows: String| {
+    format!(
+      "<style>body{{margin:0;font:14px Helvetica}}td{{padding:2px 4px}}.big td{{font-size:24px}}</style><body><table \
+       style=width:100%><colgroup><col style=width:30%><col style=width:80px><col><col></colgroup><tbody \
+       id=b>{rows}</tbody></table></body>"
+    )
+  };
+  let start = page(
+    (0..150)
+      .map(|row| format!("<tr id=r{row}>{}</tr>", cells(row, "")))
+      .collect(),
+  );
+  let end = page(
+    (0..150)
+      .rev()
+      .filter(|&row| row != 110)
+      .flat_map(|row| {
+        let class = if row == 90 { " class=big" } else { "" };
+        let text = if row == 120 { "x" } else { "" };
+        let new = (row == 100)
+          .then(|| "<tr><td>new</td><td>row with words</td><td>x</td><td>y</td></tr>".to_owned());
+        [
+          Some(format!("<tr id=r{row}{class}>{}</tr>", cells(row, text))),
+          new,
+        ]
+      })
+      .flatten()
+      .collect(),
+  );
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            const read = () => run("[...document.querySelectorAll('tr')].map(row => row.id + ':' + row.getBoundingClientRect().height).join(' ')");
+            const probe = async (name, code) => {{ await step(name, code); await read(); }};
+            win.setContentSize(800, 300);
+            await load('start.html');
+            await step('settle', () => {{}});
+            await probe('wide', () => run("document.getElementById('c120').textContent = 'a much longer far text that widens its column'; 0"));
+            await probe('add', () => run("{{const row = document.createElement('tr'); row.innerHTML = '<td>new</td><td>row with words</td><td>x</td><td>y</td>'; document.getElementById('b').insertBefore(row, document.getElementById('r100')); 0}}"));
+            await probe('remove', () => run("document.getElementById('r110').remove(); 0"));
+            await probe('big', () => run("document.getElementById('r90').className = 'big'; 0"));
+            win.setContentSize(500, 300);
+            await probe('narrow', () => {{}});
+            await probe('sort', () => run("{{const body = document.getElementById('b'); [...body.rows].reverse().forEach(row => body.append(row)); 0}}"));
+            await probe('there', () => run("scrollTo(0, document.getElementById('r75').offsetTop)"));
+            await probe('top', () => run("scrollTo(0, 0)"));
+            await probe('short', () => run("document.getElementById('c120').textContent = 'x'; 0"));
+            await probe('scroll', () => run("document.getElementById('r120').scrollIntoView()"));
+            console.log('CHANGED ' + await read());
+            await load('end.html');
+            await win.webContents.capturePage();
+            console.log('FRESH ' + await read());
+            "#
+    ),
+    &[("start.html", &start), ("end.html", &end)],
+  );
+  let line = |prefix: &str| (text.lines()).find_map(|line| line.strip_prefix(prefix));
+  assert_eq!(
+    line("CHANGED "),
+    Some(line("FRESH ").unwrap_or_else(|| panic!("{text}"))),
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn far_grid_items_are_spacers_that_keep_the_tracks() {
   // Far items of a grid with content-sized columns are spacers, so a new item builds the grid and visits only the
   // near items, and the tracks stay those of a fresh load, also after a far item changes and when the view comes to

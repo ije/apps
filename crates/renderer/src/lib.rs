@@ -11,8 +11,8 @@ mod text;
 pub mod trace;
 
 pub use app::window::node::{
-  Child, Hooks, Node, NodeCx, NodeKey, StandIn, canvas, canvas_watching, canvas_within, layers,
-  node, shared, text,
+  Child, Hooks, Node, NodeCx, NodeKey, StandIn, TableRun, canvas, canvas_watching, canvas_within,
+  layers, node, shared, text,
 };
 pub use app::window::scroll::ScrollEvent;
 pub use app::window::scroll::{ScrollRef, scroll_moves};

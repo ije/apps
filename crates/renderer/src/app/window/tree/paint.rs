@@ -397,7 +397,10 @@ impl Tree {
           let scroll = (slot.events.as_ref())
             .and_then(|events| events.scroll.as_ref())
             .map(|handle| handle.painted());
-          let scroll = scroll.map(|offset| (u64::from(index), slot.painted.origin, offset));
+          // Warning: the id must outlive a build that moves the box to another slot, or the window below the
+          // scroll and its moved copy are lost.
+          let id = crate::gpu::scene::mix(slot.key.0, u64::from(slot.key.1));
+          let scroll = scroll.map(|offset| (id, slot.painted.origin, offset));
           window.with_scroll(scroll, |window| {
             if style.stacking {
               self.painting.push(index);

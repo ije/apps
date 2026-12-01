@@ -2104,6 +2104,7 @@ fn block_spacers_in_a_column_flex_box_that_does_not_stretch_them_answer_their_he
     guess: [100., 50.],
     missed: Rc::default(),
     places: Rc::new([]),
+    table: None,
   };
   let column = column.child(crate::canvas(|_, _| (), |_, _, _| {}).stand_in(stand));
   let mut tree = Tree::default();

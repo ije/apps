@@ -45,6 +45,55 @@ pub(super) struct GridState {
   // For each item of a table: its node, its min-content and max-content widths, and a width, a block, its height
   // and its baseline there, or NaN.
   notes: Vec<(u32, [f32; 6])>,
+  // The widths of the columns of a table and the heights of its rows without free height in its last layout, or none
+  // after a layout that guessed.
+  heights: [Vec<f32>; 2],
+}
+
+// The rows of a table that a leaf stands for.
+fn stand_in(slots: &[Slot], node: usize) -> Option<&crate::TableRun> {
+  let slot = &slots[node];
+  (slot.state.as_ref())
+    .filter(|_| matches!(slot.kind, Kind::Measured))?
+    .downcast_ref::<crate::StandIn>()?
+    .table
+    .as_deref()
+}
+
+impl Tree {
+  /// What a table kept of a cell in its last layout, in layout units: the min-content and max-content widths of the
+  /// cell, a width and an area, its height and baseline there, and the height of its row without free height. `at` is
+  /// the row of the table and the column of the cell. The search starts at item `from` and moves it past the cell.
+  pub fn table_note(
+    &self,
+    table: NodeKey,
+    cell: NodeKey,
+    at: [usize; 2],
+    from: &mut usize,
+  ) -> Option<[f32; 7]> {
+    let state = self.slots[self.index(table)? as usize]
+      .cold
+      .as_ref()?
+      .grid
+      .as_deref()?;
+    let node = self.index(cell)?;
+    if !self.slots[node as usize].noted {
+      return None;
+    }
+    // Warning: a note of an item that is no cell now is stale, so the cell must be the item of its last layout.
+    let item = *from + (state.key.get(*from..)?.iter()).position(|item| item.0 == node)?;
+    *from = item + 1;
+    // Warning: a slot can hold another cell than in the last layout, so the cell must be where that layout had it.
+    let [column, row, ..] = *state.cells.get(item)?;
+    if state.notes.get(item)?.0 != node
+      || [state.rows.get(at[0]).copied(), Some(at[1])] != [Some(row), Some(column)]
+    {
+      return None;
+    }
+    let [area, height] = [state.heights[0].get(column)?, state.heights[1].get(row)?];
+    let [min, max, width, _, own, baseline] = state.notes[item].1;
+    Some([min, max, width, *area, own, baseline, *height])
+  }
 }
 
 // The content sizes that a table keeps for its item `i`. A change in the item makes them stale.
@@ -133,6 +182,8 @@ pub(super) struct Item {
   // No preferred width or height.
   auto: [bool; 2],
   ratio: bool,
+  // A leaf that stands for rows of a table, see `stand_in`.
+  run: bool,
 }
 
 /// The vectors of one grid layout, kept between layouts.
@@ -1252,6 +1303,7 @@ impl LayoutTree<'_> {
         own.axes.each_ref().map(|axis| axis.subgrid)
       });
       // A subgrid fills its area on the axes that take the parent tracks.
+      let run = table.is_some() && stand_in(self.slots, child).is_some();
       items.push(Item {
         node: child,
         align: [column.filter(|_| !subgrid[0]), row.filter(|_| !subgrid[1])],
@@ -1260,6 +1312,7 @@ impl LayoutTree<'_> {
         subgrid,
         auto,
         ratio,
+        run,
       });
     }
     // The notes of a table hold one entry for each item, so they shrink with the items.
@@ -1351,7 +1404,7 @@ impl LayoutTree<'_> {
           };
           let lane = at_of[i][1];
           let [columns, rows] = [span(0), span(1).min(lanes[lane] - lane)];
-          wide |= columns > 1;
+          wide |= columns > 1 && !item.run;
           at_of[i][0] = match item.flags & GridItem::CAPTION {
             0 => slots.place(lane, columns, rows),
             _ => 0,
@@ -1395,6 +1448,7 @@ impl LayoutTree<'_> {
             (Some(grid.clone()), explicit, expanded, key);
           state.cells.clone_from(cells);
           state.rows.clone_from(row_lanes);
+          state.heights.iter_mut().for_each(Vec::clear);
           state.count = count;
           state.names.iter_mut().for_each(Vec::clear);
         }
@@ -1678,6 +1732,14 @@ impl LayoutTree<'_> {
           };
         }
       }
+      for (item, cell) in items.iter().zip(cells.iter()).filter(|(item, _)| item.run) {
+        let run = stand_in(self.slots, item.node).unwrap();
+        for (slot, &[.., wanted]) in columns.iter_mut().skip(cell[0]).zip(run.columns.iter()) {
+          if !wanted.is_nan() {
+            *slot = Some(slot.map_or(wanted, |old| old.max(wanted)));
+          }
+        }
+      }
       // Like Chrome, the percentages of an auto layout count from the first column until they reach 100%.
       let mut rest = 1f32;
       for (percent, size) in percents
@@ -1757,12 +1819,30 @@ impl LayoutTree<'_> {
     boxes.clear();
     boxes.resize(cells.len(), [0f32; 4]);
     shims.clear();
+    let guesses = self.guesses;
     for axis in 0..2 {
       if axis == 1 {
         starts(&sizes[0], &mut lines[0]);
         aligned.clear();
         for (i, (item, cell)) in items.iter().zip(cells.iter()).enumerate() {
           let child = item.node;
+          if item.run {
+            let run = stand_in(self.slots, child).unwrap();
+            let moved = (run.columns.iter().enumerate()).any(|(c, column)| {
+              !column[2].is_nan()
+                && area(&lines[0], offsets[0], used_gap[0], cell[0] + c, 1)[1] != column[2]
+            });
+            let rows = run.heights.iter().sum::<f32>() + gap[1] * cell[3].saturating_sub(1) as f32;
+            if moved && !self.exact {
+              let missed = &self.slots[child].state.as_ref().unwrap();
+              let missed = &missed.downcast_ref::<crate::StandIn>().unwrap().missed;
+              missed.set(missed.get() | 8);
+            }
+            self.guesses += u32::from(moved);
+            let [x, area] = area(&lines[0], offsets[0], used_gap[0], cell[0], cell[2]);
+            boxes[i] = [x, area, area, rows];
+            continue;
+          }
           let [x, area] = area(&lines[0], offsets[0], used_gap[0], cell[0], cell[2]);
           let caption = item.flags & GridItem::CAPTION != 0;
           let [x, area] = match caption {
@@ -2010,6 +2090,21 @@ impl LayoutTree<'_> {
         if sized(cell) && !giving && !(axis == 1 && item.subgrid[1]) {
           continue;
         }
+        if item.run {
+          let run = stand_in(self.slots, item.node).unwrap();
+          match axis {
+            0 => contributions.extend(
+              (run.columns.iter().enumerate())
+                .filter(|(_, column)| !column[0].is_nan())
+                .map(|(c, &[min, max, ..])| (cell[0] + c, 1, [min, min, max])),
+            ),
+            _ => contributions.extend(
+              (run.heights.iter().enumerate())
+                .map(|(row, &height)| (cell[1] + row, 1, [height; 3])),
+            ),
+          }
+          continue;
+        }
         let caption = item.flags & GridItem::CAPTION != 0;
         if !item.subgrid[axis] {
           let [min, max] = match axis {
@@ -2209,6 +2304,22 @@ impl LayoutTree<'_> {
         axis == 1,
         scratch_tracks,
       ));
+      if axis == 1
+        && table.is_some()
+        && !self.exact
+        && inputs.run_mode == RunMode::PerformLayout
+        && let Some(state) = (self.slots[index].cold.as_mut()).and_then(|cold| cold.grid.as_mut())
+      {
+        let [widths, heights] = &mut state.heights;
+        widths.clear();
+        heights.clear();
+        if self.guesses == guesses {
+          let columns =
+            (0..sizes[0].len()).map(|c| area(&lines[0], offsets[0], used_gap[0], c, 1)[1]);
+          widths.extend(columns);
+          heights.extend_from_slice(&sizes[1]);
+        }
+      }
       // Like Chrome, a table is never narrower than its columns.
       if let (0, Some(table), Some(room)) = (axis, table, available[0])
         && !table.boxed
@@ -2226,6 +2337,26 @@ impl LayoutTree<'_> {
         let rows = &mut sizes[1];
         let free = space - rows.iter().sum::<f32>() - rows.len().saturating_sub(1) as f32 * gap[1];
         if free > 0. && !rows.is_empty() {
+          // Warning: a row run records intrinsic heights. Its cells must share a table's extra height in person.
+          if !self.exact && inputs.run_mode == RunMode::PerformLayout {
+            if let Some(state) = self.slots[index]
+              .cold
+              .as_mut()
+              .and_then(|cold| cold.grid.as_mut())
+            {
+              state.heights[1].clear();
+            }
+            for item in items.iter().filter(|item| item.run) {
+              let stand = self.slots[item.node]
+                .state
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<crate::StandIn>()
+                .unwrap();
+              stand.missed.set(stand.missed.get() | 8);
+              self.guesses += 1;
+            }
+          }
           lanes.clear();
           lanes.resize(rows.len(), 0);
           for ((_, height), &lane) in table.rows.iter().zip(row_lanes.iter()) {

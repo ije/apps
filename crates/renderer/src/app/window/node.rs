@@ -132,13 +132,24 @@ pub(crate) enum Content {
 /// values of the boxes. A question without an answer takes `guess`, the width and height, and sets its bit in
 /// `missed`: 1 min-content, 2 max-content, 4 room, 8 height. Blocks have their height in `sizes[5]` and the width
 /// of their room in `room`, else NaN. `places` has the boxes in tree order with their top and height below the top
-/// of the leaf, so a scroll container that shows the leaf takes one of them as its scroll anchor.
+/// of the leaf, so a scroll container that shows the leaf takes one of them as its scroll anchor. A leaf with `table`
+/// is an item of a table that stands for a run of its rows.
 pub struct StandIn {
   pub sizes: [f32; 10],
   pub room: f32,
   pub guess: [f32; 2],
   pub missed: Rc<Cell<u8>>,
   pub places: Rc<[(NodeKey, [f32; 2])]>,
+  pub table: Option<Rc<TableRun>>,
+}
+
+/// The rows of a table that a [`StandIn`] stands for, in layout units: for each column the min-content and
+/// max-content contributions of their cells, the width of the area of the cells and the width that a cell `width`
+/// asks for, or NaN, and the height of each row in those areas. The leaf spans the rows and the columns. Areas of
+/// another width are a question without an answer, which sets bit 8 of `missed`.
+pub struct TableRun {
+  pub columns: Vec<[f32; 4]>,
+  pub heights: Vec<f32>,
 }
 
 impl PartialEq for StandIn {
@@ -148,6 +159,10 @@ impl PartialEq for StandIn {
       && self.guess.map(f32::to_bits) == other.guess.map(f32::to_bits)
       && Rc::ptr_eq(&self.missed, &other.missed)
       && self.places == other.places
+      && match (&self.table, &other.table) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+      }
   }
 }
 

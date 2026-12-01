@@ -555,9 +555,219 @@ pub(super) fn children(
     }
     far.sort_unstable_by_key(|far| far.0);
   }
+  // Runs of far rows of a table stand in for their cells. Warning: the table lays them out from what its last layout
+  // kept of their cells, so only rows that share no cell with other rows qualify, and not the first and last rows,
+  // which give the table its baselines, nor cells with a percent width, a min width or a scroll.
+  let mut row_runs = Vec::new();
+  let mut row_members: Vec<(usize, usize)> = Vec::new();
+  // A table with cells that no layout placed yet builds again after its layout, so its far rows can stand in.
+  let mut waits = false;
+  if build.grid_parent
+    && table
+    && style.get(Prop::TABLE_LAYOUT) != Some("fixed")
+    && style.get(Prop::BORDER_COLLAPSE) != Some("collapse")
+    && let Some(dom) = view.store.borrow().page_state(view.id)
+  {
+    let order = style::table_rows(doc, styles, id);
+    let (key, cull) = (renderer::NodeKey::from(id), &dom.layout.cull);
+    let (mut at, mut from, mut plain, mut waiting) = (0, 0, true, false);
+    // For each row: its index, its group, its cells with what the table kept of them, and whether it is far.
+    type Row = (usize, u32, Vec<(usize, [f32; 10])>, bool);
+    let mut rows: Vec<Row> = Vec::new();
+    for (index, &child) in children.iter().enumerate() {
+      if !shown(index) {
+        continue;
+      }
+      let ([row, group], spans, flags) = super::grid::table_cell(doc, styles, child);
+      if flags != 0 {
+        continue;
+      }
+      plain &= spans == [1, 1];
+      while order.get(at).is_some_and(|part| part[0] != row as usize) {
+        at += 1;
+      }
+      if rows.last().is_none_or(|last| last.0 != at) {
+        let far = !rows.is_empty()
+          && (styles.values[row as usize].get(Prop::POSITION)).is_none_or(|v| v == "static");
+        rows.push((at, group, Vec::new(), far));
+      }
+      let value = &styles.values[child];
+      let fits = (build.zone.as_ref())
+        .and_then(|zone| {
+          let placed = cull.placed.get(child).copied().unwrap_or_default();
+          let mirror = dom.geometry.mirror.get(&child);
+          cull::member(info[child], placed, mirror, zone, units.viewport[1], false)
+        })
+        .is_some()
+        && info[child].flags & cull::READS_BLOCK == 0
+        && !cull.woke.contains(&child)
+        && value.get(Prop::WIDTH).is_none_or(|v| !v.contains('%'))
+        && value.get(Prop::MIN_WIDTH).is_none_or(|v| v == "auto")
+        && (value.get(Prop::OVERFLOW_X)).is_none_or(|v| matches!(v, "visible" | "clip"));
+      let column = rows.last().map_or(0, |row| row.2.len());
+      // Warning: a record holds for the revision of the cell that it was made for, not for a cell of another page.
+      let revision = cull::revision(info[child]);
+      let note = match build.tree.contains(child) {
+        true => (build
+          .tree
+          .table_note(key, child.into(), [at, column], &mut from))
+        .map(|note| {
+          let mut sizes = [f32::NAN; 10];
+          sizes[..7].copy_from_slice(&note);
+          sizes[8..]
+            .copy_from_slice(&[revision as u32, (revision >> 32) as u32].map(f32::from_bits));
+          if let Some(renderer::CellWidth::Px(width)) =
+            (build.tree.style_of(child)).and_then(|own| Some(own.cell.as_ref()?.width))
+          {
+            sizes[7] = renderer::to_layout_unit(f32::from_bits(width), pixel_ratio).max(note[0]);
+          }
+          spaced.push((child, sizes, None));
+          sizes
+        }),
+        false => (cull.spaced.get(&child))
+          .map(|kept| kept.sizes)
+          .filter(|sizes| {
+            u64::from(sizes[8].to_bits()) | u64::from(sizes[9].to_bits()) << 32 == revision
+          }),
+      }
+      .filter(|note| [0, 1, 3, 6].iter().all(|&at| !note[at].is_nan()));
+      let last = rows.last_mut().unwrap();
+      last.3 &= fits && note.is_some();
+      waiting |= (cull.placed.get(child)).is_none_or(|placed| placed.0 != revision);
+      last.2.push((child, note.unwrap_or([f32::NAN; 10])));
+    }
+    if let Some(last) = rows.last_mut() {
+      last.3 = false;
+    }
+    let mirror = |cell: usize| dom.geometry.mirror.get(&cell).copied().unwrap_or_default();
+    // Warning: a spacer moves its cells with its first one, so a run ends where a row left or joined since the last
+    // layout.
+    let gap = (style.get(Prop::ROW_GAP))
+      .and_then(|v| units.resolve(v, 0.))
+      .unwrap_or(0.);
+    let next = |above: usize, below: usize| {
+      let ([_, top, _, height], [_, at, ..]) = (mirror(above), mirror(below));
+      (at - top - height - gap).abs() < 0.05
+    };
+    let mut start = 0;
+    while plain && start < rows.len() {
+      let mut end = start;
+      while (rows.get(end)).is_some_and(|row| {
+        row.3
+          && row.1 == rows[start].1
+          && row.0 == rows[start].0 + end - start
+          && (end == start || next(rows[end - 1].2[0].0, row.2[0].0))
+      }) {
+        end += 1;
+      }
+      if end == start {
+        start += 1;
+        continue;
+      }
+      let run = &rows[start..end];
+      start = end;
+      let mut columns = vec![[f32::NAN; 4]; run.iter().map(|row| row.2.len()).max().unwrap_or(1)];
+      let mut same = true;
+      for row in run {
+        for (column, &(_, note)) in row.2.iter().enumerate() {
+          let wanted = note[7];
+          let [min, max, area, want] = &mut columns[column];
+          let most = if wanted.is_nan() {
+            note[1]
+          } else {
+            note[0].max(wanted)
+          };
+          *min = if min.is_nan() {
+            note[0]
+          } else {
+            min.max(note[0])
+          };
+          *max = if max.is_nan() { most } else { max.max(most) };
+          *want = if want.is_nan() {
+            wanted
+          } else {
+            want.max(wanted)
+          };
+          same &= area.is_nan() || *area == note[3];
+          *area = note[3];
+        }
+      }
+      if !same {
+        continue;
+      }
+      let cells: Vec<usize> = run
+        .iter()
+        .flat_map(|row| row.2.iter().map(|kept| kept.0))
+        .collect();
+      let [left, top, ..] = mirror(cells[0]);
+      let [x, bottom] = cells.iter().fold([left, top], |[left, bottom], &cell| {
+        let [x, y, _, height] = mirror(cell);
+        [left.min(x), bottom.max(y + height)]
+      });
+      let mut contents = [f32::NAN; 10];
+      contents[5] = bottom - top;
+      let cell = renderer::GridCell {
+        lines: [
+          [
+            renderer::GridLine::Auto,
+            renderer::GridLine::Span(columns.len() as u16),
+          ],
+          [
+            renderer::GridLine::Auto,
+            renderer::GridLine::Span(run.len() as u16),
+          ],
+        ],
+        flags: 0,
+        table: order[run[0].0].map(|node| node as u32),
+        width: renderer::CellWidth::Auto,
+      };
+      let record = renderer::TableRun {
+        columns,
+        heights: run.iter().map(|row| row.2[0].1[6]).collect(),
+      };
+      row_members.extend(cells.iter().map(|&cell| (cell, row_runs.len())));
+      row_runs.push(Some((
+        cull::Run {
+          tops: (cells.iter())
+            .map(|&cell| [mirror(cell)[1] - top, mirror(cell)[3]])
+            .collect(),
+          members: cells,
+          top,
+          height: bottom - top,
+          width: 0.,
+          contents,
+          margins: [0.; 2],
+          watch: Vec::new(),
+          clear: 0,
+        },
+        x,
+        (Rc::new(record), Rc::new(cell)),
+        Rc::default(),
+      )));
+    }
+    row_members.sort_unstable_by_key(|member| member.0);
+    waits = waiting;
+  }
+  // The debug check of a kept table adds the watcher of the build that it keeps.
+  #[cfg(debug_assertions)]
+  {
+    if let Some(ids) = &checked {
+      waits = ids.binary_search(&id).is_ok();
+    }
+    if waits {
+      culled_ids.push(id);
+    }
+  }
+  if waits {
+    el = el.child(crate::render::paint::spacer::rows(
+      id,
+      build.ancestors.clone(),
+      view.clone(),
+    ));
+  }
   // Warning: a spacer that missed a question wakes, so its boxes stand in again only when their last layout answered
   // it, or each build wakes them again.
-  if !spaced.is_empty() || plan.is_some() || !far.is_empty() {
+  if !spaced.is_empty() || plan.is_some() || !far.is_empty() || !row_runs.is_empty() {
     #[cfg(debug_assertions)]
     let checking = build.checking;
     #[cfg(not(debug_assertions))]
@@ -610,6 +820,17 @@ pub(super) fn children(
       }
       cell.is_some()
     });
+    for run in &mut row_runs {
+      match run
+        .as_mut()
+        .map(|run| (missed(run.0.members[0], &run.0.contents), run))
+      {
+        Some((Some(cell), run)) => run.3 = cell,
+        Some((None, _)) => *run = None,
+        None => {}
+      }
+    }
+    row_members.retain(|member| row_runs[member.1].is_some());
     // A grid that builds again in each frame, like one around an animation, keeps the spacers of its far items.
     if !checking && let Some(zone) = &build.zone {
       for (child, far) in &mut far {
@@ -722,6 +943,7 @@ pub(super) fn children(
       );
     }
     set.extend(far.iter().map(|far| far.0).filter(confines));
+    set.extend(row_members.iter().map(|member| member.0).filter(confines));
   }
   macro_rules! place {
     ($element:expr, $child:expr) => {{
@@ -1035,7 +1257,31 @@ pub(super) fn children(
               zone.clone(),
               view.clone(),
               None,
-              missed
+              missed,
+              None
+            ),
+            None
+          );
+        }
+        continue;
+      }
+      if let Ok(at) = row_members.binary_search_by_key(&child, |member| member.0) {
+        if let Some((run, x, table, missed)) = row_runs[row_members[at].1].take()
+          && let Some(zone) = &build.zone
+        {
+          culls.set(culls.get() + 1);
+          #[cfg(debug_assertions)]
+          culled_ids.extend(&run.members);
+          place!(
+            crate::render::paint::spacer::spacer(
+              run,
+              build.ancestors.clone(),
+              (x, None, false),
+              zone.clone(),
+              view.clone(),
+              None,
+              missed,
+              Some(table),
             ),
             None
           );
@@ -1059,6 +1305,7 @@ pub(super) fn children(
             view.clone(),
             Some(item),
             missed,
+            None,
           ),
         };
         place!(spacer, None);

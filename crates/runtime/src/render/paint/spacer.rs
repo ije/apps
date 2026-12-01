@@ -5,6 +5,7 @@ use crate::css::properties::Prop;
 use renderer::{Child, px};
 use std::{cell::Cell, rc::Rc};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spacer(
   run: Run,
   path: crate::render::element::Path,
@@ -13,6 +14,7 @@ pub(crate) fn spacer(
   view: Rc<super::super::ViewState>,
   item: Option<Rc<super::super::layout::cull::Item>>,
   missed: Rc<Cell<u8>>,
+  table: Option<(Rc<renderer::TableRun>, Rc<renderer::GridCell>)>,
 ) -> Child {
   let Run {
     members,
@@ -37,7 +39,9 @@ pub(crate) fn spacer(
       .map(|&id| renderer::NodeKey::from(id))
       .zip(tops)
       .collect(),
+    table: table.as_ref().map(|(run, _)| run.clone()),
   };
+  let rows = table.is_some();
   let (first, last) = (Cell::new(None), Cell::new(([left, top], None::<[f32; 2]>)));
   // It wakes the blocks that it stands for, and moves their places, so each move prepares it again.
   let mut spacer = renderer::canvas_watching(
@@ -66,6 +70,8 @@ pub(crate) fn spacer(
           Some((id, width)) => {
             (dom.layout.cull.widths.get(&id)).is_none_or(|now| (now[0] - width).abs() > 0.01)
           }
+          // A table answers the rows with the areas of their cells.
+          None if rows => false,
           None => (dom.geometry.mirror.get(&members[0])).is_none_or(|rect| {
             (rect[2] - f32::from(bounds.size.width)).abs() > 0.5
               || (rect[3] - f32::from(bounds.size.height)).abs() > 0.5
@@ -88,7 +94,8 @@ pub(crate) fn spacer(
             dom.layout.cull.spaced.remove(id);
           }
         }
-        if resized || reflowed {
+        // Rows whose columns changed width stay boxes while their table keeps changing them.
+        if resized || reflowed || rows {
           renderer::count!(Wakes);
           dom.layout.cull.woke.extend(&members);
         }
@@ -151,6 +158,10 @@ pub(crate) fn spacer(
   // before it adds or removes other spacers.
   .id(key);
   spacer.style().scroll_anchor = renderer::ScrollAnchor::STANDS_IN;
+  if let Some((_, cell)) = table {
+    spacer.style().cell = Some(cell);
+    return spacer.into();
+  }
   if let Some(item) = item {
     let style = spacer.style();
     let (cell, [margin, padding], border, [size, min_size, max_size], overflow, aligns) = &*item;
@@ -214,6 +225,32 @@ pub(crate) fn anchor(
       }
       if shown || moved && close {
         wake(view, &path, shown, window);
+      }
+    },
+    |_, _, _| {},
+  )
+  .absolute()
+  .left(px(0.))
+  .top(px(0.))
+  .size(px(0.))
+  .into()
+}
+
+// Builds a table taller than two views again after its layout, when its cells have the notes that far rows stand in
+// with.
+pub(crate) fn rows(
+  table: usize,
+  path: crate::render::element::Path,
+  view: Rc<super::super::ViewState>,
+) -> Child {
+  let woke = Cell::new(false);
+  renderer::canvas_watching(
+    move |_, window| {
+      let tall = (view.store.borrow().page_state(view.id))
+        .and_then(|dom| dom.geometry.mirror.get(&table).copied())
+        .is_some_and(|rect| rect[3] > 2. * f32::from(window.viewport_size().height));
+      if tall && !woke.replace(true) {
+        wake(&view, &path, false, window);
       }
     },
     |_, _, _| {},
