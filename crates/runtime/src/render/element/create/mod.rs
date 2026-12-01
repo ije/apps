@@ -1450,20 +1450,25 @@ pub(super) fn create(
   {
     inner_shadows = css::value::box_shadows(&units, value, true);
   }
-  // Like Chrome, a box in a line takes percent heights from the height of its block: `Some(true)` when it is a
-  // fixed length, and `Some(false)` when it is `auto`, which makes them `auto` too.
-  let line_base = (display.starts_with("inline-")
+  // A stretched auto grid track gets its height from layout, so keep the percentage until then.
+  let line_base = if display.starts_with("inline-")
     && [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT]
       .iter()
       .any(|&prop| style.get(prop).is_some_and(|value| value.contains('%')))
     && !flex_parent
     && !grid_parent
-    && !matches!(position, "absolute" | "fixed"))
-  .then(|| {
+    && !matches!(position, "absolute" | "fixed")
+  {
     let definite = definite_line(doc, styles, id);
     reader.log(Query::LineBase(id as u32), 0, hashed(definite));
-    definite == Some(true)
-  });
+    match definite {
+      Some(true) => Some(true),
+      None => Some(false),
+      Some(false) => None,
+    }
+  } else {
+    None
+  };
   // The content of a details box is in a slot of auto height, so its percent heights and offsets are `auto`.
   let in_details = !flex_parent
     && !grid_parent

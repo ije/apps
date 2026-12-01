@@ -281,15 +281,15 @@ impl Cx<'_> {
       .baseline(renderer::Baseline::Bottom)
   }
 
-  pub(super) fn align_of(&self, element: &mut renderer::Child) -> Option<renderer::AlignItems> {
+  fn child_style<'a>(&'a self, element: &'a renderer::Child) -> Option<&'a renderer::Style> {
     match element {
-      renderer::Child::Node(node) => node.style_ref().align_self,
-      renderer::Child::Kept(id) => self
-        .build
-        .tree
-        .style_of(*id)
-        .and_then(|style| style.align_self),
+      renderer::Child::Node(node) => Some(node.style_ref()),
+      renderer::Child::Kept(id) => self.build.tree.style_of(*id),
     }
+  }
+
+  pub(super) fn align_of(&self, element: &mut renderer::Child) -> Option<renderer::AlignItems> {
+    self.child_style(element)?.align_self
   }
 
   // The width of an inline-level box as a share of its line plus a length, with its side margins. `None`
@@ -299,11 +299,7 @@ impl Cx<'_> {
     &self,
     element: &renderer::Child,
   ) -> Option<Option<(f32, renderer::Pixels)>> {
-    let build = self.build;
-    let style = match element {
-      renderer::Child::Node(node) => node.style_ref(),
-      renderer::Child::Kept(id) => build.tree.style_of(*id)?,
-    };
+    let style = self.child_style(element)?;
     // CSS percentages are `Calc` lengths, or bounds that are no such share. A plain fraction is a limit that
     // the box builder sets itself.
     let share = |length| match length {
@@ -361,7 +357,17 @@ impl Cx<'_> {
     );
     let align = align_of(&mut element);
     let percent = percent_width(&element);
-    if percent == Some(None) {
+    let tall = self.child_style(&element).is_some_and(|style| {
+      [style.size, style.min_size, style.max_size]
+        .iter()
+        .any(|size| {
+          matches!(
+            size.height,
+            renderer::Length::Calc(..) | renderer::Length::Bound(_)
+          )
+        })
+    });
+    if percent == Some(None) || tall {
       return (strut().into(), Some(element), align.is_some());
     }
     let mut group = renderer::node()
@@ -403,6 +409,28 @@ impl Cx<'_> {
         .is_some_and(|value| matches!(value, "absolute" | "fixed"))
   }
 
+  fn line_sizes(&self, data: &InlineText) -> bool {
+    let Build { doc, styles, .. } = *self.build;
+    // Warning: sizing a row from the last laid out height of its percent atom feeds that height back into itself.
+    !data.atoms.iter().any(|atom| {
+      atom.pseudo == 0
+        && [Prop::HEIGHT, Prop::MIN_HEIGHT, Prop::MAX_HEIGHT]
+          .iter()
+          .any(|&prop| {
+            styles.values[atom.node]
+              .get(prop)
+              .is_some_and(|v| v.contains('%'))
+          })
+        && {
+          let definite = super::super::margin::definite_line(doc, styles, atom.node);
+          self
+            .reader
+            .log(Query::LineBase(atom.node as u32), 0, hashed(definite));
+          definite == Some(false)
+        }
+    })
+  }
+
   pub(super) fn inline_text(&self) -> Option<Rc<InlineText>> {
     let Build {
       doc,
@@ -418,7 +446,9 @@ impl Cx<'_> {
       .or_insert_with(|| {
         crate::render::inline::inline_text(doc, styles, id, &[], &[], [true; 2]).map(Rc::new)
       })
-      .clone()
+      .as_ref()
+      .filter(|data| self.line_sizes(data))
+      .cloned()
   }
 
   // Emphasis marks over the first line reach into the margins before it, so the box reads them.
@@ -530,7 +560,7 @@ impl Cx<'_> {
         })
       })
       .clone();
-    (found, parts)
+    (found.filter(|data| self.line_sizes(data)), parts)
   }
 
   // The runs that start and end the content of a box with spliced boxes.

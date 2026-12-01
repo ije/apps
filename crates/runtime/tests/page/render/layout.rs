@@ -1847,13 +1847,22 @@ fn stretched_grid_items_in_auto_rows_give_percent_heights_like_chrome() {
            <div class=w><div><div class=x id=b style='display:grid'>x</div></div><div class=t></div></div>\
            <div class=w><div><div class=x id=c style='display:flex;height:auto;min-height:50%'>x</div></div><div class=t></div></div>\
            <div class=w><div><div class=x id=d style='height:stretch'>x</div></div><div class=t></div></div>\
+           <div class=w><div><span class=x id=e style='display:inline-block'>x</span></div><div class=t></div></div>\
+           <div class=w style='font:16px/20px Helvetica'><div><span class=x id=f style='display:inline-block;height:200%'>x</span> y</div></div>\
            </body>",
     )],
   );
   let rects = rects(&text);
   assert_eq!(
-    ["a", "b", "c", "d"].map(|id| &*rects[id]),
-    ["0,0,20,30", "0,0,20,30", "0,0,20,30", "0,0,20,60"],
+    ["a", "b", "c", "d", "e", "f"].map(|id| &*rects[id]),
+    [
+      "0,0,20,30",
+      "0,0,20,30",
+      "0,0,20,30",
+      "0,0,20,60",
+      "0,0,20,30",
+      "0,0,20,40"
+    ],
     "{text}"
   );
 }
