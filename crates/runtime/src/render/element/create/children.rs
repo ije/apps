@@ -541,7 +541,7 @@ pub(super) fn children(
       if flags != 0 {
         continue;
       }
-      plain &= spans == [1, 1];
+      plain &= spans == [1, 1] && style::role(styles, child) == style::CELL;
       while order.get(at).is_some_and(|(part, _)| part[0] != row) {
         at += 1;
       }
@@ -1143,6 +1143,62 @@ pub(super) fn children(
       }
     }
     if index != joined && shown(index) {
+      // Consecutive boxes in a row without a cell form the normal flow of one anonymous cell.
+      if table
+        && build.grid_parent
+        && !matches!(style::role(styles, child), style::CELL | style::CAPTION)
+        && info[child].flags & cull::OUT_OF_FLOW == 0
+      {
+        let keys = super::grid::table_cell(doc, styles, child).0;
+        let flow = Build {
+          ancestors: build.ancestors.clone(),
+          flex_parent: false,
+          grid_parent: false,
+          perspective: build.perspective.clone(),
+          zone: build.zone.clone(),
+          #[cfg(debug_assertions)]
+          extra: Default::default(),
+          #[cfg(debug_assertions)]
+          plan: Default::default(),
+          ..*build
+        };
+        let mut cell = renderer::node().flex().flex_col();
+        cell.style().cell = Some(Rc::new(renderer::GridCell {
+          table: keys,
+          ..Default::default()
+        }));
+        cell.style().align_self = Some(renderer::AlignItems::Baseline);
+        let mut inline: Option<renderer::Node> = None;
+        for (at, &kid) in children.iter().enumerate().skip(index) {
+          if !shown(at) {
+            continue;
+          }
+          if matches!(style::role(styles, kid), style::CELL | style::CAPTION)
+            || info[kid].flags & cull::OUT_OF_FLOW != 0
+            || super::grid::table_cell(doc, styles, kid).0 != keys
+          {
+            break;
+          }
+          run_end = at + 1;
+          let item = element(&flow, kid, content, container, None);
+          if cx.inline_level(kid) {
+            let line = inline.get_or_insert_with(|| {
+              let mut line = renderer::node().flex().flex_row().flex_wrap();
+              line.style().align_items = Some(renderer::AlignItems::Baseline);
+              line.style().inline = renderer::Inline::Lines;
+              line
+            });
+            line.push(item);
+          } else {
+            if let Some(line) = inline.take() {
+              cell.push(line);
+            }
+            cell.push(item);
+          }
+        }
+        place!(cell.children(inline), None);
+        continue;
+      }
       if let Some((slots, runs, then, zone)) = plan.as_mut()
         && let Some(&slot) = slots.get(index).filter(|&&slot| slot > 0)
       {

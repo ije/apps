@@ -2795,6 +2795,29 @@ fn empty_items_clearfix_tables_and_row_boxes_like_chrome() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn blocks_without_a_table_cell_share_an_anonymous_cell() {
+  let (text, rects) = picture_rects(
+    "table.html",
+    "<body style='margin:0;font:16px/24px Helvetica'><style>.t{display:inline-table;min-height:2px}</style>\
+     <div>before<div class=t id=empty><div id=e></div><div></div></div>after</div>\
+     <div>before<div class=t id=filled><div id=a style='width:20px;height:11px'></div>\
+     <div id=b style='width:30px;height:7px'></div></div>after</div>",
+  );
+  assert_eq!(
+    ["empty", "e", "filled", "a", "b"].map(|id| &*rects[id]),
+    [
+      "45.37,17.5,0,2",
+      "45.37,17.5,0,0",
+      "45.37,24,30,18",
+      "45.37,24,20,11",
+      "45.37,35,30,7",
+    ],
+    "{text}"
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn table_parts_without_a_table_get_an_anonymous_table_like_chrome() {
   let text = run_hidden(
     r#"

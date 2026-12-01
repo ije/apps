@@ -2717,24 +2717,33 @@ impl LayoutTree<'_> {
         y: origin[1] + y + margin.top,
       };
       // Like Chrome, a row without cells on a baseline has its baseline at the bottom of the content of a cell.
-      let own = match table {
-        Some(_) if item.baseline.is_none() => {
-          let bottom = output.size.height - child_padding.bottom - child_border.bottom;
-          taffy::Baselines {
-            first: Some(bottom),
-            last: Some(bottom),
+      if first == Some(i) || last == Some(i) {
+        let own = match table {
+          Some(_) if item.baseline.is_none() => {
+            let bottom = output.size.height - child_padding.bottom - child_border.bottom;
+            taffy::Baselines {
+              first: Some(bottom),
+              last: Some(bottom),
+            }
           }
+          Some(_) => {
+            let base = output
+              .baselines
+              .first
+              .unwrap_or_else(|| self.content_bottom(child, column));
+            taffy::Baselines {
+              first: Some(base + lift),
+              last: Some(output.baselines.last.unwrap_or(base) + lift),
+            }
+          }
+          None => output.baselines,
+        };
+        if first == Some(i) {
+          baselines.first = Some(location.y + own.first.unwrap_or(output.size.height));
         }
-        _ => taffy::Baselines {
-          first: output.baselines.first.map(|base| base + lift),
-          last: output.baselines.last.map(|base| base + lift),
-        },
-      };
-      if first == Some(i) {
-        baselines.first = Some(location.y + own.first.unwrap_or(output.size.height));
-      }
-      if last == Some(i) {
-        baselines.last = Some(location.y + own.last.unwrap_or(output.size.height));
+        if last == Some(i) {
+          baselines.last = Some(location.y + own.last.unwrap_or(output.size.height));
+        }
       }
       let shift = |start: taffy::LengthPercentageAuto, end: taffy::LengthPercentageAuto, basis| {
         let [start, end] = [start, end].map(|side| side.maybe_resolve(Some(basis), calc));
