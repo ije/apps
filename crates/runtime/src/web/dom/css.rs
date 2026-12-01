@@ -1074,7 +1074,7 @@ pub(super) fn computed(
         let mut used = tracks.0[axis].iter().map(|&track| {
           format!(
             "{}px",
-            css::value::tokens::number(f64::from((track / zoom * 64.).round() / 64.))
+            css::value::tokens::number(f64::from((track * 64.).round() / (64. * zoom)))
           )
         });
         // `repeat()` gives its tracks and names as many times as it repeats: its count, or the repetitions of
