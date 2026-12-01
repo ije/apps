@@ -407,26 +407,6 @@ pub(super) fn passed(styles: &ComputedStyles, id: usize, query: Query, below: bo
   }
 }
 
-// The indents of the rows of a text in this width.
-pub(crate) fn row_indents(
-  style: &css::properties::Style,
-  units: &css::value::units::Lengths,
-  width: f32,
-) -> renderer::Indent {
-  let Some(value) = style.get(Prop::TEXT_INDENT) else {
-    return Default::default();
-  };
-  let has = |word| value.split(' ').any(|part| part == word);
-  let (indent, percent) = text_indent(style, units);
-  renderer::TextStyle {
-    text_indent: renderer::px(indent),
-    text_indent_percent: percent,
-    text_indent_rows: [has("hanging"), has("each-line")],
-    ..Default::default()
-  }
-  .indent(renderer::px(width))
-}
-
 // `text-indent` as pixels and a fraction of the width of the paragraph, which the renderer resolves at layout.
 pub(super) fn text_indent(
   style: &css::properties::Style,

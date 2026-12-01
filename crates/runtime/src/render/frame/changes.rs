@@ -679,23 +679,17 @@ pub(super) fn remeasure(
   info: &mut [cull::Info],
   fresh: &mut Option<Vec<usize>>,
 ) {
-  dom.layout.measurements.noted.clear();
-  dom.layout.measurements.lines.clear();
-  dom.layout.measurements.evict();
   let last = dom.layout.cull.frame;
   if last[2] != cx.frame[2] {
-    dom.layout.measurements.boxes.clear();
     dom.layout.measurements.texts.clear();
     cx.view.walked.borrow_mut().clear();
     cx.view.adjoined.borrow_mut().clear();
   } else if last[..2] != cx.frame[..2] {
-    // Measures hold the sizes that they were made for, so only boxes that read the viewport measure again.
     let measured = &mut dom.layout.measurements;
     let (mut walked, mut adjoined) = (cx.view.walked.borrow_mut(), cx.view.adjoined.borrow_mut());
     for (id, _) in
       (info.iter().enumerate()).filter(|(_, info)| info.flags & cull::READS_VIEWPORT != 0)
     {
-      measured.boxes.remove(&id);
       measured.texts.remove(&id);
       walked.remove(&id);
       adjoined.remove(&id);
@@ -719,7 +713,6 @@ pub(super) fn remeasure(
     let measured = &mut dom.layout.measurements;
     let (mut walked, mut adjoined) = (cx.view.walked.borrow_mut(), cx.view.adjoined.borrow_mut());
     for id in &nodes {
-      measured.boxes.remove(id);
       measured.texts.remove(id);
       walked.remove(id);
       adjoined.remove(id);
@@ -735,7 +728,6 @@ pub(super) fn remeasure(
       let mut node = Some(id);
       while let Some(id) = node.filter(|&id| around.insert(id)) {
         info[id].flags |= cull::GEOMETRY_CHANGED;
-        dom.layout.measurements.boxes.remove(&id);
         fresh.iter_mut().for_each(|fresh| fresh.push(id));
         node = dom.tree.flat_parent(cx.doc, &styles.children, id);
       }

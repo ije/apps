@@ -5,8 +5,7 @@ use super::super::query::{inset_axes, only_auto_ratio, text_indent};
 use super::cx::{Cx, Frame, percentage, viewport};
 use crate::css;
 use crate::css::properties::Prop;
-use crate::render::layout::grid::intrinsic;
-use crate::render::layout::size::{aspect_ratio, dimension};
+use crate::render::layout::size::{aspect_ratio, dimension, keyword_content};
 use crate::style::{self};
 use renderer::{px, relative};
 
@@ -553,7 +552,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
           let space = (containing[0] - sums[0] - side).max(0.);
           let ends = [0.; 2];
           let base = containing[0];
-          let size = intrinsic::keyword_content(value, &units, ends, Some(space), space, base, 0.);
+          let size = keyword_content(value, &units, ends, Some(space), space, base, 0.);
           el.w(px(size.map_or(0., |size| size + outer)))
         }
       };
@@ -568,7 +567,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
       let space = (base - sums[0] - side).max(0.);
       let size: Box<dyn Fn(f32) -> f32> = Box::new(move |found| {
         let found = (found - side).max(0.);
-        intrinsic::keyword_content(&value, &units, [found; 2], Some(space), found, base, 0.)
+        keyword_content(&value, &units, [found; 2], Some(space), found, base, 0.)
           .map_or(0., |size| size.max(0.) + side)
       });
       width = Some((content, size));
@@ -683,7 +682,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
       let content = (found - side).max(0.);
       let of = |value: &str, auto: f32| {
         let stretch = space.unwrap_or(content);
-        intrinsic::keyword_content(value, &units, [content; 2], Some(stretch), auto, base, 0.)
+        keyword_content(value, &units, [content; 2], Some(stretch), auto, base, 0.)
           .map(|size| size.max(0.) + side)
       };
       let mut size = match &height {
@@ -740,7 +739,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
     Box::new(move |ends: [f32; 2]| {
       let ends = ends.map(|size| (size - side).max(0.));
       limits.each_ref().map(|v| {
-        intrinsic::keyword_content(v.as_deref()?, &units, ends, Some(room), 0., base, border)
+        keyword_content(v.as_deref()?, &units, ends, Some(room), 0., base, border)
           .map(|size| size + outer)
       })
     }) as renderer::WidthLimits

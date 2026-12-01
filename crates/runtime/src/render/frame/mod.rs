@@ -559,7 +559,6 @@ impl ViewState {
         }
       }
     }
-    dom.layout.measurements.pixel_ratio = window.scale_factor();
     let measured = &dom.layout.measurements;
     for (&id, &shown) in &measured.shown {
       if let Some(info) = info.get_mut(id) {

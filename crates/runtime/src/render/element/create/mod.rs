@@ -434,7 +434,7 @@ pub(super) fn create(
     (
       skips && !forced,
       forced,
-      skips.then(|| crate::render::layout::grid::intrinsic_size(style, &units, remembered)),
+      skips.then(|| crate::render::layout::size::intrinsic_size(style, &units, remembered)),
       // The last size is the size without the contents only if the last build skipped them.
       last.filter(|_| was),
     )
@@ -510,9 +510,7 @@ pub(super) fn create(
     }
   }
   if matches!(display, "flex" | "inline-flex" | "grid" | "inline-grid") {
-    measured
-      .borrow_mut()
-      .note_runs(doc, styles, id, &flat, true);
+    measured.borrow_mut().note_runs(doc, styles, &flat);
   }
   let cut_ids: rustc_hash::FxHashSet<usize> = cuts.iter().map(|&(cut, ..)| cut).collect();
   let rtl = super::query::rtl(doc, styles, id);

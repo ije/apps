@@ -74,10 +74,6 @@ pub(super) fn decoded(doc: &mut Document, state: &mut PageState) -> Result<Value
       match result {
         Ok(Ok(image)) => {
           let size = image.size();
-          state.layout.set_natural(
-            id,
-            [size.width as u32 as f32, size.height as u32 as f32].map(|side| side / density),
-          );
           state.media.svg_images.remove(&id);
           state
             .media
@@ -87,7 +83,6 @@ pub(super) fn decoded(doc: &mut Document, state: &mut PageState) -> Result<Value
         }
         Ok(Err((text, size))) => {
           let size = size.map(|side| side / density);
-          state.layout.set_natural(id, size);
           state.media.retired.extend(state.media.images.remove(&id));
           state.media.svg_images.insert(id, (text.into(), size));
           json!(size)

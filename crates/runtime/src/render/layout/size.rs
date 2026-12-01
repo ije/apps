@@ -67,6 +67,65 @@ pub(crate) fn pseudo_lengths(
   lengths
 }
 
+/// The content size that a keyword or `calc-size()` gives, from the min-content and max-content sizes, the space of
+/// `stretch` and the size of `auto`. `sides` are the padding and borders that `box-sizing: border-box` counts.
+pub(crate) fn keyword_content(
+  value: &str,
+  units: &css::value::units::Lengths,
+  [min, max]: [f32; 2],
+  space: Option<f32>,
+  auto: f32,
+  base: f32,
+  sides: f32,
+) -> Option<f32> {
+  Some(
+    match value {
+      "min-content" => min,
+      "max-content" | "content" => max,
+      "fit-content" => space.map_or(auto, |space| max.min(min.max(space))),
+      "stretch" | "-webkit-fill-available" => space?,
+      "auto" => auto,
+      "any" => 0.,
+      _ => match css::value::calc_size(value) {
+        Some((basis, size)) => {
+          let basis = keyword_content(basis, units, [min, max], space, auto, base, sides)?;
+          let basis = format!("({}px)", basis + sides);
+          let size = css::value::with_size(size, &basis);
+          units.resolve(&format!("calc({size})"), base)? - sides
+        }
+        None => units.resolve(value, base)? - sides,
+      },
+    }
+    .max(0.),
+  )
+}
+
+// The content size of a box that skips its contents: its `contain-intrinsic-size`, or the size it remembers for
+// `auto`.
+pub(crate) fn intrinsic_size(
+  style: &css::properties::Style,
+  units: &css::value::units::Lengths,
+  remembered: Option<[f32; 2]>,
+) -> [f32; 2] {
+  [0, 1].map(|axis| {
+    let value = style
+      .get(
+        [
+          Prop::CONTAIN_INTRINSIC_WIDTH,
+          Prop::CONTAIN_INTRINSIC_HEIGHT,
+        ][axis],
+      )
+      .unwrap_or("none");
+    match value.strip_prefix("auto") {
+      Some(length) => remembered
+        .map(|size| size[axis])
+        .or_else(|| units.resolve(length.trim(), 0.)),
+      None => units.resolve(value, 0.),
+    }
+    .unwrap_or(0.)
+  })
+}
+
 pub(crate) fn aspect_ratio(value: &str) -> Option<f32> {
   let value = value.replace('/', " / ");
   let parts = css::value::tokens::components(&value, ' ');

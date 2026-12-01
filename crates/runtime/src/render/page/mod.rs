@@ -256,14 +256,6 @@ impl PageState {
     // A poster that decodes later must not replace the frame.
     self.media.decoding.remove(&id);
     let size = image.as_ref().map(|image| image.size());
-    match size {
-      Some(size) => self
-        .layout
-        .measurements
-        .naturals
-        .insert(id, [size.width as u32 as f32, size.height as u32 as f32]),
-      None => self.layout.measurements.naturals.remove(&id),
-    };
     let old = match image {
       Some(image) => self.media.images.insert(id, image),
       None => self.media.images.remove(&id),

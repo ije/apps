@@ -378,7 +378,6 @@ pub(crate) fn reskip(
   let measured = &mut dom.layout.measurements;
   let mut kept = view.kept.borrow_mut();
   for node in nodes {
-    measured.boxes.remove(node);
     measured.texts.remove(node);
     kept.remove(node);
   }

@@ -300,7 +300,7 @@ pub(super) fn body_overflow_moves(doc: &Document, styles: &ComputedStyles, id: u
 }
 
 /// Whether `margin-trim` drops the margins at the top, side 0, or the bottom of a block.
-pub(crate) fn trims(style: &css::properties::Style, side: usize) -> bool {
+fn trims(style: &css::properties::Style, side: usize) -> bool {
   match style.get(Prop::MARGIN_TRIM) {
     Some("block") => true,
     Some("block-start") => side == 0,

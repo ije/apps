@@ -1,5 +1,4 @@
 pub(crate) mod cull;
-pub(crate) mod grid;
 pub(crate) mod line;
 pub(crate) mod measure;
 pub(crate) mod size;
@@ -171,11 +170,6 @@ impl Layout {
     forced
   }
 
-  // The natural size of a decoded image.
-  pub(crate) fn set_natural(&mut self, id: usize, size: [f32; 2]) {
-    self.measurements.naturals.insert(id, size);
-  }
-
   #[cfg(test)]
   pub(crate) fn set_container(&mut self, id: usize, size: [f32; 2]) {
     self.containers.insert(id, size);
@@ -221,9 +215,7 @@ impl Layout {
       *node = None;
     }
     self.measurements.texts.remove(&id);
-    self.measurements.boxes.remove(&id);
     self.cull.spills.remove(&id);
-    self.measurements.naturals.remove(&id);
     self.blocks.remove(&id);
     self.containers.remove(&id);
     self.ends.remove(&id);
