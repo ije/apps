@@ -10,7 +10,7 @@ anyhow.workspace = true
 etagere.workspace = true
 raw-window-handle.workspace = true
 rustc-hash.workspace = true
-taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "calc"] }
+taffy = { workspace = true, features = ["std", "flexbox", "block_layout", "calc"] }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

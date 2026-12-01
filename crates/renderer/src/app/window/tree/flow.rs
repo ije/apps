@@ -464,22 +464,24 @@ impl LayoutTree<'_> {
         && style.max_size.width.is_auto()
         && style.flex_wrap == taffy::FlexWrap::NoWrap
         && self.slots[index].children.iter().all(|&child| {
-          let child = self.slots[usize::from(child)].taffy();
+          let slot = &self.slots[usize::from(child)];
+          let child = slot.taffy();
           child.position == taffy::Position::Absolute
             || child.display == taffy::Display::None
             || child.flex_basis.is_auto()
               && child.aspect_ratio.is_none()
-              && !(child.display == taffy::Display::Flex
+              && !(slot.style.display == Display::Flex
                 && matches!(
                   child.flex_direction,
                   FlexDirection::Column | FlexDirection::ColumnReverse
                 )
                 && child.flex_wrap != taffy::FlexWrap::NoWrap)
-              && !(child.display == taffy::Display::Grid
-                && matches!(
-                  child.grid_auto_flow,
-                  taffy::GridAutoFlow::Column | taffy::GridAutoFlow::ColumnDense
-                ))
+              && !(slot.style.display == Display::Grid
+                && slot
+                  .style
+                  .grid
+                  .as_ref()
+                  .is_some_and(|grid| grid.column_flow))
         })
     };
     if run_mode == RunMode::ComputeSize
@@ -1878,7 +1880,7 @@ impl LayoutTree<'_> {
                   self.slots[parent as usize].taffy().flex_direction,
                   taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
                 )
-                && self.slots[parent as usize].taffy().display == taffy::Display::Flex =>
+                && self.slots[parent as usize].style.display == Display::Flex =>
             {
               space
             }
@@ -2087,7 +2089,7 @@ impl LayoutTree<'_> {
           child.baselines.first.unwrap_or(child.layout.size.height),
         )
       });
-    let row = style.display == taffy::Display::Flex
+    let row = slot.style.display == Display::Flex
       && matches!(
         style.flex_direction,
         FlexDirection::Row | FlexDirection::RowReverse
@@ -2095,7 +2097,7 @@ impl LayoutTree<'_> {
     let (first, last) = match baseline {
       _ if style.contain.suppresses_baseline() => (None, None),
       _ if source.is_some() => (source, source),
-      Baseline::First if style.display == taffy::Display::Flex && !row => {
+      Baseline::First if slot.style.display == Display::Flex && !row => {
         let mut items = children;
         let item = match style.flex_direction {
           FlexDirection::ColumnReverse => items.next(),

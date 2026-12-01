@@ -31,8 +31,8 @@ use std::{
 };
 use taffy::{
   AlignItemsKeyword, Baselines, BlockContext, Cache, CacheTree, ClearState, FlexDirection, Layout,
-  LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
-  LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, RunMode, TraversePartialTree,
+  LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutInput, LayoutOutput,
+  LayoutPartialTree, NodeId, RunMode, TraversePartialTree,
 };
 
 const NONE: u32 = u32::MAX;
@@ -118,6 +118,13 @@ struct Slot {
   kind: Kind,
   // The direction of the text around a mark in a line, when it is mixed.
   turned: Option<bool>,
+  // The table around the box keeps its content sizes, which only a change in the box makes stale.
+  noted: bool,
+  // Like `noted`, for the content widths that a box with a content keyword width or `Style::spaced` keeps in
+  // `Cold::contents`.
+  contents: bool,
+  // A layout of a box in it ran after the last layout of this box, so that layout is not in the boxes any more.
+  unlaid: bool,
   layout: Layout,
   key: (u64, u32),
   stretched: Option<Box<taffy::Style>>,
@@ -142,13 +149,6 @@ struct Slot {
   banded: bool,
   // A layout beside floats emptied the cache, so the caches of the parents can still be full.
   uncached: bool,
-  // The table around the box keeps its content sizes, which only a change in the box makes stale.
-  noted: bool,
-  // Like `noted`, for the content widths that a box with a content keyword width or `Style::spaced` keeps in
-  // `Cold::contents`.
-  contents: bool,
-  // A layout of a box in it ran after the last layout of this box, so that layout is not in the boxes any more.
-  unlaid: bool,
   // Whether a layout boundary waits for a layout of its own.
   held: bool,
 }
@@ -852,6 +852,10 @@ impl Tree {
       Content::Measured(measurement) => (Kind::Measured, Some(measurement)),
       Content::Layers(negative) => (Kind::Layers(negative), None),
     };
+    if style.display == Display::Grid && style.grid.is_none() {
+      thread_local! { static DEFAULT: Rc<crate::GridStyle> = Rc::default(); }
+      style.make_mut().grid = Some(DEFAULT.with(Rc::clone));
+    }
     if style.display == Display::None && style.z_index.is_some() {
       style.make_mut().z_index = None;
     }
@@ -934,7 +938,8 @@ impl Tree {
       || (restyled || stretched.is_some())
         && *slot.taffy() != *stretched.as_deref().unwrap_or(&styled.taffy)
       || restyled
-        && (slot.style.baseline != styled.baseline
+        && (slot.style.display != styled.display
+          || slot.style.baseline != styled.baseline
           || slot.style.baseline_source != styled.baseline_source
           || slot.style.inline != styled.inline
           || slot.style.block != styled.block
@@ -1010,15 +1015,15 @@ impl Tree {
       slot.taffy().flex_direction,
       FlexDirection::Row | FlexDirection::RowReverse
     );
-    let (wide, tall) = match slot.taffy().display {
+    let (wide, tall) = match slot.style.display {
       _ if slot.taffy().aspect_ratio.is_some()
         || slot.style.turn.is_some()
         || (slot.style.sizing.as_ref()).is_some_and(|sizing| sizing.ratio.is_some()) =>
       {
         (false, false)
       }
-      taffy::Display::Grid => (false, false),
-      taffy::Display::Flex => (
+      Display::Grid => (false, false),
+      Display::Flex => (
         row || slot.taffy().flex_wrap == taffy::FlexWrap::NoWrap,
         row,
       ),
@@ -1244,7 +1249,7 @@ fn splits(slots: &[Slot], index: usize) -> bool {
   match slot.kind {
     Kind::Text(_) => slot.children.is_empty(),
     Kind::Box => {
-      taffy.display == taffy::Display::Flex
+      style.display == Display::Flex
         && (taffy.flex_direction == FlexDirection::Column
           && taffy.flex_wrap == taffy::FlexWrap::NoWrap
           || style.inline == Inline::Lines && taffy.flex_wrap != taffy::FlexWrap::NoWrap)
@@ -2093,7 +2098,7 @@ impl LayoutTree<'_> {
         true => [style.margin.top, style.margin.bottom],
         false => [style.margin.left, style.margin.right],
       };
-      if parent.display == taffy::Display::Flex
+      if self.slots[slot.parent as usize].style.display == Display::Flex
         && parent.flex_wrap == taffy::FlexWrap::NoWrap
         && inputs.axis == axis
         && cross.is_none()
@@ -2188,17 +2193,16 @@ impl LayoutTree<'_> {
         &mut tree.contributing,
         inputs.available_space.width == taffy::AvailableSpace::MinContent,
       );
-      let mut output = match slot.taffy().display {
-        taffy::Display::None => taffy::compute_hidden_layout(tree, node),
+      let mut output = match slot.style.display {
+        Display::None => taffy::compute_hidden_layout(tree, node),
         // A grid without items still has its tracks.
-        taffy::Display::Grid if slot.style.grid.is_some() => tree.grid(node, inputs),
+        Display::Grid => tree.grid(node, inputs),
         _ if slot.style.turn.is_some() => tree.turned(node, inputs),
         _ if leaf => tree.measure(usize::from(node), inputs),
-        taffy::Display::Flex => tree
+        Display::Flex => tree
           .stack(node, inputs)
           .or_else(|| tree.row(node, inputs))
           .unwrap_or_else(|| tree.flexbox(node, inputs)),
-        taffy::Display::Grid => taffy::compute_grid_layout(tree, node, inputs),
         _ => taffy::compute_block_layout(tree, node, inputs, block),
       };
       tree.contributing = contributing;
@@ -2501,7 +2505,7 @@ impl LayoutPartialTree for LayoutTree<'_> {
     let slot = &self.slots[usize::from(node)];
     if slot.style.align_self == Some(AlignItems::LastBaseline) && slot.parent != NONE {
       let parent = self.slots[slot.parent as usize].taffy();
-      if parent.display == taffy::Display::Flex
+      if self.slots[slot.parent as usize].style.display == Display::Flex
         && matches!(
           parent.flex_direction,
           FlexDirection::Row | FlexDirection::RowReverse
@@ -2619,25 +2623,6 @@ impl LayoutFlexboxContainer for LayoutTree<'_> {
       Some((_, _, style)) => style,
       None => self.slots[usize::from(node)].taffy(),
     }
-  }
-}
-
-impl LayoutGridContainer for LayoutTree<'_> {
-  type GridContainerStyle<'a>
-    = &'a taffy::Style
-  where
-    Self: 'a;
-  type GridItemStyle<'a>
-    = &'a taffy::Style
-  where
-    Self: 'a;
-
-  fn get_grid_container_style(&self, node: NodeId) -> &taffy::Style {
-    self.slots[usize::from(node)].taffy()
-  }
-
-  fn get_grid_child_style(&self, node: NodeId) -> &taffy::Style {
-    self.slots[usize::from(node)].taffy()
   }
 }
 

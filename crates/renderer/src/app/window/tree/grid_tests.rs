@@ -165,6 +165,23 @@ fn round(sizes: Vec<f32>, by: f32) -> Vec<f32> {
 }
 
 #[test]
+fn a_grid_without_a_template_places_its_items_in_rows() {
+  let mut tree = Tree::default();
+  for (container, offset) in [
+    (node().flex(), [25., 0.]),
+    (node().grid(), [0., 12.]),
+    (node().flex(), [25., 0.]),
+  ] {
+    let container = container
+      .id(1usize)
+      .child(node().id(2usize).w(px(25.)).h(px(12.)))
+      .child(node().id(3usize).w(px(15.)).h(px(8.)));
+    lay_out(&mut tree, container, 100.);
+    assert_eq!(place(&tree, 3)[..2], offset);
+  }
+}
+
+#[test]
 fn items_of_one_track_size_tracks_of_every_kind() {
   let tracks = [
     (Auto, Auto),

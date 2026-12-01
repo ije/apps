@@ -853,8 +853,7 @@ impl Style {
       item_is_table: (self.grid.as_deref()).is_some_and(|grid| grid.table.is_some()),
       display: match self.display {
         Display::Block => t::Display::Block,
-        Display::Flex => t::Display::Flex,
-        Display::Grid => t::Display::Grid,
+        Display::Flex | Display::Grid => t::Display::Flex,
         Display::None => t::Display::None,
       },
       position: match self.position {
