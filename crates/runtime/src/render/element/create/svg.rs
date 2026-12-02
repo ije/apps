@@ -1,6 +1,4 @@
 use super::super::Build;
-use super::super::kept::{Query, hashed};
-use super::super::query::{href, uses};
 use super::super::svg::{SVG_SOURCE, SvgSource, svg_layer};
 use super::cx::Cx;
 use crate::css;
@@ -138,56 +136,14 @@ pub(super) fn svg_box(
   // The content is in CSS pixels, and the raster scales it to the zoomed box.
   let [inner_width, inner_height] = [width, height].map(|side| side / units.font.zoom);
   let [width, height] = [width + frame[0], height + frame[1]];
-  let mut scope = id;
-  while let Some(parent) = doc.nodes[scope].parent {
-    scope = parent;
-  }
-  let mut pending = vec![id];
-  let mut visited = rustc_hash::FxHashSet::default();
-  let mut linked = false;
   let mut targets = Vec::new();
   let mut painted = Vec::new();
   let mut hasher = rustc_hash::FxHasher::default();
-  while let Some(child) = pending.pop() {
-    if !visited.insert(child) {
-      continue;
-    }
-    std::hash::Hash::hash(&(child, doc.nodes.revision(child)), &mut hasher);
-    painted.push(styles.values[child].clone());
-    let child = &doc.nodes[child];
-    pending.extend(&child.children);
-    linked |= child.tag == "use";
-    if child.tag == "use"
-      && let Some(reference) = href(child)
-      && let Some(target) = crate::render::effects::index(ids, doc)
-        .get(reference)
-        .and_then(|targets| {
-          targets.iter().copied().find(|&target| {
-            let mut root = target;
-            while let Some(parent) = doc.nodes[root].parent {
-              if parent == id {
-                return false;
-              }
-              root = parent;
-            }
-            root == scope
-          })
-        })
-      && !visited.contains(&target)
-    {
-      targets.push(target);
-      pending.push(target);
-    }
-  }
-  // `uses` finds a link only through a `use` element of the subtree just walked.
-  let used = if linked {
-    uses(doc, styles, ids, id)
-  } else {
-    None
-  };
-  if used.is_some() {
-    reader.log(Query::Uses(id as u32), 1, hashed(used));
-  }
+  reader.inputs().svg(id, |node, target| {
+    std::hash::Hash::hash(&(node, doc.nodes.revision(node)), &mut hasher);
+    painted.push(styles.values[node].clone());
+    targets.extend(target);
+  });
   let key = (
     [inner_width, inner_height],
     std::hash::Hasher::finish(&hasher),

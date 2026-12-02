@@ -16,6 +16,8 @@ pub enum Count {
   Elements,
   Kept,
   Creates,
+  Reads,
+  Replays,
   Grids,
   Intrinsic,
   Misses,

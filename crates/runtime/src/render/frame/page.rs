@@ -136,6 +136,7 @@ pub(super) fn viewport(
         parts.map(|parts| &**parts),
         &styles.lengths[html],
         (background.1 >= 128).then_some(background.0),
+        || crate::native::theme_state() & 1 != 0,
       )?;
       look.forced = [
         overflow_x == Overflow::Scroll || look.forced[0],
@@ -329,7 +330,58 @@ pub(super) fn node(
 }
 
 // The boxes of the top layer, each above its backdrop.
-pub(super) fn overlay(build: &Build, backdrops: &[(usize, Rc<Style>)]) -> Vec<renderer::Child> {
+pub(super) fn top_layer(
+  cx: &Cx,
+  dom: &PageState,
+  styles: &ComputedStyles,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+  let (doc, visible) = (cx.doc, cx.visible);
+  let mut left = Vec::new();
+  let top_layer: Vec<usize> = dom
+    .interaction
+    .top_layer
+    .iter()
+    .copied()
+    .filter(|&id| {
+      let state = doc.nodes[id].state;
+      let kept = state & crate::dom::TOP_LAYER != 0
+        || visible.get(id) == Some(&true) && styles.values[id].get(Prop::OVERLAY) == Some("auto");
+      if !kept && state & crate::dom::LEAVING != 0 {
+        left.push(id);
+      }
+      (kept || doc.nodes[id].tag.starts_with("::"))
+        && visible.get(id) == Some(&true)
+        && doc.nodes[id].tag != "html"
+    })
+    .collect();
+  // A node that joins or leaves the top layer moves its boxes, so its subtree and the boxes around it build again.
+  let mut relayered = Vec::new();
+  {
+    let last = &cx.view.kept_frame.borrow().1;
+    let left = last
+      .iter()
+      .filter(|&&id| id < doc.nodes.len() && !top_layer.contains(&id));
+    for &id in left.chain(top_layer.iter().filter(|id| !last.contains(id))) {
+      let mut node = dom.tree.flat_parent(doc, &styles.children, id);
+      while let Some(at) = node {
+        relayered.push(at);
+        node = dom.tree.flat_parent(doc, &styles.children, at);
+      }
+      let mut pending = vec![id];
+      while let Some(at) = pending.pop() {
+        relayered.push(at);
+        pending.extend(&doc.nodes[at].children);
+        pending.extend(dom.tree.shadows.get(&at));
+      }
+    }
+  }
+  (top_layer, left, relayered)
+}
+
+pub(super) fn overlay(
+  build: &Build,
+  backdrops: &[(usize, Rc<Style>)],
+) -> (Vec<renderer::Child>, bool) {
   let mut overlay: Vec<renderer::Child> = Vec::new();
   let layer = || {
     let [width, height] = build.port.map(renderer::px);
@@ -338,6 +390,7 @@ pub(super) fn overlay(build: &Build, backdrops: &[(usize, Rc<Style>)]) -> Vec<re
   // The pseudo-elements of a view transition paint above the rest of the top layer.
   let (transition, layered): (Vec<usize>, Vec<usize>) =
     (build.top_layer.iter()).partition(|&&id| build.doc.nodes[id].tag.starts_with("::"));
+  let transitioning = !transition.is_empty();
   for id in layered.into_iter().chain(transition) {
     if let Some(backdrop) = backdrops
       .iter()
@@ -413,5 +466,5 @@ pub(super) fn overlay(build: &Build, backdrops: &[(usize, Rc<Style>)]) -> Vec<re
         .into(),
     );
   }
-  overlay
+  (overlay, transitioning)
 }

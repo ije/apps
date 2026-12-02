@@ -1,6 +1,7 @@
 pub(crate) mod border;
 pub(crate) mod columns;
 pub(crate) mod create;
+mod inputs;
 pub(crate) mod kept;
 pub(crate) mod margin;
 #[cfg(debug_assertions)]
@@ -11,17 +12,14 @@ pub(crate) mod svg;
 
 use self::create::create;
 use self::kept::{Call, Kept, Patch, Query, Read, hashed};
-use self::margin::{definite_height, definite_line, float_side, shrinks_around};
+use self::margin::float_side;
 #[cfg(debug_assertions)]
 use self::oracle::{TRACE, check, print};
 pub(crate) use self::query::box_parent;
-use self::query::{
-  LOOK, backdrop, boxless, collapses, content_editable, insets, padding_start, parent_font,
-  parent_style, passed, pictured, positioner, row_fill, scrolled, scroller, starts_line, uses,
-};
-use super::layout::size::{broken_image, text_field};
+use self::query::passed;
+use super::layout::size::text_field;
 use super::{ViewState, layout::cull};
-use crate::css::properties::{Position, Prop};
+use crate::css::properties::Prop;
 use crate::{dom::Document, style::ComputedStyles};
 use renderer::Child;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -117,152 +115,8 @@ impl<'a> Build<'a> {
       .set([0, 1].map(|i| counts[i] + usize::from(kinds[i])));
   }
 
-  #[inline(never)]
-  fn log(&self, query: Query, scope: usize, value: u64) {
-    self.reads.borrow_mut().push(Read {
-      query,
-      value,
-      scope: scope as u16,
-      reader: self.ancestors.len() as u16,
-    });
-  }
-
   fn parent(&self, id: usize, prop: Prop) -> Option<&'a str> {
-    let value = parent_style(self.doc, self.styles, id, prop);
-    self.log(Query::Parent(prop), self.ancestors.len(), hashed(value));
-    value
-  }
-
-  fn scope_of(&self, id: usize, node: usize) -> usize {
-    std::iter::successors(Some(node), |&node| self.doc.nodes[node].parent)
-      .find_map(|node| {
-        if node == id {
-          Some(self.ancestors.len() + 1)
-        } else {
-          self.ancestors.place(node).map(|index| index + 1)
-        }
-      })
-      .unwrap_or(0)
-  }
-
-  fn block_size(&self, dom: Option<&crate::render::PageState>, block: usize) -> Option<[f32; 2]> {
-    dom
-      .and_then(|dom| dom.layout.blocks.get(&block))
-      .map(|bounds| [f32::from(bounds.size.width), f32::from(bounds.size.height)])
-      .or_else(|| self.blocks.borrow().get(&block).copied())
-  }
-
-  fn replay(
-    &self,
-    id: usize,
-    [width, _]: [f32; 2],
-    dom: Option<&crate::render::PageState>,
-    read: &Read,
-  ) -> bool {
-    let (doc, styles) = (self.doc, self.styles);
-    let below = read.reader != 0;
-    let now = match read.query {
-      Query::Parent(prop) => hashed(parent_style(doc, styles, id, prop)),
-      Query::ParentFont => hashed(parent_font(doc, styles, id)),
-      Query::BodyOverflow => hashed(margin::viewport_overflow(doc, styles, id)),
-      Query::FlatParent => {
-        let parent = box_parent(doc, styles, id);
-        hashed((
-          parent,
-          parent.and_then(|parent| styles.values[parent].display()),
-        ))
-      }
-      Query::FlatParentPadding => hashed(box_parent(doc, styles, id).map(|parent| {
-        let (padding, rtl) = padding_start(styles, parent, width);
-        (padding.to_bits(), rtl)
-      })),
-      Query::StickyParent => hashed(
-        (self.ancestors.last())
-          .map(|parent| (parent, insets(doc, styles, parent, width).map(f32::to_bits))),
-      ),
-      Query::Break => hashed(starts_line(self, id)),
-      Query::UserSelect => hashed(styles.user_select[id].0 as u8),
-      Query::Positioner(fixed) => hashed(positioner(
-        if fixed {
-          Position::Fixed
-        } else {
-          Position::Absolute
-        },
-        self.ancestors.iter(),
-        |ancestor| super::effects::establishes(&styles.values[ancestor]),
-      )),
-      Query::Backdrop(node) => hashed(backdrop(doc, styles, node as usize)),
-      Query::Scroller(escape) => {
-        let Some(handles) = dom.map(|dom| &dom.geometry.scroll) else {
-          return false;
-        };
-        let ancestors = self.ancestors.iter();
-        let scroller = if below {
-          scroller(doc, styles, std::iter::once(id).chain(ancestors), escape)
-        } else {
-          scroller(doc, styles, ancestors, escape)
-        };
-        hashed((scroller, handles.contains_key(&scroller)))
-      }
-      Query::Editable => hashed(content_editable(doc, id).is_some()),
-      Query::Uses(svg) => hashed(uses(doc, styles, self.ids, svg as usize)),
-      Query::Block(block) => hashed(
-        self
-          .block_size(dom, block as usize)
-          .map(|size| size.map(f32::to_bits)),
-      ),
-      Query::Scroll(node) => hashed(scrolled(
-        dom.and_then(|dom| dom.geometry.scroll.get(&(node as usize))),
-      )),
-      Query::Width(node) => hashed(
-        (dom.and_then(|dom| dom.layout.cull.widths.get(&(node as usize)))).map(
-          |&[width, height]| {
-            let inline =
-              styles.values[node as usize].get(Prop::CONTAINER_TYPE) == Some("inline-size");
-            [width, if inline { 0. } else { height }].map(f32::to_bits)
-          },
-        ),
-      ),
-      Query::Area(node) => hashed(
-        dom
-          .and_then(|dom| dom.layout.areas.get(&(node as usize)))
-          .map(|size| size.map(f32::to_bits)),
-      ),
-      Query::Image(node) => {
-        let node = node as usize;
-        let dom = dom.filter(|_| !broken_image(&doc.nodes[node]));
-        pictured(
-          dom.and_then(|dom| dom.media.images.get(&node)),
-          dom.and_then(|dom| dom.media.svg_images.get(&node)),
-        )
-      }
-      Query::Look(node) => hashed(doc.nodes[node as usize].state & LOOK),
-      Query::Boxless(node) => hashed(boxless(doc, node as usize).map(|select| select.1)),
-      Query::Spliced(node) => hashed(crate::render::inline::spliced(doc, styles, node as usize)),
-      Query::RowFill => {
-        hashed(row_fill(doc, styles, id).map(|fill| fill.to_array().map(f32::to_bits)))
-      }
-      Query::Collapse => hashed(collapses(doc, styles, id)),
-      Query::Lane => hashed(
-        box_parent(doc, styles, id)
-          .filter(|&parent| crate::style::table_box(crate::style::role(styles, parent)))
-          .map(|_| create::grid::table_cell(doc, styles, id)),
-      ),
-      Query::Value(node) => hashed(&doc.nodes[node as usize].value),
-      Query::Viewport => hashed(self.port.map(f32::to_bits)),
-      Query::Theme => hashed(crate::native::theme_state() & 1),
-      Query::Definite(node) => hashed(definite_height(
-        doc,
-        styles,
-        box_parent(doc, styles, node as usize),
-      )),
-      Query::LineBase(node) => hashed(definite_line(doc, styles, node as usize)),
-      Query::Shrinks(node) => hashed(shrinks_around(doc, styles, node as usize)),
-      Query::Room(node) => {
-        hashed(crate::render::inline::margin_room(doc, styles, node as usize).to_bits())
-      }
-    };
-    now == read.value
+    self.inputs().parent(id, prop)
   }
 }
 

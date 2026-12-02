@@ -123,6 +123,23 @@ pub fn call(
     "dom.drawn" => media::drawn(id()?, args, state),
     "dom.canvasLink" => media::canvas_link(id()?, state),
     "dom.canvasBind" => media::canvas_bind(id()?, args, state),
+    "dom.imageDensity" => {
+      let id = id()?;
+      let density = args[1]
+        .as_f64()
+        .filter(|d| d.is_finite() && *d > 0.)
+        .context("Expected image density")? as f32;
+      if let Some((_, size)) = state.media.svg_images.get_mut(&id) {
+        let old = state.media.densities.get(&id).copied().unwrap_or(1.);
+        *size = size.map(|side| side * old / density);
+      } else if !state.media.images.contains_key(&id) {
+        return Ok(json!(false));
+      }
+      state.media.set_density(id, &args[1]);
+      state.layout.relayout(id);
+      state.dirty = true;
+      Ok(json!(true))
+    }
     "dom.image" => media::image(id()?, args, state),
     "dom.canvasFont" => {
       id()?;

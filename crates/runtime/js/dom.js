@@ -75,7 +75,7 @@
   };
   // Parsed `<webview>` records wait for a wrapper until the next layout. A wrapper registers its guest.
   let parsedWebviews = null, pickFiles, openSelect;
-  const call = (name, ...args) => { flush(); if (name === 'dom.html') { changed = true; shape++; } if (name === 'dom.scroll') { scrolled = true; scrolledAt = geometry[2]; version++; } else if (name === 'dom.html' || name === 'dom.focus' || name === 'dom.target' || name === 'dom.hover' || name === 'dom.active' || name === 'dom.font' || name === 'dom.animation' || name === 'dom.sheet' || name === 'dom.adopt' || name === 'dom.constructed' && args[0] || name === 'dom.popoverSource') { stale = true; staleAt = geometry[2]; version++; } return host(name, ...args); };
+  const call = (name, ...args) => { flush(); if (name === 'dom.html') { changed = true; shape++; } if (name === 'dom.scroll') { scrolled = true; scrolledAt = geometry[2]; version++; } else if (name === 'dom.html' || name === 'dom.focus' || name === 'dom.target' || name === 'dom.hover' || name === 'dom.active' || name === 'dom.font' || name === 'dom.animation' || name === 'dom.imageDensity' || name === 'dom.sheet' || name === 'dom.adopt' || name === 'dom.constructed' && args[0] || name === 'dom.popoverSource') { stale = true; staleAt = geometry[2]; version++; } return host(name, ...args); };
   // Keep mirror arrays private. Retain constructors and avoid prototype getters. A nonzero first float means
   // Rust moved the buffer.
   const F32 = Float32Array, U8 = Uint8Array;
@@ -2020,14 +2020,25 @@
     removeAttribute(name) { super.removeAttribute(name); if (name === 'src' || name === 'srcset' || name === 'sizes') this._loadImage(); }
     // As in Chrome, the image chooses its source in a microtask, so changes in one task start one load.
     _loadImage() {
+      if (this._decodedSource && !(this._bits & 32)) {
+        const [source, density] = pickImage(this);
+        if (source === this._decodedSource && density !== this._density && call('dom.imageDensity', this._id, density)) {
+          this._density = density;
+          this._densitySource = source;
+        }
+      }
       this._complete = false; if (this._bits & 32) flag(this, 32, false);
       if (this._queued) return;
       this._queued = true;
       (this._loading = Promise.resolve().then(() => { this._queued = false; return this._update(); })).catch(() => {});
     }
     _update() {
+      const cached = this._densitySource; this._densitySource = undefined;
       const [source, density] = pickImage(this), load = this._load = {}, current = () => this._load === load && this._source === source;
-      this._source = source; this._density = density;
+      if (source === cached && density === this._density) {
+        this._complete = true; dispatch(this, new Event('load')); return;
+      }
+      this._decodedSource = undefined; this._source = source; this._density = density;
       if (!source) { this._complete = true; return; }
       const loading = (async () => {
         const data = await resource(source, 'Image');
@@ -2035,7 +2046,7 @@
         const result = await decode(this, data, density);
         if (!current()) return;
         if (typeof result === 'string') throw new Error(result);
-        this._dimensions=result; this._complete=true; dispatch(this, new Event('load'));
+        this._decodedSource=source; this._dimensions=result; this._complete=true; dispatch(this, new Event('load'));
       })();
       loading.catch(()=>{ if (current()) {this._complete=true; flag(this, 32, true); dispatch(this, new Event('error'));} });
       return loading;

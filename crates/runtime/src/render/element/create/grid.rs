@@ -1,3 +1,4 @@
+use super::cx::{self, Cx, Frame};
 use crate::css;
 use crate::css::properties::Prop;
 use crate::style::{self};
@@ -315,5 +316,142 @@ pub(super) fn grid_item(
     false,
     rtl,
   );
+  el
+}
+
+pub(super) fn item(cx: &Cx, fr: &Frame, mut el: renderer::Node, natural: bool) -> renderer::Node {
+  let Cx {
+    reader,
+    id,
+    node,
+    style,
+    units,
+    parent,
+    ..
+  } = *cx;
+  let styles = reader.styles;
+  let replaced = node.tag == "svg" || natural && node.tag != "input";
+  // Like Chrome, a table of `auto` width stretches in its area, but not below its content.
+  let fill =
+    style::table_box(style::role(styles, id)) && style.get(Prop::WIDTH) == Some("fit-content");
+  let own = (u8::from(replaced) * renderer::GridItem::REPLACED)
+    | (u8::from(fill) * renderer::GridItem::FILL);
+  let rtl = reader.parent(id, Prop::DIRECTION) == Some("rtl");
+  let found = reader.inputs().lane(id, parent);
+  let table = found.map(|found| {
+    // `calc(1 / 2 * 100%)` is a share too. Like Chrome, other math with percentages is `auto`.
+    let width = match style.get(Prop::WIDTH).filter(|_| found.2 == 0) {
+      Some(value) if value.contains('%') => {
+        match (cx::percentage(value), units.resolve(value, 0.)) {
+          (Some(percent), _) => renderer::CellWidth::Share((percent / 100.).to_bits()),
+          (None, Some(offset))
+            if offset == 0.
+              && !(["min(", "max(", "clamp("]
+                .iter()
+                .any(|name| value.contains(name))
+                && (value.as_bytes().windows(2))
+                  .any(|pair| pair[0].is_ascii_digit() && pair[1].is_ascii_alphabetic())) =>
+          {
+            let share = units.resolve(value, 100.).unwrap_or(0.) / 100.;
+            renderer::CellWidth::Share(share.to_bits())
+          }
+          _ => renderer::CellWidth::Auto,
+        }
+      }
+      Some(value) => units
+        .resolve(value, 0.)
+        .map_or(renderer::CellWidth::Auto, |width| {
+          // Like Chrome, percent padding counts as 0 in the width that a cell gives its column, and so does the
+          // half of a collapsed border that its neighbor shares.
+          let side = match fr.extra[0] {
+            0. => 0.,
+            extra => {
+              let fixed = units.edges(style, css::properties::PADDING, 0.);
+              let shared = match reader.inputs().collapsed(id) {
+                true => (fr.borders[1] + fr.borders[3]) / 2.,
+                false => 0.,
+              };
+              extra - fr.padding[1] - fr.padding[3] + fixed[1] + fixed[3] - shared
+            }
+          };
+          renderer::CellWidth::Px((width.max(0.) + side).to_bits())
+        }),
+      None => renderer::CellWidth::Auto,
+    };
+    // Like Chrome, the height of a cell is a least height, and its `min-height` and `max-height` don't apply.
+    let own = el.style();
+    if found.2 == 0 {
+      own.min_size.height = std::mem::replace(&mut own.size.height, renderer::Length::Auto);
+      own.max_size.height = renderer::Length::Auto;
+    }
+    // Like Chrome, a cell has no margins, but collapsed borders overlap by theirs.
+    if found.2 == 0 && !reader.inputs().collapsed(id) {
+      let zero = renderer::Length::Px(px(0.));
+      el.style().margin = renderer::Edges {
+        top: zero,
+        right: zero,
+        bottom: zero,
+        left: zero,
+      };
+    }
+    (found.0, found.1, found.2, width)
+  });
+  grid_item(style, rtl, el, own, table)
+}
+
+pub(super) fn table_children(
+  cx: &Cx,
+  fr: &Frame,
+  mut el: renderer::Node,
+  children: &mut [usize],
+) -> renderer::Node {
+  let Cx {
+    reader, id, flat, ..
+  } = *cx;
+  let (doc, styles) = (reader.doc, reader.styles);
+  let captioned = flat.iter().any(|&child| {
+    style::role(styles, child) == style::CAPTION && styles.flags[child] & style::DISPLAY_NONE == 0
+  });
+  if captioned {
+    let mut kids = el.take_children();
+    let paints = kids.split_off(usize::from(cx.stacking).min(kids.len()));
+    let mut frame = renderer::node()
+      .absolute()
+      .top(px(-fr.borders[0]))
+      .right(px(-fr.borders[1]))
+      .bottom(px(-fr.borders[2]))
+      .left(px(-fr.borders[3]))
+      .children(paints);
+    let style = el.style();
+    let own = frame.style();
+    own.border_widths = style.border_widths;
+    own.background = style.background.take();
+    own.border_color = style.border_color.take();
+    own.border_style = style.border_style;
+    own.corner_radii = std::mem::take(&mut style.corner_radii);
+    own.box_shadow = std::mem::take(&mut style.box_shadow);
+    if style.overflow.x != renderer::Overflow::Visible {
+      own.escape = renderer::Escape::OUTLINE;
+    }
+    own.cell = Some(std::rc::Rc::new(renderer::GridCell {
+      flags: renderer::GridItem::FRAME,
+      ..Default::default()
+    }));
+    el = el.children(kids).child(frame);
+  }
+  // Like Chrome, captions go first and last by their side, then the sections.
+  let firsts = style::sections(doc, styles, id);
+  let rank = |child: &usize| match style::role(styles, *child) {
+    style::CAPTION if styles.values[*child].get(Prop::CAPTION_SIDE) == Some("bottom") => 2,
+    style::CAPTION => -2,
+    _ => match style::section(doc, styles, *child) {
+      group if group.is_some() && group == firsts[0] => -1,
+      group if group.is_some() && group == firsts[1] => 1,
+      _ => 0,
+    },
+  };
+  if children.iter().any(|child| rank(child) != 0) {
+    children.sort_by_key(rank);
+  }
   el
 }

@@ -1,9 +1,7 @@
 use super::super::Build;
-use super::super::kept::{Query, Read, Shared, hashed};
+use super::super::kept::{Read, Shared, hashed};
 use super::super::margin::{clear_bits, float_side};
-use super::super::query::{
-  SKIP_FIRST, boxless, collapses, insets, padding_start, scroller, unscrolled_legend,
-};
+use super::super::query::{SKIP_FIRST, unscrolled_legend};
 use super::cx::{Cx, Frame};
 use crate::css;
 use crate::css::properties::{Display, Position, Prop};
@@ -71,7 +69,6 @@ pub(super) fn finish(
     top_layer,
     flex_parent,
     grid_parent,
-    ref ancestors,
     perspective: ref parent_perspective,
     ..
   } = *reader;
@@ -140,9 +137,7 @@ pub(super) fn finish(
       }
     });
   }
-  let parent_display = parent
-    .and_then(|parent| styles.values[parent].display())
-    .unwrap_or(Display::Block);
+  let parent_display = cx.parent_display.unwrap_or(Display::Block);
   let axes = [[Prop::LEFT, Prop::RIGHT], [Prop::TOP, Prop::BOTTOM]].map(|axis| {
     axis
       .iter()
@@ -162,12 +157,7 @@ pub(super) fn finish(
       && let Some(parent) = parent
     {
       // The static position is at the start of the parent's content box.
-      let (start, rtl) = padding_start(styles, parent, containing[0]);
-      reader.log(
-        Query::FlatParentPadding,
-        depth,
-        hashed(Some((start.to_bits(), rtl))),
-      );
+      let (start, rtl) = reader.inputs().parent_padding(parent, containing[0]);
       el = if rtl {
         el.right(px(start))
       } else {
@@ -194,23 +184,12 @@ pub(super) fn finish(
       } else {
         0
       };
-      let parent = scroller(doc, styles, ancestors.iter(), escape);
-      reader.log(
-        Query::Scroller(escape),
-        ancestors.place(parent).map_or(1, |index| index + 1),
-        hashed((parent, scrolls.contains_key(&parent))),
-      );
-      let block =
-        (ancestors.last()).map(|parent| (parent, insets(doc, styles, parent, containing[0])));
-      reader.log(
-        Query::StickyParent,
-        depth,
-        hashed(block.map(|(parent, insets)| (parent, insets.map(f32::to_bits)))),
-      );
-      Some(Box::new(crate::render::paint::Sticky {
-        scroll: scrolls.get(&parent)?.clone(),
-        block,
-      }))
+      let scroll = reader
+        .inputs()
+        .scroller(id, scrolls, escape, false)?
+        .clone();
+      let block = reader.inputs().sticky_parent(containing[0]);
+      Some(Box::new(crate::render::paint::Sticky { scroll, block }))
     })
     .flatten();
   // Set alignment on replaced elements, controls and ratio-sized blocks to prevent flex-column stretching.
@@ -232,8 +211,7 @@ pub(super) fn finish(
   }
   // An absolute box with both insets of an axis aligns in its inset-modified containing block. Start and end
   // follow the direction of the containing block, and `auto` is `normal`.
-  let rtl_block =
-    position.is_absolute() && super::super::query::rtl(doc, styles, positioner.unwrap_or(0));
+  let rtl_block = position.is_absolute() && reader.inputs().rtl(id, positioner.unwrap_or(0));
   if hit.is_none() && position.is_absolute() {
     let own = style.get(Prop::DIRECTION) == Some("rtl");
     for (prop, insets, inline) in [
@@ -458,27 +436,9 @@ pub(super) fn finish(
       }
     },
     margin: placed_margin,
-    shared: (style::role(styles, id) == style::CELL && {
-      let table = std::iter::successors(node.parent, |&parent| doc.nodes[parent].parent)
-        .find(|&parent| style::table_box(style::role(styles, parent)));
-      let collapsed = collapses(doc, styles, id);
-      reader.log(
-        Query::Collapse,
-        table.map_or(0, |table| reader.scope_of(id, table)),
-        hashed(collapsed),
-      );
-      collapsed
-    })
-    .then(|| borders.map(|width| width / 2.)),
-    boxless: matches!(node.tag.as_str(), "option" | "optgroup") && {
-      let found = boxless(doc, id);
-      reader.log(
-        Query::Boxless(id as u32),
-        found.map_or(0, |(select, _)| reader.scope_of(id, select)),
-        hashed(found.map(|select| select.1)),
-      );
-      found.is_some_and(|select| select.1)
-    },
+    shared: (style::role(styles, id) == style::CELL && reader.inputs().collapsed(id))
+      .then(|| borders.map(|width| width / 2.)),
+    boxless: matches!(node.tag.as_str(), "option" | "optgroup") && reader.inputs().boxless(id),
     text: (display == Display::Inline && !node.tag.starts_with('#'))
       .then(|| {
         let mut texts = node.children.iter().copied().filter(|&child| {
@@ -689,7 +649,7 @@ pub(super) fn finish(
       let printed = reader.prints.borrow().len();
       let culls = std::cell::Cell::new([0; 2]);
       let shadow = Build {
-        ancestors: ancestors.clone(),
+        ancestors: reader.ancestors.clone(),
         perspective: None,
         zone: reader.zone.clone(),
         culls: &culls,

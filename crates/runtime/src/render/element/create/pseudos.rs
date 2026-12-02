@@ -1,8 +1,7 @@
 use super::super::Build;
 use super::super::border::{bands, border_canvas, inset_shadows, shade_border};
-use super::super::kept::{Query, hashed};
 use super::super::margin::{clear_bits, float_side, percent_bound, percent_calc};
-use super::super::query::{inset_axes, only_auto_ratio, positioner, static_mark};
+use super::super::query::{inset_axes, only_auto_ratio, static_mark};
 use super::cx::{Carry, Cx, Frame, percentage, viewport};
 use crate::css;
 use crate::css::properties::{Display, Overflow, Position, Prop, Style};
@@ -41,7 +40,6 @@ pub(super) fn pseudo_elements(
     ..
   } = *cx;
   let Build {
-    ref ancestors,
     doc,
     ids,
     info,
@@ -304,31 +302,18 @@ pub(super) fn pseudo_elements(
     let escaped = (absolute && id != 0 && (!gives || lifted)).then(|| {
       let block = match gives {
         true => Some(id),
-        false => self::positioner(
-          if fixed {
-            Position::Fixed
-          } else {
-            Position::Absolute
-          },
-          ancestors.iter(),
-          |ancestor| crate::render::effects::establishes(&styles.values[ancestor]),
-        ),
+        false => reader.inputs().positioner(if fixed {
+          Position::Fixed
+        } else {
+          Position::Absolute
+        }),
       };
-      let scope = block
-        .and_then(|block| ancestors.place(block))
-        .map_or(1, |index| index + 1);
-      if !gives {
-        reader.log(Query::Positioner(fixed), scope, hashed(block));
-      }
       match block {
         None | Some(0) => (block.unwrap_or(usize::MAX), viewport(), false),
         Some(block) => {
-          let size = reader.block_size(view.store.borrow().page_state(view.id), block);
-          reader.log(
-            Query::Block(block as u32),
-            0,
-            hashed(size.map(|size| size.map(f32::to_bits))),
-          );
+          let size = reader
+            .inputs()
+            .block(view.store.borrow().page_state(view.id), block);
           (block, size.unwrap_or(containing), true)
         }
       }
@@ -740,9 +725,8 @@ pub(super) fn pseudo_elements(
             sized: sized.then_some(size),
             inset,
             margin: pseudo_margin,
-            rtl: super::super::query::rtl(
-              doc,
-              styles,
+            rtl: reader.inputs().rtl(
+              id,
               if container == usize::MAX {
                 0
               } else {

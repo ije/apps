@@ -1,26 +1,9 @@
-use super::Build;
-use super::kept::{Query, hashed};
+use super::kept::Query;
 use super::margin::viewport_overflow;
 use crate::css;
 use crate::css::properties::{Display, Overflow, Position, Prop};
-use crate::{
-  dom::Document,
-  style::{self, ComputedStyles},
-};
-use renderer::{Color, px};
-use std::{rc::Rc, sync::Arc};
-
-pub(super) fn parent_style<'b>(
-  doc: &Document,
-  styles: &'b ComputedStyles,
-  id: usize,
-  prop: Prop,
-) -> Option<&'b str> {
-  box_parent(doc, styles, id).and_then(|parent| match (parent, prop) {
-    (0, Prop::DIRECTION) => page_direction(doc, styles),
-    _ => styles.values[parent].get(prop),
-  })
-}
+use crate::{dom::Document, style::ComputedStyles};
+use renderer::px;
 
 // Like in Chrome, the viewport takes the direction of the body, or of the root when there is no body.
 pub(crate) fn page_direction<'b>(doc: &Document, styles: &'b ComputedStyles) -> Option<&'b str> {
@@ -39,100 +22,6 @@ pub(super) fn rtl(doc: &Document, styles: &ComputedStyles, id: usize) -> bool {
   direction == Some("rtl")
 }
 
-pub(super) fn row_fill(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<Color> {
-  let fill = |node: usize| {
-    styles.values[node]
-      .get(Prop::BACKGROUND_COLOR)
-      .and_then(css::value::color::paint)
-      .filter(|color| color.a > 0.)
-  };
-  let mut table = None;
-  for row in std::iter::successors(doc.nodes[id].parent, |&parent| doc.nodes[parent].parent) {
-    if !(style::ROW..=style::FOOTER).contains(&style::role(styles, row)) {
-      table = Some(row);
-      break;
-    }
-    if let Some(fill) = fill(row) {
-      return Some(fill);
-    }
-  }
-  // Columns paint under the cells, after rows.
-  let table = table?;
-  let known = styles.columns.borrow().get(&table).cloned();
-  let filled = known.unwrap_or_else(|| {
-    // The columns of each `<col>` or group with a fill. Those of a `<col>` come before those of its group.
-    let mut cols = Vec::new();
-    let mut at = 0;
-    for &group in &doc.nodes[table].children {
-      if doc.nodes[group].tag != "colgroup" {
-        continue;
-      }
-      let start = at;
-      for &col in &doc.nodes[group].children {
-        if doc.nodes[col].tag == "col" {
-          let end = at + style::span(&doc.nodes[col], "span");
-          cols.push((col, at..end));
-          at = end;
-        }
-      }
-      if at == start {
-        at += style::span(&doc.nodes[group], "span");
-      }
-      cols.push((group, start..at));
-    }
-    cols.retain(|(node, _)| fill(*node).is_some());
-    let mut filled = rustc_hash::FxHashMap::default();
-    if !cols.is_empty() {
-      // Rows have no box, so the cells of all rows are the children of their group here.
-      let (mut slots, mut index, mut row) = (style::Slots::default(), 0, None);
-      for group in std::iter::once(table).chain(doc.nodes[table].children.iter().copied()) {
-        for &child in &doc.nodes[group].children {
-          if style::role(styles, child) != style::CELL {
-            continue;
-          }
-          let next = doc.nodes[child].parent;
-          if row.replace(next).is_some_and(|row| row != next) {
-            index += 1;
-          }
-          let span = |name| style::span(&doc.nodes[child], name);
-          let column = slots.place(index, span("colspan"), span("rowspan"));
-          if let Some((col, _)) = cols.iter().find(|(_, range)| range.contains(&column)) {
-            filled.insert(child, *col);
-          }
-        }
-        // A cell ends with its row group.
-        slots = Default::default();
-        row = None;
-        index = 0;
-      }
-    }
-    let filled = std::rc::Rc::new(filled);
-    (styles.columns.borrow_mut()).insert(table, filled.clone());
-    filled
-  });
-  filled.get(&id).copied().and_then(fill)
-}
-
-pub(super) fn collapses(doc: &Document, styles: &ComputedStyles, id: usize) -> bool {
-  std::iter::successors(doc.nodes[id].parent, |&parent| doc.nodes[parent].parent)
-    .find(|&parent| style::table_box(style::role(styles, parent)))
-    .is_some_and(|table| styles.values[table].get(Prop::BORDER_COLLAPSE) == Some("collapse"))
-}
-
-pub(super) fn parent_font(
-  doc: &Document,
-  styles: &ComputedStyles,
-  id: usize,
-) -> Option<([u32; 6], renderer::Font)> {
-  doc.nodes[id].parent.map(|parent| {
-    let font = styles.lengths[parent].font;
-    (
-      [font.em, font.ch, font.ex, font.cap, font.ic, font.lh].map(f32::to_bits),
-      style::font(&styles.values[parent]),
-    )
-  })
-}
-
 pub(crate) fn box_parent(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<usize> {
   let mut parent = doc.nodes[id].parent;
   while let Some(ancestor) = parent
@@ -141,42 +30,6 @@ pub(crate) fn box_parent(doc: &Document, styles: &ComputedStyles, id: usize) -> 
     parent = doc.nodes[ancestor].parent;
   }
   parent
-}
-
-/// The padding at the start side of a box, and whether that is the right side.
-pub(super) fn padding_start(styles: &ComputedStyles, parent: usize, width: f32) -> (f32, bool) {
-  let style = &styles.values[parent];
-  let rtl = style.get(Prop::DIRECTION) == Some("rtl");
-  let padding = styles.lengths[parent].edges(style, css::properties::PADDING, width);
-  (padding[if rtl { 1 } else { 3 }].max(0.), rtl)
-}
-
-pub(super) fn starts_line(build: &Build<'_>, id: usize) -> bool {
-  let doc = build.doc;
-  doc.nodes[id].parent.is_none_or(|parent| {
-    let siblings = &doc.nodes[parent].children;
-    let index = build
-      .breaks
-      .borrow_mut()
-      .entry(parent)
-      .or_insert_with(|| {
-        siblings
-          .iter()
-          .enumerate()
-          .map(|(index, &child)| (child, index))
-          .collect()
-      })
-      .get(&id)
-      .copied()
-      .unwrap_or(0);
-    siblings[..index]
-      .iter()
-      .rfind(|&&child| {
-        let node = &doc.nodes[child];
-        node.tag != "#comment" && !(node.tag == "#text" && node.text.trim_ascii().is_empty())
-      })
-      .is_none_or(|&child| doc.nodes[child].tag == "br")
-  })
 }
 
 pub(super) fn insets(doc: &Document, styles: &ComputedStyles, node: usize, width: f32) -> [f32; 4] {
@@ -199,102 +52,12 @@ pub(super) fn unscrolled_legend(doc: &Document, styles: &ComputedStyles, id: usi
     })
 }
 
-pub(super) fn backdrop(doc: &Document, styles: &ComputedStyles, id: usize) -> Option<(usize, u32)> {
-  std::iter::successors(Some(id), |&node| doc.nodes[node].parent).find_map(|node| {
-    let (ink, alpha) = css::value::color::color(styles.values[node].get(Prop::BACKGROUND_COLOR)?)?;
-    (alpha >= 128).then_some((node, ink))
-  })
-}
-
-pub(super) const LOOK: u32 =
-  crate::css::selector::HOVER | crate::css::selector::ACTIVE | crate::css::selector::FOCUS;
-
-pub(super) fn boxless(doc: &Document, id: usize) -> Option<(usize, bool)> {
-  std::iter::successors(doc.nodes[id].parent, |&parent| doc.nodes[parent].parent)
-    .take(2)
-    .find(|&parent| doc.nodes[parent].tag == "select")
-    .map(|select| {
-      let attrs = &doc.nodes[select].attrs;
-      (
-        select,
-        !attrs.contains_key("multiple")
-          && !attrs
-            .get("size")
-            .is_some_and(|size| size.trim().parse::<u32>().is_ok_and(|size| size > 1)),
-      )
-    })
-}
-
-pub(super) fn content_editable(doc: &Document, id: usize) -> Option<usize> {
-  std::iter::successors(Some(id), |&node| doc.nodes[node].parent)
-    .find(|&node| doc.nodes[node].attrs.contains_key("contenteditable"))
-}
-
-pub(super) fn uses(
-  doc: &Document,
-  styles: &ComputedStyles,
-  ids: &super::super::effects::Ids,
-  svg: usize,
-) -> Option<u64> {
-  use std::hash::{Hash, Hasher};
-  let mut hasher = rustc_hash::FxHasher::default();
-  let mut found = false;
-  let mut pending = vec![(svg, false)];
-  let mut visited = rustc_hash::FxHashSet::default();
-  while let Some((node, outside)) = pending.pop() {
-    if !visited.insert(node) {
-      continue;
-    }
-    if outside {
-      (
-        node,
-        doc.nodes.revision(node),
-        Rc::as_ptr(&styles.values[node]),
-      )
-        .hash(&mut hasher);
-    }
-    let current = &doc.nodes[node];
-    pending.extend(current.children.iter().map(|&child| (child, outside)));
-    if current.tag == "use"
-      && let Some(name) = href(current)
-    {
-      found = true;
-      name.hash(&mut hasher);
-      pending.extend(
-        super::super::effects::index(ids, doc)
-          .get(name)
-          .into_iter()
-          .flatten()
-          .map(|&target| (target, true)),
-      );
-    }
-  }
-  found.then(|| hasher.finish())
-}
-
 pub(super) fn href(node: &crate::dom::Node) -> Option<&str> {
   node
     .attrs
     .get("href")
     .or_else(|| node.attrs.get("xlink:href"))
     .and_then(|value| value.strip_prefix('#'))
-}
-
-pub(super) fn scrolled(handle: Option<&renderer::ScrollRef>) -> Option<[bool; 2]> {
-  handle.map(renderer::ScrollRef::bars)
-}
-
-pub(super) fn pictured(
-  image: Option<&Arc<renderer::RenderImage>>,
-  vector: Option<&(Rc<str>, [f32; 2])>,
-) -> u64 {
-  hashed((
-    image.map(|image| {
-      let size = image.size();
-      [size.width, size.height]
-    }),
-    vector.map(|(_, natural)| natural.map(f32::to_bits)),
-  ))
 }
 
 // The axes, 1 for x and 2 for y, that the insets of an out-of-flow box set.

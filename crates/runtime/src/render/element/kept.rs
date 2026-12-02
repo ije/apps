@@ -1,13 +1,14 @@
 use crate::css::properties::Prop;
 use std::rc::Rc;
 
-// Log external reads through Build::log, or disable reuse of this box.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub(crate) enum Query {
   Parent(Prop),
   ParentFont,
+  LimitedParent,
   FlatParent,
+  Turned,
   BodyOverflow,
   FlatParentPadding,
   StickyParent,
@@ -18,6 +19,7 @@ pub(crate) enum Query {
   // The state of the scroller walk when it reaches the box that holds the read.
   Scroller(u8),
   Editable,
+  Rtl(u32),
   Uses(u32),
   Block(u32),
   Scroll(u32),
@@ -47,6 +49,7 @@ impl Query {
   pub(super) fn moved(self, from: u32, to: u32) -> Option<Self> {
     let at = |node: u32| (node == from).then_some(to);
     Some(match self {
+      Query::Rtl(node) => Query::Rtl(at(node)?),
       Query::Uses(node) => Query::Uses(at(node)?),
       Query::Block(node) => Query::Block(at(node)?),
       Query::Scroll(node) => Query::Scroll(at(node)?),

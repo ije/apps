@@ -1,8 +1,5 @@
-use super::super::kept::{Query, hashed};
-use super::super::margin::definite_height;
 use super::cx::{Cx, Turn};
 use crate::css::properties::Prop;
-use crate::render::layout::size::turned;
 use renderer::{Corners, Length, Radii, point};
 
 /// The turned layout of a box whose writing mode is orthogonal to the one of its parent.
@@ -12,19 +9,14 @@ pub(super) fn turn(
   padding: [f32; 4],
   borders: [f32; 4],
 ) -> Option<Turn> {
-  cx.style.get(Prop::WRITING_MODE)?;
-  let build = cx.reader;
-  cx.reader.parent(cx.id, Prop::WRITING_MODE);
-  let clockwise = turned(build.doc, build.styles, cx.id).filter(|_| cx.id != 0)?;
+  let clockwise = cx.turned?;
   let (style, units, containing) = (cx.style, cx.units, cx.containing);
   let sides = match style.get(Prop::BOX_SIZING) {
     Some("border-box") => [0.; 2],
     _ => [[3, 1], [0, 2]]
       .map(|[start, end]| padding[start] + padding[end] + borders[start] + borders[end]),
   };
-  let definite = definite_height(build.doc, build.styles, cx.parent);
-  build.log(Query::Definite(cx.id as u32), 0, hashed(definite));
-  let definite = definite == Some(true);
+  let definite = cx.reader.inputs().definite(cx.id, cx.parent) == Some(true);
   let length = |prop, axis: usize| {
     style
       .get(prop)
@@ -40,10 +32,10 @@ pub(super) fn turn(
     .is_some_and(|value| !value.starts_with("horizontal"));
   let fixed = match vertical {
     true => definite,
-    false => (cx.parent).is_some_and(|parent| {
-      (build.styles.values[parent].get(Prop::WIDTH))
-        .is_some_and(|value| value != "auto" && !value.contains('%'))
-    }),
+    false => cx
+      .reader
+      .parent(cx.id, Prop::WIDTH)
+      .is_some_and(|value| value != "auto" && !value.contains('%')),
   };
   let room = match fixed {
     true => containing[1] - outer[1],

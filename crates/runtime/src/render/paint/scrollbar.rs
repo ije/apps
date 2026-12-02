@@ -110,13 +110,13 @@ impl Look {
     parts: Option<&[Option<Style>; 5]>,
     units: &css::value::units::Lengths,
     backdrop: Option<u32>,
+    system: impl FnOnce() -> bool,
   ) -> Option<Self> {
     let width = style.get(Prop::SCROLLBAR_WIDTH).unwrap_or("auto");
     if width == "none" {
       return None;
     }
     let scheme = style.get(Prop::COLOR_SCHEME).unwrap_or("");
-    let system = || crate::native::theme_state() & 1 != 0;
     let mut look = Look {
       dark: match (scheme.contains("dark"), scheme.contains("light")) {
         (true, false) => true,
@@ -216,7 +216,9 @@ pub(crate) fn room(
   handle: &ScrollRef,
   gutters: bool,
 ) -> [f32; 4] {
-  let Some(mut look) = Look::new(style, extras.scrollbars.as_deref(), units, None) else {
+  let Some(mut look) = Look::new(style, extras.scrollbars.as_deref(), units, None, || {
+    crate::native::theme_state() & 1 != 0
+  }) else {
     return [0.; 4];
   };
   let scrolls = style

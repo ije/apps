@@ -11,6 +11,7 @@ mod paragraph;
 mod props;
 mod pseudos;
 mod replaced;
+mod spacers;
 mod svg;
 mod turn;
 
@@ -31,12 +32,9 @@ use self::svg::svg_box;
 use self::turn::{turn, turn_corners, turn_style};
 use super::border::{bands, border_canvas, inset_shadows, shade_border};
 use super::columns::columns;
-use super::kept::{Query, Read, hashed};
-use super::margin::{definite_line, in_flow, overscroll, viewport_overflow};
-use super::query::{
-  backdrop, box_parent, content_editable, padding_start, positioner, row_fill, scrolled,
-  starts_line,
-};
+use super::kept::{Read, hashed};
+use super::margin::{in_flow, overscroll, viewport_overflow};
+use super::query::box_parent;
 use super::{Build, element};
 use crate::css;
 use crate::css::properties::{Display, Overflow, Position, Prop};
@@ -114,11 +112,16 @@ pub(super) fn create(
   units.container = Some(container);
   let parsed = view.plans.borrow_mut().get(style, &units, pixel_ratio);
   let order = parsed.order;
-  let parent = box_parent(doc, styles, id);
-  let parent_display = parent.and_then(|parent| styles.values[parent].display());
   let positioned = style
     .position()
     .is_some_and(|value| value != Position::Static);
+  let position = style.position().unwrap_or(Position::Static);
+  let (parent, parent_display) =
+    if position.is_absolute() || order.is_some() && !positioned && !flex_parent {
+      reader.inputs().flat_parent(id)
+    } else {
+      (box_parent(doc, styles, id), None)
+    };
   let layered =
     order.is_some() && (positioned || flex_parent || parent_display.is_some_and(Display::is_grid));
   // Keep one stacking context and layer throughout opacity animations so frames only patch opacity.
@@ -142,8 +145,10 @@ pub(super) fn create(
       .is_some_and(|value| value != "auto");
   let plain = display.is_grid()
     && (style::role(styles, id) == 0 || style::table_box(style::role(styles, id)));
-  let sized = props::sized_width(&node.tag, style)
-    && crate::render::layout::size::turned(doc, styles, id).is_none();
+  let orientation = style
+    .get(Prop::WRITING_MODE)
+    .and_then(|_| reader.inputs().turned(id));
+  let sized = props::sized_width(&node.tag, style) && orientation.is_none();
   let child_build = Build {
     columned: columned || multicol,
     space: made.preserves,
@@ -217,24 +222,11 @@ pub(super) fn create(
     ..*reader
   };
   let build = &child_build;
-  let position = style.position().unwrap_or(Position::Static);
-  let positioner = positioner(position, ancestors.iter(), |ancestor| {
-    crate::render::effects::establishes(&styles.values[ancestor])
-  });
-  if position.is_absolute() {
-    let scope = positioner
-      .and_then(|block| ancestors.place(block))
-      .map_or(1, |index| index + 1);
-    reader.log(
-      Query::Positioner(position == Position::Fixed),
-      scope,
-      hashed(positioner),
-    );
-  }
-  if position.is_absolute() || order.is_some() && !positioned && !flex_parent {
-    reader.log(Query::FlatParent, depth, hashed((parent, parent_display)));
-  }
-  let positioner = positioner.filter(|_| id != 0);
+  let positioner = position
+    .is_absolute()
+    .then(|| reader.inputs().positioner(position))
+    .flatten()
+    .filter(|_| id != 0);
   // An inline box can be a part of the text of its block, so its out-of-flow boxes follow the containing block it
   // gives them even when it is their parent. When it has a box of its own, that is the same place.
   let parent_box = parent.filter(|&parent| {
@@ -254,13 +246,9 @@ pub(super) fn create(
         }
         // Prefer the last layout to the estimate: missed min/max constraints can cause endless
         // redraws.
-        let size = reader.block_size(view.store.borrow().page_state(view.id), block);
-        reader.log(
-          Query::Block(block as u32),
-          0,
-          hashed(size.map(|size| size.map(f32::to_bits))),
-        );
-        size
+        reader
+          .inputs()
+          .block(view.store.borrow().page_state(view.id), block)
       })
   };
   let containing = block_size.unwrap_or(containing);
@@ -337,8 +325,7 @@ pub(super) fn create(
   let line_height = parsed.line_height;
   let mut carry = Carry::default();
   if node.tag == "br" && !measured.borrow().joined.contains_key(&id) {
-    let empty = starts_line(build, id);
-    reader.log(Query::Break, depth, hashed(empty));
+    let empty = reader.inputs().starts_line(id);
     let painter = view.clone();
     let look = crate::render::paint::text::CaretLook::new(style);
     let (font, em) = (text.face(face), px(units.font.em));
@@ -473,11 +460,11 @@ pub(super) fn create(
       flat.push(child);
     } else if styles.values[child].display() == Some(Display::Contents) {
       pending.extend(doc.nodes[child].children.iter().rev());
-    } else if flow && !drawable && crate::render::inline::holds_block_box(doc, styles, child) && {
-      let spliced = crate::render::inline::spliced(doc, styles, child);
-      reader.log(Query::Spliced(child as u32), depth, hashed(spliced));
-      spliced
-    } {
+    } else if flow
+      && !drawable
+      && crate::render::inline::holds_block_box(doc, styles, child)
+      && reader.inputs().spliced(child)
+    {
       pending.push(!cuts.len());
       cuts.push((child, flat.len(), flat.len()));
       pending.extend(doc.nodes[child].children.iter().rev());
@@ -541,6 +528,8 @@ pub(super) fn create(
     positioner,
     share: None,
     parent,
+    parent_display,
+    turned: orientation,
     block_size,
     opacity,
     effect_layer,
@@ -596,7 +585,7 @@ pub(super) fn create(
     && node.native_control(style).is_none()
     && extras.generated.is_none()
     && !top_layer.contains(&id)
-    && crate::render::layout::size::turned(doc, styles, id).is_none()
+    && orientation.is_none()
     && matches!(
       node.tag.as_str(),
       "div"
@@ -793,14 +782,7 @@ pub(super) fn create(
   let canvas = source.filter(|_| node.tag == "html" && node.parent == Some(0));
   let mut cell_background = parsed.background.filter(|_| !propagated);
   if cell_background.is_none() && style::role(styles, id) == style::CELL {
-    cell_background = row_fill(doc, styles, id);
-    let table = std::iter::successors(node.parent, |&parent| doc.nodes[parent].parent)
-      .find(|&parent| !(style::ROW..=style::FOOTER).contains(&style::role(styles, parent)));
-    reader.log(
-      Query::RowFill,
-      table.map_or(0, |table| reader.scope_of(id, table)),
-      hashed(cell_background.map(|fill| fill.to_array().map(f32::to_bits))),
-    );
+    cell_background = reader.inputs().row_fill(id);
   }
   if let Some(color) = cell_background {
     let blended = style
@@ -839,10 +821,11 @@ pub(super) fn create(
     Overflow::Visible
   };
   let overflow = style.overflow().map(|axis| axis.unwrap_or(fallback));
-  let at_viewport = viewport_overflow(doc, styles, id);
-  if node.tag == "body" {
-    reader.log(Query::BodyOverflow, depth, hashed(at_viewport));
-  }
+  let at_viewport = if node.tag == "body" {
+    reader.inputs().viewport_overflow(id)
+  } else {
+    viewport_overflow(doc, styles, id)
+  };
   let overflow = match at_viewport {
     true => [Overflow::Visible; 2],
     false => overflow,
@@ -927,7 +910,7 @@ pub(super) fn create(
   {
     let mut store = view.store.borrow_mut();
     let turned = &mut store.state(view.id).geometry.turned;
-    if id != 0 && crate::render::layout::size::turned(doc, styles, id).is_some() {
+    if id != 0 && orientation.is_some() {
       turned.insert(id);
     } else {
       turned.remove(&id);
@@ -936,18 +919,13 @@ pub(super) fn create(
   let gutter = overflow[1] == renderer::Overflow::Hidden
     && (style.get(Prop::SCROLLBAR_GUTTER)).is_some_and(|value| value.starts_with("stable"));
   let look = if scrolls.contains(&true) || gutter {
-    let backdrop = backdrop(doc, styles, id);
-    reader.log(
-      Query::Backdrop(id as u32),
-      backdrop.map_or(1, |(provider, _)| reader.scope_of(id, provider)),
-      hashed(backdrop),
-    );
-    reader.log(Query::Theme, 0, hashed(crate::native::theme_state() & 1));
+    let backdrop = reader.inputs().backdrop(id);
     scrollbar::Look::new(
       style,
       extras.scrollbars.as_deref(),
       &units,
       backdrop.map(|(_, ink)| ink),
+      || reader.inputs().theme() != 0,
     )
   } else {
     None
@@ -956,8 +934,10 @@ pub(super) fn create(
     // Make the handle before the read, or the read logs none and its replay finds the handle.
     let mut store = view.store.borrow_mut();
     let dom = store.state(view.id);
-    let handle = dom.geometry.scroll.entry(id).or_default();
-    reader.log(Query::Scroll(id as u32), 0, hashed(scrolled(Some(handle))));
+    let handle = reader
+      .inputs()
+      .scroll(id, Some(dom.geometry.scroll.entry(id).or_default()))
+      .unwrap();
     look.space(look.shown(scrolls, handle))
   });
   let mut padding = parsed.padding.unwrap_or_else(|| {
@@ -1003,12 +983,7 @@ pub(super) fn create(
     && let Some((legend, _, top, _)) = legend(doc, styles, fieldset)
     && legend == id
   {
-    let (start, rtl) = padding_start(styles, fieldset, containing[0]);
-    reader.log(
-      Query::FlatParentPadding,
-      depth,
-      hashed(Some((start.to_bits(), rtl))),
-    );
+    let (start, rtl) = reader.inputs().parent_padding(fieldset, containing[0]);
     el = el.absolute().top(px(top - margin[0]));
     el = match rtl {
       true => el.right(px(start)),
@@ -1486,8 +1461,7 @@ pub(super) fn create(
     && !grid_parent
     && !position.is_absolute()
   {
-    let definite = definite_line(doc, styles, id);
-    reader.log(Query::LineBase(id as u32), 0, hashed(definite));
+    let definite = reader.inputs().line_base(id);
     match definite {
       Some(true) => Some(true),
       None => Some(false),
@@ -1839,76 +1813,7 @@ pub(super) fn create(
     }));
   }
   if hit.is_none() && grid_parent {
-    let replaced = node.tag == "svg" || natural.is_some() && node.tag != "input";
-    // Like Chrome, a table of `auto` width stretches in its area, but not below its content.
-    let fill =
-      style::table_box(style::role(styles, id)) && style.get(Prop::WIDTH) == Some("fit-content");
-    let own = (u8::from(replaced) * renderer::GridItem::REPLACED)
-      | (u8::from(fill) * renderer::GridItem::FILL);
-    let rtl = reader.parent(id, Prop::DIRECTION) == Some("rtl");
-    let found = parent
-      .filter(|&parent| style::table_box(style::role(styles, parent)))
-      .map(|_| grid::table_cell(doc, styles, id));
-    reader.log(Query::Lane, depth, hashed(found));
-    let table = found.map(|found| {
-      // `calc(1 / 2 * 100%)` is a share too. Like Chrome, other math with percentages is `auto`.
-      let width = match style.get(Prop::WIDTH).filter(|_| found.2 == 0) {
-        Some(value) if value.contains('%') => {
-          match (cx::percentage(value), units.resolve(value, 0.)) {
-            (Some(percent), _) => renderer::CellWidth::Share((percent / 100.).to_bits()),
-            (None, Some(offset))
-              if offset == 0.
-                && !(["min(", "max(", "clamp("]
-                  .iter()
-                  .any(|name| value.contains(name))
-                  && (value.as_bytes().windows(2))
-                    .any(|pair| pair[0].is_ascii_digit() && pair[1].is_ascii_alphabetic())) =>
-            {
-              let share = units.resolve(value, 100.).unwrap_or(0.) / 100.;
-              renderer::CellWidth::Share(share.to_bits())
-            }
-            _ => renderer::CellWidth::Auto,
-          }
-        }
-        Some(value) => units
-          .resolve(value, 0.)
-          .map_or(renderer::CellWidth::Auto, |width| {
-            // Like Chrome, percent padding counts as 0 in the width that a cell gives its column, and so does the
-            // half of a collapsed border that its neighbor shares.
-            let side = match fr.extra[0] {
-              0. => 0.,
-              extra => {
-                let fixed = units.edges(style, css::properties::PADDING, 0.);
-                let shared = match super::query::collapses(doc, styles, id) {
-                  true => (fr.borders[1] + fr.borders[3]) / 2.,
-                  false => 0.,
-                };
-                extra - fr.padding[1] - fr.padding[3] + fixed[1] + fixed[3] - shared
-              }
-            };
-            renderer::CellWidth::Px((width.max(0.) + side).to_bits())
-          }),
-        None => renderer::CellWidth::Auto,
-      };
-      // Like Chrome, the height of a cell is a least height, and its `min-height` and `max-height` don't apply.
-      let own = el.style();
-      if found.2 == 0 {
-        own.min_size.height = std::mem::replace(&mut own.size.height, renderer::Length::Auto);
-        own.max_size.height = renderer::Length::Auto;
-      }
-      // Like Chrome, a cell has no margins, but collapsed borders overlap by theirs.
-      if found.2 == 0 && !super::query::collapses(doc, styles, id) {
-        let zero = renderer::Length::Px(px(0.));
-        el.style().margin = renderer::Edges {
-          top: zero,
-          right: zero,
-          bottom: zero,
-          left: zero,
-        };
-      }
-      (found.0, found.1, found.2, width)
-    });
-    el = grid::grid_item(style, rtl, el, own, table);
+    el = grid::item(&cx, &fr, el, natural.is_some());
   }
   if let Some(turn) = &fr.turn {
     el.style().corner_radii = upright;
@@ -2278,12 +2183,7 @@ pub(super) fn create(
     {
       Some(scroll.entry(id).or_default().clone())
     } else if overflow.contains(&renderer::Overflow::Hidden) {
-      reader.log(
-        Query::Scroll(id as u32),
-        0,
-        hashed(scrolled(scroll.get(&id))),
-      );
-      scroll.get(&id).cloned()
+      reader.inputs().scroll(id, scroll.get(&id)).cloned()
     } else {
       None
     }
@@ -2331,13 +2231,7 @@ pub(super) fn create(
       // Block-axis units of an inline-size container use the next size container, or the viewport, so its own
       // height changes nothing.
       let inline = kind == Some("inline-size");
-      let last = (dom.layout.cull.widths.get(&id))
-        .map(|&[width, height]| [width, if inline { 0. } else { height }]);
-      reader.log(
-        Query::Width(id as u32),
-        0,
-        hashed(last.map(|size| size.map(f32::to_bits))),
-      );
+      let last = reader.inputs().container_size(Some(dom), id);
       let mut size = last.unwrap_or_else(content_box);
       if inline {
         size[1] = container[1];
@@ -2372,17 +2266,8 @@ pub(super) fn create(
     {
       None
     } else {
-      cx.inline_text().filter(|data| {
-        !data.text.is_empty() || {
-          let found = content_editable(doc, id);
-          reader.log(
-            Query::Editable,
-            found.map_or(1, |node| reader.scope_of(id, node)),
-            hashed(found.is_some()),
-          );
-          found.is_some()
-        }
-      })
+      cx.inline_text()
+        .filter(|data| !data.text.is_empty() || reader.inputs().editable(id))
     };
   let hit_test = inline.is_some();
   let drag = style
@@ -2394,17 +2279,7 @@ pub(super) fn create(
     && {
       // Read the parent even with an explicit mode: an ancestor exit can set display: none without a
       // new revision.
-      let (mode, origin) = styles.user_select[id];
-      let origin = if origin == id {
-        node.parent.unwrap_or(id)
-      } else {
-        origin
-      };
-      reader.log(
-        Query::UserSelect,
-        reader.scope_of(id, origin),
-        hashed(mode as u8),
-      );
+      let mode = reader.inputs().user_select(id);
       mode != style::UserSelect::None
     }
     && style.get(Prop::CURSOR).is_none_or(|value| value == "auto")

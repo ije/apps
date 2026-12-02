@@ -532,23 +532,7 @@ pub(crate) fn own_box(doc: &Document, styles: &ComputedStyles, id: usize) -> boo
     || style
       .display()
       .is_some_and(|value| value != Display::Inline)
-    || matches!(
-      node.tag.as_str(),
-      "img"
-        | "svg"
-        | "canvas"
-        | "video"
-        | "audio"
-        | "iframe"
-        | "object"
-        | "embed"
-        | "input"
-        | "button"
-        | "select"
-        | "textarea"
-        | "progress"
-        | "meter"
-    )
+    || atomic_tag(&node.tag)
     || {
       let extras = styles.extras(id);
       extras.generated.is_some() || extras.animations.is_some()
@@ -896,6 +880,82 @@ fn embedding(
 pub(crate) const OPEN: usize = usize::MAX;
 pub(crate) const CLOSE: usize = usize::MAX - 1;
 
+fn atomic_tag(tag: &str) -> bool {
+  matches!(
+    tag,
+    "img"
+      | "svg"
+      | "canvas"
+      | "video"
+      | "audio"
+      | "iframe"
+      | "object"
+      | "embed"
+      | "input"
+      | "button"
+      | "select"
+      | "textarea"
+      | "progress"
+      | "meter"
+  )
+}
+
+fn inline_content<'a>(pseudo: &'a Style, parent: &Style) -> Option<&'a str> {
+  let content = drawn(pseudo, parent)?;
+  (pseudo.display().is_none_or(Display::is_inline)
+    && pseudo.get(Prop::FLOAT).is_none_or(|value| value == "none")
+    && !pseudo.position().is_some_and(Position::is_absolute))
+  .then_some(content)
+}
+
+fn inline_pseudo(
+  doc: &Document,
+  styles: &ComputedStyles,
+  id: usize,
+  pseudo: &Style,
+) -> Option<(String, bool)> {
+  let content = inline_content(pseudo, &styles.values[id])?;
+  let display = pseudo.display().unwrap_or(Display::Inline);
+  let units = &styles.lengths[id];
+  let boxed = display != Display::Inline
+    || [PADDING, MARGIN]
+      .iter()
+      .any(|edges| units.edges(pseudo, *edges, 0.) != [0.; 4])
+    || units.borders(pseudo, 0.) != [0.; 4]
+    || pseudo
+      .get(Prop::BACKGROUND_COLOR)
+      .and_then(paint)
+      .is_some_and(|color| color.a != 0.)
+    || pseudo
+      .get(Prop::VERTICAL_ALIGN)
+      .is_some_and(|value| value != "baseline")
+    || pseudo.get(Prop::OPACITY).is_some_and(|value| value != "1")
+    || pseudo
+      .position()
+      .is_some_and(|value| value != Position::Static)
+    || [
+      Prop::BACKGROUND_IMAGE,
+      Prop::BOX_SHADOW,
+      Prop::TRANSFORM,
+      Prop::OFFSET_PATH,
+      Prop::TRANSLATE,
+      Prop::ROTATE,
+      Prop::SCALE,
+      Prop::FILTER,
+      Prop::WEBKIT_FILTER,
+      Prop::MASK_IMAGE,
+      Prop::WEBKIT_MASK_IMAGE,
+      Prop::BACKDROP_FILTER,
+      Prop::WEBKIT_BACKDROP_FILTER,
+    ]
+    .into_iter()
+    .any(|prop| pseudo.get(prop).is_some_and(|value| value != "none"))
+    || pseudo
+      .get(Prop::MIX_BLEND_MODE)
+      .is_some_and(|value| value != "normal");
+  Some((pseudo_content(doc, id, pseudo, content), boxed))
+}
+
 /// The text of the inline content of `id`, or of `run`, a part of its children between its blocks. For a text node
 /// or a `<br>`, `run` holds the nodes that make one flex or grid item with it. `cuts` are the spliced inline boxes
 /// with a part in `run`, with their `CUT_*` flags.
@@ -910,17 +970,13 @@ pub(crate) fn inline_text(
   let parent = &styles.values[id];
   let own = doc.nodes[id].tag == "#text" || doc.nodes[id].tag == "br" && !run.is_empty();
   // An element with no children is a line of its own only through an in-flow inline pseudo-element.
-  let pseudo_line = || {
-    styles.generated(id).is_some_and(|pseudos| {
-      pseudos.iter().any(|pseudo| {
-        drawn(pseudo, parent).is_some()
-          && pseudo.display().is_none_or(Display::is_inline)
-          && pseudo.get(Prop::FLOAT).is_none_or(|value| value == "none")
-          && !pseudo.position().is_some_and(Position::is_absolute)
-      })
+  if !own
+    && doc.nodes[id].children.is_empty()
+    && !styles.generated(id).is_some_and(|pseudos| {
+      pseudos
+        .iter()
+        .any(|pseudo| inline_content(pseudo, parent).is_some())
     })
-  };
-  if !own && doc.nodes[id].children.is_empty() && !pseudo_line()
     || matches!(
       doc.nodes[id].tag.as_str(),
       "select" | "optgroup" | "progress" | "meter"
@@ -985,54 +1041,9 @@ pub(crate) fn inline_text(
   // (2) of inline boxes.
   let mut lifted: Vec<(usize, u8)> = Vec::new();
   let mut layers = Layers::default();
-  let parts: [Option<(String, bool)>; 2] = [0, 1].map(|index| {
+  let parts = [0, 1].map(|index| {
     let pseudo = &styles.generated(id).filter(|_| atomic_allowed)?[index];
-    let content = drawn(pseudo, parent)?;
-    let display = pseudo.display().unwrap_or(Display::Inline);
-    if !display.is_inline()
-      || pseudo.get(Prop::FLOAT).is_some_and(|value| value != "none")
-      || pseudo.position().is_some_and(Position::is_absolute)
-    {
-      return None;
-    }
-    let units = &styles.lengths[id];
-    let boxed = display != Display::Inline
-      || [PADDING, MARGIN]
-        .iter()
-        .any(|edges| units.edges(pseudo, *edges, 0.) != [0.; 4])
-      || units.borders(pseudo, 0.) != [0.; 4]
-      || pseudo
-        .get(Prop::BACKGROUND_COLOR)
-        .and_then(paint)
-        .is_some_and(|color| color.a != 0.)
-      || pseudo
-        .get(Prop::VERTICAL_ALIGN)
-        .is_some_and(|value| value != "baseline")
-      || pseudo.get(Prop::OPACITY).is_some_and(|value| value != "1")
-      || pseudo
-        .position()
-        .is_some_and(|value| value != Position::Static)
-      || [
-        Prop::BACKGROUND_IMAGE,
-        Prop::BOX_SHADOW,
-        Prop::TRANSFORM,
-        Prop::OFFSET_PATH,
-        Prop::TRANSLATE,
-        Prop::ROTATE,
-        Prop::SCALE,
-        Prop::FILTER,
-        Prop::WEBKIT_FILTER,
-        Prop::MASK_IMAGE,
-        Prop::WEBKIT_MASK_IMAGE,
-        Prop::BACKDROP_FILTER,
-        Prop::WEBKIT_BACKDROP_FILTER,
-      ]
-      .into_iter()
-      .any(|prop| pseudo.get(prop).is_some_and(|value| value != "none"))
-      || pseudo
-        .get(Prop::MIX_BLEND_MODE)
-        .is_some_and(|value| value != "normal");
-    Some((pseudo_content(doc, id, pseudo, content), boxed))
+    inline_pseudo(doc, styles, id, pseudo)
   });
   // A run with spliced boxes holds the pseudo-elements and the first line of the box when it starts or ends it.
   let had = parts.iter().any(Option::is_some) || first_text(styles, id);
@@ -1292,23 +1303,7 @@ pub(crate) fn inline_text(
       if atomic_allowed
         && (display.is_some_and(Display::is_inline_box)
                     || display.is_none_or(|value| value == Display::Inline)
-                        && matches!(
-                            node.tag.as_str(),
-                            "img"
-                                | "svg"
-                                | "canvas"
-                                | "video"
-                                | "audio"
-                                | "iframe"
-                                | "object"
-                                | "embed"
-                                | "input"
-                                | "button"
-                                | "select"
-                                | "textarea"
-                                | "progress"
-                                | "meter"
-                        )
+                        && atomic_tag(&node.tag)
                     // In the lines of a spliced box, an inline box that they can't draw is a box of its own, so
                     // the lines stay one text.
                     || !cuts.is_empty()
@@ -1328,23 +1323,7 @@ pub(crate) fn inline_text(
                 && (style
                     .display()
                     .is_some_and(|value| value != Display::Inline)
-                    || matches!(
-                        node.tag.as_str(),
-                        "img"
-                            | "svg"
-                            | "canvas"
-                            | "input"
-                            | "button"
-                            | "select"
-                            | "textarea"
-                            | "iframe"
-                            | "video"
-                            | "audio"
-                            | "object"
-                            | "embed"
-                            | "progress"
-                            | "meter"
-                    ))
+                    || atomic_tag(&node.tag))
                 // The pseudo-elements of a spliced box are blocks beside the text, and the text draws the rest of
                 // its style.
                 || part.is_none()

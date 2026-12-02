@@ -1,7 +1,5 @@
 use super::super::Build;
-use super::super::kept::{Query, hashed};
 use super::super::margin::overscroll;
-use super::super::query::LOOK;
 use super::cx::Cx;
 use crate::css;
 use crate::css::properties::Prop;
@@ -165,18 +163,13 @@ pub(super) fn controls(
   if editable {
     // A date or time input shows its fields until it has the focus. Then its value edits as text.
     let fields = temporal(node);
-    if fields || style.get(Prop::FIELD_SIZING) == Some("content") {
-      reader.log(Query::Value(id as u32), 0, hashed(&node.value));
-    }
-    let text = node.shown_text(
-      node
-        .current_value()
-        .map_or_else(|| doc.text(id), str::to_owned),
-    );
-    let editing = node.state & crate::css::selector::FOCUS != 0;
-    if fields {
-      reader.log(Query::Look(id as u32), 0, hashed(node.state & LOOK));
-    }
+    let value = if fields || style.get(Prop::FIELD_SIZING) == Some("content") {
+      reader.inputs().value(id)
+    } else {
+      node.current_value()
+    };
+    let text = node.shown_text(value.map_or_else(|| doc.text(id), str::to_owned));
+    let editing = fields && reader.inputs().look(id) & crate::css::selector::FOCUS != 0;
     let placeholder = match input.filter(|_| fields) {
       Some(kind) => match kind.to_ascii_lowercase().as_str() {
         "date" => "yyyy-mm-dd",

@@ -1,7 +1,5 @@
 use super::super::Build;
-use super::super::kept::{Query, hashed};
 use super::super::margin::{float_side, in_flow};
-use super::super::query::parent_font;
 use super::cx::{Cx, Frame};
 use crate::css;
 use crate::css::properties::{Display, Overflow, Position, Prop};
@@ -28,7 +26,6 @@ pub(super) fn vertical_align(
     units,
     display,
     position,
-    depth,
     editable,
     alt,
     ..
@@ -54,16 +51,12 @@ pub(super) fn vertical_align(
   {
     el.style().flex_shrink = 1.;
   }
-  reader.log(
-    Query::ParentFont,
-    depth,
-    hashed(parent_font(doc, styles, id)),
-  );
+  let (line, parent_face) = reader.inputs().parent_font(parent);
   let align = style.get(Prop::VERTICAL_ALIGN).unwrap_or("baseline");
   // As in Chrome, the middle of the box sits on the baseline.
   let (align, ex) = match align {
     "-webkit-baseline-middle" => ("middle", 0.),
-    _ => (align, styles.lengths[parent].font.ex),
+    _ => (align, line.ex),
   };
   let middle = match el.style().size.height {
     _ if align != "middle" => None,
@@ -84,7 +77,6 @@ pub(super) fn vertical_align(
     let face = text.face(&style::font(style));
     font.lh - f32::from(text.baseline(face, px(font.em), px(font.lh), pixel_ratio))
   };
-  let line = styles.lengths[parent].font;
   let replaced = matches!(
     node.tag.as_str(),
     "img"
@@ -117,8 +109,8 @@ pub(super) fn vertical_align(
   let swatch = native
     .as_ref()
     .is_some_and(|look| look.control == crate::render::paint::control::Control::Color);
-  let parent_style = &styles.values[parent];
-  let parent = below(parent_style, line);
+  let face = text.face(&parent_face);
+  let parent = line.lh - f32::from(text.baseline(face, px(line.em), px(line.lh), pixel_ratio));
   let edge = el.style().align_self.is_none()
     && !centered
     && (matches!(align, "text-top" | "text-bottom")
@@ -137,7 +129,6 @@ pub(super) fn vertical_align(
   } else if !edge {
     0.
   } else if matches!(align, "text-top" | "text-bottom") {
-    let face = text.face(&style::font(parent_style));
     let [ascent, descent, _] = text
       .line_metrics(face, px(line.em * pixel_ratio))
       .map(|value| f32::from(value) / pixel_ratio);

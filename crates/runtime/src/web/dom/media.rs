@@ -82,9 +82,9 @@ pub(super) fn decoded(doc: &mut Document, state: &mut PageState) -> Result<Value
           json!([size.width as u32, size.height as u32])
         }
         Ok(Err((text, size))) => {
-          let size = size.map(|side| side / density);
+          let natural = size.map(|side| side / density);
           state.media.retired.extend(state.media.images.remove(&id));
-          state.media.svg_images.insert(id, (text.into(), size));
+          state.media.svg_images.insert(id, (text.into(), natural));
           json!(size)
         }
         Err(error) => json!(error.to_string()),

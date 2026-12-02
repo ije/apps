@@ -1,6 +1,5 @@
 use super::super::Build;
-use super::super::kept::Query;
-use super::super::query::{insets, pictured};
+use super::super::query::insets;
 use super::super::svg::svg_layer;
 use super::cx::Cx;
 use crate::css;
@@ -102,7 +101,9 @@ pub(super) fn replaced(
           .or_default()
           .0)
           .clone(),
-        look: scrollbar::Look::new(style, None, &units, Some(look.background())),
+        look: scrollbar::Look::new(style, None, &units, Some(look.background()), || {
+          reader.inputs().theme() != 0
+        }),
         axes: [false, true],
         reserved: [0.; 2],
         borders: styles.lengths[id].borders(&styles.values[id], containing[0]),
@@ -126,44 +127,12 @@ pub(super) fn replaced(
   // The captures of a view transition are images of their device pixels.
   let captured = node.tag.starts_with("::");
   if node.tag == "img" || node.tag == "video" || captured {
-    let (image, vector, waiting, density) = view
-      .store
-      .borrow()
-      .page_state(view.id)
-      .filter(|_| !broken)
-      .map_or((None, None, None, None), |state| {
-        (
-          state.media.images.get(&id).cloned(),
-          state.media.svg_images.get(&id).cloned(),
-          (state.transition.as_ref()).and_then(|capture| capture.size(id)),
-          state.media.densities.get(&id).copied(),
-        )
-      });
-    reader.log(
-      Query::Image(id as u32),
-      0,
-      pictured(image.as_ref(), vector.as_ref()),
-    );
-    (*natural, *natural_ratio) = natural_size(
-      doc,
-      id,
-      image
-        .as_ref()
-        .map(|image| {
-          let size = image.size();
-          let scale = if captured {
-            reader.pixel_ratio
-          } else {
-            density.unwrap_or(1.)
-          };
-          [size.width as u32 as f32, size.height as u32 as f32].map(|side| side / scale)
-        })
-        .or(vector.as_ref().map(|(_, natural)| *natural))
-        .or(waiting),
-      style,
-    )
-    .map_or((None, None), |(size, ratio)| (Some(size), ratio));
-    if image.is_some() || vector.is_some() {
+    let (size, raster, vector) = reader
+      .inputs()
+      .image(view.store.borrow().page_state(view.id), id);
+    (*natural, *natural_ratio) =
+      natural_size(doc, id, size, style).map_or((None, None), |(size, ratio)| (Some(size), ratio));
+    if raster || vector {
       let fit = match style.get(Prop::OBJECT_FIT) {
         Some("contain") => renderer::ObjectFit::Contain,
         Some("cover") => renderer::ObjectFit::Cover,
@@ -171,14 +140,14 @@ pub(super) fn replaced(
         Some("scale-down") => renderer::ObjectFit::ScaleDown,
         _ => renderer::ObjectFit::Fill,
       };
-      if image.is_some() {
+      if raster {
         *picture = Some(fit);
       } else {
         let padding = units.edges(style, css::properties::PADDING, containing[0]);
         content_layers.push(svg_layer(id, false, false, view.clone(), padding));
       }
     }
-    if image.is_none() && natural_ratio.is_some() {
+    if !raster && natural_ratio.is_some() {
       let mut sized = renderer::node().size_full();
       sized.style().aspect_ratio = *natural_ratio;
       if let Some(natural) = *natural {

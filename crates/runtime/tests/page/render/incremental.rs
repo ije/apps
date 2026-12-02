@@ -142,25 +142,26 @@ fn stretched_images_keep_their_size_when_they_restyle_in_place() {
 #[test]
 #[ignore = "requires the macOS window server"]
 fn random_tree_changes_draw_like_full_frames() {
-  run_hidden(
+  for seed in ["4321", "31337"] {
+    run_hidden(
     r#"
-        await load('page.html');
-        for (let frame = 0; frame < 80; frame++) {
-            await run('change()');
-            await win.webContents.capturePage();
-        }
-        const state = JSON.parse(await run(`JSON.stringify([...document.querySelectorAll('li')].map(li => {
-            const boxed = !li.closest('.hide') && !li.classList.contains('flat');
-            return boxed === li.getBoundingClientRect().height > 0;
-        }))`));
-        if (!state.length || state.includes(false)) fail('rows and boxes disagree: ' + state.join());
+          await load('page.html');
+          for (let frame = 0; frame < 80; frame++) {
+              await run('change()');
+              await win.webContents.capturePage();
+          }
+          const state = JSON.parse(await run(`JSON.stringify([...document.querySelectorAll('li')].map(li => {
+              const boxed = !li.closest('.hide') && !li.classList.contains('flat');
+              return boxed === li.getBoundingClientRect().height > 0;
+          }))`));
+          if (!state.length || state.includes(false)) fail('rows and boxes disagree: ' + state.join());
         "#,
     &[(
       "page.html",
-      "<body style='margin:0'><style>.hide{display:none} .flat{display:contents} li{height:12px} #pane{height:80px;overflow:auto}</style>\
+      &"<body style='margin:0'><style>.hide{display:none} .flat{display:contents} li{height:12px} #pane{height:80px;overflow:auto}</style>\
              <div id=pane><ul id=list></ul></div><table><tbody id=rows></tbody></table><div id=box></div>\
              <script>\
-             let seed = 4321;\
+             let seed = SEED;\
              const random = below => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0, (seed >>> 8) % below);\
              const list = document.getElementById('list'), rows = document.getElementById('rows'), box = document.getElementById('box');\
              const make = (tag, text) => { const el = document.createElement(tag); if (text) el.textContent = text; return el; };\
@@ -183,9 +184,10 @@ fn random_tree_changes_draw_like_full_frames() {
                () => { const el = box.querySelector('li'); if (el) list.append(el); },\
              ];\
              globalThis.change = () => { for (let count = 1 + random(3); count--;) steps[random(steps.length)](); };\
-             </script></body>",
+             </script></body>".replace("SEED", seed),
     )],
   );
+  }
 }
 
 #[test]

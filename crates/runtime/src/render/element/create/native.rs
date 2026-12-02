@@ -1,6 +1,6 @@
 use super::super::Build;
-use super::super::kept::{Query, hashed};
-use super::super::query::LOOK;
+#[cfg(debug_assertions)]
+use super::super::kept::hashed;
 use super::cx::{Cx, Frame};
 use crate::css;
 use crate::css::properties::Prop;
@@ -35,8 +35,9 @@ pub(super) fn native_control(
     ..
   } = *reader;
   let list = list_rows(node);
-  let native = crate::render::paint::control::kind(&node.tag, input, list.is_some(), style).map(
-    |(control, boxed, plain)| {
+  let native = crate::render::paint::control::kind(&node.tag, input, list.is_some(), style)
+    .filter(|_| appkit.is_none())
+    .map(|(control, boxed, plain)| {
       let number = |name: &str| {
         node
           .attrs
@@ -128,6 +129,7 @@ pub(super) fn native_control(
           None => 0x0075ff,
         },
       };
+      let state = reader.inputs().look(id);
       crate::render::paint::control::Look {
         zoom: units.font.zoom,
         control,
@@ -135,8 +137,8 @@ pub(super) fn native_control(
         plain,
         checked: node.checked(),
         disabled: node.attrs.contains_key("disabled"),
-        hover: node.state & crate::css::selector::HOVER != 0,
-        active: node.state & crate::css::selector::ACTIVE != 0,
+        hover: state & crate::css::selector::HOVER != 0,
+        active: state & crate::css::selector::ACTIVE != 0,
         dark,
         accent,
         ink: style
@@ -155,12 +157,7 @@ pub(super) fn native_control(
           ((value - min) / (max - min).max(f32::EPSILON)).clamp(0., 1.)
         },
       }
-    },
-  );
-  let native = native.filter(|_| appkit.is_none());
-  if native.is_some() {
-    reader.log(Query::Look(id as u32), 0, hashed(node.state & LOOK));
-  }
+    });
   #[cfg(debug_assertions)]
   if let Some(look) = &native {
     reader.extra.set(hashed((

@@ -438,3 +438,30 @@ fn srcset_densities_size_images_like_chrome() {
     assert_eq!(rects[id], rect, "{id}: {text}");
   }
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn changing_the_density_of_a_decoded_image_updates_its_sibling_immediately() {
+  run_hidden(
+    r#"
+      await load('density.html');
+      await run("document.querySelector('img').decode()");
+      const sizes = await run(`(() => {
+        const image = document.querySelector('img'), source = image.currentSrc;
+        return [2, 4, 1, 4].map(density => {
+          image.srcset = source + ' ' + density + 'x';
+          return [image.naturalWidth, image.getBoundingClientRect().width, image.nextElementSibling.getBoundingClientRect().x].join(',');
+        }).join(' ');
+      })()`);
+      if (sizes !== '25,25,25 12,12.5,12.5 50,50,50 12,12.5,12.5') fail(sizes);
+      await run("document.querySelector('img').decode()");
+      await win.webContents.capturePage();
+    "#,
+    &[(
+      "density.html",
+      &format!(
+        "<!doctype html><body style='margin:0;display:flex'><img style='align-self:start' srcset='{PICTURE} 2x'><i></i></body>"
+      ),
+    )],
+  );
+}

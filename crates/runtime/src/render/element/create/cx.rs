@@ -1,5 +1,4 @@
 use super::super::Build;
-use super::super::kept::{Query, hashed};
 use super::super::margin::{float_side, run_cuts};
 use super::super::plan::Plan;
 use crate::css::properties::{Display, Position, Prop, Style};
@@ -9,7 +8,6 @@ use crate::render::inline::InlineText;
 use crate::render::layout::cull;
 use crate::render::layout::size::aspect_ratio;
 use crate::render::paint::text::AtomSlot;
-use crate::style;
 use renderer::{px, relative};
 use std::{cell::RefCell, rc::Rc};
 
@@ -52,6 +50,8 @@ pub(super) struct Cx<'a> {
   /// The key of the boxes that can share the style of this one.
   pub(super) share: Option<u64>,
   pub(super) parent: Option<usize>,
+  pub(super) parent_display: Option<Display>,
+  pub(super) turned: Option<bool>,
   pub(super) block_size: Option<[f32; 2]>,
   pub(super) opacity: f32,
   pub(super) effect_layer: Option<f32>,
@@ -240,8 +240,7 @@ pub(super) fn above(build: &Build<'_>, units: &Lengths, parsed: &Plan) -> f32 {
 
 // The initial containing block: the viewport without the scroll bars of the page.
 pub(super) fn viewport(reader: &Build<'_>) -> [f32; 2] {
-  reader.log(Query::Viewport, 0, hashed(reader.port.map(f32::to_bits)));
-  reader.port
+  reader.inputs().viewport()
 }
 
 // Makes a wrapper as wide as its line, so the percent width of the box in it takes the line. Negative
@@ -432,11 +431,7 @@ impl Cx<'_> {
     if !data.leads {
       return 0.;
     }
-    let room = crate::render::inline::margin_room(self.build.doc, self.build.styles, id);
-    self
-      .build
-      .log(Query::Room(id as u32), 0, hashed(room.to_bits()));
-    room
+    self.reader.inputs().margin_room(id)
   }
 
   // Inline content between the blocks of a box, which lays out as one paragraph.
@@ -690,12 +685,8 @@ impl Cx<'_> {
 
   pub(super) fn dark(&self) -> bool {
     let Self { reader, style, .. } = *self;
-    if style
-      .get(Prop::COLOR_SCHEME)
-      .is_some_and(|value| value.contains("dark") && value.contains("light"))
-    {
-      reader.log(Query::Theme, 0, hashed(crate::native::theme_state() & 1));
-    }
-    style::dark(style, crate::native::theme_state())
+    style.get(Prop::COLOR_SCHEME).is_some_and(|value| {
+      value.contains("dark") && (!value.contains("light") || reader.inputs().theme() != 0)
+    })
   }
 }

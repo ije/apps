@@ -1,6 +1,6 @@
 use super::super::Build;
-use super::super::kept::{Query, hashed};
-use super::super::margin::{definite_height, percent_bound, percent_calc, shrinks_around};
+use super::super::kept::hashed;
+use super::super::margin::{percent_bound, percent_calc};
 use super::super::query::{inset_axes, only_auto_ratio, text_indent};
 use super::cx::{Cx, Frame, percentage, viewport};
 use crate::css;
@@ -112,7 +112,7 @@ pub(super) fn props(
     let page_size = || match vertical && parent == Some(0) {
       true => Some(viewport()),
       false => (vertical && line_base == Some(true)
-        || vertical && value.contains('%') && limited_parent(cx))
+        || vertical && value.contains('%') && reader.inputs().limited_parent(parent))
       .then_some(containing),
     };
     match prop {
@@ -135,8 +135,7 @@ pub(super) fn props(
           && (flexbox || display.is_grid())
           && block_size.or_else(page_size).is_none()
           && {
-            let definite = definite_height(doc, styles, parent);
-            reader.log(Query::Definite(id as u32), 0, hashed(definite));
+            let definite = reader.inputs().definite(id, parent);
             definite.is_none()
           }
         {
@@ -185,8 +184,7 @@ pub(super) fn props(
           continue;
         } else if matches!(value, "stretch" | "-webkit-fill-available") {
           if vertical && block_size.or_else(page_size).is_none() {
-            let definite = definite_height(doc, styles, parent);
-            reader.log(Query::Definite(id as u32), 0, hashed(definite));
+            let definite = reader.inputs().definite(id, parent);
             if definite.is_none() {
               continue;
             }
@@ -468,25 +466,6 @@ pub(super) fn props(
   el
 }
 
-/// Whether the parent has a height with content limits. Like Chrome, percentages take the height without the limits.
-#[inline(never)]
-fn limited_parent(cx: &Cx<'_>) -> bool {
-  let reader = cx.reader;
-  let fixed = |height: &str| {
-    cx.parent.is_some_and(|parent| {
-      (reader.styles.lengths[parent].resolve(height, f32::NAN)).is_some_and(f32::is_finite)
-    })
-  };
-  reader.parent(cx.id, Prop::HEIGHT).is_some_and(fixed)
-    && [Prop::MIN_HEIGHT, Prop::MAX_HEIGHT]
-      .into_iter()
-      .any(|prop| {
-        reader
-          .parent(cx.id, prop)
-          .is_some_and(|value| css::value::content_size(value) || value.starts_with("calc-size("))
-      })
-}
-
 /// Gives layout the sizes that are functions of the content sizes.
 #[inline(never)]
 // Layout gives a content keyword width, but not to the boxes whose content size is not their natural size.
@@ -635,8 +614,7 @@ fn content_sizes(cx: &Cx<'_>, fr: &Frame, mut el: renderer::Node, fit: bool) -> 
       .flatten()
       .any(|value| value.starts_with("calc-size("));
     let space = block_size.map(|size| size[1]).or_else(|| {
-      let definite = definite_height(reader.doc, reader.styles, parent);
-      reader.log(Query::Definite(id as u32), 0, hashed(definite));
+      let definite = reader.inputs().definite(id, parent);
       (definite == Some(true)).then_some(containing[1])
     });
     let outer = space.filter(|_| calculates);
@@ -799,12 +777,7 @@ pub(super) fn natural_box(
     broken,
     ..
   } = *cx;
-  let Build {
-    doc,
-    styles,
-    flex_parent,
-    ..
-  } = *reader;
+  let Build { flex_parent, .. } = *reader;
   let Frame {
     padding,
     borders,
@@ -915,8 +888,7 @@ pub(super) fn natural_box(
     match el.style().aspect_ratio {
       Some(ratio) => {
         // A box around it that shrinks to its content makes it as narrow as its frame.
-        let shrinks = shrinks_around(doc, styles, id);
-        reader.log(Query::Shrinks(id as u32), 0, hashed(shrinks));
+        let shrinks = reader.inputs().shrinks(id);
         let limit = |prop| {
           style
             .get(prop)
