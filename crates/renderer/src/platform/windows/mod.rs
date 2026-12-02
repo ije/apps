@@ -1,21 +1,16 @@
-// Screen coordinates are physical pixels from the top left of the primary display. Window points are those
-// pixels divided by the scale of the window's display.
-//
-// One thread runs everything: the message loop, the app and its windows. Work from other threads arrives
-// through the inbox, which a hidden top-level window drains.
-
 mod d3d;
 mod keys;
 mod window;
 
-use super::single::Task;
+use super::threads::{self, Task};
 use crate::text::windows::{extent, setting};
 use crate::{Cursor, Rect, WindowOptions, platform::Callbacks, platform::lock, point, px, size};
 use anyhow::Result;
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::*};
-use std::sync::{Condvar, Mutex, Once, OnceLock, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::{cell::RefCell, ffi::c_void, thread, time::Duration, time::Instant};
+pub(super) use threads::run_after;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::System::{DataExchange::*, Memory::*, Ole::*, Threading::*};
@@ -30,8 +25,6 @@ const WM_WAKE: u32 = WM_APP + 1;
 
 static HOST: AtomicIsize = AtomicIsize::new(0);
 static MAIN: AtomicU32 = AtomicU32::new(0);
-static INBOX: Mutex<VecDeque<Task>> = Mutex::new(VecDeque::new());
-static WOKEN: AtomicBool = AtomicBool::new(false);
 static ALARM: OnceLock<PTP_TIMER> = OnceLock::new();
 static POINTER_SHAPE: AtomicIsize = AtomicIsize::new(0);
 
@@ -60,32 +53,30 @@ fn current_cursor() -> Option<HCURSOR> {
 }
 
 pub(crate) fn native_post(task: Task) {
-  lock(&INBOX).push_back(task);
+  threads::enqueue_main(task);
   wake();
 }
 
 // Posts one wake for any number of tasks. A failed post leaves the flag clear for the next try.
 fn wake() {
-  if WOKEN.swap(true, AcqRel) {
+  if !threads::signal_main() {
     return;
   }
   // SAFETY: posting to a window of this process.
   if unsafe { PostMessageW(Some(host()), WM_WAKE, WPARAM(0), LPARAM(0)) }.is_err() {
-    WOKEN.store(false, Release);
+    threads::clear_wake();
   }
 }
 
 // Runs the work that is due now. Work that it adds waits for the next wake, so input and frames get a turn.
 fn drain() {
-  WOKEN.store(false, Release);
-  let count = lock(&INBOX).len();
+  threads::clear_wake();
+  let count = threads::main_count();
   for _ in 0..count {
-    let mut inbox = lock(&INBOX);
-    let Some(task) = inbox.pop_front() else {
+    let Some(task) = threads::take_main() else {
       break;
     };
-    let more = !inbox.is_empty();
-    drop(inbox);
+    let more = threads::main_count() != 0;
     // A task can run a message loop of its own, which takes the rest.
     if more {
       wake();
@@ -131,8 +122,6 @@ fn set_alarm() {
 unsafe extern "system" fn alarm(_: PTP_CALLBACK_INSTANCE, _: *mut c_void, _: PTP_TIMER) {
   wake();
 }
-
-pub(crate) use native_after as run_after;
 
 // Timers run on the thread that set them, which is the main thread.
 pub(crate) fn native_after(delay: Duration, f: impl FnOnce() + 'static) {
@@ -190,8 +179,8 @@ impl Platform {
     }
     self::set_cursor(Cursor::Default);
     // Tasks posted before the host existed wait for this wake.
-    WOKEN.store(false, Release);
-    if !lock(&INBOX).is_empty() {
+    threads::clear_wake();
+    if threads::main_count() != 0 {
       wake();
     }
     Self
@@ -222,14 +211,14 @@ impl Platform {
 
   pub fn quit() {
     // The quit handlers need the app, which is in use while this runs.
-    run_after(Duration::ZERO, || {
+    native_post(Box::new(|| {
       if crate::native::should_quit() {
         // SAFETY: ends the message loop of this thread.
         unsafe {
           PostQuitMessage(0);
         }
       }
-    });
+    }));
   }
 
   pub fn activate(_: bool) {}
@@ -287,9 +276,16 @@ impl Platform {
   }
 
   pub fn set_cursor(&self, cursor: Cursor) {
-    let handle = self::set_cursor(cursor);
-    // SAFETY: shows the cursor now, and WM_SETCURSOR keeps it over the content.
-    unsafe { SetCursor(handle) };
+    let apply = move || {
+      let handle = self::set_cursor(cursor);
+      // SAFETY: the window thread owns the cursor for its input queue.
+      unsafe { SetCursor(handle) };
+    };
+    if on_main() {
+      apply();
+    } else {
+      native_post(Box::new(apply));
+    }
   }
 
   pub fn primary_display_bounds(&self) -> Option<Rect> {
@@ -370,10 +366,8 @@ fn points(rect: RECT, scale: f32) -> Rect {
   Rect::new(corner, extent) / scale
 }
 
-// Windows that want frames. A pacing thread waits for each composition of the desktop and then invalidates
-// them, so frames come as WM_PAINT, which yields to input, and an idle window gets none.
 struct Pacing {
-  wanting: Mutex<Vec<isize>>,
+  wanting: Mutex<Vec<Arc<window::Frames>>>,
   wanted: Condvar,
 }
 
@@ -383,18 +377,17 @@ static PACING: Pacing = Pacing {
 };
 static PACER: Once = Once::new();
 
-fn want_frames(hwnd: HWND, on: bool) {
-  let key = hwnd.0 as isize;
+fn want_frames(frames: &Arc<window::Frames>, on: bool) {
   let mut windows = lock(&PACING.wanting);
-  if !on {
-    windows.retain(|&other| other != key);
-  } else if !windows.contains(&key) {
-    windows.push(key);
-  }
-  drop(windows);
   if on {
+    if windows.iter().any(|other| Arc::ptr_eq(other, frames)) {
+      return;
+    }
+    windows.push(frames.clone());
     PACER.call_once(|| drop(thread::spawn(pace)));
     PACING.wanted.notify_one();
+  } else {
+    windows.retain(|other| !Arc::ptr_eq(other, frames));
   }
 }
 
@@ -418,8 +411,8 @@ fn pace() {
         .wait_while(all, |list| list.is_empty())
         .unwrap_or_else(PoisonError::into_inner);
       // Hidden and minimized windows drop out, and ask again once shown.
-      windows.retain(|&raw| {
-        let hwnd = HWND(raw as _);
+      windows.retain(|frames| {
+        let hwnd = HWND(frames.hwnd as _);
         // SAFETY: plain window queries, which fail harmlessly for closed windows.
         let (shown, minimized) = unsafe { (IsWindowVisible(hwnd), IsIconic(hwnd)) };
         shown.as_bool() && !minimized.as_bool()
@@ -432,9 +425,8 @@ fn pace() {
     if unsafe { DwmFlush() }.is_err() || asked.elapsed() < Duration::from_millis(1) {
       thread::sleep(refresh);
     }
-    for &raw in &due {
-      // SAFETY: invalidating a window of this process, which fails harmlessly once it closed.
-      let _ = unsafe { InvalidateRect(Some(HWND(raw as _)), None, false) };
+    for frames in due.drain(..) {
+      frames.tick(false);
     }
   }
 }

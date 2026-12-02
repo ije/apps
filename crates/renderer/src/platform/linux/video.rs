@@ -226,7 +226,7 @@ pub(super) fn draw(
   pass.set_bind_group(0, &group, &[]);
   pass.draw(0..4, 0..1);
   drop(pass);
-  gpu.queue.submit([encoder.finish()]);
+  gpu.submit(Some(encoder.finish()));
   let surface = surface.clone();
   gpu.queue.on_submitted_work_done(move || drop(surface));
   Ok(())

@@ -7,9 +7,9 @@ use super::{
   },
   glass, lock, native_after,
   screen::{Shared, Snapshot, cg_size, flip, primary_top},
-  threads::ask_within,
   vsync::Pacer,
 };
+use crate::platform::threads::ask_within;
 use crate::{
   Button, Cursor, Event, Key, Modifiers, Pixels, Point, Size, WindowChange, WindowOptions,
   WindowState,
@@ -1014,7 +1014,7 @@ define_class!(
         fn display_layer(&self, _: &CALayer) {
             let callbacks = self.ivars().callbacks;
             let visible = self.window().is_some_and(|window| window.isVisible());
-            if callbacks.thread.late.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            if callbacks.thread.late() {
                 return;
             }
             let present = ask_within(callbacks.thread, RESIZE_WAIT, move || {

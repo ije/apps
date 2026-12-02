@@ -90,12 +90,12 @@ The AOT JavaScriptCore has no JIT, so code outside the image runs in the interpr
 
 ## Threads and ownership
 
-On macOS, the main thread owns AppKit and each `BrowserWindow` has a render thread.
+Each desktop `BrowserWindow` has its own render thread. The main thread runs the main script and handles native commands.
 
 | Thread | Work |
 |---|---|
-| Main | Native windows, menus, system web views, and the main script or Rust setup callback |
-| Per-window render | Page and preload contexts, their JavaScriptCore VM, event loop, DOM, CSS, layout, and Metal frames |
+| Main | Main script or Rust setup callback, menus, system web views, and native windows on macOS and Windows |
+| Per-window render | Page and preload contexts, their JavaScriptCore VM, timers, DOM, layout, and GPU frames |
 | Rust handler pool | `ipcRenderer.invoke()` handlers registered with `App::handle()`, on up to four threads |
 | Shared blocking pool | Async file, DNS lookup, crypto, zlib, and Node-API work, on up to four threads, or as many as `UV_THREADPOOL_SIZE` says |
 | Network | A shared Tokio runtime for HTTP, WebSocket, TCP, and server I/O. The OS root certificates load on a thread of their own, so the first TLS handshake doesn't stop other I/O |
@@ -103,13 +103,13 @@ On macOS, the main thread owns AppKit and each `BrowserWindow` has a render thre
 | Standard input | One thread per context that reads `process.stdin`, from its first read |
 | Terminal programs | Three threads per program of a terminal session: one reads its output into the terminal, one writes its input, and one waits for its exit |
 
-On Windows and Linux, main code and window pages share the main thread. A busy script can delay all page frames there. The handler pool, blocking pool, network thread, and workers remain separate.
+On Windows, the Win32 message thread owns the native windows. The DWM pacing thread posts ticks to each render thread, which owns its D3D11 device and swap chain. On Linux, one display thread reads Wayland or X11 events and owns native surfaces and the clipboard. Linux windows share a GPU device and compiled pipelines. Each render thread owns its swap chain, buffers, and atlas. Wayland uses compositor frame callbacks. X11 uses a timer on the render thread.
 
-A page and its preload have separate globals but share a VM and host. On macOS, that VM belongs to their render thread. Main and render threads exchange commands and payloads through [host/link.rs](../crates/runtime/src/host/link.rs). JavaScript objects do not cross these queues. The runtime uses threads within one process, so a native crash can end the whole app.
+A page and its preload have separate globals but share a VM and host. That VM belongs to their render thread. Main and render threads exchange commands and payloads through [host/link.rs](../crates/runtime/src/host/link.rs). JavaScript objects do not cross these queues. The runtime uses threads within one process, so a native crash can end the whole app.
 
 ### Events and communication
 
-[bootstrap.js](../crates/runtime/js/bootstrap.js) manages timers and task phases. Native completion events wake the thread that owns the context. JavaScriptCore has no run loop here, so a patch function tells the runtime when its deferred work is due: `FinalizationRegistry` callbacks and async WebAssembly results. It wakes the thread, and the next tick runs the work. Its errors go to `reportError()`, and work still to come, like an async WebAssembly compile, keeps a headless script or a worker alive. JavaScriptCore also reports each first handler of a rejected promise, also from `await`, for `rejectionhandled`. The desktop loop arms the next timer and requests a frame only when the page needs one. Each task has a microtask checkpoint. A tick runs due tasks for at most 8 ms, and on a macOS render thread it returns as soon as a frame, input or a command waits, so these come between the tasks of a long queue. Loops without frames, like `--check`, tick again until no due task is left. A frame first moves the running scrolls by a step. Then the page runs the scroll events and the animation frame callbacks, and the frame lays out the page. Resize observers run after this layout and before the paint. A callback that changes the page lays it out again, and then only boxes deeper than the shallowest box with an entry get theirs in this frame, as in Chrome. The others wait for the next frame, with an `error` event. Intersection observers then take the last layout, and their callbacks run in a task after the frame. So, as in Chrome, the frame that shows a new scroll offset or size also shows what the listeners and observers changed. A scroll fires `scrollend` when it comes to rest: a script scroll at once, a smooth scroll or a snap with its last step, and a scroll of the user when the user can't go on with it.
+[bootstrap.js](../crates/runtime/js/bootstrap.js) manages timers and task phases. Native completion events wake the thread that owns the context. JavaScriptCore has no run loop here, so a patch function tells the runtime when its deferred work is due: `FinalizationRegistry` callbacks and async WebAssembly results. It wakes the thread, and the next tick runs the work. Its errors go to `reportError()`, and work still to come, like an async WebAssembly compile, keeps a headless script or a worker alive. JavaScriptCore also reports each first handler of a rejected promise, also from `await`, for `rejectionhandled`. The desktop loop arms the next timer and requests a frame only when the page needs one. Each task has a microtask checkpoint. A tick runs due tasks for at most 8 ms, and on a render thread it returns as soon as a frame, input or a command waits, so these come between the tasks of a long queue. Loops without frames, like `--check`, tick again until no due task is left. A frame first moves the running scrolls by a step. Then the page runs the scroll events and the animation frame callbacks, and the frame lays out the page. Resize observers run after this layout and before the paint. A callback that changes the page lays it out again, and then only boxes deeper than the shallowest box with an entry get theirs in this frame, as in Chrome. The others wait for the next frame, with an `error` event. Intersection observers then take the last layout, and their callbacks run in a task after the frame. So, as in Chrome, the frame that shows a new scroll offset or size also shows what the listeners and observers changed. A scroll fires `scrollend` when it comes to rest: a script scroll at once, a smooth scroll or a snap with its last step, and a scroll of the user when the user can't go on with it.
 
 [bridge.js](../crates/runtime/js/bridge.js) implements IPC and `contextBridge`. The context bridge also supports function and promise proxies between page and preload contexts. Rust handlers accept JSON values. `AppHandle` lets Rust threads send events to pages or request app exit.
 
@@ -253,7 +253,7 @@ With `background-clip: text`, a box paints its background in its own layer. The 
 | Windows | Win32 | Direct3D 11 and DirectComposition | DirectWrite |
 | Linux | X11 or Wayland | wgpu with Vulkan or OpenGL | cosmic-text |
 
-The backend implementations live in [renderer/src/platform](../crates/renderer/src/platform). On macOS, display links deliver frame requests directly to render threads. Ordinary page frames do not require main JavaScript to return.
+The backend implementations live in [renderer/src/platform](../crates/renderer/src/platform). On macOS, display links deliver frame requests directly to render threads. On all three platforms, ordinary page frames can continue while main JavaScript runs.
 
 A display link stays on for 30 ticks after the last frame, because a start takes several milliseconds. A trackpad scroll delta reaches the scroll offset spread over the time between two events, so a 60 Hz scroll moves on each frame of a 120 Hz display. Draws that wait more than 3 ms for a drawable twice in a row skip one tick, which drains the queue of frames and its delay. A skipped tick shows as a dropped frame, so one queued frame, whose waits are shorter, stays.
 

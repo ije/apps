@@ -11,7 +11,10 @@ use cosmic_text::{
   ShapeBuffer, ShapeLine, Shaping, Wrap, fontdb,
 };
 use rustc_hash::FxHashMap;
-use std::{cell::RefCell, sync::Arc, thread::JoinHandle};
+use std::{
+  cell::RefCell,
+  sync::{Arc, LazyLock, Once},
+};
 use swash::{
   scale::{Render, ScaleContext, Source, StrikeWith, image::Content},
   tag_from_bytes,
@@ -20,25 +23,21 @@ use swash::{
 
 pub(crate) struct TextSystem(RefCell<Shelf>);
 
-// Scanning the installed fonts can take hundreds of milliseconds, so a thread does it while the app starts.
-enum Library {
-  Scanning(Option<JoinHandle<(String, fontdb::Database)>>),
-  Ready(Box<FontSystem>),
-}
+static INSTALLED: LazyLock<(String, fontdb::Database)> =
+  LazyLock::new(|| FontSystem::new().into_locale_and_db());
+
+#[derive(Default)]
+struct Library(Option<Box<FontSystem>>);
 
 impl Library {
   fn get(&mut self) -> &mut FontSystem {
-    if let Self::Scanning(scan) = self {
-      let (locale, db) = scan
-        .take()
-        .and_then(|scan| scan.join().ok())
-        .unwrap_or_else(|| FontSystem::new().into_locale_and_db());
-      *self = Self::Ready(Box::new(FontSystem::new_with_locale_and_db(locale, db)));
-    }
-    match self {
-      Self::Ready(system) => system,
-      Self::Scanning(_) => unreachable!(),
-    }
+    self.0.get_or_insert_with(|| {
+      let (locale, db) = &*INSTALLED;
+      Box::new(FontSystem::new_with_locale_and_db(
+        locale.clone(),
+        db.clone(),
+      ))
+    })
   }
 }
 
@@ -71,12 +70,14 @@ struct Shelf {
 
 impl Default for TextSystem {
   fn default() -> Self {
-    let scan = std::thread::Builder::new()
-      .name("apps-fonts".into())
-      .spawn(|| FontSystem::new().into_locale_and_db())
-      .ok();
+    static SCAN: Once = Once::new();
+    SCAN.call_once(|| {
+      let _ = std::thread::Builder::new()
+        .name("apps-fonts".into())
+        .spawn(|| LazyLock::force(&INSTALLED));
+    });
     Self(RefCell::new(Shelf {
-      library: Library::Scanning(scan),
+      library: Library::default(),
       faces: Vec::new(),
       known: FxHashMap::default(),
       added: Vec::new(),

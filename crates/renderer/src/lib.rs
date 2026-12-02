@@ -88,3 +88,21 @@ pub fn supports_glass() -> bool {
     false
   }
 }
+
+#[cfg(feature = "test-frames")]
+pub mod test_frames {
+  use std::cell::OnceCell;
+  thread_local! { static PRESENT: OnceCell<Box<dyn Fn()>> = const { OnceCell::new() }; }
+
+  pub fn on_present(callback: impl Fn() + 'static) {
+    PRESENT.with(|slot| assert!(slot.set(Box::new(callback)).is_ok()));
+  }
+
+  pub(crate) fn submitted() {
+    PRESENT.with(|slot| {
+      if let Some(callback) = slot.get() {
+        callback();
+      }
+    });
+  }
+}

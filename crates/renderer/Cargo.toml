@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 license.workspace = true
 
+[features]
+test-frames = []
+
 [dependencies]
 anyhow.workspace = true
 etagere.workspace = true
@@ -137,3 +140,8 @@ naga = { workspace = true, features = ["wgsl-in"] }
 [target.'cfg(target_os = "macos")'.build-dependencies]
 miniz_oxide.workspace = true
 naga = { workspace = true, features = ["wgsl-in", "msl-out"] }
+
+[[test]]
+name = "window_threads"
+harness = false
+required-features = ["test-frames"]

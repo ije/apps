@@ -1405,6 +1405,14 @@ impl Window {
     }
     self.text_system.end_frame();
     self.atlas.finish_frame(self.scene.texels());
+    // Wayland can still be waiting for its first configure, and a resize can replace the surface.
+    #[cfg(target_os = "linux")]
+    let captures = if frame.is_none() && !captures.is_empty() {
+      self.captures = captures;
+      Vec::new()
+    } else {
+      captures
+    };
     let last = captures.len().wrapping_sub(1);
     for (index, capture) in captures.into_iter().enumerate() {
       let result = match &mut frame {

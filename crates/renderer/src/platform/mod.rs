@@ -20,6 +20,11 @@ pub(crate) use linux::*;
 pub use linux::{PREFER_X11, WindowControl, clipboard};
 
 pub mod native;
+mod threads;
+pub(crate) use threads::{
+  AppThread, app_thread, ask, end_thread, native_sync, park_render, post, run_after, spawn_render,
+  waiting,
+};
 
 use crate::{Color, Event, Pixels, Point, Rect, Size, px};
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -195,7 +200,7 @@ pub fn post_main(f: Box<dyn FnOnce() + Send>) {
   native_post(f);
 }
 
-/// Whether a frame, input or other work waits for this thread. Only macOS render threads know it.
+/// Whether a frame, input or other work waits for this thread.
 pub fn work_waiting() -> bool {
   waiting()
 }
@@ -319,74 +324,7 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// On Windows and Linux one thread runs the app and every window.
 #[cfg(not(target_os = "macos"))]
-mod single {
-  use super::{native_post, on_main};
-  use crate::ControlKind;
-  use std::{sync::mpsc, time::Duration};
-
-  pub(crate) type Task = Box<dyn FnOnce() + Send>;
-
-  #[derive(Clone, Copy)]
-  pub(crate) struct AppThread;
-
-  pub(crate) fn app_thread() -> AppThread {
-    AppThread
-  }
-
-  pub(crate) fn post(_: AppThread, task: Task) {
-    native_post(task);
-  }
-
-  pub(crate) fn ask<R: Send + 'static>(
-    _: AppThread,
-    f: impl FnOnce() -> R + Send + 'static,
-  ) -> Option<R> {
-    if on_main() {
-      return Some(f());
-    }
-    let (answer, wait) = mpsc::sync_channel(1);
-    native_post(Box::new(move || {
-      let _ = answer.send(f());
-    }));
-    wait.recv_timeout(Duration::from_millis(100)).ok()
-  }
-
-  pub(crate) fn native_sync<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if on_main() {
-      return f();
-    }
-    let (answer, wait) = mpsc::sync_channel(1);
-    let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
-      let _ = answer.send(f());
-    });
-    // SAFETY: this thread waits until the job ran or was dropped, so what the job borrows outlives it.
-    native_post(unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Task>(job) });
-    wait.recv().expect("the main thread dropped its work")
-  }
-
-  // The app runs on this thread, and `app::run` drops it after the loop.
-  pub(crate) fn spawn_render(
-    init: impl FnOnce() + Send + 'static,
-    _: impl FnOnce() + Send + 'static,
-  ) {
-    init();
-  }
-
-  pub(crate) fn end_thread() {}
-
-  pub(crate) fn waiting() -> bool {
-    false
-  }
-
-  pub(crate) fn park_render() {}
-
-  pub fn control_size(_: ControlKind) -> [f32; 2] {
-    [0.; 2]
-  }
+pub fn control_size(_: crate::ControlKind) -> [f32; 2] {
+  [0.; 2]
 }
-#[cfg(not(target_os = "macos"))]
-pub use single::control_size;
-#[cfg(not(target_os = "macos"))]
-pub(crate) use single::*;

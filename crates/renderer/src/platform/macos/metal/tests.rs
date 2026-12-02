@@ -140,9 +140,9 @@ fn opacity_patches_redraw_only_their_region_like_a_full_frame() {
       let (_, full) = renderer.draw(&scene, true).unwrap().unwrap();
       send.send((damage, drawn, pixels == full)).unwrap();
     }
-    super::super::threads::end_thread();
+    crate::platform::end_thread();
   };
-  super::super::threads::spawn_render(job, || {});
+  crate::platform::spawn_render(job, || {});
   for _ in 0..2 {
     let (damage, drawn, same) = receive.recv().unwrap();
     assert_eq!(damage, [[19, 19, 32, 32]]);
@@ -411,9 +411,9 @@ fn rebuilt_scenes_redraw_only_what_changed_like_a_full_frame() {
         send.send(("patched", drawn, pixels == full)).unwrap();
       }
     }
-    super::super::threads::end_thread();
+    crate::platform::end_thread();
   };
-  super::super::threads::spawn_render(job, || {});
+  crate::platform::spawn_render(job, || {});
   for _ in 0..=steps.len() {
     let (name, drawn, same) = receive.recv().unwrap();
     assert!(same, "{name}: the frame matches a full frame");
@@ -506,9 +506,9 @@ fn returned_drawables_draw_what_changed_since_their_frame() {
     send
       .send((u32::MAX, uncopied > 4 && widest <= 36, true))
       .unwrap();
-    super::super::threads::end_thread();
+    crate::platform::end_thread();
   };
-  super::super::threads::spawn_render(job, || {});
+  crate::platform::spawn_render(job, || {});
   for _ in 0..=12 {
     let (frame, damaged, same) = receive.recv().unwrap();
     assert!(same, "frame {frame} matches a full frame");
@@ -648,9 +648,9 @@ fn scrolled_content_copies_the_last_frame_moved() {
         ))
         .unwrap();
     }
-    super::super::threads::end_thread();
+    crate::platform::end_thread();
   };
-  super::super::threads::spawn_render(job, || {});
+  crate::platform::spawn_render(job, || {});
   let mut last = 0.;
   for (at, (offset, changed)) in steps.into_iter().enumerate() {
     let (got, shifted, area, same, kept, patched) = receive.recv().unwrap();
@@ -872,9 +872,9 @@ fn paired_entries_draw_only_where_they_differ_like_a_full_frame() {
         .send((area, wrong.map(|at| [at % 200, at / 200])))
         .unwrap();
     }
-    super::super::threads::end_thread();
+    crate::platform::end_thread();
   };
-  super::super::threads::spawn_render(job, || {});
+  crate::platform::spawn_render(job, || {});
   let mut partial = 0;
   for step in 0..STEPS {
     let (area, wrong) = receive.recv().unwrap();

@@ -114,14 +114,12 @@ fn install(platform: Rc<platform::Platform>) {
   set_home(Some(Rc::new(home)));
 }
 
-pub const THREAD_PER_APP: bool = cfg!(target_os = "macos");
+pub const THREAD_PER_APP: bool = true;
 
 pub fn spawn(init: impl FnOnce(&mut App) + Send + 'static) {
   platform::spawn_render(
     move || {
-      if home().is_none() {
-        install(Rc::new(platform::Platform::new()));
-      }
+      install(Rc::new(platform::Platform::new()));
       update(init);
     },
     // Drop windows before thread-local teardown: their destructors need other thread locals.
@@ -131,9 +129,6 @@ pub fn spawn(init: impl FnOnce(&mut App) + Send + 'static) {
 
 pub fn run(native: impl FnOnce() + 'static) {
   let platform = Rc::new(platform::Platform::new());
-  if !THREAD_PER_APP {
-    install(platform.clone());
-  }
   platform.run(Box::new(native));
   // Close native views before the app: their callbacks can still access it.
   let windows = home().map(|home| std::mem::take(&mut home.app.borrow_mut().windows));
@@ -277,16 +272,17 @@ impl App {
   }
 }
 
-// Runs on the app thread and waits for the answer, at most 100 ms from the main thread on macOS.
+// Native input waits at most 100 ms for a page.
 fn with<R: Send + 'static>(
   at: Callbacks,
   job: impl FnOnce(&mut Window, &mut App) -> R + Send + 'static,
 ) -> Option<R> {
   let id = at.id;
   let run = move || try_update(|app| app.update_window(id, job)).flatten();
-  match home() {
-    Some(_) => run(),
-    None => platform::ask(at.thread, run).flatten(),
+  if at.thread.is_current() {
+    run()
+  } else {
+    platform::ask(at.thread, run).flatten()
   }
 }
 
@@ -297,9 +293,10 @@ fn queue(at: Callbacks, job: impl FnOnce(&mut Window, &mut App) + Send + 'static
       app.update_window(id, job);
     })
   };
-  match home() {
-    Some(_) => run(),
-    None => platform::post(at.thread, Box::new(run)),
+  if at.thread.is_current() {
+    run();
+  } else {
+    platform::post(at.thread, Box::new(run));
   }
 }
 

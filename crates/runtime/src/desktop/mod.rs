@@ -1120,7 +1120,7 @@ impl Desktop {
     if let Some(port) = mcp {
       mcp::start(port, link.clone())?;
     }
-    if renderer::THREAD_PER_APP {
+    {
       let (template, link) = (template.clone(), link.clone());
       main.thread_per_window(Box::new(move |id, queue| {
         let (template, link) = (template.clone(), link.clone());
@@ -1206,10 +1206,6 @@ impl Desktop {
         link.fail();
       }
       main.drive();
-      if !renderer::THREAD_PER_APP {
-        let (link, queue) = (link.clone(), link.shared_queue());
-        renderer::spawn(move |cx| Self::start(template, link, queue, None, cx));
-      }
       let first = main.first_window();
       if devtools {
         match first {
@@ -1256,12 +1252,8 @@ impl Desktop {
     );
     let waker = cx.waker();
     queue.set_wake(move || waker.wake());
-    // Without a thread per window this one also runs the main side, which must wake too.
-    let (main, page) = (crate::jsc::Waker::current(), queue.clone());
-    crate::jsc::Waker::install(move || {
-      main.wake();
-      page.wake();
-    });
+    let page = queue.clone();
+    crate::jsc::Waker::install(move || page.wake());
     crate::host::context::NATIVE.set(Some(|op, args| {
       renderer::sync_main(|| crate::native::native_call(op, args))
     }));

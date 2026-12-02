@@ -26,15 +26,18 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSString, NSURL, NSUserDefaults};
 use std::cell::RefCell;
 
+use super::{native_sync, park_render};
 pub use controls::control_size;
 pub(crate) use glass::available as supports_glass;
 pub(crate) use metal::{Atlas, Present, prewarm};
-pub(crate) use threads::{
-  AppThread, app_thread, ask, end_thread, native_after, native_post, native_sync, park_render,
-  post, run_after, spawn_render, waiting,
-};
+pub(crate) use threads::{native_after, native_post};
+
 pub(crate) use window::Window;
 pub use window::WindowControl;
+
+pub(super) fn on_main() -> bool {
+  MainThreadMarker::new().is_some()
+}
 
 /// Moves a value to another thread whole, or carries it to the one thread that may use it.
 pub(crate) struct Sendable<T>(T);

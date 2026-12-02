@@ -746,6 +746,8 @@ impl Renderer {
       commands.waitUntilScheduled();
       let present = move || {
         drawable.present();
+        #[cfg(feature = "test-frames")]
+        crate::test_frames::submitted();
         for sublayer in &sublayers {
           sublayer.present();
         }
@@ -761,6 +763,8 @@ impl Renderer {
         commands.presentDrawable(ProtocolObject::from_ref(&**sublayer));
       }
       commands.commit();
+      #[cfg(feature = "test-frames")]
+      crate::test_frames::submitted();
     }
     self.glass_update = native_transaction;
     if !shots.is_empty() {
@@ -1009,13 +1013,13 @@ impl Renderer {
     self.frame = frame;
     // Metal completes on its own thread, while the buffers belong to the drawing thread.
     let done = Cell::new(instances.map(super::Sendable::new));
-    let thread = super::app_thread();
+    let thread = crate::platform::app_thread();
     self.committed += 1;
     let (frame, completed) = (self.committed, self.completed.clone());
     let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
       completed.fetch_max(frame, Ordering::Release);
       if let Some(buffer) = done.take() {
-        super::post(
+        crate::platform::post(
           thread,
           Box::new(move || {
             let buffer = buffer.take();

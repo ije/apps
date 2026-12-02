@@ -1,8 +1,10 @@
 use super::{Client, Hub, route};
-use crate::platform::linux::gpu::{Atlas, Capture, Drawn, Renderer};
-use crate::platform::linux::{Action, Native, run_after, soon};
+use crate::platform::linux::gpu::Drawn;
+use crate::platform::linux::{
+  Action, Drawable, Handles, Native, WindowControl, display_after, soon,
+};
 use crate::{
-  Pixels, Rect, Scene, Size, WindowOptions, WindowState,
+  Pixels, Rect, Size, WindowOptions, WindowState,
   platform::{Callbacks, events},
   point, px,
 };
@@ -67,6 +69,8 @@ struct Pace {
   // A frame drew before the frame callback of the one before it.
   ahead: Cell<bool>,
   timed: Cell<bool>,
+  outstanding: Cell<bool>,
+  requested: Cell<bool>,
   started: Cell<Option<Instant>>,
 }
 
@@ -102,8 +106,9 @@ pub(super) struct Surface {
   pub calls: Callbacks,
   client: Weak<Client>,
   transparent: bool,
-  // Fields drop in order: GPU objects must go before the surface.
-  renderer: RefCell<Option<Renderer>>,
+  draw_scale: Cell<Option<i32>>,
+  configure_waiting: Cell<Option<(u32, Option<Asked>)>>,
+  drawing: Cell<bool>,
   roles: Roles,
   shape: RefCell<Shape>,
   pace: Pace,
@@ -119,7 +124,7 @@ impl Surface {
     client: &Rc<Client>,
     options: &WindowOptions,
     calls: Callbacks,
-  ) -> Result<(Rc<Self>, Rc<Atlas>)> {
+  ) -> Result<(Rc<Self>, Handles)> {
     let (qh, globals) = (&client.qh, &client.globals);
     let surface = globals.compositor.create_surface(qh, ());
     let id = surface.id();
@@ -160,20 +165,9 @@ impl Surface {
         raw_window_handle::RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display))
       })
       .ok_or_else(|| anyhow::anyhow!("no Wayland display"));
-    let renderer = display.and_then(|display| {
-      Renderer::new(
-        display,
-        handle(&roles.surface),
-        pixels,
-        options.transparent,
-        true,
-      )
-    })?;
+    let handles = Handles(display?, handle(&roles.surface));
     let role = &roles.role;
-    if options.resizable {
-      let max = renderer.max_side() as i32;
-      role.set_max_size(max, max);
-    } else {
+    if !options.resizable {
       let [width, height] = pixels.map(|side| side as i32);
       role.set_min_size(width, height);
       role.set_max_size(width, height);
@@ -192,12 +186,13 @@ impl Surface {
       suspended: false,
       active: false,
     };
-    let atlas = renderer.atlas().clone();
     let window = Rc::new_cyclic(|me| Self {
       me: me.clone(),
       calls,
       client: Rc::downgrade(client),
-      renderer: RefCell::new(Some(renderer)),
+      draw_scale: Cell::default(),
+      configure_waiting: Cell::default(),
+      drawing: Cell::default(),
       roles,
       transparent: options.transparent,
       shape: RefCell::new(shape),
@@ -211,7 +206,7 @@ impl Surface {
       .insert(id, Rc::downgrade(&window));
     // The first commit has no buffer and asks for the first configure.
     window.roles.surface.commit();
-    Ok((window, atlas))
+    Ok((window, handles))
   }
 
   pub fn surface(&self) -> &WlSurface {
@@ -241,6 +236,9 @@ impl Surface {
 
   fn tick(&self) {
     let pace = &self.pace;
+    if pace.outstanding.get() {
+      return;
+    }
     let now = Instant::now();
     let period = self
       .client
@@ -260,10 +258,25 @@ impl Surface {
       }
     }
     pace.started.set(Some(now));
-    if events().frame(self.calls) == Some(false) {
-      pace.wants.set(false);
-      return;
-    }
+    pace.outstanding.set(true);
+    pace.requested.set(false);
+    let calls = self.calls;
+    crate::platform::post(
+      calls.thread,
+      Box::new(move || {
+        let more = events().frame(calls) != Some(false);
+        WindowControl(calls.id.0).post(move |native| native.frame_done(more));
+      }),
+    );
+  }
+
+  fn next_frame(&self) {
+    let pace = &self.pace;
+    let period = self
+      .client
+      .upgrade()
+      .map_or(RETRY, |client| client.period(&self.shape.borrow().outputs));
+    let now = pace.started.get().unwrap_or_else(Instant::now);
     match pace.waiting.get() {
       true if pace.ahead.get() => {}
       true => self.later((now + period).saturating_duration_since(Instant::now())),
@@ -276,7 +289,7 @@ impl Surface {
       return;
     }
     let me = self.me.clone();
-    run_after(delay, move || {
+    display_after(delay, move || {
       if let Some(window) = me.upgrade() {
         window.pace.timed.set(false);
         if window.pace.wants.get() {
@@ -297,9 +310,6 @@ impl Surface {
     let [width, height] = [extent.width, extent.height].map(|side| (side.0.round() as i32).max(1));
     if changed {
       (shape.extent, shape.scale) = (extent, scale);
-      if let Some(renderer) = &mut *self.renderer.borrow_mut() {
-        renderer.resize([width, height].map(|side| (side as f32 * scale).round() as u32));
-      }
       if let Some(viewport) = &self.roles.viewport {
         viewport.set_destination(width, height);
       }
@@ -318,10 +328,14 @@ impl Surface {
     }
   }
 
-  fn configure(&self, serial: u32) {
+  fn configure(&self, serial: u32, asked: Option<Asked>) {
+    if self.drawing.get() {
+      self.configure_waiting.set(Some((serial, asked)));
+      return;
+    }
     let extent = {
       let shape = &mut *self.shape.borrow_mut();
-      shape.asked.take().and_then(|asked| {
+      asked.and_then(|asked| {
         let restored = shape.maximized && !asked.maximized;
         shape.maximized = asked.maximized;
         shape.fullscreen = asked.fullscreen;
@@ -398,18 +412,34 @@ impl Native for Surface {
 
   fn want_frames(&self) {
     self.pace.wants.set(true);
+    self.pace.requested.set(true);
     self.kick();
   }
 
-  fn draw(&self, scene: &Scene, capture: bool, snapshots: &mut Vec<crate::Snapshot>) -> Capture {
+  fn frame_done(&self, more: bool) {
+    self.pace.outstanding.set(false);
+    self.pace.wants.set(more || self.pace.requested.get());
+    if self.pace.wants.get() {
+      self.next_frame();
+    }
+  }
+
+  fn limit_size(&self, max: i32) {
+    self.roles.role.set_max_size(max, max);
+  }
+
+  fn before_draw(&self) -> Drawable {
     let Some(client) = self.client.upgrade() else {
-      return capture.then(|| Err(anyhow::anyhow!("The display is gone")));
+      return Drawable::Hidden;
     };
     let pace = &self.pace;
-    // A buffer before the first configure is a protocol error, and a buffer on a hidden window shows it.
-    if !pace.configured.get() || !pace.shown.get() {
-      return capture.then(|| Err(anyhow::anyhow!("The window is not on screen")));
+    if !pace.shown.get() {
+      return Drawable::Hidden;
     }
+    if !pace.configured.get() {
+      return Drawable::Waiting;
+    }
+    self.drawing.set(true);
     // The present commits this request with its buffer.
     if !pace.waiting.replace(true) {
       self
@@ -421,10 +451,15 @@ impl Native for Surface {
     if let Some(scale) = scale {
       self.roles.surface.set_buffer_scale(scale);
     }
-    let (drawn, capture) = match &mut *self.renderer.borrow_mut() {
-      Some(renderer) => renderer.draw(scene, capture, snapshots),
-      None => (Drawn::Skipped, None),
-    };
+    self.draw_scale.set(scale);
+    let shape = self.shape.borrow();
+    let size = shape.extent.to_device(shape.scale);
+    Drawable::Ready([size.width.max(1) as u32, size.height.max(1) as u32])
+  }
+
+  fn after_draw(&self, drawn: Drawn) {
+    let pace = &self.pace;
+    let scale = self.draw_scale.take();
     let mut shape = self.shape.borrow_mut();
     match (drawn, scale) {
       (Drawn::Shown, Some(scale)) => shape.applied_scale = scale,
@@ -442,20 +477,9 @@ impl Native for Surface {
       _ if pace.presented.get() => self.roles.surface.commit(),
       _ => pace.waiting.set(false),
     }
-    match drawn {
-      Drawn::Again => events().appearance_changed(self.calls),
-      Drawn::Retry(wait) => {
-        let calls = self.calls;
-        run_after(wait, move || events().appearance_changed(calls));
-      }
-      _ => {}
-    }
-    capture
-  }
-
-  fn release(&self) {
-    if let Some(renderer) = &mut *self.renderer.borrow_mut() {
-      renderer.release();
+    self.drawing.set(false);
+    if let Some((serial, asked)) = self.configure_waiting.take() {
+      self.configure(serial, asked);
     }
   }
 
@@ -568,7 +592,8 @@ impl Client {
     if let xdg_surface::Event::Configure { serial } = message
       && let Some(window) = self.window_of(surface)
     {
-      window.configure(serial);
+      let asked = window.shape.borrow_mut().asked.take();
+      window.configure(serial, asked);
     }
   }
 

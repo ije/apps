@@ -45,6 +45,11 @@ pub fn on_window_event(f: impl FnMut(WindowId, WindowEvent) + 'static) {
 }
 
 pub(crate) fn window_event(id: WindowId, event: WindowEvent) {
+  #[cfg(target_os = "linux")]
+  if super::linux::on_display() {
+    super::native_post(Box::new(move || window_event(id, event)));
+    return;
+  }
   call(
     |handlers| &mut handlers.window,
     |handler| handler(id, event),

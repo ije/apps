@@ -5,8 +5,14 @@ use crate::{
   gpu::scene::Scene,
   gpu::{ATTRIBUTES, Blur, Composite, Globals, Instance, Plain, bytes},
 };
-use anyhow::{Context as _, Result, bail, ensure};
-use std::{borrow::Cow, cell::RefCell, mem, mem::ManuallyDrop, rc::Rc, slice, time::Duration};
+use anyhow::{Context as _, Result, ensure};
+use std::{
+  cell::RefCell,
+  mem,
+  rc::{Rc, Weak},
+  slice,
+  time::Duration,
+};
 use windows::{
   Win32::{
     Foundation::{HMODULE, HWND},
@@ -51,45 +57,45 @@ struct Gpu {
 }
 
 thread_local! {
-    // Not dropped at exit: thread locals drop after the threads of the device end, and its release fails then.
-    static GPU: ManuallyDrop<RefCell<Option<Rc<Gpu>>>> =
-        const { ManuallyDrop::new(RefCell::new(None)) };
+    static GPU: RefCell<Weak<Gpu>> = const { RefCell::new(Weak::new()) };
 }
 
 // Made again after the device was lost.
 fn gpu() -> Result<Rc<Gpu>> {
   GPU.with(|slot| {
     let mut slot = slot.borrow_mut();
-    if let Some(gpu) = slot.as_ref()
+    if let Some(gpu) = slot.upgrade()
             // SAFETY: a plain device query.
             && unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok()
     {
-      return Ok(gpu.clone());
+      return Ok(gpu);
     }
     let gpu = Rc::new(Gpu::new()?);
-    *slot = Some(gpu.clone());
+    *slot = Rc::downgrade(&gpu);
     Ok(gpu)
   })
 }
 
 #[cfg(renderer_shaders)]
-fn bytecode(entry: &str) -> Result<Cow<'static, [u8]>> {
-  macro_rules! built {
-        ($($name:literal)*) => {
-            match entry {
-                $($name => include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso")).as_slice(),)*
-                _ => bail!("no shader {entry}"),
-            }
-        };
-    }
-  Ok(Cow::Borrowed(built!(
-      "draw_vertex" "draw_fragment" "composite_vertex" "composite_fragment" "blur_vertex" "blur_fragment"
-  )))
+macro_rules! bytecode {
+  ($entry:literal) => {
+    include_bytes!(concat!(env!("OUT_DIR"), "/", $entry, ".cso")).as_slice()
+  };
 }
 
-// build.rs compiles the shaders ahead when the Windows SDK has fxc.
 #[cfg(not(renderer_shaders))]
-fn bytecode(entry: &str) -> Result<Cow<'static, [u8]>> {
+macro_rules! bytecode {
+  ($entry:literal) => {{
+    static CODE: std::sync::LazyLock<Result<Vec<u8>, String>> =
+      std::sync::LazyLock::new(|| compile($entry).map_err(|error| error.to_string()));
+    CODE
+      .as_deref()
+      .map_err(|error| anyhow::anyhow!("{error}"))?
+  }};
+}
+
+#[cfg(not(renderer_shaders))]
+fn compile(entry: &str) -> Result<Vec<u8>> {
   use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
   let source = include_str!("shaders.hlsl");
   let name = format!("{entry}\0");
@@ -120,12 +126,12 @@ fn bytecode(entry: &str) -> Result<Cow<'static, [u8]>> {
   };
   if let Err(error) = compiled {
     let log = errors.map(|log| String::from_utf8_lossy(read(&log)).into_owned());
-    bail!(
+    anyhow::bail!(
       "shader {entry}: {}",
       log.unwrap_or_else(|| error.to_string())
     );
   }
-  Ok(Cow::Owned(read(&code.context("no shader code")?).to_vec()))
+  Ok(read(&code.context("no shader code")?).to_vec())
 }
 
 fn made<T>(value: Option<T>, what: &str) -> Result<T> {
@@ -168,15 +174,14 @@ impl Gpu {
       let dxgi: IDXGIDevice = device.cast()?;
       let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
       let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-      let stage = |name: &str| -> Result<(Stage, Cow<'static, [u8]>)> {
-        let vertex = bytecode(&format!("{name}_vertex"))?;
-        let fragment = bytecode(&format!("{name}_fragment"))?;
+      let stage = |vertex: &[u8], fragment: &[u8]| -> Result<Stage> {
         let (mut vs, mut ps) = (None, None);
-        device.CreateVertexShader(&vertex, None, Some(&mut vs))?;
-        device.CreatePixelShader(&fragment, None, Some(&mut ps))?;
-        Ok(((made(vs, name)?, made(ps, name)?), vertex))
+        device.CreateVertexShader(vertex, None, Some(&mut vs))?;
+        device.CreatePixelShader(fragment, None, Some(&mut ps))?;
+        Ok((made(vs, "vertex shader")?, made(ps, "pixel shader")?))
       };
-      let (draw, draw_code) = stage("draw")?;
+      let draw_code = bytecode!("draw_vertex");
+      let draw = stage(draw_code, bytecode!("draw_fragment"))?;
       let attributes: Vec<_> = (0..ATTRIBUTES as u32)
         .map(|index| D3D11_INPUT_ELEMENT_DESC {
           SemanticName: PCSTR(c"I".as_ptr().cast()),
@@ -189,7 +194,7 @@ impl Gpu {
         })
         .collect();
       let mut layout = None;
-      device.CreateInputLayout(&attributes, &draw_code, Some(&mut layout))?;
+      device.CreateInputLayout(&attributes, draw_code, Some(&mut layout))?;
       // Shaders return premultiplied colors. Blurs replace what the target holds.
       let blend = |on: bool| -> Result<ID3D11BlendState> {
         let target = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -239,8 +244,11 @@ impl Gpu {
       Ok(Self {
         layout: made(layout, "input layout")?,
         draw,
-        composite: stage("composite")?.0,
-        blur: stage("blur")?.0,
+        composite: stage(
+          bytecode!("composite_vertex"),
+          bytecode!("composite_fragment"),
+        )?,
+        blur: stage(bytecode!("blur_vertex"), bytecode!("blur_fragment"))?,
         over: blend(true)?,
         replace: blend(false)?,
         sampler: made(sampler, "sampler")?,
@@ -607,6 +615,8 @@ impl Renderer {
     // The pacing thread times frames, so presents don't wait for a vertical blank.
     // SAFETY: presents the back buffer that was just drawn.
     unsafe { surface.chain.Present(0, DXGI_PRESENT(0)) }.ok()?;
+    #[cfg(feature = "test-frames")]
+    crate::test_frames::submitted();
     self.shown = true;
     Ok(pixels)
   }

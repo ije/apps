@@ -9,11 +9,10 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::{
-  cell::{OnceCell, RefCell},
-  mem::{ManuallyDrop, size_of},
+  mem::size_of,
   num::NonZeroU64,
   rc::Rc,
-  sync::Arc,
+  sync::{Arc, Mutex, OnceLock, Weak},
   time::{Duration, Instant},
 };
 use wgpu::{BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType};
@@ -67,22 +66,20 @@ pub(super) struct Gpu {
   adapter: wgpu::Adapter,
   pub(super) device: Device,
   pub(super) queue: Queue,
+  // wgpu must finish configuring a surface before any window submits more work.
+  submitting: Mutex<()>,
   lost: Arc<AtomicBool>,
   // Color atlas pages hold BGRA, swizzled to RGBA where the adapter can't sample BGRA.
   pub(super) color: TextureFormat,
   module: wgpu::ShaderModule,
   pub(super) sampler: wgpu::Sampler,
-  pub(super) video: OnceCell<RenderPipeline>,
+  pub(super) video: OnceLock<RenderPipeline>,
   groups: [BindGroupLayout; 3],
   blank: TextureView,
-  pipelines: RefCell<Vec<(TextureFormat, Rc<Pipelines>)>>,
+  pipelines: Mutex<Vec<(TextureFormat, Arc<Pipelines>)>>,
 }
 
-thread_local! {
-    // Not dropped at exit: thread locals drop after the display connection closes, and EGL would use it.
-    static GPU: ManuallyDrop<RefCell<Option<Rc<Gpu>>>> =
-        const { ManuallyDrop::new(RefCell::new(None)) };
-}
+static GPU: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
 
 fn texture(
   device: &Device,
@@ -142,10 +139,8 @@ impl Gpu {
   fn surface(
     display: RawDisplayHandle,
     window: RawWindowHandle,
-  ) -> Result<(Rc<Self>, Surface<'static>)> {
-    let kept = GPU
-      .with(|slot| slot.borrow().clone())
-      .filter(|gpu| !gpu.lost.load(Relaxed));
+  ) -> Result<(Arc<Self>, Surface<'static>)> {
+    let mut cache = crate::platform::lock(&GPU);
     let make_surface = |api: &wgpu::Instance| {
       let target = wgpu::SurfaceTargetUnsafe::RawHandle {
         raw_display_handle: None,
@@ -155,7 +150,8 @@ impl Gpu {
       unsafe { api.create_surface_unsafe(target) }
         .map_err(|error| anyhow!("making the window surface: {error}"))
     };
-    if let Some(gpu) = kept {
+    if let Some(gpu) = cache.upgrade().filter(|gpu| !gpu.lost.load(Relaxed)) {
+      drop(cache);
       let surface = make_surface(&gpu.api)?;
       let formats = surface.get_capabilities(&gpu.adapter).formats;
       ensure!(!formats.is_empty(), "the GPU can't draw to this window");
@@ -223,8 +219,8 @@ impl Gpu {
           refusals.push(format!("{name}: {error}"));
           continue;
         }
-        let gpu = Rc::new(Self::build(api, adapter, device, queue));
-        GPU.with(|slot| *slot.borrow_mut() = Some(gpu.clone()));
+        let gpu = Arc::new(Self::build(api, adapter, device, queue));
+        *cache = Arc::downgrade(&gpu);
         return Ok((gpu, surface));
       }
     }
@@ -295,20 +291,17 @@ impl Gpu {
       adapter,
       device,
       queue,
+      submitting: Mutex::new(()),
       lost,
-      video: OnceCell::new(),
+      video: OnceLock::new(),
       groups,
-      pipelines: RefCell::default(),
+      pipelines: Mutex::default(),
     }
   }
 
-  fn pipelines(&self, format: TextureFormat) -> Rc<Pipelines> {
-    if let Some((_, made)) = self
-      .pipelines
-      .borrow()
-      .iter()
-      .find(|(kept, _)| *kept == format)
-    {
+  fn pipelines(&self, format: TextureFormat) -> Arc<Pipelines> {
+    let mut pipelines = crate::platform::lock(&self.pipelines);
+    if let Some((_, made)) = pipelines.iter().find(|(kept, _)| *kept == format) {
       return made.clone();
     }
     // An instance is one step of `ATTRIBUTES` vec4 attributes.
@@ -376,14 +369,24 @@ impl Gpu {
     // Fragments are premultiplied. Blurs replace what the target holds.
     let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
     let (draw, composite) = (make("draw", over), make("composite", over));
-    let made = Rc::new(Pipelines {
+    let made = Arc::new(Pipelines {
       draw,
       composite,
       blur: make("blur", None),
       clear: [make("clear", None), make("erase", None)],
     });
-    self.pipelines.borrow_mut().push((format, made.clone()));
+    pipelines.push((format, made.clone()));
     made
+  }
+
+  fn configure(&self, surface: &Surface<'_>, config: &SurfaceConfiguration) {
+    let _guard = crate::platform::lock(&self.submitting);
+    surface.configure(&self.device, config);
+  }
+
+  pub(super) fn submit(&self, commands: Option<wgpu::CommandBuffer>) {
+    let _guard = crate::platform::lock(&self.submitting);
+    self.queue.submit(commands);
   }
 
   pub(super) fn buffer(&self, size: u64, usage: BufferUsages) -> Buffer {
@@ -448,19 +451,19 @@ fn configure(
     false => wgpu::PresentMode::Fifo,
   };
   config.usage |= caps.usages & (TextureUsages::COPY_SRC | TextureUsages::COPY_DST);
-  surface.configure(&gpu.device, &config);
+  gpu.configure(surface, &config);
   Ok(config)
 }
 
 pub(super) struct Renderer {
-  gpu: Rc<Gpu>,
+  gpu: Arc<Gpu>,
   display: RawDisplayHandle,
   window: RawWindowHandle,
   surface: Option<Surface<'static>>,
   config: SurfaceConfiguration,
   transparent: bool,
   mailbox: bool,
-  pipelines: Rc<Pipelines>,
+  pipelines: Arc<Pipelines>,
   atlas: Rc<Atlas>,
   instances: Option<Buffer>,
   uniforms: Option<(Buffer, BindGroup, BindGroup)>,
@@ -528,7 +531,7 @@ impl Renderer {
     if [width, height] != [self.config.width, self.config.height] {
       (self.config.width, self.config.height) = (width, height);
       if let Some(surface) = &self.surface {
-        surface.configure(&self.gpu.device, &self.config);
+        self.gpu.configure(surface, &self.config);
       }
     }
   }
@@ -587,12 +590,12 @@ impl Renderer {
       Next::Suboptimal(stale) => {
         // The texture must go before the surface can be configured again.
         drop(stale);
-        surface.configure(&self.gpu.device, &self.config);
-        return (Drawn::Again, failed("The window surface changed"));
+        self.gpu.configure(surface, &self.config);
+        return (Drawn::Again, None);
       }
       Next::Outdated => {
-        surface.configure(&self.gpu.device, &self.config);
-        return (Drawn::Again, failed("The window surface changed"));
+        self.gpu.configure(surface, &self.config);
+        return (Drawn::Again, None);
       }
       Next::Lost => {
         self.surface = None;
@@ -658,11 +661,16 @@ impl Renderer {
           eprintln!("apps: drawing failed: {error:#}");
         }
         // Queue writes wait for a submit, which also releases them when the frame fails.
-        self.gpu.queue.submit(None);
+        self.gpu.submit(None);
         return (self.wait(), capture.then_some(Err(error)));
       }
     };
-    self.gpu.queue.present(output);
+    {
+      let _guard = crate::platform::lock(&self.gpu.submitting);
+      self.gpu.queue.present(output);
+    }
+    #[cfg(feature = "test-frames")]
+    crate::test_frames::submitted();
     self.failures.0 = 0;
     self.last = last;
     for (key, size, buffer) in shots {
@@ -685,7 +693,7 @@ impl Renderer {
     // A window has one swapchain, so the old surface goes first.
     self.surface = None;
     let (gpu, surface) = Gpu::surface(self.display, self.window)?;
-    if !Rc::ptr_eq(&gpu, &self.gpu) {
+    if !Arc::ptr_eq(&gpu, &self.gpu) {
       self.atlas.clear(Pages::new(gpu.clone()));
       self.release();
       self.sources = (u64::MAX, FxHashMap::default());
@@ -1089,13 +1097,13 @@ impl Renderer {
         Some((key, size, copy(layer, size)))
       })
       .collect();
-    gpu.queue.submit([encoder.finish()]);
+    gpu.submit(Some(encoder.finish()));
     Ok((read, shots))
   }
 }
 
 pub(crate) struct Pages {
-  gpu: Rc<Gpu>,
+  gpu: Arc<Gpu>,
   // Indexed by `PageKind`.
   pages: [PageList<(Texture, TextureView)>; 2],
   // Changes whenever a page comes or goes, so cached bind groups never read a dropped texture.
@@ -1103,7 +1111,7 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
-  fn new(gpu: Rc<Gpu>) -> Self {
+  fn new(gpu: Arc<Gpu>) -> Self {
     Self {
       gpu,
       pages: Default::default(),

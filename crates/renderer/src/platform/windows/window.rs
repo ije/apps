@@ -1,9 +1,10 @@
 use super::super::native_sync;
 use super::d3d::{Atlas, Renderer};
 use super::{MAIN, keys, monitor_info, monitor_scale, native_post, on_main, points};
-use super::{current_cursor, extent, run_after, setting, want_frames};
+use super::{current_cursor, extent, setting, want_frames};
 use crate::platform::{Callbacks, events};
-use crate::{Button, Cursor, Event, Pixels, Point, Rect, Scene, Size, Timer, WheelPhase};
+use crate::platform::{lock, post};
+use crate::{Button, Cursor, Event, Pixels, Point, Rect, Scene, Size, WheelPhase};
 use crate::{WindowChange, WindowOptions, WindowState, point, px};
 use anyhow::{Context as _, Result};
 use raw_window_handle as rwh;
@@ -12,7 +13,10 @@ use std::num::NonZeroIsize;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicBool, AtomicU16, Ordering},
+};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -35,7 +39,7 @@ struct Shared {
   callbacks: Callbacks,
   chromeless: bool,
   scale: Cell<f32>,
-  wants_frames: Cell<bool>,
+  frames: Arc<Frames>,
   movable: Cell<bool>,
   closable: Cell<bool>,
   limits: Cell<(Size<Pixels>, Size<Pixels>)>,
@@ -51,20 +55,59 @@ struct Shared {
   press: Cell<(Button, Instant, POINT, usize)>,
   surrogate: Cell<Option<u16>>,
   seen: keys::Seen,
-  quiet: Cell<Option<Timer>>,
-  drawing: RefCell<Renderer>,
 }
 
 /// Acts on the main thread, at once when called there.
 #[derive(Clone)]
 pub struct WindowControl {
   hwnd: isize,
+  id: crate::WindowId,
+}
+
+pub(super) struct Frames {
+  pub(super) hwnd: isize,
+  calls: Callbacks,
+  wanted: AtomicBool,
+  queued: AtomicBool,
+  forced: AtomicBool,
+  active: AtomicBool,
+  pixels: Mutex<[u32; 2]>,
+  background: Mutex<Option<crate::Color>>,
+}
+
+impl Frames {
+  pub(super) fn tick(self: &Arc<Self>, force: bool) {
+    if force {
+      self.forced.store(true, Ordering::Release);
+    } else if !self.wanted.load(Ordering::Acquire) {
+      return;
+    }
+    if self.queued.swap(true, Ordering::AcqRel) {
+      return;
+    }
+    let frames = self.clone();
+    post(
+      self.calls.thread,
+      Box::new(move || {
+        frames.queued.store(false, Ordering::Release);
+        if (frames.forced.swap(false, Ordering::AcqRel) || frames.wanted.load(Ordering::Acquire))
+          && events().frame(frames.calls) == Some(false)
+        {
+          frames.wanted.store(false, Ordering::Release);
+          want_frames(&frames, false);
+        }
+      }),
+    );
+  }
 }
 
 pub(crate) struct Window {
   control: WindowControl,
-  shared: Rc<Shared>,
+  frames: Arc<Frames>,
+  drawing: RefCell<Option<Renderer>>,
   atlas: Rc<Atlas>,
+  quiet: Cell<Option<bool>>,
+  initial: (Size<Pixels>, f32),
 }
 
 impl Deref for Window {
@@ -115,6 +158,32 @@ fn register_class() -> Result<HINSTANCE> {
 
 impl Window {
   pub fn open(options: &WindowOptions, callbacks: Callbacks) -> Result<Self> {
+    let (control, frames, initial) = native_sync(|| Self::open_native(options, callbacks))?;
+    let pixels = *lock(&frames.pixels);
+    let renderer = match Renderer::new(HWND(control.hwnd as _), pixels, options.transparent) {
+      Ok(renderer) => renderer,
+      Err(error) => {
+        control.act(|shared| unsafe {
+          let _ = DestroyWindow(shared.hwnd);
+        });
+        return Err(error);
+      }
+    };
+    Ok(Self {
+      control,
+      frames,
+      atlas: renderer.atlas().clone(),
+      drawing: RefCell::new(Some(renderer)),
+      quiet: Cell::default(),
+      initial,
+    })
+  }
+
+  #[allow(clippy::type_complexity)]
+  fn open_native(
+    options: &WindowOptions,
+    callbacks: Callbacks,
+  ) -> Result<(WindowControl, Arc<Frames>, (Size<Pixels>, f32))> {
     let instance = register_class()?;
     let mut style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     if options.resizable {
@@ -142,25 +211,22 @@ impl Window {
       )?;
       let mut client = RECT::default();
       let _ = GetClientRect(hwnd, &mut client);
-      let renderer = Renderer::new(
-        hwnd,
-        [client.right as u32, client.bottom as u32],
-        options.transparent,
-      );
-      let renderer = match renderer {
-        Ok(renderer) => renderer,
-        Err(error) => {
-          let _ = DestroyWindow(hwnd);
-          return Err(error);
-        }
-      };
-      let atlas = renderer.atlas().clone();
+      let frames = Arc::new(Frames {
+        hwnd: hwnd.0 as isize,
+        calls: callbacks,
+        wanted: AtomicBool::new(false),
+        queued: AtomicBool::new(false),
+        forced: AtomicBool::new(false),
+        active: AtomicBool::new(false),
+        pixels: Mutex::new([client.right as u32, client.bottom as u32]),
+        background: Mutex::default(),
+      });
       let shared = Rc::new(Shared {
         hwnd,
         callbacks,
         chromeless: options.titlebar_hidden || options.frameless,
         scale: Cell::new(GetDpiForWindow(hwnd) as f32 / USER_DEFAULT_SCREEN_DPI as f32),
-        wants_frames: Cell::new(false),
+        frames: frames.clone(),
         movable: Cell::new(options.movable),
         closable: Cell::new(true),
         limits: Cell::default(),
@@ -175,8 +241,6 @@ impl Window {
         press: Cell::new((Button::Left, Instant::now(), POINT::default(), 0)),
         surrogate: Cell::new(None),
         seen: Cell::new(None),
-        quiet: Cell::new(None),
-        drawing: RefCell::new(renderer),
       });
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(shared.clone()) as isize);
       if shared.chromeless {
@@ -197,13 +261,14 @@ impl Window {
       if options.show {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
       }
-      Ok(Self {
-        control: WindowControl {
+      Ok((
+        WindowControl {
           hwnd: hwnd.0 as isize,
+          id: callbacks.id,
         },
-        shared,
-        atlas,
-      })
+        frames,
+        (shared.client().size, shared.scale.get()),
+      ))
     }
   }
 
@@ -216,27 +281,21 @@ impl Window {
   }
 
   pub fn scale_factor(&self) -> f32 {
-    self.shared.scale.get()
+    self.initial.1
   }
 
   pub fn content_size(&self) -> Size<Pixels> {
-    self.shared.client().size
+    self.initial.0
   }
 
   pub fn request_frame(&self) {
-    let shared = &self.shared;
-    shared.quiet.take();
-    shared.wants_frames.set(true);
-    want_frames(shared.hwnd, true);
+    if !self.frames.wanted.swap(true, Ordering::AcqRel) {
+      want_frames(&self.frames, true);
+    }
   }
 
   pub fn force_frame(&self) {
-    let shared = Rc::downgrade(&self.shared);
-    run_after(Duration::ZERO, move || {
-      if let Some(shared) = shared.upgrade() {
-        shared.frame();
-      }
-    });
+    self.frames.tick(true);
   }
 
   // Draws `scene`, and returns the capture and the snapshot layers that it read. The window keeps its own size.
@@ -247,9 +306,18 @@ impl Window {
     _: Option<(Size<Pixels>, f32)>,
     capture: bool,
   ) -> (Option<Result<([u32; 2], Vec<u8>)>>, Vec<crate::Snapshot>) {
-    self.shared.quiet.take();
-    match self.shared.drawing.try_borrow_mut() {
-      Ok(mut renderer) => {
+    if self.quiet.replace(Some(true)).is_none() {
+      self.wait();
+    }
+    match self.drawing.try_borrow_mut() {
+      Ok(mut drawing) => {
+        let renderer = drawing.as_mut().expect("the window owns its renderer");
+        if let Err(error) = renderer.resize(*lock(&self.frames.pixels)) {
+          return (capture.then_some(Err(error)), Vec::new());
+        }
+        if let Some(color) = lock(&self.frames.background).take() {
+          renderer.set_background(color);
+        }
         let frame = renderer.draw(scene, capture);
         (frame, std::mem::take(&mut renderer.snapshots))
       }
@@ -260,25 +328,43 @@ impl Window {
     }
   }
 
+  fn wait(&self) {
+    let calls = self.frames.calls;
+    crate::platform::run_after(crate::platform::QUIET, move || events().release(calls));
+  }
+
   pub fn release(&self, scene: &Scene) {
-    if let Ok(mut renderer) = self.shared.drawing.try_borrow_mut() {
+    if self.quiet.replace(Some(false)) == Some(true) {
+      return self.wait();
+    }
+    self.quiet.set(None);
+    if let Ok(mut drawing) = self.drawing.try_borrow_mut()
+      && let Some(renderer) = drawing.as_mut()
+    {
       renderer.release(scene);
     }
   }
 
+  pub fn is_active(&self) -> bool {
+    self.frames.active.load(Ordering::Acquire)
+  }
+
   pub fn state(&self) -> WindowState {
-    self.shared.state()
+    self.control.state().unwrap_or_default()
   }
 
   pub fn change(&self, change: WindowChange) {
-    self.shared.apply(change);
+    self.control.change(change);
   }
 }
 
 impl Drop for Window {
   fn drop(&mut self) {
+    self.drawing.take();
     // SAFETY: the window procedure drops the window's count of the state at `WM_NCDESTROY`.
-    let _ = unsafe { DestroyWindow(self.shared.hwnd) };
+    self.control.act(|shared| unsafe {
+      let _ = DestroyWindow(shared.hwnd);
+    });
   }
 }
 
@@ -289,9 +375,9 @@ unsafe impl Send for Handed {}
 
 impl WindowControl {
   fn act(&self, f: impl FnOnce(&Shared) + Send + 'static) {
-    let hwnd = self.hwnd;
+    let (hwnd, id) = (self.hwnd, self.id);
     let run = move || {
-      if let Some(shared) = shared_of(hwnd) {
+      if let Some(shared) = shared_of(hwnd).filter(|shared| shared.callbacks.id == id) {
         f(&shared);
       }
     };
@@ -302,8 +388,12 @@ impl WindowControl {
   }
 
   fn query<R: Send>(&self, f: impl FnOnce(&Shared) -> R + Send) -> Option<R> {
-    let hwnd = self.hwnd;
-    native_sync(move || shared_of(hwnd).map(|shared| f(&shared)))
+    let (hwnd, id) = (self.hwnd, self.id);
+    native_sync(move || {
+      shared_of(hwnd)
+        .filter(|shared| shared.callbacks.id == id)
+        .map(|shared| f(&shared))
+    })
   }
 
   pub fn change(&self, change: WindowChange) {
@@ -661,9 +751,7 @@ impl Shared {
         }
         WindowChange::Movable(on) => self.movable.set(on),
         WindowChange::Background(color) => {
-          if let Ok(mut renderer) = self.drawing.try_borrow_mut() {
-            renderer.set_background(color);
-          }
+          *lock(&self.frames.background) = Some(color);
         }
         WindowChange::ContentProtection(on) => {
           let _ =
@@ -768,23 +856,6 @@ impl Shared {
       );
       let _ = SetForegroundWindow(hwnd);
     }
-  }
-
-  // False when the app was busy and drew nothing.
-  fn frame(&self) -> bool {
-    let Some(more) = events().frame(self.callbacks) else {
-      return false;
-    };
-    if !more {
-      self.wants_frames.set(false);
-      want_frames(self.hwnd, false);
-      let callbacks = self.callbacks;
-      self.quiet.set(Some(crate::platform::timer(
-        crate::platform::QUIET,
-        move || events().release(callbacks),
-      )));
-    }
-    true
   }
 
   fn press(&self, button: Button, at: POINT) -> usize {
@@ -1007,6 +1078,10 @@ impl Shared {
       match msg {
         WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
         WM_ACTIVATE => {
+          self
+            .frames
+            .active
+            .store(u32::from(wparam.0 as u16) != WA_INACTIVE, Ordering::Release);
           if u32::from(wparam.0 as u16) != WA_INACTIVE {
             // Alt-tab can leave Alt held for us, since its release went to another window.
             let now = (keys::held(), keys::caps_lock());
@@ -1042,28 +1117,24 @@ impl Shared {
         }
         WM_SIZE => {
           let pixels = [lparam.0 as u32 & 0xFFFF, (lparam.0 as u32 >> 16) & 0xFFFF];
-          if let Ok(mut renderer) = self.drawing.try_borrow_mut()
-            && let Err(error) = renderer.resize(pixels)
-          {
-            eprintln!("apps: resizing the swap chain: {error:#}");
-          }
+          *lock(&self.frames.pixels) = pixels;
           events().resized(
             callbacks,
             crate::size(px(pixels[0] as f32), px(pixels[1] as f32)) / scale,
             scale,
           );
-          if self.wants_frames.get() {
-            want_frames(hwnd, true);
+          if self.frames.wanted.load(Ordering::Acquire) {
+            want_frames(&self.frames, true);
           }
           // Live resizing draws at once, so the content keeps up with the frame.
-          self.frame();
+          self.frames.tick(true);
           Some(0)
         }
         WM_WINDOWPOSCHANGED => {
           let flags = (*(lparam.0 as *const WINDOWPOS)).flags;
           let shown = flags.contains(SWP_SHOWWINDOW);
-          if shown && self.wants_frames.get() {
-            want_frames(hwnd, true);
+          if shown && self.frames.wanted.load(Ordering::Acquire) {
+            want_frames(&self.frames, true);
           }
           if shown || flags.contains(SWP_HIDEWINDOW) {
             events().changed(callbacks);
@@ -1137,9 +1208,8 @@ impl Shared {
           Some(edge as isize)
         }
         WM_PAINT => {
-          if self.frame() {
-            self.sync_ime();
-          }
+          self.frames.tick(true);
+          self.sync_ime();
           let _ = ValidateRect(Some(hwnd), None);
           Some(0)
         }
@@ -1152,7 +1222,7 @@ impl Shared {
           Some(0)
         }
         WM_DESTROY => {
-          want_frames(hwnd, false);
+          want_frames(&self.frames, false);
           Some(0)
         }
         WM_SYSCOMMAND => {

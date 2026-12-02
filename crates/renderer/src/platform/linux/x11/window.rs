@@ -1,15 +1,25 @@
 use super::Client;
-use crate::platform::linux::gpu::{Atlas, Capture, Drawn, Renderer};
-use crate::platform::linux::{Action, Native, run_after};
+use crate::platform::linux::gpu::Drawn;
+use crate::platform::linux::{Action, Drawable, Handles, Native};
 use crate::{
-  Pixels, Rect, Scene, Size, WindowOptions, WindowState,
+  Pixels, Rect, Size, WindowOptions, WindowState,
   platform::{Callbacks, events},
   point, px, size,
 };
 use anyhow::Result;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
 use std::{
-  cell::Cell, cell::RefCell, num::NonZeroU32, ptr::NonNull, rc::Rc, rc::Weak, time::Instant,
+  cell::Cell,
+  cell::RefCell,
+  num::NonZeroU32,
+  ptr::NonNull,
+  rc::Rc,
+  rc::Weak,
+  sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  },
+  time::{Duration, Instant},
 };
 use x11rb::connection::Connection as _;
 use x11rb::properties::WmSizeHints;
@@ -17,6 +27,7 @@ use x11rb::protocol::sync;
 use x11rb::protocol::xinput::{ConnectionExt as _, XIEventMask};
 use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, EventMask, PropMode};
 use x11rb::wrapper::ConnectionExt as _;
+use xim::Client as _;
 
 struct Shape {
   bounds: Rect,
@@ -28,25 +39,24 @@ struct Shape {
   // The window manager waits for this counter after a resize, until the frame of the new size is drawn.
   counter: sync::Counter,
   synced: Option<sync::Int64>,
+  drawing_sync: Option<sync::Int64>,
 }
 
 pub(super) struct Toplevel {
-  me: Weak<Toplevel>,
   id: xproto::Window,
   visual: xproto::Visualid,
   // The server keeps a colormap and a counter until the client frees them, not until the window closes.
   colormap: Option<xproto::Colormap>,
   pub calls: Callbacks,
   client: Weak<Client>,
-  // Taken first when the window closes: GPU objects must not outlive the X window.
-  renderer: RefCell<Option<Renderer>>,
+
   shape: RefCell<Shape>,
   mapped: Cell<bool>,
   obscured: Cell<bool>,
   wants: Cell<bool>,
   // Frames come from a timer at the display refresh while this is set. Changing `round` stops a timer.
   ticking: Cell<bool>,
-  round: Cell<u64>,
+  round: Arc<AtomicU64>,
 }
 
 fn handle(id: xproto::Window, visual: xproto::Visualid) -> RawWindowHandle {
@@ -60,7 +70,7 @@ impl Toplevel {
     client: &Rc<Client>,
     options: &WindowOptions,
     calls: Callbacks,
-  ) -> Result<(Rc<Self>, Rc<Atlas>)> {
+  ) -> Result<(Rc<Self>, Handles)> {
     let xcb = &*client.xcb;
     let atoms = &client.atoms;
     let screen = &xcb.setup().roots[client.screen];
@@ -133,7 +143,7 @@ impl Toplevel {
         &aux,
       )?
       .check()?;
-    let made = (|| -> Result<(sync::Counter, Renderer)> {
+    let made = (|| -> Result<(sync::Counter, Handles)> {
       let put = |property, kind: AtomEnum, values: &[u32]| -> Result<()> {
         xcb
           .change_property32(PropMode::REPLACE, window, property, kind, values)?
@@ -178,25 +188,16 @@ impl Toplevel {
       xcb.flush()?;
       let raw = NonNull::new(xcb.get_raw_xcb_connection());
       let display = RawDisplayHandle::Xcb(XcbDisplayHandle::new(raw, client.screen as i32));
-      let pixels = [u32::from(width), u32::from(height)];
-      let renderer = Renderer::new(
-        display,
-        handle(window, visual),
-        pixels,
-        options.transparent,
-        false,
-      )?;
+      let handles = Handles(display, handle(window, visual));
       let mut hints = WmSizeHints::new();
-      let max = renderer.max_side() as i32;
-      hints.max_size = Some((max, max));
       if !options.resizable {
         hints.min_size = Some((i32::from(width), i32::from(height)));
         hints.max_size = hints.min_size;
       }
       hints.set_normal_hints(xcb, window)?.check()?;
-      Ok((counter, renderer))
+      Ok((counter, handles))
     })();
-    let (counter, renderer) = match made {
+    let (counter, handles) = match made {
       Ok(made) => made,
       Err(error) => {
         let _ = xcb.destroy_window(window);
@@ -216,22 +217,20 @@ impl Toplevel {
       hidden: false,
       counter,
       synced: None,
+      drawing_sync: None,
     };
-    let atlas = renderer.atlas().clone();
-    let made = Rc::new_cyclic(|me| Self {
-      me: me.clone(),
+    let made = Rc::new(Self {
       id: window,
       visual,
       colormap: own_colormap,
       calls,
       client: Rc::downgrade(client),
-      renderer: RefCell::new(Some(renderer)),
       shape: RefCell::new(shape),
       mapped: Cell::new(false),
       obscured: Cell::new(false),
       wants: Cell::new(false),
       ticking: Cell::new(false),
-      round: Cell::new(0),
+      round: Arc::default(),
     });
     client
       .live
@@ -252,7 +251,7 @@ impl Toplevel {
       let _ = xcb.map_window(window);
     }
     let _ = xcb.flush();
-    Ok((made, atlas))
+    Ok((made, handles))
   }
 
   fn visible(&self) -> bool {
@@ -264,12 +263,22 @@ impl Toplevel {
       return;
     }
     self.ticking.set(true);
-    tick(self.me.clone(), self.round.get(), Instant::now());
+    let Some(client) = self.client.upgrade() else {
+      return;
+    };
+    let refresh = client.monitor(self.shape.borrow().bounds).1;
+    let round = self.round.clone();
+    let number = round.load(Ordering::Acquire);
+    let calls = self.calls;
+    crate::platform::post(
+      calls.thread,
+      Box::new(move || tick(calls, round, number, Instant::now(), refresh)),
+    );
   }
 
   fn stop(&self) {
     self.ticking.set(false);
-    self.round.set(self.round.get() + 1);
+    self.round.fetch_add(1, Ordering::AcqRel);
   }
 
   fn visibility_changed(&self) {
@@ -319,9 +328,6 @@ impl Toplevel {
       // The origin that comes with a resize can be wrong, so only moves set it.
       if resized {
         shape.bounds.size = extent;
-        if let Some(renderer) = &mut *self.renderer.borrow_mut() {
-          renderer.resize([width.max(1) as u32, height.max(1) as u32]);
-        }
       } else {
         shape.bounds.origin = point(px(x as f32 / scale), px(y as f32 / scale));
       }
@@ -362,33 +368,25 @@ impl Toplevel {
   }
 }
 
-fn tick(window: Weak<Toplevel>, round: u64, at: Instant) {
-  run_after(at.saturating_duration_since(Instant::now()), move || {
-    let Some(strong) = window.upgrade() else {
-      return;
-    };
-    if strong.round.get() != round {
-      return;
-    }
-    let more = events().frame(strong.calls);
-    if strong.round.get() != round {
-      return;
-    }
-    if more == Some(false) {
-      strong.wants.set(false);
-      strong.stop();
-      return;
-    }
-    let bounds = strong.shape.borrow().bounds;
-    let Some((_, refresh)) = strong.client.upgrade().map(|client| client.monitor(bounds)) else {
-      return;
-    };
-    let now = Instant::now();
-    let mut next = at + refresh;
-    while next < now {
-      next += refresh;
-    }
-    tick(window, round, next);
+fn tick(calls: Callbacks, round: Arc<AtomicU64>, number: u64, at: Instant, refresh: Duration) {
+  if round.load(Ordering::Acquire) != number {
+    return;
+  }
+  if events().frame(calls) == Some(false) {
+    super::super::WindowControl(calls.id.0).post(move |native| {
+      if round.load(Ordering::Acquire) == number {
+        native.frame_done(false);
+      }
+    });
+    return;
+  }
+  let now = Instant::now();
+  let mut next = at + refresh;
+  while next < now {
+    next += refresh;
+  }
+  crate::platform::run_after(next.saturating_duration_since(now), move || {
+    tick(calls, round, number, next, refresh)
   });
 }
 
@@ -429,33 +427,59 @@ impl Native for Toplevel {
     self.start();
   }
 
-  fn draw(&self, scene: &Scene, capture: bool, snapshots: &mut Vec<crate::Snapshot>) -> Capture {
-    let (drawn, capture) = match &mut *self.renderer.borrow_mut() {
-      Some(renderer) => renderer.draw(scene, capture, snapshots),
-      None => return capture.then(|| Err(anyhow::anyhow!("The window is closed"))),
+  fn frame_done(&self, _: bool) {
+    self.wants.set(false);
+    self.stop();
+  }
+
+  fn place_ime(&self, caret: Rect) {
+    let Some(client) = self.client.upgrade() else {
+      return;
     };
+    let mut live = client.live.borrow_mut();
+    if live.focus != Some(self.id) {
+      return;
+    }
+    let Some((im, link)) = &mut live.ime else {
+      return;
+    };
+    let corner = (caret.origin + point(caret.size.width, caret.size.height)).scale(client.scale);
+    let spot = xim::Point {
+      x: corner.x as i16,
+      y: corner.y as i16,
+    };
+    let attributes = link.attributes(im, Some(spot));
+    let _ = im.set_ic_values(link.im, link.ic, attributes);
+  }
+
+  fn limit_size(&self, max: i32) {
+    if let Some(client) = self.client.upgrade() {
+      let mut hints = WmSizeHints::new();
+      hints.max_size = Some((max, max));
+      let _ = hints.set_normal_hints(&*client.xcb, self.id);
+    }
+  }
+
+  fn before_draw(&self) -> Drawable {
+    let mut shape = self.shape.borrow_mut();
+    if let Some(sync) = shape.synced.take() {
+      shape.drawing_sync = Some(sync);
+    }
+    let size = shape.bounds.size.to_device(self.scale());
+    Drawable::Ready([size.width.max(1) as u32, size.height.max(1) as u32])
+  }
+
+  fn after_draw(&self, drawn: Drawn) {
+    if drawn != Drawn::Shown {
+      return;
+    }
     let (counter, synced) = {
       let mut shape = self.shape.borrow_mut();
-      (shape.counter, shape.synced.take())
+      (shape.counter, shape.drawing_sync.take())
     };
     if let (Some(value), Some(client)) = (synced, self.client.upgrade()) {
       let _ = sync::set_counter(&*client.xcb, counter, value);
       let _ = client.xcb.flush();
-    }
-    match drawn {
-      Drawn::Again => events().appearance_changed(self.calls),
-      Drawn::Retry(wait) => {
-        let calls = self.calls;
-        run_after(wait, move || events().appearance_changed(calls));
-      }
-      _ => {}
-    }
-    capture
-  }
-
-  fn release(&self) {
-    if let Some(renderer) = &mut *self.renderer.borrow_mut() {
-      renderer.release();
     }
   }
 
@@ -509,8 +533,8 @@ impl Native for Toplevel {
       Action::Parent(parent) => {
         let transient = AtomEnum::WM_TRANSIENT_FOR;
         let _ = match parent {
-          Some(RawWindowHandle::Xcb(parent)) => {
-            let owner = [parent.window.get()];
+          Some(parent) => {
+            let owner = [parent];
             xcb.change_property32(PropMode::REPLACE, id, transient, AtomEnum::WINDOW, &owner)
           }
           _ => xcb.delete_property(id, transient.into()),
@@ -529,7 +553,6 @@ impl Native for Toplevel {
 impl Drop for Toplevel {
   fn drop(&mut self) {
     self.stop();
-    self.renderer.take();
     let Some(client) = self.client.upgrade() else {
       return;
     };

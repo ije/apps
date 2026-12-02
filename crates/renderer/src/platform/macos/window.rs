@@ -3,9 +3,10 @@ use super::{
   metal::{Atlas, Present, Renderer},
   nswindow::{self, AppsView, AppsWindow},
   screen::{Shared, Snapshot, cg_size, guess, measure_screens},
-  threads::{native_post, native_sync, post, post_local},
+  threads::{native_post, post_local},
   vsync::Pacer,
 };
+use crate::platform::{native_sync, post};
 use crate::{
   Pixels, Point, Scene, Size, WindowChange, WindowOptions, WindowState,
   platform::{Callbacks, events},

@@ -4,8 +4,7 @@
 // CVDisplayLink is deprecated since macOS 15, for the display links above.
 #![allow(deprecated)]
 
-use super::{lock, threads::post};
-use crate::platform::{Callbacks, events};
+use crate::platform::{Callbacks, events, lock, post};
 use block2::RcBlock;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{CVDisplayLink, CVTimeStamp, kCVReturnSuccess};

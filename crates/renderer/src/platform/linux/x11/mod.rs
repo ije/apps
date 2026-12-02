@@ -665,20 +665,17 @@ impl Client {
   }
 
   fn place_ime(&self, calls: Callbacks) {
-    let Some(caret) = input::caret(calls) else {
-      return;
-    };
-    let live = &mut *self.live.borrow_mut();
-    let Some((im, link)) = &mut live.ime else {
-      return;
-    };
-    let corner = (caret.origin + point(caret.size.width, caret.size.height)).scale(self.scale);
-    let spot = xim::Point {
-      x: corner.x as i16,
-      y: corner.y as i16,
-    };
-    let attributes = link.attributes(im, Some(spot));
-    let _ = im.set_ic_values(link.im, link.ic, attributes);
+    super::native_post(Box::new(move || {
+      crate::platform::post(
+        calls.thread,
+        Box::new(move || {
+          let Some(caret) = input::caret(calls) else {
+            return;
+          };
+          super::WindowControl(calls.id.0).post(move |window| window.place_ime(caret));
+        }),
+      )
+    }));
   }
 
   // A context keeps its window, so another window gets a new one.

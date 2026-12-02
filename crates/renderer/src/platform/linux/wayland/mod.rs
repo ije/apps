@@ -1,7 +1,7 @@
 mod window;
 
 use super::input::{self, Clicks, Composer, Ime, NOTCH_LINES};
-use super::{Display, Native as _, Opened, run_after, soon, watch};
+use super::{Display, Native as _, Opened, display_after as run_after, soon, watch};
 use crate::{Button, Cursor, Event, Key, Modifiers, Pixels, Point, Rect, WindowOptions};
 use crate::{
   platform::{Callbacks, events},
@@ -167,6 +167,7 @@ struct Keys {
 #[derive(Default)]
 struct Typing {
   ime: Option<ZwpTextInputV3>,
+  session: Option<std::sync::Arc<()>>,
   preedit: Option<String>,
   commit: Option<String>,
   shown: Option<String>,
@@ -458,24 +459,36 @@ impl Client {
 
   // It asks the app, so no dispatch may run it.
   fn enable_ime(&self) {
-    let (ime, calls) = {
-      let live = self.live.borrow();
-      (live.typing.ime.clone(), live.focused())
-    };
-    let Some(ime) = ime else {
+    let live = self.live.borrow();
+    let (Some(ime), Some(session)) = (live.typing.ime.clone(), &live.typing.session) else {
       return;
     };
-    if calls.is_some_and(|calls| !events().accepts_text_input(calls)) {
-      return;
+    let session = std::sync::Arc::downgrade(session);
+    let enable = move |caret| {
+      if session.upgrade().is_none() {
+        return;
+      }
+      ime.enable();
+      use texts::zwp_text_input_v3::{ContentHint, ContentPurpose};
+      ime.set_content_type(ContentHint::None, ContentPurpose::Normal);
+      if let Some(caret) = caret {
+        place(&ime, caret);
+      }
+      ime.commit();
+    };
+    if let Some(calls) = live.focused() {
+      crate::platform::post(
+        calls.thread,
+        Box::new(move || {
+          if events().accepts_text_input(calls) {
+            let caret = input::caret(calls);
+            super::display_post(Box::new(move || enable(caret)));
+          }
+        }),
+      );
+    } else {
+      enable(None);
     }
-    ime.enable();
-    use texts::zwp_text_input_v3::{ContentHint, ContentPurpose};
-    let (hint, purpose) = (ContentHint::None, ContentPurpose::Normal);
-    ime.set_content_type(hint, purpose);
-    if let Some(caret) = calls.and_then(input::caret) {
-      place(&ime, caret);
-    }
-    ime.commit();
   }
 
   // text-input v3 has no reset, so the input method goes off and on again.
@@ -786,8 +799,12 @@ impl Client {
           return;
         };
         let (format, flags) = (xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS);
-        // SAFETY: the compositor shares a keymap of this size through the descriptor.
-        match unsafe { xkb::Keymap::new_from_fd(&context, fd, size as usize, format, flags) } {
+        // The Wayland size includes the final NUL. xkb takes the length of the text.
+        let Some(length) = size.checked_sub(1).filter(|length| *length > 0) else {
+          return;
+        };
+        // SAFETY: the compositor shares this many bytes through the descriptor.
+        match unsafe { xkb::Keymap::new_from_fd(&context, fd, length as usize, format, flags) } {
           Ok(Some(keymap)) => {
             live.keys.xkb = Some(xkb::State::new(&keymap));
             live.keys.composer = Some(Composer::new(&context));
@@ -895,6 +912,7 @@ impl Client {
     let live = &mut *self.live.borrow_mut();
     match message {
       Im::Enter { .. } => {
+        live.typing.session = Some(std::sync::Arc::new(()));
         let client = self.me.clone();
         soon(move || {
           if let Some(client) = client.upgrade() {
@@ -903,6 +921,7 @@ impl Client {
         });
       }
       Im::Leave { .. } => {
+        live.typing.session = None;
         live.typing.shown = None;
         ime.disable();
         ime.commit();
@@ -914,9 +933,11 @@ impl Client {
         let commit = typing.commit.take();
         let preedit = typing.preedit.take().filter(|text| !text.is_empty());
         let shown = std::mem::replace(&mut typing.shown, preedit.clone());
-        let (Some(calls), ime) = (live.focused(), ime.clone()) else {
+        let (Some(calls), Some(session)) = (live.focused(), &live.typing.session) else {
           return;
         };
+        let session = std::sync::Arc::downgrade(session);
+        let ime = ime.clone();
         soon(move || {
           // One byte typed outside a composition is a plain key, which shortcuts and the page see.
           if let (None, None, Some(text)) = (
@@ -943,11 +964,22 @@ impl Client {
             return;
           }
           input::press(calls, Key::default(), Modifiers::NONE, false, changes);
-          if preedit.is_some()
-            && let Some(caret) = input::caret(calls)
-          {
-            place(&ime, caret);
-            ime.commit();
+          if preedit.is_some() {
+            super::native_post(Box::new(move || {
+              crate::platform::post(
+                calls.thread,
+                Box::new(move || {
+                  if let Some(caret) = input::caret(calls) {
+                    super::display_post(Box::new(move || {
+                      if session.upgrade().is_some() {
+                        place(&ime, caret);
+                        ime.commit();
+                      }
+                    }));
+                  }
+                }),
+              )
+            }));
           }
         });
       }

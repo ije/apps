@@ -1,13 +1,11 @@
-// One thread runs everything here: the event loop, main code and every window. Display servers, other threads and
-// timers wake it through `poll`.
-
 mod gpu;
 mod input;
 mod video;
 mod wayland;
 mod x11;
 
-use super::single::Task;
+use super::post;
+use super::threads::{self, Task};
 use crate::{Cursor, Event, Pixels, Point, Rect, Scene, Size, WindowChange, WindowOptions};
 use crate::{
   WindowState,
@@ -15,20 +13,20 @@ use crate::{
 };
 use anyhow::Result;
 pub(crate) use gpu::Atlas;
-use gpu::Capture;
-use raw_window_handle::RawWindowHandle;
+use gpu::{Capture, Drawn, Renderer};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::{cell::Cell, cell::RefCell, collections::BTreeMap, collections::VecDeque};
-use std::{rc::Rc, rc::Weak, time::Duration, time::Instant};
+use std::{rc::Rc, time::Duration, time::Instant};
 pub(crate) use video::SURFACES;
 
 type Job = Box<dyn FnOnce()>;
 type Watcher = Box<dyn FnMut() -> bool>;
 
-static INBOX: Mutex<Vec<Task>> = Mutex::new(vec![]);
+static INBOX: Mutex<Option<Vec<Task>>> = Mutex::new(Some(vec![]));
 static BELL: OnceLock<OwnedFd> = OnceLock::new();
 
 #[derive(Default)]
@@ -40,44 +38,43 @@ struct Turn {
   count: Cell<u64>,
   // The call is `None` while it runs.
   watches: RefCell<Vec<(RawFd, i16, Option<Watcher>)>>,
-  windows: RefCell<FxHashMap<u64, Weak<dyn Native>>>,
+  windows: RefCell<FxHashMap<u64, Rc<dyn Native>>>,
   // The last pointer move or wheel, held until other input or the end of the turn, so a burst dispatches once.
   motion: RefCell<Option<(Callbacks, Event)>>,
 }
 
 thread_local! {
+    static ON_DISPLAY: Cell<bool> = const { Cell::new(false) };
     static TURN: Turn = Turn::default();
     static DISPLAY: Cell<Option<Rc<dyn Display>>> = const { Cell::new(None) };
 }
 
-/// The clipboard of the display, for code without a window, like the main process.
 pub mod clipboard {
-  use super::{DISPLAY, Display};
-  use std::rc::Rc;
-
-  fn display() -> Option<Rc<dyn Display>> {
-    let display = DISPLAY.take();
-    DISPLAY.set(display.clone());
-    display
-  }
+  use super::{display_call, with_display};
 
   pub fn text() -> Option<String> {
-    display()?.read_clipboard()
+    display_call(|| with_display(|display| display.read_clipboard())).flatten()
   }
-
   pub fn types() -> Vec<String> {
-    display().map_or_else(Vec::new, |display| display.clipboard_types())
+    display_call(|| with_display(|display| display.clipboard_types())).unwrap_or_default()
   }
-
   pub fn read(kind: &str) -> Option<Vec<u8>> {
-    display()?.read_clipboard_data(kind)
+    let kind = kind.to_owned();
+    display_call(move || with_display(|display| display.read_clipboard_data(&kind))).flatten()
   }
-
   pub fn write(items: Vec<(String, Vec<u8>)>) {
-    if let Some(display) = display() {
-      display.write_clipboard(items);
-    }
+    display_call(move || with_display(|display| display.write_clipboard(items)));
   }
+}
+
+fn with_display<R>(read: impl FnOnce(&Rc<dyn Display>) -> R) -> R {
+  let display = DISPLAY.take().expect("the display thread has a connection");
+  DISPLAY.set(Some(display.clone()));
+  read(&display)
+}
+
+pub(super) fn on_display() -> bool {
+  ON_DISPLAY.with(Cell::get)
 }
 
 pub(crate) fn on_main() -> bool {
@@ -90,30 +87,41 @@ pub(super) fn soon(f: impl FnOnce() + 'static) {
 }
 
 /// Sends input to the window. Pointer moves and wheel steps merge until other input comes or the turn ends.
-pub(super) fn send(calls: Callbacks, event: Event) -> bool {
+pub(super) fn send(calls: Callbacks, event: Event) {
   TURN.with(|turn| {
     let mut held = turn.motion.take();
     if !matches!(event, Event::PointerMove { .. } | Event::Wheel { .. }) {
       if let Some((kept, last)) = held {
-        events().input(kept, last);
+        deliver(kept, last);
       }
-      return events().input(calls, event);
+      deliver(calls, event);
+      return;
     }
     let merged = held
       .as_mut()
       .is_some_and(|(kept, last)| kept.id == calls.id && merge(last, &event));
     if !merged && let Some((kept, last)) = held.replace((calls, event)) {
-      events().input(kept, last);
+      deliver(kept, last);
     }
     turn.motion.replace(held);
-    false
   })
+}
+
+fn deliver(calls: Callbacks, event: Event) {
+  native_post(Box::new(move || {
+    post(
+      calls.thread,
+      Box::new(move || {
+        events().input(calls, event);
+      }),
+    )
+  }));
 }
 
 /// Sends the held pointer move or wheel.
 pub(super) fn send_motion() {
   if let Some((calls, event)) = TURN.with(|turn| turn.motion.take()) {
-    events().input(calls, event);
+    deliver(calls, event);
   }
 }
 
@@ -127,7 +135,7 @@ pub(super) fn watch(fd: RawFd, write: bool, f: impl FnMut() -> bool + 'static) {
   });
 }
 
-pub(crate) fn run_after(delay: Duration, f: impl FnOnce() + 'static) {
+fn display_after(delay: Duration, f: impl FnOnce() + 'static) {
   TURN.with(|turn| {
     let number = turn.count.replace(turn.count.get() + 1);
     let at = Instant::now() + delay;
@@ -135,8 +143,17 @@ pub(crate) fn run_after(delay: Duration, f: impl FnOnce() + 'static) {
   });
 }
 
-pub(crate) fn native_post(task: Task) {
-  lock(&INBOX).push(task);
+fn display_post(task: Task) {
+  let mut inbox = lock(&INBOX);
+  let Some(tasks) = inbox.as_mut() else {
+    return;
+  };
+  let wake = tasks.is_empty();
+  tasks.push(task);
+  drop(inbox);
+  if !wake {
+    return;
+  }
   if let Some(bell) = BELL.get() {
     let one = 1u64;
     // SAFETY: an eventfd takes 8 bytes. A full counter still wakes the loop, so the result doesn't matter.
@@ -144,7 +161,20 @@ pub(crate) fn native_post(task: Task) {
   }
 }
 
-pub(crate) use run_after as native_after;
+pub(super) use threads::enqueue_main as native_post;
+pub(crate) use threads::run_after as native_after;
+
+fn display_call<R: Send + 'static>(job: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+  BELL.get()?;
+  if ON_DISPLAY.with(Cell::get) {
+    return Some(job());
+  }
+  let (sent, answer) = mpsc::sync_channel(1);
+  display_post(Box::new(move || {
+    let _ = sent.send(job());
+  }));
+  answer.recv().ok()
+}
 
 trait Display {
   fn fd(&self) -> RawFd;
@@ -162,7 +192,11 @@ trait Display {
   fn open(self: Rc<Self>, options: &WindowOptions, calls: Callbacks) -> Result<Opened>;
 }
 
-type Opened = (Rc<dyn Native>, Rc<Atlas>);
+type Opened = (Rc<dyn Native>, Handles);
+
+struct Handles(RawDisplayHandle, RawWindowHandle);
+// SAFETY: the display thread keeps the connection and window alive until the render thread drops its renderer.
+unsafe impl Send for Handles {}
 
 enum Action {
   Title(String),
@@ -172,8 +206,14 @@ enum Action {
   Raise,
   Resize(Size<Pixels>),
   Move,
-  Parent(Option<RawWindowHandle>),
+  Parent(Option<u32>),
   CancelComposition,
+}
+
+enum Drawable {
+  Ready([u32; 2]),
+  Waiting,
+  Hidden,
 }
 
 /// `scale` is device pixels per point, `extent` the content in points.
@@ -183,8 +223,12 @@ trait Native {
   fn state(&self) -> WindowState;
   fn active(&self) -> bool;
   fn want_frames(&self);
-  fn draw(&self, scene: &Scene, capture: bool, snapshots: &mut Vec<crate::Snapshot>) -> Capture;
-  fn release(&self);
+  fn place_ime(&self, _: Rect) {}
+  fn limit_size(&self, max: i32);
+  fn before_draw(&self) -> Drawable;
+  fn after_draw(&self, drawn: Drawn);
+  fn frame_done(&self, more: bool);
+
   fn act(&self, action: Action);
   fn handle(&self) -> RawWindowHandle;
 }
@@ -192,209 +236,243 @@ trait Native {
 /// Connects to X11 before Wayland, when both are available.
 pub static PREFER_X11: AtomicBool = AtomicBool::new(false);
 
-pub(crate) struct Platform {
-  display: Rc<dyn Display>,
-}
+pub(crate) struct Platform;
 
 impl Platform {
   pub fn new() -> Self {
-    TURN.with(|turn| turn.main.set(true));
-    // SAFETY: a plain eventfd, owned below.
-    let bell = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if bell >= 0 {
-      // SAFETY: the descriptor is new and has no other owner.
-      let _ = BELL.set(unsafe { OwnedFd::from_raw_fd(bell) });
-    }
-    let named = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
-    let x11 = named("DISPLAY");
-    let wayland = named("WAYLAND_DISPLAY") || std::env::var_os("WAYLAND_SOCKET").is_some();
-    // Wayland first, unless the app prefers X11. The other one when the first is missing or fails.
-    let mut reasons = Vec::new();
-    let mut attempt = |wanted: bool, connect: &dyn Fn() -> Result<Rc<dyn Display>>| {
-      let connected = wanted.then(connect)?;
-      connected
-        .inspect_err(|error| reasons.push(format!("{error:#}")))
-        .ok()
-    };
-    let mut connect = |use_x11: bool| {
-      if use_x11 {
-        attempt(x11, &|| Ok(x11::Client::connect()?))
-      } else {
-        attempt(wayland, &|| Ok(wayland::Client::connect(x11)?))
-      }
-    };
-    let prefer_x11 = PREFER_X11.load(Ordering::Relaxed);
-    let display = connect(prefer_x11).or_else(|| connect(!prefer_x11));
-    let Some(display) = display else {
-      eprintln!("apps: no display: {}", reasons.join("; "));
-      std::process::exit(1);
-    };
-    DISPLAY.set(Some(display.clone()));
-    Self { display }
+    Self
   }
 
   pub fn run(&self, on_launch: Box<dyn FnOnce()>) {
-    soon(on_launch);
-    let display = &self.display;
-    let bell = BELL.get().map_or(-1, |bell| bell.as_raw_fd());
-    let mut polled: Vec<libc::pollfd> = Vec::new();
-    TURN.with(|turn| {
-      loop {
-        // Bound first: a temporary in a `for` header lives through the loop, and tasks post and queue more.
-        let posted = std::mem::take(&mut *lock(&INBOX));
-        for task in posted {
-          task();
-        }
-        // Only what was queued before this turn runs, so a call that queues itself can't starve input.
-        let queued = turn.soon.borrow().len();
-        for _ in 0..queued {
-          let Some(task) = turn.soon.borrow_mut().pop_front() else {
-            break;
-          };
-          task();
-        }
-        send_motion();
-        let now = Instant::now();
-        loop {
-          let task = match turn.due.borrow_mut().first_entry() {
-            Some(first) if first.key().0 <= now => first.remove(),
-            _ => break,
-          };
-          task();
-        }
-        if turn.done.get() || !display.prepare() {
-          break;
-        }
-        let busy = turn.motion.borrow().is_some()
-          || !turn.soon.borrow().is_empty()
-          || !lock(&INBOX).is_empty();
-        let next = turn
-          .due
-          .borrow()
-          .first_key_value()
-          .map(|(first, _)| first.0);
-        let timeout = match next {
-          _ if busy => 0,
-          Some(when) => {
-            let wait = when.saturating_duration_since(Instant::now());
-            wait.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+    TURN.with(|turn| turn.main.set(true));
+    let (ready, wait) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+      .name("apps-display".into())
+      .spawn(move || {
+        ON_DISPLAY.set(true);
+        // SAFETY: eventfd takes only the counter and flags.
+        let bell = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(bell >= 0, "cannot create the display eventfd");
+        // SAFETY: the descriptor is new and has one owner.
+        let _ = BELL.set(unsafe { OwnedFd::from_raw_fd(bell) });
+        let named = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
+        let x11 = named("DISPLAY");
+        let wayland = named("WAYLAND_DISPLAY") || std::env::var_os("WAYLAND_SOCKET").is_some();
+        // Wayland first, unless the app prefers X11. The other one when the first is missing or fails.
+        let mut reasons = Vec::new();
+        let mut attempt = |wanted: bool, connect: &dyn Fn() -> Result<Rc<dyn Display>>| {
+          let connected = wanted.then(connect)?;
+          connected
+            .inspect_err(|error| reasons.push(format!("{error:#}")))
+            .ok()
+        };
+        let mut connect = |use_x11: bool| {
+          if use_x11 {
+            attempt(x11, &|| Ok(x11::Client::connect()?))
+          } else {
+            attempt(wayland, &|| Ok(wayland::Client::connect(x11)?))
           }
-          None => -1,
         };
-        polled.clear();
-        let listen = |fd, events| libc::pollfd {
-          fd,
-          events,
-          revents: 0,
+        let prefer_x11 = PREFER_X11.load(Ordering::Relaxed);
+        let display = connect(prefer_x11).or_else(|| connect(!prefer_x11));
+        let Some(display) = display else {
+          eprintln!("apps: no display: {}", reasons.join("; "));
+          std::process::exit(1);
         };
-        polled.push(listen(display.fd(), libc::POLLIN));
-        polled.push(listen(bell, libc::POLLIN));
-        polled.extend(
-          turn
-            .watches
-            .borrow()
-            .iter()
-            .map(|(fd, events, _)| listen(*fd, *events)),
-        );
-        // SAFETY: the descriptors stay open while their watches exist, and the length is the list's.
-        let count =
-          unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout) };
-        let failure = (count < 0).then(std::io::Error::last_os_error);
-        if let Some(failure) =
-          failure.filter(|failure| failure.kind() != std::io::ErrorKind::Interrupted)
-        {
-          eprintln!("apps: poll: {failure}");
-          break;
-        }
-        let ready = |at: usize| count > 0 && polled[at].revents != 0;
-        if ready(1) {
-          let mut rung = 0u64;
-          // SAFETY: an eventfd gives 8 bytes.
-          unsafe { libc::read(bell, (&raw mut rung).cast(), 8) };
-        }
-        if !display.finish(ready(0)) {
-          break;
-        }
-        // Watches added during these calls have no entry in `polled`, and wait for the next turn.
-        for at in (2..polled.len()).filter(|&at| ready(at)) {
-          let fd = polled[at].fd;
-          let mut watches = turn.watches.borrow_mut();
-          let taken = watches
-            .iter_mut()
-            .find(|watch| watch.0 == fd)
-            .and_then(|watch| watch.2.take());
-          drop(watches);
-          let Some(mut call) = taken else {
-            continue;
-          };
-          let keep = call();
-          let mut watches = turn.watches.borrow_mut();
-          if let Some(index) = watches
-            .iter()
-            .position(|watch| watch.0 == fd && watch.2.is_none())
-          {
-            match keep {
-              true => watches[index].2 = Some(call),
-              false => drop(watches.swap_remove(index)),
+        DISPLAY.set(Some(display.clone()));
+        let _ = ready.send(());
+        let bell = BELL.get().map_or(-1, |bell| bell.as_raw_fd());
+        let mut polled: Vec<libc::pollfd> = Vec::new();
+        TURN.with(|turn| {
+          loop {
+            // Bound first: a temporary in a `for` header lives through the loop, and tasks post and queue more.
+            let posted = std::mem::take(lock(&INBOX).as_mut().unwrap());
+            for task in posted {
+              task();
+            }
+            // Only what was queued before this turn runs, so a call that queues itself can't starve input.
+            let queued = turn.soon.borrow().len();
+            for _ in 0..queued {
+              let Some(task) = turn.soon.borrow_mut().pop_front() else {
+                break;
+              };
+              task();
+            }
+            send_motion();
+            let now = Instant::now();
+            loop {
+              let task = match turn.due.borrow_mut().first_entry() {
+                Some(first) if first.key().0 <= now => first.remove(),
+                _ => break,
+              };
+              task();
+            }
+            if (turn.done.get() && turn.windows.borrow().is_empty()) || !display.prepare() {
+              break;
+            }
+            let busy = turn.motion.borrow().is_some()
+              || !turn.soon.borrow().is_empty()
+              || lock(&INBOX).as_ref().is_some_and(|tasks| !tasks.is_empty());
+            let next = turn
+              .due
+              .borrow()
+              .first_key_value()
+              .map(|(first, _)| first.0);
+            let timeout = match next {
+              _ if busy => 0,
+              Some(when) => {
+                let wait = when.saturating_duration_since(Instant::now());
+                wait.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+              }
+              None => -1,
+            };
+            polled.clear();
+            let listen = |fd, events| libc::pollfd {
+              fd,
+              events,
+              revents: 0,
+            };
+            polled.push(listen(display.fd(), libc::POLLIN));
+            polled.push(listen(bell, libc::POLLIN));
+            polled.extend(
+              turn
+                .watches
+                .borrow()
+                .iter()
+                .map(|(fd, events, _)| listen(*fd, *events)),
+            );
+            // SAFETY: the descriptors stay open while their watches exist, and the length is the list's.
+            let count =
+              unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout) };
+            let failure = (count < 0).then(std::io::Error::last_os_error);
+            if let Some(failure) =
+              failure.filter(|failure| failure.kind() != std::io::ErrorKind::Interrupted)
+            {
+              eprintln!("apps: poll: {failure}");
+              break;
+            }
+            let ready = |at: usize| count > 0 && polled[at].revents != 0;
+            if ready(1) {
+              let mut rung = 0u64;
+              // SAFETY: an eventfd gives 8 bytes.
+              unsafe { libc::read(bell, (&raw mut rung).cast(), 8) };
+            }
+            if !display.finish(ready(0)) {
+              break;
+            }
+            // Watches added during these calls have no entry in `polled`, and wait for the next turn.
+            for at in (2..polled.len()).filter(|&at| ready(at)) {
+              let fd = polled[at].fd;
+              let mut watches = turn.watches.borrow_mut();
+              let taken = watches
+                .iter_mut()
+                .find(|watch| watch.0 == fd)
+                .and_then(|watch| watch.2.take());
+              drop(watches);
+              let Some(mut call) = taken else {
+                continue;
+              };
+              let keep = call();
+              let mut watches = turn.watches.borrow_mut();
+              if let Some(index) = watches
+                .iter()
+                .position(|watch| watch.0 == fd && watch.2.is_none())
+              {
+                match keep {
+                  true => watches[index].2 = Some(call),
+                  false => drop(watches.swap_remove(index)),
+                }
+              }
             }
           }
+        });
+        let pending = lock(&INBOX).take();
+        drop(pending);
+        // GPU surfaces on other threads can still hold handles after a disconnect.
+        if TURN.with(|turn| !turn.windows.borrow().is_empty()) {
+          TURN.with(|turn| std::mem::forget(turn.windows.take()));
+          std::mem::forget(display);
         }
-      }
-    });
+        native_post(Box::new(threads::end_thread));
+      })
+      .expect("cannot start the display thread");
+    wait.recv().expect("the display could not start");
+    on_launch();
+    threads::run_main_queue();
     crate::native::quit_handler();
   }
 
   pub fn quit() {
-    // Main decides, and it can't run while the app calls this.
-    soon(|| {
+    native_post(Box::new(|| {
       if crate::native::should_quit() {
-        TURN.with(|turn| turn.done.set(true));
+        display_post(Box::new(|| TURN.with(|turn| turn.done.set(true))));
+        threads::end_thread();
       }
-    });
+    }));
   }
 
   pub fn activate(_: bool) {}
 
   pub fn read_clipboard(&self) -> Option<String> {
-    self.display.read_clipboard()
+    clipboard::text()
   }
-
   pub fn write_clipboard(&self, text: &str) {
-    self
-      .display
-      .write_clipboard(vec![("text/plain".into(), text.as_bytes().to_vec())]);
+    clipboard::write(vec![("text/plain".into(), text.as_bytes().to_vec())]);
   }
-
   pub fn set_cursor(&self, cursor: Cursor) {
-    self.display.set_cursor(cursor);
+    display_post(Box::new(move || {
+      with_display(|display| display.set_cursor(cursor))
+    }));
   }
-
   pub fn primary_display_bounds(&self) -> Option<Rect> {
-    self.display.display_bounds()
+    display_call(|| with_display(|display| display.display_bounds())).flatten()
   }
 
   pub fn open_window(&self, options: &WindowOptions, calls: Callbacks) -> Result<Window> {
-    let (native, atlas) = self.display.clone().open(options, calls)?;
-    let key = TURN.with(|turn| {
-      let key = turn.count.replace(turn.count.get() + 1);
-      turn
-        .windows
-        .borrow_mut()
-        .insert(key, Rc::downgrade(&native));
-      key
-    });
+    let options = options.clone();
+    let transparent = options.transparent;
+    let resizable = options.resizable;
+    let control = WindowControl(calls.id.0);
+    let (handles, size, scale) = display_call(move || -> Result<_> {
+      let (native, handles) = with_display(|display| display.clone().open(&options, calls))?;
+      let (size, scale) = (native.extent(), native.scale());
+      TURN.with(|turn| turn.windows.borrow_mut().insert(calls.id.0, native));
+      Ok((handles, size, scale))
+    })
+    .ok_or_else(|| anyhow::anyhow!("the display is closed"))??;
+    let pixels = size.to_device(scale);
+    let renderer = Renderer::new(
+      handles.0,
+      handles.1,
+      [pixels.width as u32, pixels.height as u32],
+      transparent,
+      matches!(handles.1, RawWindowHandle::Wayland(_)),
+    );
+    let renderer = match renderer {
+      Ok(renderer) => renderer,
+      Err(error) => {
+        control.close();
+        return Err(error);
+      }
+    };
+    if resizable {
+      let max = renderer.max_side() as i32;
+      control.post(move |native| native.limit_size(max));
+    }
     Ok(Window {
-      native,
-      atlas,
-      control: WindowControl(key),
+      atlas: renderer.atlas().clone(),
+      renderer: RefCell::new(Some(renderer)),
+      control,
       calls,
-      quiet: Cell::new(None),
+      quiet: Cell::default(),
+      initial: (size, scale),
     })
   }
 }
 
 pub(crate) struct Window {
-  native: Rc<dyn Native>,
+  renderer: RefCell<Option<Renderer>>,
+  initial: (Size<Pixels>, f32),
   atlas: Rc<Atlas>,
   control: WindowControl,
   calls: Callbacks,
@@ -420,27 +498,30 @@ impl Window {
   }
 
   pub fn scale_factor(&self) -> f32 {
-    self.native.scale()
+    self.initial.1
   }
 
   pub fn content_size(&self) -> Size<Pixels> {
-    self.native.extent()
+    self.initial.0
   }
 
   pub fn state(&self) -> WindowState {
-    self.native.state()
+    self.control.state().unwrap_or_default()
   }
 
   pub fn request_frame(&self) {
-    self.native.want_frames();
+    self.control.post(|native| native.want_frames());
   }
 
   // Draws once even while the window is hidden, like for a capture.
   pub fn force_frame(&self) {
     let calls = self.calls;
-    soon(move || {
-      events().frame(calls);
-    });
+    post(
+      calls.thread,
+      Box::new(move || {
+        events().frame(calls);
+      }),
+    );
   }
 
   // Draws `scene`, and returns the capture and the snapshot layers that it read. The window keeps its own size.
@@ -454,12 +535,37 @@ impl Window {
       self.wait();
     }
     let mut snapshots = Vec::new();
-    (self.native.draw(scene, capture, &mut snapshots), snapshots)
+    let pixels = match self.control.query(|native| native.before_draw()) {
+      Some(Drawable::Ready(pixels)) => pixels,
+      Some(Drawable::Waiting) => return (None, snapshots),
+      Some(Drawable::Hidden) | None => {
+        return (
+          capture.then(|| Err(anyhow::anyhow!("the window is not on screen"))),
+          snapshots,
+        );
+      }
+    };
+    let mut renderer = self.renderer.borrow_mut();
+    let renderer = renderer
+      .as_mut()
+      .expect("the render thread owns the window");
+    renderer.resize(pixels);
+    let (drawn, image) = renderer.draw(scene, capture, &mut snapshots);
+    self.control.post(move |native| native.after_draw(drawn));
+    match drawn {
+      Drawn::Again => events().appearance_changed(self.calls),
+      Drawn::Retry(wait) => {
+        let calls = self.calls;
+        threads::run_after(wait, move || events().appearance_changed(calls));
+      }
+      _ => {}
+    }
+    (image, snapshots)
   }
 
   fn wait(&self) {
     let calls = self.calls;
-    run_after(crate::platform::QUIET, move || events().release(calls));
+    threads::run_after(crate::platform::QUIET, move || events().release(calls));
   }
 
   pub fn release(&self, scene: &Scene) {
@@ -470,17 +576,19 @@ impl Window {
     self.quiet.set(None);
     // wgpu orders the writes to freed tiles after the frames that read them.
     self.atlas.release(scene.texels(), || {});
-    self.native.release();
+    if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+      renderer.release();
+    }
   }
 }
 
 impl Drop for Window {
   fn drop(&mut self) {
-    TURN.with(|turn| turn.windows.borrow_mut().remove(&self.control.0));
+    self.renderer.take();
+    self.control.close();
   }
 }
 
-/// Calls on other threads do nothing, as every window lives on main.
 #[derive(Clone)]
 pub struct WindowControl(u64);
 
@@ -493,20 +601,46 @@ macro_rules! pass_on {
 }
 
 impl WindowControl {
+  fn close(&self) {
+    let id = self.0;
+    display_post(Box::new(move || {
+      let native = TURN.with(|turn| turn.windows.borrow_mut().remove(&id));
+      drop(native);
+    }));
+  }
+
   fn native(&self) -> Option<Rc<dyn Native>> {
-    TURN.with(|turn| turn.windows.borrow().get(&self.0)?.upgrade())
+    TURN.with(|turn| turn.windows.borrow().get(&self.0).cloned())
+  }
+
+  fn post(&self, job: impl FnOnce(&dyn Native) + Send + 'static) {
+    let control = self.clone();
+    display_post(Box::new(move || {
+      if let Some(native) = control.native() {
+        job(&*native);
+      }
+    }));
+  }
+
+  fn query<R: Send + 'static>(
+    &self,
+    job: impl FnOnce(&dyn Native) -> R + Send + 'static,
+  ) -> Option<R> {
+    let control = self.clone();
+    display_call(move || control.native().map(|native| job(&*native))).flatten()
   }
 
   fn act(&self, action: Action) {
-    if let Some(native) = self.native() {
-      native.act(action);
-    }
+    self.post(move |native| native.act(action));
   }
 
   pub fn change(&self, change: WindowChange) {
     match change {
       WindowChange::Show(_) => self.act(Action::Raise),
-      WindowChange::Parent(parent, _) => self.act(Action::Parent(parent)),
+      WindowChange::Parent(parent, _) => self.act(Action::Parent(match parent {
+        Some(RawWindowHandle::Xcb(handle)) => Some(handle.window.get()),
+        _ => None,
+      })),
       WindowChange::CancelComposition => self.act(Action::CancelComposition),
       _ => {}
     }
@@ -534,22 +668,25 @@ impl WindowControl {
   }
 
   pub fn is_active(&self) -> bool {
-    self.native().is_some_and(|native| native.active())
+    self.query(|native| native.active()).unwrap_or(false)
   }
 
   pub fn state(&self) -> Option<WindowState> {
-    Some(self.native()?.state())
+    self.query(|native| native.state())
   }
 
   pub fn scale_factor(&self) -> f32 {
-    self.native().map_or(1., |native| native.scale())
+    self.query(|native| native.scale()).unwrap_or(1.)
   }
 
   pub fn raw_window_handle(&self) -> Result<RawWindowHandle> {
-    let native = self
-      .native()
-      .ok_or_else(|| anyhow::anyhow!("The window is closed"))?;
-    Ok(native.handle())
+    struct Handle(RawWindowHandle);
+    // SAFETY: callers use the handle only for its documented lifetime.
+    unsafe impl Send for Handle {}
+    self
+      .query(|native| Handle(native.handle()))
+      .map(|handle| handle.0)
+      .ok_or_else(|| anyhow::anyhow!("The window is closed"))
   }
 }
 

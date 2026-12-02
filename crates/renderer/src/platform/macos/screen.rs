@@ -1,5 +1,5 @@
 use super::lock;
-use super::threads::native_sync;
+use crate::platform::native_sync;
 use crate::{Pixels, Rect, Size, WindowOptions, WindowState, point, px, rect, size};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSScreen, NSWindow, NSWindowStyleMask};

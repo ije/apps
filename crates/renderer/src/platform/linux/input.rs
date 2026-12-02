@@ -44,6 +44,12 @@ pub(super) enum Ime {
 
 impl Ime {
   pub fn apply(self, callbacks: Callbacks) {
+    if super::on_display() {
+      super::native_post(Box::new(move || {
+        crate::platform::post(callbacks.thread, Box::new(move || self.apply(callbacks)))
+      }));
+      return;
+    }
     match self {
       Self::Commit(text) => events().insert(callbacks, None, &text),
       Self::Compose(text) if !text.is_empty() => events().compose(callbacks, None, &text, None),
@@ -75,14 +81,22 @@ pub(super) fn press(
     ime: !changes.is_empty(),
   };
   super::send_motion();
-  let composing = || events().composition(callbacks).is_some();
-  let taken = crate::native::key(callbacks.id, &event, &composing) || super::send(callbacks, event);
-  for change in changes {
-    change.apply(callbacks);
-  }
-  if !taken && let Some(text) = typed {
-    events().insert(callbacks, None, &text);
-  }
+  super::native_post(Box::new(move || {
+    let composing = || events().composition(callbacks).is_some();
+    let filtered = crate::native::key(callbacks.id, &event, &composing);
+    crate::platform::post(
+      callbacks.thread,
+      Box::new(move || {
+        let taken = filtered || events().input(callbacks, event);
+        for change in changes {
+          change.apply(callbacks);
+        }
+        if !taken && let Some(text) = typed {
+          events().insert(callbacks, None, &text);
+        }
+      }),
+    );
+  }));
 }
 
 pub(super) fn release(callbacks: Callbacks, key: Key, modifiers: Modifiers) {
@@ -92,10 +106,17 @@ pub(super) fn release(callbacks: Callbacks, key: Key, modifiers: Modifiers) {
     ime: false,
   };
   super::send_motion();
-  let composing = || events().composition(callbacks).is_some();
-  if !crate::native::key(callbacks.id, &event, &composing) {
-    super::send(callbacks, event);
-  }
+  super::native_post(Box::new(move || {
+    let composing = || events().composition(callbacks).is_some();
+    if !crate::native::key(callbacks.id, &event, &composing) {
+      crate::platform::post(
+        callbacks.thread,
+        Box::new(move || {
+          events().input(callbacks, event);
+        }),
+      );
+    }
+  }));
 }
 
 pub(super) fn xkb_context() -> Result<xkb::Context> {
