@@ -10,6 +10,38 @@ fn slot(tree: &Tree, id: usize) -> &super::Slot {
 }
 
 #[test]
+fn retained_paint_snaps_to_the_same_pixel_after_a_scroll() {
+  use crate::geometry::snap;
+  for start in [25.49, 25.5, 25.51, 0.5, -0.5] {
+    for by in [-106., -53., 53., 106.] {
+      assert_eq!(snap(start) + by, snap(start + by));
+    }
+  }
+  assert_eq!(snap(1.5), 1.);
+}
+
+#[test]
+fn subtree_reuse_spans_prepaint_wrap_and_ancestor_skips() {
+  let mut reuse = super::SubtreeReuse::default();
+  reuse.kept(u32::MAX, Some(42));
+  reuse.kept(0, Some(u32::MAX));
+  reuse.kept(3, Some(0));
+  assert_eq!(reuse.first, u32::MAX);
+  for source in [u32::MAX - 1, u32::MAX, 0, 2, 3] {
+    assert!(super::SubtreeReuse::covers(reuse.first, source, 3));
+  }
+  assert!(!super::SubtreeReuse::covers(reuse.first, u32::MAX - 2, 3));
+  reuse.kept(6, Some(5));
+  assert_eq!(reuse.first, 6);
+  assert!(!super::SubtreeReuse::covers(reuse.first, 3, 6));
+  reuse.visited(0, false, None);
+  assert!(!reuse.stable_at(0, Some(0)));
+  reuse.kept(1, Some(0));
+  assert_eq!(reuse.first, 1);
+  assert!(!super::SubtreeReuse::covers(reuse.first, u32::MAX, 1));
+}
+
+#[test]
 fn kept_subtrees_link_and_dropped_boxes_free() {
   let mut tree = Tree::default();
   let viewport = size(px(100.), px(100.));
@@ -45,7 +77,7 @@ fn mostly_free_arenas_compact() {
   let viewport = size(px(100.), px(100.));
   let page = |rows: usize, kept: bool| {
     let rows = (1..=rows).map(|id| match kept {
-      true if id <= 3 => Child::Kept(id.into()),
+      true => Child::Kept(if id == 3 { 1999usize } else { id }.into()),
       _ => node().id(id).child(node()).into(),
     });
     node()
@@ -55,19 +87,40 @@ fn mostly_free_arenas_compact() {
   };
   tree.begin(1., 0);
   tree.commit_root(page(2000, false), viewport, 1.);
-  let kept = slot(&tree, 3).children.clone();
+  for id in [1999usize, 2000] {
+    let at = tree.index(id.into()).unwrap();
+    tree.slots[at as usize].reuse.move_by(
+      at,
+      crate::point(px(0.), px(53.)),
+      &mut tree.pending_motion,
+    );
+  }
+  let before = tree.index(1999usize.into()).unwrap();
+  let kept = slot(&tree, 1999).children.clone();
   tree.begin(1., 0);
   tree.commit_root(page(3, true), viewport, 1.).unwrap();
   tree.bury();
   let root = tree.root.unwrap();
   assert_eq!(tree.slots.len(), 1 + 3 * 2);
-  assert_eq!(slot(&tree, 3).children.len(), kept.len());
-  let child = index_of(slot(&tree, 3).children[0]);
+  assert_eq!(slot(&tree, 1999).children.len(), kept.len());
+  let child = index_of(slot(&tree, 1999).children[0]);
   assert_eq!(
     tree.slots[child as usize].parent,
-    tree.index(3usize.into()).unwrap()
+    tree.index(1999usize.into()).unwrap()
   );
-  assert_eq!(slot(&tree, 3).parent, root);
+  assert_eq!(slot(&tree, 1999).parent, root);
+  let at = tree.index(1999usize.into()).unwrap();
+  assert_ne!(at, before);
+  assert_eq!(
+    tree.pending_motion.iter().copied().collect::<Vec<_>>(),
+    [at]
+  );
+  let reuse = &mut tree.slots[at as usize].reuse;
+  reuse.move_by(at, crate::point(px(0.), px(-53.)), &mut tree.pending_motion);
+  assert!(tree.pending_motion.is_empty());
+  reuse.move_by(at, crate::point(px(0.), px(53.)), &mut tree.pending_motion);
+  tree.begin(2., 0);
+  assert!(tree.pending_motion.is_empty());
 }
 
 #[test]

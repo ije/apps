@@ -62,13 +62,11 @@ impl Tree {
       .chunk(index)
       .filter(|chunk| {
         !matches!(slot.kind, Kind::Layers(_))
-                    && !self.checked()
-                    // No pass went through a box in a box that skipped since the pass that found it calm.
-                    && (slot.calm == self.prepaints
-                        || slot.placed.is_some_and(|(pass, ..)| pass == slot.calm))
-                    && slot.since <= chunk.prepass.wrapping_add(1)
-                    && Some(chunk.pass) == self.paints.1
-                    && chunk.unbounded == outside
+          && !self.checked()
+          && slot.reuse.stable_at(self.prepaints, slot.reuse.placed_at())
+          && SubtreeReuse::covers(slot.reuse.first, chunk.prepass, self.prepaints)
+          && Some(chunk.pass) == self.paints.1
+          && chunk.unbounded == outside
       })
       .copied()
       .and_then(|chunk| {
@@ -100,7 +98,7 @@ impl Tree {
     #[cfg(debug_assertions)]
     let copy = copy.filter(|(chunk, _)| !window.reads_removed(&chunk.span));
     // Debug builds paint the box to check the copy, unless the boxes inside have old places.
-    let lagged = self.slots[index as usize].lag != Point::default();
+    let lagged = self.slots[index as usize].reuse.lag != Point::default();
     #[cfg(debug_assertions)]
     if self.copied.is_empty() {
       match copy.is_some() {
@@ -149,21 +147,18 @@ impl Tree {
       // through all of them, or each pass restarts again. That holds for each box with a lag: this paint
       // copied chunks that the next one can't, so it may reach boxes that this one didn't.
       if !self.unshift {
-        for at in 0..self.slots.len() {
-          if !self.slots[at].live || self.slots[at].lag == Point::default() {
-            continue;
-          }
-          let mut at = self.slots[at].parent;
+        for &index in &self.pending_motion {
+          let mut at = self.slots[index as usize].parent;
           while at != NONE {
             let slot = &mut self.slots[at as usize];
             slot.regions = None;
             at = slot.parent;
           }
         }
+        self.unshift = true;
+        crate::count!(Restarts);
+        window.restart_frame();
       }
-      self.unshift = true;
-      crate::count!(Restarts);
-      window.restart_frame();
       return;
     }
     let (mark, deferred) = (window.paint_mark(), self.deferred.len());

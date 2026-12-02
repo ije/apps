@@ -44,6 +44,77 @@ enum Kind {
   Layers(bool),
 }
 
+#[derive(Default)]
+struct SubtreeReuse {
+  below: bool,
+  nests: bool,
+  skips: bool,
+  flat: bool,
+  placed: Option<(Point<f32>, Placement)>,
+  pass: u32,
+  stable: Option<u32>,
+  first: u32,
+  skipped: bool,
+  lag: Point<Pixels>,
+  // A listed child can move before its parent. Subtract this part of the inherited move once.
+  ahead: Point<Pixels>,
+}
+
+impl SubtreeReuse {
+  fn placed_at(&self) -> Option<u32> {
+    self.placed.map(|_| self.pass)
+  }
+
+  fn stable_at(&self, pass: u32, visited: Option<u32>) -> bool {
+    self
+      .stable
+      .is_some_and(|stable| stable == pass || Some(stable) == visited)
+  }
+
+  fn start(&self, pass: u32, visited: Option<u32>) -> u32 {
+    if self.stable_at(pass.wrapping_sub(1), visited) {
+      self.first
+    } else {
+      pass
+    }
+  }
+
+  fn kept(&mut self, pass: u32, visited: Option<u32>) {
+    self.first = self.start(pass, visited);
+    self.stable = Some(pass);
+  }
+
+  fn visited(&mut self, pass: u32, unchanged: bool, previous: Option<u32>) {
+    self.skipped = false;
+    if unchanged {
+      self.kept(pass, previous);
+    } else {
+      self.stable = None;
+    }
+  }
+
+  fn covers(first: u32, source: u32, pass: u32) -> bool {
+    pass.wrapping_sub(source).saturating_sub(1) <= pass.wrapping_sub(first)
+  }
+
+  fn move_by(&mut self, index: u32, by: Point<Pixels>, pending: &mut FxHashSet<u32>) {
+    let still = self.lag == Point::default();
+    self.lag += by;
+    if still && self.lag != Point::default() {
+      pending.insert(index);
+    } else if !still && self.lag == Point::default() {
+      pending.remove(&index);
+    }
+  }
+
+  fn take_motion(&mut self, index: u32, pending: &mut FxHashSet<u32>) -> Point<Pixels> {
+    if self.lag != Point::default() {
+      pending.remove(&index);
+    }
+    mem::take(&mut self.lag)
+  }
+}
+
 // Prepaint and paint read the fields before `layout` for each box they keep, so they come first, in one block.
 #[repr(C)]
 struct Slot {
@@ -56,17 +127,11 @@ struct Slot {
   split: Option<Rc<Split>>,
   state: Option<Rc<dyn Any>>,
   text: Rc<TextStyle>,
-  placed: Option<(u32, Point<f32>, Placement)>,
+  reuse: SubtreeReuse,
   region: Option<Region>,
   parent: u32,
   // What the last paint of the box drew, which a paint of a calm box copies: an index in `Tree.chunks`.
   chunk: u32,
-  // The prepaint pass that kept the box and all boxes in it where they were, and the first pass of the run
-  // of such passes.
-  calm: u32,
-  since: u32,
-  // The prepaint pass that skipped the box.
-  skipped: u32,
   // The paint pass that left the box out, as it was outside its mask.
   culled: u32,
   // The count of scroll viewports around the containing block of an out-of-flow box, whose clips it escapes.
@@ -85,10 +150,6 @@ struct Slot {
   // regions relocate them as a block.
   base_regions: Option<(u32, [u32; 2])>,
   base_touched: [u32; 2],
-  // How far scrolls moved the box without a prepaint of the boxes in it, since one last went through them.
-  lag: Point<Pixels>,
-  // The part of `lag` that a skip of an ancestor already gave the box, because it is listed outside that ancestor.
-  ahead: Point<Pixels>,
   // How far the scrolls between an out-of-flow box and its containing block moved it.
   unscroll: Point<Pixels>,
   // Where the content of a containing block was in the last pass: the offset of the window in it.
@@ -100,17 +161,10 @@ struct Slot {
   reach: Option<Rect<Pixels>>,
   // The viewport that the box gave its content in the last prepaint, when it scrolls it in an interest area.
   viewport: Option<Rect<Pixels>>,
-  // All hooks in the box allow a skip, and all boxes in it that paint outside it are in `listing`.
-  skips: bool,
-  // No hit transform is in it, so its regions move with a scroll as they are.
-  flat: bool,
   listed: bool,
   volatile: bool,
-  below: bool,
   // A volatile box is in it, so a keep of the box prepaints that box.
   lively: bool,
-  // A scroll container is in the box.
-  nests: bool,
   // Scroll viewports between its stacking context and its containing block cut the mask of the box.
   cuts: bool,
   // The containing blocks of the out-of-flow boxes in it are in it too, so its paint takes no clip from outside.
@@ -308,12 +362,10 @@ impl Slot {
       region: None,
       listed: false,
       free: [true; 2],
-      placed: None,
-      below: false,
+      reuse: SubtreeReuse::default(),
       volatile: false,
       lively: false,
       culled: u32::MAX,
-      nests: false,
       viewport: None,
       cuts: false,
       reach: None,
@@ -326,8 +378,6 @@ impl Slot {
       contents: false,
       unlaid: false,
       held: false,
-      calm: 0,
-      since: 0,
       chunk: NONE,
       regions: None,
       touched: [0; 2],
@@ -335,8 +385,6 @@ impl Slot {
       base_touched: [0; 2],
       own_regions: None,
       own_touched: [0; 2],
-      skips: false,
-      skipped: 0,
       contained: false,
       escaping: None,
       inner: Point::default(),
@@ -344,9 +392,6 @@ impl Slot {
       unscroll: Point::default(),
       shift: Point::default(),
       turned: None,
-      flat: false,
-      lag: Point::default(),
-      ahead: Point::default(),
       cold: None,
     }
   }
@@ -399,12 +444,10 @@ impl Slot {
     self.noted = false;
     self.contents = false;
     self.held = false;
-    self.skipped = 0;
+    self.reuse = SubtreeReuse::default();
     self.region = None;
     self.listed = false;
     self.free = [true; 2];
-    self.placed = None;
-    self.below = false;
     self.volatile = false;
     self.lively = false;
     self.culled = u32::MAX;
@@ -605,6 +648,7 @@ pub struct Tree {
   rescoped: bool,
   // A paint could not copy a box that a scroll moved without a prepaint, so the next prepaint goes through all.
   unshift: bool,
+  pending_motion: FxHashSet<u32>,
   // All boxes in the current box are `flat` so far.
   shifting: bool,
   // The next paint can copy spans of the last one.
@@ -695,6 +739,7 @@ impl Tree {
   pub(crate) fn begin(&mut self, scale: f32, fonts: usize) {
     if mem::replace(&mut self.measured_with, (scale, fonts)) != (scale, fonts) {
       self.slots.clear();
+      self.pending_motion.clear();
       (self.chunks, self.spare_chunks) = Default::default();
       self.free.clear();
       self.keys.clear();
@@ -1091,7 +1136,7 @@ impl Tree {
     slot.style = styled;
     slot.stretched = stretched;
     slot.volatile = hooks.as_ref().is_some_and(|hooks| hooks.volatile());
-    slot.placed = None;
+    slot.reuse.placed = None;
     unfar(&mut self.slots, index as usize);
     let slot = &mut self.slots[index as usize];
     slot.events = events;
@@ -1143,7 +1188,7 @@ impl Tree {
       });
     let below = self.slots[index as usize].children.iter().any(|&child| {
       let child = &self.slots[index_of(child) as usize];
-      child.placed.is_none() || child.below
+      child.reuse.placed.is_none() || child.reuse.below
     });
     let lively = self.slots[index as usize].children.iter().any(|&child| {
       let child = &self.slots[index_of(child) as usize];
@@ -1190,7 +1235,7 @@ impl Tree {
             || kid.style.collapse & crate::Collapse::STAND_IN != 0
         });
     let slot = &mut self.slots[index as usize];
-    (slot.free, slot.below, slot.lively) = (free, below, lively);
+    (slot.free, slot.reuse.below, slot.lively) = (free, below, lively);
     let state = (slot.flow_state & THROUGH)
       | (u8::from(adjoining) * ADJOINING)
       | (u8::from(floats) * HAS_FLOATS)
@@ -1289,6 +1334,9 @@ impl Tree {
       }
       self.keys.remove(&slot.key);
       pending.extend(slot.children.iter().copied().map(index_of));
+      if slot.reuse.lag != Point::default() {
+        self.pending_motion.remove(&index);
+      }
       slot.release(&self.blank, &mut self.graveyard);
       self.set_chunk(index, None);
       self.free.push(index);
@@ -1323,7 +1371,7 @@ impl Tree {
         chunks.push(self.chunks[slot.chunk as usize]);
         slot.chunk = chunks.len() as u32 - 1;
       }
-      slot.placed = None;
+      slot.reuse.placed = None;
       slot.children.iter_mut().for_each(map);
       if slot.parent != NONE {
         slot.parent = moved[slot.parent as usize];
@@ -1333,7 +1381,12 @@ impl Tree {
       *index = moved[*index as usize];
     }
     self.root = self.root.map(|root| moved[root as usize]);
-    for set in [&mut self.escaping, &mut self.roomed, &mut self.limits] {
+    for set in [
+      &mut self.escaping,
+      &mut self.roomed,
+      &mut self.limits,
+      &mut self.pending_motion,
+    ] {
       *set = (set.iter())
         .map(|&index| moved[index as usize])
         .filter(|&index| index != NONE)
@@ -1604,10 +1657,10 @@ fn unfar(slots: &mut [Slot], mut index: usize) {
 
 fn changed(slots: &mut [Slot], index: usize) {
   unfar(slots, index);
-  slots[index].placed = None;
+  slots[index].reuse.placed = None;
   let mut parent = slots[index].parent;
-  while parent != NONE && !slots[parent as usize].below {
-    slots[parent as usize].below = true;
+  while parent != NONE && !slots[parent as usize].reuse.below {
+    slots[parent as usize].reuse.below = true;
     parent = slots[parent as usize].parent;
   }
 }

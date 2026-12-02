@@ -240,11 +240,6 @@ pub trait Hooks: 'static {
   fn cached(&self) -> bool {
     false
   }
-  // Return false if a kept box at `exact` reads another place than in its last prepaint from state outside the
-  // tree, so `kept` runs for it. `unscroll` is as in `NodeCx`.
-  fn stays(&self, _exact: Rect, _unscroll: Point<Pixels>) -> bool {
-    true
-  }
   // Return false if state outside the tree changed what the prepaint of the box gives, so no box around it skips
   // or shifts. Only called for hooks that skip inside.
   fn rests(&self) -> bool {
@@ -254,11 +249,12 @@ pub trait Hooks: 'static {
   fn skippable(&self) -> bool {
     false
   }
-  // Called instead of the prepaint of a box whose boxes all stay where they were, with its exact bounds.
-  // Return true if it gave its ancestors what `kept` gives, so the boxes inside are skipped too.
-  fn skip(&self, _exact: Rect, _window: &mut Window) -> bool {
+  /// Check a stationary box (None) or a move in CSS pixels. Another hook may still reject reuse,
+  /// so this check must leave all state unchanged.
+  fn can_reuse(&self, _exact: Rect, _unscroll: Point<Pixels>, _by: Option<Point<Pixels>>) -> bool {
     false
   }
+  fn skip(&self, _exact: Rect, _window: &mut Window) {}
   // Return true if `skip_inside` and `shift_inside` must run when a box around this one skips or shifts.
   fn skips_inside(&self) -> bool {
     false
@@ -266,11 +262,7 @@ pub trait Hooks: 'static {
   // Like `skip` and `shift`, but a box around this one took the call, and what this one gives its ancestors.
   fn skip_inside(&self, _exact: Rect, _window: &mut Window) {}
   fn shift_inside(&self, _by: Point<Pixels>, _exact: Rect, _window: &mut Window) {}
-  // Called instead of the prepaint of a box whose boxes all moved together by the scroll offset `by`, with its
-  // exact bounds there. Return true if it moved what they gave the page, so the boxes inside are skipped.
-  fn shift(&self, _by: Point<Pixels>, _exact: Rect, _window: &mut Window) -> bool {
-    false
-  }
+  fn shift(&self, _by: Point<Pixels>, _exact: Rect, _window: &mut Window) {}
   // Return true only if `shift`, or nothing for a box inside the box that a scroll moved, keeps what prepaint
   // would give.
   fn shifts(&self) -> bool {
@@ -384,21 +376,22 @@ impl Hooks for Chain {
     self.0.skippable() && self.1.skippable()
   }
 
-  fn stays(&self, exact: Rect, unscroll: Point<Pixels>) -> bool {
-    self.0.stays(exact, unscroll) && self.1.stays(exact, unscroll)
-  }
-
   fn rests(&self) -> bool {
     self.0.rests() && self.1.rests()
   }
 
-  fn skip(&self, exact: Rect, window: &mut Window) -> bool {
-    let outer = self.0.skip(exact, window);
-    self.1.skip(exact, window) && outer
+  fn can_reuse(&self, exact: Rect, unscroll: Point<Pixels>, by: Option<Point<Pixels>>) -> bool {
+    self.0.can_reuse(exact, unscroll, by) && self.1.can_reuse(exact, unscroll, by)
   }
 
-  fn shift(&self, by: Point<Pixels>, exact: Rect, window: &mut Window) -> bool {
-    self.0.shift(by, exact, window) && self.1.shift(by, exact, window)
+  fn skip(&self, exact: Rect, window: &mut Window) {
+    self.0.skip(exact, window);
+    self.1.skip(exact, window);
+  }
+
+  fn shift(&self, by: Point<Pixels>, exact: Rect, window: &mut Window) {
+    self.0.shift(by, exact, window);
+    self.1.shift(by, exact, window);
   }
 
   fn shifts(&self) -> bool {
@@ -764,20 +757,19 @@ where
     true
   }
 
-  fn skip(&self, _: Rect, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
 
   // The exact bounds of a box inside the box that a scroll moved are those of its last prepaint, so a watching
   // canvas moves its own place.
-  fn shift(&self, by: Point<Pixels>, _: Rect, window: &mut Window) -> bool {
+  fn shift(&self, by: Point<Pixels>, _: Rect, window: &mut Window) {
     if self.watches {
       let placed = self.placed.get();
       let moved = Rect::new(placed.origin + by, placed.size);
       self.placed.set(moved);
       self.prepared.set(Some((self.prepaint)(moved, window)));
     }
-    true
   }
 
   fn shifts(&self) -> bool {

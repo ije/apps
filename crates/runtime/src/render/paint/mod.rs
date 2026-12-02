@@ -185,11 +185,7 @@ impl Hooks for Effected {
     true
   }
 
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
-    true
-  }
-
-  fn shift(&self, _: Point<Pixels>, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
 
@@ -236,11 +232,7 @@ impl Hooks for Masked {
     true
   }
 
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
-    true
-  }
-
-  fn shift(&self, _: Point<Pixels>, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
 
@@ -321,11 +313,7 @@ impl Hooks for Picture {
     true
   }
 
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
-    true
-  }
-
-  fn shift(&self, _: Point<Pixels>, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
 
@@ -420,13 +408,10 @@ impl Hooks for ElementOrigin {
   fn skippable(&self) -> bool {
     true
   }
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
   fn shifts(&self) -> bool {
-    true
-  }
-  fn shift(&self, _: Point<Pixels>, _: Rect<Pixels>, _: &mut Window) -> bool {
     true
   }
 }
@@ -481,15 +466,14 @@ impl Hooks for PseudoPart {
   fn skippable(&self) -> bool {
     true
   }
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
   fn shifts(&self) -> bool {
     true
   }
-  fn shift(&self, _: Point<Pixels>, exact: Rect<Pixels>, window: &mut Window) -> bool {
+  fn shift(&self, _: Point<Pixels>, exact: Rect<Pixels>, window: &mut Window) {
     self.place(exact, window);
-    true
   }
 }
 
@@ -552,13 +536,10 @@ impl Hooks for PseudoBox {
   fn skippable(&self) -> bool {
     true
   }
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
   fn shifts(&self) -> bool {
-    true
-  }
-  fn shift(&self, _: Point<Pixels>, _: Rect<Pixels>, _: &mut Window) -> bool {
     true
   }
 }
@@ -1586,18 +1567,24 @@ impl Hooks for DomBox {
     true
   }
 
-  fn stays(&self, exact: Rect<Pixels>, unscroll: Point<Pixels>) -> bool {
-    self.based(exact, unscroll)
-  }
-
   fn shifts(&self) -> bool {
     true
   }
 
-  // Moves the layout mirror, containing blocks, fragments and cull reach of the nodes below the box.
-  fn shift(&self, by: Point<Pixels>, exact: Rect<Pixels>, _: &mut Window) -> bool {
-    let (placed, matrix) = self.placed.get();
+  fn can_reuse(
+    &self,
+    exact: Rect<Pixels>,
+    unscroll: Point<Pixels>,
+    by: Option<Point<Pixels>>,
+  ) -> bool {
+    if !self.based(exact, unscroll) {
+      return false;
+    }
+    let placed = self.placed.get().0;
     let bounds = Rect::new(exact.origin + self.offset.get(), exact.size);
+    let Some(by) = by else {
+      return placed == bounds;
+    };
     let near = |a: Pixels, b: Pixels| (a - b).0.abs() < 0.01;
     if !near(placed.origin.x + by.x, bounds.origin.x)
       || !near(placed.origin.y + by.y, bounds.origin.y)
@@ -1605,9 +1592,10 @@ impl Hooks for DomBox {
     {
       return false;
     }
-    let view = &*self.view;
-    let mut store = view.store.borrow_mut();
-    let dom = store.state(view.id);
+    let store = self.view.store.borrow();
+    let Some(dom) = store.page_state(self.view.id) else {
+      return false;
+    };
     let walk = &dom.styles.walk;
     let Some(start) = walk.place(self.id) else {
       return false;
@@ -1618,10 +1606,23 @@ impl Hooks for DomBox {
         .place(id)
         .is_some_and(|at| range.contains(&(at as usize)))
     };
-    // Top layer boxes paint at the root, outside this box.
-    if dom.interaction.top_layer.iter().any(|&node| inside(node)) {
-      return false;
-    }
+    !dom.interaction.top_layer.iter().any(|&node| inside(node))
+  }
+
+  fn shift(&self, by: Point<Pixels>, exact: Rect<Pixels>, _: &mut Window) {
+    let matrix = self.placed.get().1;
+    let bounds = Rect::new(exact.origin + self.offset.get(), exact.size);
+    let view = &*self.view;
+    let mut store = view.store.borrow_mut();
+    let dom = store.state(view.id);
+    let walk = &dom.styles.walk;
+    let start = walk.place(self.id).unwrap() as usize;
+    let range = start..start + walk.span(self.id);
+    let inside = |id: usize| {
+      walk
+        .place(id)
+        .is_some_and(|at| range.contains(&(at as usize)))
+    };
     let [x, y] = [by.x, by.y].map(f32::from);
     let nodes = walk.snapshot();
     let mut reach = view.reach.borrow_mut();
@@ -1701,7 +1702,6 @@ impl Hooks for DomBox {
     let window_bounds = Rect::new(window_bounds.origin + by, window_bounds.size);
     self.reached_at.set((window_bounds, flags));
     self.merge(reach, window_bounds, flags);
-    true
   }
 
   // The shift of a box around it moved the mirror of its nodes.
@@ -1717,15 +1717,11 @@ impl Hooks for DomBox {
     self.reached_at.set((window_bounds, flags));
   }
 
-  fn skip(&self, exact: Rect<Pixels>, _: &mut Window) -> bool {
-    if Rect::new(exact.origin + self.offset.get(), exact.size) != self.placed.get().0 {
-      return false;
-    }
+  fn skip(&self, _: Rect<Pixels>, _: &mut Window) {
     let none = [f32::INFINITY, f32::NEG_INFINITY];
     let reach = (self.view.reach.borrow().get(self.id).copied()).unwrap_or(none);
     let (window_bounds, flags) = self.reached_at.get();
     self.merge(reach, window_bounds, flags);
-    true
   }
 
   fn kept(&self, cx: &mut NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {

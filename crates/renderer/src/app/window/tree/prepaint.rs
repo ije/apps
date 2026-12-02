@@ -59,7 +59,7 @@ impl Tree {
       while let Some((index, inside)) = pending.pop() {
         let slot = &self.slots[index as usize];
         stale[index as usize] = inside;
-        let inside = inside || slot.lag != Point::default();
+        let inside = inside || slot.reuse.lag != Point::default();
         lagged[index as usize] = inside;
         pending.extend(slot.children.iter().map(|&child| (index_of(child), inside)));
       }
@@ -157,10 +157,11 @@ impl Tree {
     }
     let placement = window.placement();
     if !self.full
-      && !slot.below
+      && !slot.reuse.below
       && !slot.volatile
-      && slot.placed.is_some_and(|(pass, _, placed)| {
-        (covered || pass == prepaints.wrapping_sub(1)) && placed.transform == placement.transform
+      && slot.reuse.placed.is_some_and(|(_, placed)| {
+        (covered || slot.reuse.pass == prepaints.wrapping_sub(1))
+          && placed.transform == placement.transform
       })
     {
       self.keep(index, parent, window);
@@ -171,7 +172,8 @@ impl Tree {
     let slot = &mut self.slots[index as usize];
     // The boxes inside a box that a skip kept in the last pass are as they were, also when the box itself
     // was built again since.
-    let covered = !self.full && (covered || slot.skipped == prepaints.wrapping_sub(1));
+    let covered =
+      !self.full && (covered || slot.reuse.skipped && slot.reuse.pass == prepaints.wrapping_sub(1));
     let outer = (
       [
         mem::replace(&mut self.skips, true),
@@ -184,9 +186,11 @@ impl Tree {
     let (regions, touched) = (window.regions_len(), self.touched.len() as u32);
     let placement = window.placement();
     let slot = &mut self.slots[index as usize];
-    slot.placed = Some((prepaints, origin, placement));
+    slot.reuse.visited(prepaints, false, None);
+    slot.reuse.pass = prepaints;
+    slot.reuse.placed = Some((origin, placement));
     slot.origin = origin;
-    let lag = mem::take(&mut slot.lag);
+    let lag = slot.reuse.take_motion(index, &mut self.pending_motion);
     // A listed box comes before the listed boxes inside it, which paint above it at the same z-index.
     slot.listed = slot.style.z_index.is_some() && !self.stacks.is_empty();
     if let Some(order) = slot.style.z_index
@@ -227,9 +231,9 @@ impl Tree {
     let mut unscroll = Point::default();
     // An outline takes the clip of its box, not the overflow clip inside it.
     let (escaped, depth, cut) = if escape == Escape::OUTLINE {
-      let placed = self.slots[slot.parent as usize].placed;
-      let cut = placed.map_or(0, |(_, _, placed)| placed.depth);
-      (placed.map(|(_, _, placed)| placed.mask), None, cut)
+      let placed = self.slots[slot.parent as usize].reuse.placed;
+      let cut = placed.map_or(0, |(_, placed)| placed.depth);
+      (placed.map(|(_, placed)| placed.mask), None, cut)
     } else if escape != 0 {
       let at = self
         .blocks
@@ -303,10 +307,10 @@ impl Tree {
   // A box is flat when no hit transform is in it and all hooks in it can shift.
   fn flatten(&mut self, index: u32, mark: PrepaintMark, outer: bool, window: &Window) {
     let slot = &mut self.slots[index as usize];
-    slot.flat = mem::replace(&mut self.shifting, outer)
+    slot.reuse.flat = mem::replace(&mut self.shifting, outer)
       && !window.transformed_since(mark)
       && slot.hooks.as_ref().is_none_or(|hooks| hooks.shifts());
-    self.shifting &= slot.flat;
+    self.shifting &= slot.reuse.flat;
   }
 
   // Paint left the box out as it was outside its mask: the last paint, or an earlier one when the last paint did
@@ -315,20 +319,6 @@ impl Tree {
     slot.culled == self.paints.0
       || slot.culled != u32::MAX
         && (slot.chunk == NONE || self.chunks[slot.chunk as usize].pass != self.paints.0)
-  }
-
-  // The box was calm in the last pass, or in the pass `visited` that last went through it: a skip or a shift of
-  // a box around it kept it from the passes since, and they keep what is in a box.
-  fn ran(&self, index: u32, visited: Option<u32>) -> bool {
-    let calm = self.slots[index as usize].calm;
-    calm == self.prepaints.wrapping_sub(1) || Some(calm) == visited
-  }
-
-  fn calm(&mut self, index: u32, visited: Option<u32>) {
-    if !self.ran(index, visited) {
-      self.slots[index as usize].since = self.prepaints;
-    }
-    self.slots[index as usize].calm = self.prepaints;
   }
 
   // Keeps what a prepaint of a box gave, for a skip of the box in a later pass.
@@ -371,12 +361,12 @@ impl Tree {
     // The listed boxes in it take the cut of its viewport, which only its own prepaint gives.
     let scrolls = (slot.events.as_ref()).is_some_and(|events| events.scroll.is_some());
     let skips = skips && !(scrolls && !list.is_empty());
-    slot.nests = mem::replace(&mut self.nests, around);
-    self.nests |= slot.nests || scrolls;
+    slot.reuse.nests = mem::replace(&mut self.nests, around);
+    self.nests |= slot.reuse.nests || scrolls;
     if scrolls || (slot.hooks.as_ref()).is_some_and(|hooks| hooks.skips_inside()) {
       self.touched.push(index);
     }
-    slot.skips = skips;
+    slot.reuse.skips = skips;
     slot.regions = Some((self.prepaints, [regions, window.regions_len()]));
     slot.touched = [touched, self.touched.len() as u32];
     (slot.base_regions, slot.base_touched) = (slot.regions, slot.touched);
@@ -547,14 +537,14 @@ impl Tree {
     });
     let below = self.slots[index as usize].children.iter().any(|&child| {
       let child = &self.slots[index_of(child) as usize];
-      child.below
+      child.reuse.below
     });
     let lively = self.slots[index as usize].children.iter().any(|&child| {
       let child = &self.slots[index_of(child) as usize];
       child.volatile || child.lively
     });
     let slot = &mut self.slots[index as usize];
-    (slot.below, slot.lively) = (below, lively);
+    (slot.reuse.below, slot.lively) = (below, lively);
   }
 
   // The near and far corners of a box and of the overflow that it doesn't clip, in the layout units of its
@@ -834,7 +824,7 @@ impl Tree {
       return;
     }
     let slot = &mut self.slots[index as usize];
-    let lag = self.lags.last().copied().unwrap_or_default() - mem::take(&mut slot.ahead);
+    let lag = self.lags.last().copied().unwrap_or_default() - mem::take(&mut slot.reuse.ahead);
     self.drift(index, lag);
     let (above, slot) = (&self.slots[parent as usize], &self.slots[index as usize]);
     let regions = match (above.regions, above.base_regions, slot.own_regions) {
@@ -893,14 +883,15 @@ impl Tree {
     }
     let slot = &mut self.slots[index as usize];
     if let Some(chunk) = chunk {
-      (slot.calm, slot.since) = (
-        self.prepaints.wrapping_sub(1),
+      (slot.reuse.stable, slot.reuse.first) = (
+        Some(self.prepaints.wrapping_sub(1)),
         chunk.prepass.wrapping_add(1),
       );
     }
     if let Some((regions, touched, visit)) = regions {
       (slot.regions, slot.touched) = (regions, touched);
-      (slot.calm, slot.since) = (self.prepaints.wrapping_sub(1), visit.wrapping_add(1));
+      (slot.reuse.stable, slot.reuse.first) =
+        (Some(self.prepaints.wrapping_sub(1)), visit.wrapping_add(1));
     }
   }
 
@@ -910,7 +901,7 @@ impl Tree {
     if lag != Point::default() {
       // A box without hooks and boxes in it is all at its new place.
       if slot.hooks.is_some() || !slot.children.is_empty() {
-        slot.lag += lag;
+        slot.reuse.move_by(index, lag, &mut self.pending_motion);
       }
       slot.painted.origin += lag;
       slot.bounds.origin += lag;
@@ -919,7 +910,7 @@ impl Tree {
       if let Some(region) = &mut slot.region {
         region.bounds.origin += lag;
       }
-      if let Some((_, _, placed)) = &mut slot.placed {
+      if let Some((_, placed)) = &mut slot.reuse.placed {
         placed.offset += lag;
         if placed.mask.bounds.size.width.0 < crate::gpu::scene::OPEN {
           placed.mask.bounds.origin += lag;
@@ -958,14 +949,16 @@ impl Tree {
     );
     let placement = window.placement();
     let slot = &mut self.slots[index as usize];
-    let visited = slot.placed.map(|(pass, ..)| pass);
+    let visited = slot.reuse.placed_at();
     let was = slot
+      .reuse
       .placed
-      .map_or(placement.mask, |(_, _, placed)| placed.mask);
+      .map_or(placement.mask, |(_, placed)| placed.mask);
     let (moved, clipped, delta, follows) =
       slot
+        .reuse
         .placed
-        .map_or((true, true, None, false), |(_, at, placed)| {
+        .map_or((true, true, None, false), |(at, placed)| {
           let moved = (at, placed.offset) != (origin, placement.offset);
           let delta = (at == origin).then(|| placement.offset - placed.offset);
           // The mask moved with the scroll offset, as the interest area of a scroll does.
@@ -988,7 +981,8 @@ impl Tree {
             follows,
           )
         });
-    slot.placed = Some((self.prepaints, origin, placement));
+    slot.reuse.pass = self.prepaints;
+    slot.reuse.placed = Some((origin, placement));
     if moved {
       slot.origin = origin;
       let [bounds, exact] = self.bounds(index, origin, window);
@@ -1008,155 +1002,129 @@ impl Tree {
     // must copy the box: if it can't, the frame starts again without such moves.
     let slot = &self.slots[index as usize];
     let [first, last] = slot.touched.map(|at| at as usize);
-    // Only the hooks of a box move what the boxes in it gave the page, and tell if the box reads another place.
-    let stays = match &slot.hooks {
-      Some(hooks) => hooks.stays(slot.exact, slot.unscroll),
-      None => slot.children.is_empty(),
-    };
-    let mut skipped = false;
-    if let Some(by) = delta.filter(|by| *by != Point::default())
-            && follows
+    let shift = delta.filter(|by| *by != Point::default());
+    let by = shift.unwrap_or_default();
+    let reuse = slot.reuse.skips
+      && (slot.hooks.is_some() || slot.children.is_empty())
+      && match shift {
+        None => !clipped && !(self.unshift && slot.reuse.lag != Point::default()),
+        Some(by) => {
+          follows
             && !self.full
             && !self.unshift
             && self.copies
-            && slot.skips
-            && slot.flat
+            && slot.reuse.flat
             && placement.transform == 0
-            // Paint copies the box, or leaves it out, as it left it out in the last paint. Below a transform or an
-            // effect, paint leaves out no box.
             && (slot.hooks.is_none() && slot.children.is_empty()
-                || self.chunk(index).is_some_and(|chunk| {
-                let since = match self.ran(index, visited) {
-                    true => slot.since,
-                    false => self.prepaints,
-                };
-                chunk.translates && chunk.pass == self.paints.0 && since <= chunk.prepass.wrapping_add(1)
-            })
-                || self.unpainted(slot)
-                    && (slot.reach)
-                        .is_some_and(|reach| !(reach + by).intersects(placement.mask.bounds)))
+              || self.chunk(index).is_some_and(|chunk| {
+                chunk.translates
+                  && chunk.pass == self.paints.0
+                  && SubtreeReuse::covers(
+                    slot.reuse.start(self.prepaints, visited),
+                    chunk.prepass,
+                    self.prepaints,
+                  )
+              })
+              || self.unpainted(slot)
+                && slot
+                  .reach
+                  .is_some_and(|reach| !(reach + by).intersects(placement.mask.bounds)))
             && self.relists(index, visited, (by, was, placement.mask), window)
-            && stays
-            && let Some((pass, regions)) = slot.regions
-            && (first == last || pass == self.last_touched.0 && last <= self.last_touched.1.len())
-            && self.rests(index, first..last)
-            && self.based(index, by)
-            && let Some(inner) = self.viewports(index, first..last, (pass, regions), by)
-            && let Some(start) = window.shift_regions(pass, regions, by, &inner)
+        }
+      };
+    if reuse
+      && let Some((pass, regions)) = slot.regions
+      && (first == last || pass == self.last_touched.0 && last <= self.last_touched.1.len())
+      && self.rests(index, first..last)
+      && self.based(index, by)
+      && slot
+        .hooks
+        .as_ref()
+        .is_none_or(|hooks| hooks.can_reuse(slot.exact, slot.unscroll, shift))
+      && let Some(start) = match shift {
+        None => window.copy_regions(pass, regions),
+        Some(by) => self
+          .viewports(index, first..last, (pass, regions), by)
+          .and_then(|inner| window.shift_regions(pass, regions, by, &inner)),
+      }
     {
-      crate::count!(Shifts);
-      // The hooks of the scroll bars read the place of their scroll container.
-      self.rested(index, first..last, Some(by));
+      self.rested(index, first..last, shift);
       let slot = &self.slots[index as usize];
-      if (slot.hooks.as_ref()).is_none_or(|hooks| hooks.shift(by, slot.exact, window)) {
-        let touched = self.touched.len() as u32;
-        for at in first..last {
-          let inside = self.last_touched.1[at];
-          self.touched.push(inside);
-          let slot = &self.slots[inside as usize];
-          let Some(hooks) = slot.hooks.as_ref().filter(|hooks| hooks.skips_inside()) else {
-            continue;
-          };
+      match shift {
+        Some(by) => {
+          crate::count!(Shifts);
+          if let Some(hooks) = &slot.hooks {
+            hooks.shift(by, slot.exact, window);
+          }
+        }
+        None => {
+          crate::count!(Skips);
+          if let Some(hooks) = &slot.hooks {
+            hooks.skip(slot.exact, window);
+          }
+        }
+      }
+      let touched = self.touched.len() as u32;
+      for at in first..last {
+        let inside = self.last_touched.1[at];
+        self.touched.push(inside);
+        let slot = &self.slots[inside as usize];
+        let Some(hooks) = slot.hooks.as_ref().filter(|hooks| hooks.skips_inside()) else {
+          continue;
+        };
+        if let Some(by) = shift {
           if matches!(slot.kind, Kind::Text(..))
-            && let Some(state) =
-              (slot.state.as_ref()).and_then(|state| state.downcast_ref::<TextState>())
+            && let Some(state) = slot
+              .state
+              .as_ref()
+              .and_then(|s| s.downcast_ref::<TextState>())
           {
             state.layout.shift(by);
           }
           if inside != index {
             hooks.shift_inside(by, slot.exact, window);
           }
+        } else if inside != index {
+          hooks.skip_inside(slot.exact, window);
         }
-        self.calm(index, visited);
-        self.relist(index, visited, (by, was, placement.mask), window);
-        let slot = &self.slots[index as usize];
-        self.nests |=
-          slot.nests || (slot.events.as_ref()).is_some_and(|events| events.scroll.is_some());
-        let slot = &mut self.slots[index as usize];
-        // Paint places the box where its hooks moved it, like a translate, so the scroll moves that place.
+      }
+      self.relist(index, visited, (by, was, placement.mask), window);
+      let slot = &mut self.slots[index as usize];
+      slot.reuse.kept(self.prepaints, visited);
+      self.nests |= slot.reuse.nests
+        || slot
+          .events
+          .as_ref()
+          .is_some_and(|events| events.scroll.is_some());
+      if let Some(by) = shift {
         slot.painted.origin += by;
-        slot.reach = (slot.reach).map(|reach| Rect::new(reach.origin + by, reach.size));
+        slot.reach = slot.reach.map(|reach| reach + by);
         if let Some(region) = &mut slot.region {
           region.bounds.origin += by;
         }
-        slot.regions = Some((self.prepaints, [start, window.regions_len()]));
-        slot.touched = [touched, self.touched.len() as u32];
-        (slot.own_regions, slot.own_touched) = (slot.regions, slot.touched);
-        slot.skipped = self.prepaints;
-        self.remap(
-          index,
-          first..last,
-          Some(by),
-          (pass, regions[0], start),
-          touched,
-        );
-        let slot = &mut self.slots[index as usize];
-        // Only the boxes inside keep their old places, and the hooks what they made for paint. A box without
-        // both has its new place, so it can paint.
-        match slot.hooks.is_none() && slot.children.is_empty() {
-          true => {
-            slot.lag = Point::default();
-            if let Some(state) =
-              (slot.state.as_ref()).and_then(|state| state.downcast_ref::<TextState>())
-            {
-              state.layout.shift(by);
-            }
-          }
-          false => slot.lag += by,
+        if slot.hooks.is_some() || !slot.children.is_empty() {
+          slot.reuse.move_by(index, by, &mut self.pending_motion);
+        } else if let Some(state) = slot
+          .state
+          .as_ref()
+          .and_then(|s| s.downcast_ref::<TextState>())
+        {
+          state.layout.shift(by);
         }
-        skipped = true;
-      } else {
-        window.truncate_regions(start as usize);
       }
-    }
-    // A box whose boxes all stay where they were copies its regions, and its hooks keep what it gave
-    // its ancestors.
-    let slot = &self.slots[index as usize];
-    if !skipped
-      && !clipped
-      && slot.skips
-      && stays
-      && !(self.unshift && slot.lag != Point::default())
-      && let Some((pass, regions)) = slot.regions
-      && (first == last || pass == self.last_touched.0 && last <= self.last_touched.1.len())
-      && self.rests(index, first..last)
-      && self.based(index, Point::default())
-      && let Some(start) = window.copy_regions(pass, regions)
-    {
-      crate::count!(Skips);
-      self.rested(index, first..last, None);
+      slot.regions = Some((self.prepaints, [start, window.regions_len()]));
+      slot.touched = [touched, self.touched.len() as u32];
+      (slot.own_regions, slot.own_touched) = (slot.regions, slot.touched);
+      slot.reuse.skipped = true;
+      self.remap(
+        index,
+        first..last,
+        shift,
+        (pass, regions[0], start),
+        touched,
+      );
       let slot = &self.slots[index as usize];
-      if (slot.hooks.as_ref()).is_none_or(|hooks| hooks.skip(slot.exact, window)) {
-        let touched = self.touched.len() as u32;
-        for at in first..last {
-          let inside = self.last_touched.1[at];
-          self.touched.push(inside);
-          let slot = &self.slots[inside as usize];
-          if inside != index
-            && let Some(hooks) = slot.hooks.as_ref().filter(|hooks| hooks.skips_inside())
-          {
-            hooks.skip_inside(slot.exact, window);
-          }
-        }
-        self.calm(index, visited);
-        self.relist(index, visited, (Point::default(), was, was), window);
-        let slot = &self.slots[index as usize];
-        self.nests |=
-          slot.nests || (slot.events.as_ref()).is_some_and(|events| events.scroll.is_some());
-        let slot = &mut self.slots[index as usize];
-        slot.regions = Some((self.prepaints, [start, window.regions_len()]));
-        slot.touched = [touched, self.touched.len() as u32];
-        (slot.own_regions, slot.own_touched) = (slot.regions, slot.touched);
-        slot.skipped = self.prepaints;
-        self.remap(index, first..last, None, (pass, regions[0], start), touched);
-        skipped = true;
-      } else {
-        window.truncate_regions(start as usize);
-      }
-    }
-    if skipped {
-      let slot = &self.slots[index as usize];
-      self.shifting &= slot.flat;
+      self.shifting &= slot.reuse.flat;
       if slot.escaped().is_some() {
         self.unescape(window);
       }
@@ -1167,9 +1135,11 @@ impl Tree {
       return;
     }
     // The boxes inside take the moves of this box without a prepaint, so they move with it from here.
-    self
-      .lags
-      .push(mem::take(&mut self.slots[index as usize].lag));
+    self.lags.push(
+      self.slots[index as usize]
+        .reuse
+        .take_motion(index, &mut self.pending_motion),
+    );
     let (outer, still, parent) = (
       [
         mem::replace(&mut self.skips, true),
@@ -1207,9 +1177,9 @@ impl Tree {
     // A calm box and all boxes in it stayed, or moved together with the scroll offset. An out-of-flow box
     // takes the clip of its containing block, which can change while its parent stays.
     let calm = mem::replace(&mut self.still, still) && !(own.is_some() && clipped && !follows);
-    if calm {
-      self.calm(index, visited);
-    }
+    self.slots[index as usize]
+      .reuse
+      .visited(self.prepaints, calm, visited);
     self.still &= calm && delta == parent;
     self.recorded(
       index,
@@ -1244,7 +1214,7 @@ impl Tree {
         .is_none_or(|scroll| scroll.rests())
     };
     let slot = &self.slots[index as usize];
-    if !slot.nests
+    if !slot.reuse.nests
       && slot
         .events
         .as_ref()
@@ -1275,7 +1245,7 @@ impl Tree {
       |slot: &Slot| (slot.events.as_ref()).is_some_and(|events| events.scroll.is_some());
     let slot = &self.slots[index as usize];
     let mut inner = Vec::new();
-    if slot.nests {
+    if slot.reuse.nests {
       for &inside in self.last_touched.1.get(touched)? {
         let slot = &self.slots[inside as usize];
         if inside == index || !scrolls(slot) {
@@ -1314,7 +1284,7 @@ impl Tree {
     if scrolls && let Some(by) = by {
       slot.viewport = slot.viewport.map(|viewport| viewport + by);
     }
-    if !slot.nests {
+    if !slot.reuse.nests {
       return;
     }
     for at in touched.start..touched.end.min(self.last_touched.1.len()) {
@@ -1346,7 +1316,7 @@ impl Tree {
   // The scroll containers in a box that skips, or shifts by `by`, stay in the list of `anchor`, and move.
   fn rested(&mut self, index: u32, touched: std::ops::Range<usize>, by: Option<Point<Pixels>>) {
     let slot = &self.slots[index as usize];
-    if !slot.nests
+    if !slot.reuse.nests
       && slot
         .events
         .as_ref()
@@ -1383,10 +1353,7 @@ impl Tree {
         if slot.cuts && !self.ported(depth, slot.cut as usize, by) {
           return false;
         }
-        let since = match self.ran(at, visited) {
-          true => slot.since,
-          false => self.prepaints,
-        };
+        let first = slot.reuse.start(self.prepaints, visited);
         // Paint leaves out a box outside its mask, and an out-of-flow box has the mask of its containing block.
         let mask = match self.escaped_mask(at, by, window) {
           Some(mask) => mask,
@@ -1400,7 +1367,7 @@ impl Tree {
           && (self.chunk(at).is_some_and(|chunk| {
             chunk.translates
               && chunk.pass == self.paints.0
-              && since <= chunk.prepass.wrapping_add(1)
+              && SubtreeReuse::covers(first, chunk.prepass, self.prepaints)
           }) || self.unpainted(slot)
             && (slot.reach).is_some_and(|reach| !(reach + by).intersects(mask.bounds)))
       })
@@ -1452,7 +1419,7 @@ impl Tree {
       let escaped = self.escaped_mask(at, by, window);
       let slot = &mut self.slots[at as usize];
       if by != Point::default() {
-        slot.ahead += by;
+        slot.reuse.ahead += by;
         let cold = slot.cold_mut();
         cold.list_mask = moved_mask(cold.list_mask, by, was, now);
       }
@@ -1470,7 +1437,7 @@ impl Tree {
       if let (Some(order), Some(list)) = (slot.style.z_index, self.stacks.last_mut()) {
         list.push((order, at, mask));
       }
-      self.calm(at, visited);
+      slot.reuse.kept(self.prepaints, visited);
     }
     if !listing.is_empty() {
       self.slots[index as usize].cold_mut().listing = listing;

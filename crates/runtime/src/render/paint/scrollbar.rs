@@ -382,19 +382,24 @@ impl renderer::Hooks for Bars {
   }
   // The regions of the bars are among those that the box around them copies. The window drops a state that
   // a pass doesn't read.
-  fn skip(&self, _: Rect<Pixels>, window: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, by: Option<Point<Pixels>>) -> bool {
+    match by {
+      None => self.rests(),
+      Some(by) => self
+        .2
+        .get()
+        .is_some_and(|(bounds, rest)| (bounds + by, rest) == self.read()),
+    }
+  }
+
+  fn skip(&self, _: Rect<Pixels>, window: &mut Window) {
     window.keyed::<Rc<RefCell<State>>>(("scrollbar", self.0.id).into());
-    self.rests()
   }
   // The scroll of an outer box moved the scroll container, and so its bars. Its own scroll moves only the box
   // of the bars.
-  fn shift(&self, by: Point<Pixels>, _: Rect<Pixels>, window: &mut Window) -> bool {
+  fn shift(&self, by: Point<Pixels>, _: Rect<Pixels>, window: &mut Window) {
     window.keyed::<Rc<RefCell<State>>>(("scrollbar", self.0.id).into());
-    let now = self.read();
-    match self.2.get() {
-      Some((bounds, rest)) if (bounds + by, rest) == now => self.2.set(Some(now)),
-      _ => return false,
-    }
+    self.2.set(Some(self.read()));
     if let Some((_, bars)) = &mut *self.1.borrow_mut() {
       let along = [f32::from(by.x), f32::from(by.y)];
       *bars = Rc::new([0, 1].map(|axis| {
@@ -411,13 +416,16 @@ impl renderer::Hooks for Bars {
         })
       }));
     }
-    true
   }
   fn skip_inside(&self, exact: Rect<Pixels>, window: &mut Window) {
     self.skip(exact, window);
   }
   fn shift_inside(&self, by: Point<Pixels>, exact: Rect<Pixels>, window: &mut Window) {
-    self.shift(by, exact, window);
+    if self.can_reuse(exact, Point::default(), Some(by)) {
+      self.shift(by, exact, window);
+    } else {
+      self.skip(exact, window);
+    }
   }
   // The bars draw inside their scroll container.
   fn paint_reach(&self, reach: Rect<Pixels>) -> Option<Rect<Pixels>> {

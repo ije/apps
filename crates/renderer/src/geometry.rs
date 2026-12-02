@@ -766,14 +766,13 @@ impl<T: Default> From<Rect<T>> for Clip<T> {
   }
 }
 
-// Snaps a device coordinate to a whole pixel. A tie goes toward zero, so a 1px line at 150% stays
-// 1 device pixel.
+// A tie must fall on the same side after an integer scroll crosses zero.
 pub(crate) fn snap(device: f32) -> f32 {
-  let whole = device.trunc();
-  if (device - whole).abs() > 0.5 {
-    whole + device.signum()
+  let lower = device.floor();
+  if device - lower > 0.5 {
+    lower + 1.
   } else {
-    whole
+    lower
   }
 }
 

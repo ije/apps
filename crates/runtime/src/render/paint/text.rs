@@ -1627,16 +1627,15 @@ impl renderer::Hooks for InlineText {
   }
 
   // The renderer moved the text layouts.
-  fn shift(&self, by: Point<Pixels>, exact: Rect<Pixels>, window: &mut Window) -> bool {
+  fn shift(&self, by: Point<Pixels>, _: Rect<Pixels>, _: &mut Window) {
     if let Some((layout, _)) = &*self.shaped.borrow() {
       layout.shift(by);
       self.prepainted.borrow_mut().shaped_at += by;
     }
-    self.skip(exact, window)
   }
 
   // The layouts stay in `text_layouts`.
-  fn skip(&self, _: Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(&self, _: Rect<Pixels>, _: Point<Pixels>, _: Option<Point<Pixels>>) -> bool {
     true
   }
 

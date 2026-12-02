@@ -296,7 +296,7 @@ fn shifted_boxes_keep_the_viewports_of_the_scrolls_in_them() {
         "<body style='margin:0;height:3000px'><style>#b{{padding:100px 8px;background:#eef}}\
          .s{{width:150px;height:100px;overflow:auto;background:#fff}}.i{{height:24px;cursor:pointer;border-bottom:1px solid}}\
          </style><div id=b><div><div class=s>{rows}</div></div></div><script>let n = 0;\
-         globalThis.step = () => {{ scrollBy(0, 5); if (n++ % 2 === 0) b.style.background = n % 4 === 1 ? '#efe' : '#eef'; }};\
+         globalThis.step = () => {{ scrollBy(0, n < 15 ? 5 : -5); b.getBoundingClientRect(); if (n++ % 2 === 0) b.style.background = n % 4 === 1 ? '#efe' : '#eef'; }};\
          const b = document.getElementById('b');</script></body>"
       ),
     )],
@@ -314,16 +314,32 @@ fn listed_boxes_in_layers_keep_copies_of_their_paint_in_place() {
   run_hidden(
     r#"
         await load('rows.html');
-        for (let step = 0; step < 20; step++) {
-            await run('scrollBy(0, 53)');
-            await win.webContents.capturePage();
+        const click = async (x, y) => {
+          const response = await fetch(MCP + '/input', {method:'POST', body:JSON.stringify({window:win.id, action:'click', x, y})});
+          if (!response.ok) fail(await response.text());
+        };
+        for (let step = 1; step <= 40; step++) {
+          const offset = 53 * (step <= 20 ? step : 40 - step);
+          await run('scrollTo(0,' + offset + ')');
+          const y = step % 2 ? 22 : (210 - offset % 110) % 110;
+          const inside = (offset + y) % 110 < 90;
+          const row = Math.floor((offset + y) / 110);
+          const pixel = (await win.webContents.capturePage({x:100, y, width:1, height:1})).toBitmap();
+          if (pixel[0] < 240 || (inside ? pixel[2] > 70 || pixel[1] > 175 : pixel[2] < 240))
+            fail('listed row at ' + offset + ' pixel ' + Array.from(pixel.slice(0,4)));
+          if (step % 3 === 0) {
+            await click(100, y);
+            const hit = await run('lastHit');
+            if (hit !== (inside ? 'row ' + row : 'gap')) fail('click at ' + offset + ' hit ' + hit);
+          }
         }
         "#,
     &[(
       "rows.html",
       &format!(
-        "<body style='margin:0;height:6000px'><style>.y{{height:90px;margin-bottom:20px;background:#08f;\
-         position:relative;z-index:1}}</style><div style='position:absolute;top:0;width:300px'>{rows}</div></body>"
+        "<body style='margin:0;height:6000px;background:white'><style>.y{{height:90px;margin-bottom:20px;background:#08f;\
+         position:relative;z-index:1}}</style><div style='position:absolute;top:0;width:300px'>{rows}</div>\
+         <script>var lastHit=''; addEventListener('click', e => lastHit = e.target.className === 'y' ? e.target.textContent : 'gap');</script></body>"
       ),
     )],
   );

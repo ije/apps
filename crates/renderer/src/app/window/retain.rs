@@ -249,6 +249,7 @@ impl Window {
     self.again
   }
 
+  #[cfg(debug_assertions)]
   pub(crate) fn truncate_regions(&mut self, len: usize) {
     self.pending.regions.truncate(len);
   }

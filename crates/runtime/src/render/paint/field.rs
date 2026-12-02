@@ -222,7 +222,12 @@ impl renderer::Hooks for FieldText {
     self.selected.get().is_none() && self.selection(store.state(self.view.id)).is_none()
   }
 
-  fn skip(&self, _: renderer::Rect<Pixels>, _: &mut Window) -> bool {
+  fn can_reuse(
+    &self,
+    _: renderer::Rect<Pixels>,
+    _: Point<Pixels>,
+    _: Option<Point<Pixels>>,
+  ) -> bool {
     // The layout stays in `text_layouts`.
     self.rests()
   }
@@ -233,21 +238,9 @@ impl renderer::Hooks for FieldText {
     }
   }
 
-  fn skip_inside(&self, exact: renderer::Rect<Pixels>, window: &mut Window) {
-    self.skip(exact, window);
-  }
-
   // The renderer moved the text layout, which the layouts in `text_layouts` share.
   fn shifts(&self) -> bool {
     true
-  }
-
-  fn shift(&self, _: Point<Pixels>, exact: renderer::Rect<Pixels>, window: &mut Window) -> bool {
-    self.skip(exact, window)
-  }
-
-  fn shift_inside(&self, by: Point<Pixels>, exact: renderer::Rect<Pixels>, window: &mut Window) {
-    self.shift(by, exact, window);
   }
 
   fn kept(&self, cx: &mut renderer::NodeCx<'_>, inner: &mut dyn FnMut(&mut Window)) {
