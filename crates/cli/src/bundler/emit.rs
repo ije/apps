@@ -29,9 +29,16 @@ pub(super) fn bundle(
   entries: Vec<Entry>,
   realm: Realm,
   shared: Rc<Shared>,
+  mut preloads: Option<&mut Vec<(usize, Vec<usize>)>>,
 ) -> Result<(String, Option<String>)> {
   let production = shared.production;
-  let key = (realm, entries[0].0.clone());
+  let key = (
+    realm,
+    entries.first().map_or_else(
+      || PathBuf::from("apps:preload-graph"),
+      |(path, _)| path.clone(),
+    ),
+  );
   let graph = shared.take_graph(&key);
   let mut builder = Builder {
     realm,
@@ -40,40 +47,62 @@ pub(super) fn bundle(
     ids: BBTreeMap::new(),
     graph,
     requests: Vec::new(),
+    preload_modules: (preloads.is_some() && !production).then(Vec::new),
     inlined: 0,
     package_roots: BTreeSet::new(),
     dynamic: BTreeSet::new(),
     browsing: false,
-    shared,
+    shared: shared.clone(),
   };
+  let mut chunks = Vec::new();
   let mut classic = false;
-  let result = entries
-    .into_iter()
-    .map(|(path, inline)| {
-      let Some(name) = path.to_str().and_then(|path| path.strip_prefix("apps:///")) else {
-        return builder.visit(path, inline);
-      };
-      let (name, element) = name.split_once('#').context("Missing script element")?;
-      let code = format!("$appsClassic({},{element})", json!(name));
-      classic = true;
-      let id = builder.id(path);
-      if production {
-        builder.modules[id] = Module {
-          code,
-          linked: true,
-          ..Module::default()
+  let mut visit = |entries: Vec<Entry>| {
+    let ids = entries
+      .into_iter()
+      .map(|(path, inline)| {
+        let Some(name) = path.to_str().and_then(|path| path.strip_prefix("apps:///")) else {
+          return builder.visit(path, inline);
         };
-      } else {
-        builder.lines[id] =
-          Some(format!("$appsDefine({{id:{id},factory:function*(){{yield;{code}}}}});\n").into());
-      }
-      Ok(id)
-    })
-    .collect::<Result<Vec<_>>>();
+        let (name, element) = name.split_once('#').context("Missing script element")?;
+        let code = format!("$appsClassic({},{element})", json!(name));
+        classic = true;
+        let id = builder.id(path);
+        if production {
+          builder.modules[id] = Module {
+            code,
+            linked: true,
+            ..Module::default()
+          };
+        } else {
+          builder.lines[id] =
+            Some(format!("$appsDefine({{id:{id},factory:function*(){{yield;{code}}}}});\n").into());
+        }
+        Ok(id)
+      })
+      .collect::<Result<Vec<_>>>()?;
+    if let Some(members) = &mut builder.preload_modules {
+      chunks.push(std::mem::take(members));
+    }
+    Ok::<_, anyhow::Error>(ids)
+  };
+  let result = if let Some(groups) = &mut preloads {
+    let mut all = Vec::new();
+    loop {
+      let group = shared.preload_entries.borrow_mut().pop_front();
+      let Some((index, entries)) = group else { break };
+      let ids = visit(entries)?;
+      all.extend_from_slice(&ids);
+      groups.push((index, ids));
+    }
+    Ok(all)
+  } else {
+    visit(entries)
+  };
   builder
     .shared
-    .store_graph(key.clone(), std::mem::take(&mut builder.graph));
+    .store_graph(key, std::mem::take(&mut builder.graph));
   let entries = result?;
+  let groups = preloads.as_deref().filter(|groups| groups.len() > 1);
   let mut chunked = serde_json::Map::new();
   // The source map of each module factory, and its column in the module line.
   let mut pieces: Vec<Option<(SourceMap<'static>, u32)>> =
@@ -636,12 +665,17 @@ pub(super) fn bundle(
     }
     // Keep string-compiled modules in the bundle. Pages cannot compile them from later import() chunks.
     let mut owner = vec![usize::MAX; modules.len()];
-    let mut groups = VecDeque::from([entries
-      .iter()
-      .copied()
-      .chain((0..modules.len()).filter(|&id| compiled[id]))
-      .collect::<Vec<_>>()]);
-    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut groups = if let Some(preloads) = groups {
+      std::iter::once(Vec::new())
+        .chain(preloads.iter().map(|(_, ids)| ids.clone()))
+        .collect()
+    } else {
+      VecDeque::from([entries
+        .iter()
+        .copied()
+        .chain((0..modules.len()).filter(|&id| compiled[id]))
+        .collect::<Vec<_>>()])
+    };
     while let Some(mut stack) = groups.pop_front() {
       let mut members = Vec::new();
       while let Some(id) = stack.pop() {
@@ -659,39 +693,63 @@ pub(super) fn bundle(
         chunks.push(members);
       }
     }
-    for members in chunks.iter().skip(1) {
-      let mut source = String::from("(($appsDefine)=>{\n");
-      for &id in members {
-        source.push_str(builder.lines[id].as_deref().unwrap_or(""));
-      }
-      source.push_str("})");
-      let map = builder.shared.source_maps.then(|| {
-        joined(
-          &pieces,
-          members.iter().scan(1, |row, &id| {
-            let at = *row;
-            *row += builder.lines[id]
-              .as_deref()
-              .map_or(0, |line| line.matches('\n').count());
-            Some((id, at))
-          }),
-        )
-      });
-      let index = builder.shared.script(source);
-      if let Some(map) = map {
-        builder
-          .shared
-          .maps
-          .borrow_mut()
-          .insert(format!("script-{index}.js"), map);
-      }
-      chunked.insert(format!("script-{index}.js"), json!(members));
-    }
     for (id, line) in builder.lines.iter_mut().enumerate() {
-      if owner[id] != 0 {
+      if owner[id] == usize::MAX {
         *line = None;
       }
     }
+  }
+  let skip = usize::from(production || groups.is_none());
+  for members in chunks
+    .iter()
+    .skip(skip)
+    .filter(|members| !members.is_empty())
+  {
+    let mut source = String::from("(($appsDefine)=>{\n");
+    for &id in members {
+      source.push_str(builder.lines[id].as_deref().unwrap_or(""));
+    }
+    source.push_str("})");
+    let map = builder.shared.source_maps.then(|| {
+      joined(
+        &pieces,
+        members.iter().scan(1, |row, &id| {
+          let at = *row;
+          *row += builder.lines[id]
+            .as_deref()
+            .map_or(0, |line| line.matches('\n').count());
+          Some((id, at))
+        }),
+      )
+    });
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    source.hash(&mut hash);
+    map.hash(&mut hash);
+    let mut known = shared.module_chunks.borrow_mut();
+    let index = match known.get(&hash.finish()).copied() {
+      Some(index)
+        if shared.scripts.borrow()[index] == source
+          && shared.maps.borrow().get(&format!("script-{index}.js")) == map.as_ref() =>
+      {
+        index
+      }
+      _ => {
+        let index = shared.script(source);
+        known.insert(hash.finish(), index);
+        if let Some(map) = map {
+          shared
+            .maps
+            .borrow_mut()
+            .insert(format!("script-{index}.js"), map);
+        }
+        index
+      }
+    };
+    for &id in members {
+      builder.lines[id] = None;
+    }
+    chunked.insert(format!("script-{index}.js"), json!(members));
   }
   let mut app = String::with_capacity(
     builder
@@ -715,7 +773,9 @@ pub(super) fn bundle(
     }
   }
   let map = (production && builder.shared.source_maps).then(|| joined(&pieces, rows.into_iter()));
-  if !chunked.is_empty() {
+  if groups.is_some() {
+    let _ = write!(app, "return[null,{}];", Value::Object(chunked));
+  } else if !chunked.is_empty() {
     let _ = write!(
       app,
       "return[{},{}];",

@@ -223,9 +223,10 @@ const load = (id, ancestors = new Set()) => {
   if (result instanceof Promise) module.promise = result.catch(failed);
   return module.promise;
 };
-return (body, execute) => {
+const dispatch = (body, execute) => {
   const [entries = [0], chunked = {}] = body(define) ?? [];
   for (const name in chunked) for (const id of chunked[name]) chunks.set(id, name);
+  if (entries === null) return ids => dispatch(() => [ids], true);
   if (!execute) {
     for (const id of chunks.keys()) definitionOf(id);
     for (const id of definitions.keys()) if (!modules.has(id)) setup(id);
@@ -251,3 +252,4 @@ return (body, execute) => {
   }
   if (failed) throw failure;
 };
+return dispatch;

@@ -12,7 +12,7 @@ use resolve::{entry_fields, native_specifier, remote_base, resolve_file, tsconfi
 use serde_json::{Value, json};
 use std::{
   cell::{Cell, RefCell},
-  collections::{BTreeMap, BTreeSet, HashMap},
+  collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
   fmt::Write,
   fs,
   path::{Path, PathBuf},
@@ -33,6 +33,7 @@ struct Builder {
   ids: BBTreeMap<PathBuf, usize>,
   graph: Graph,
   requests: Vec<(PathBuf, String, bool, usize)>,
+  preload_modules: Option<Vec<usize>>,
   inlined: usize,
   package_roots: BTreeSet<PathBuf>,
   dynamic: BTreeSet<usize>,
@@ -52,6 +53,8 @@ struct Shared {
   manifests: RefCell<BBTreeMap<PathBuf, Rc<Value>>>,
   workers: RefCell<BBTreeMap<(PathBuf, Realm), usize>>,
   scripts: RefCell<Vec<String>>,
+  preload_entries: RefCell<VecDeque<(usize, Vec<Entry>)>>,
+  module_chunks: RefCell<HashMap<u64, usize>>,
   cache: Option<Rc<Cache>>,
   features: apps_runtime::bundle::Features,
   aliases: Option<(PathBuf, Vec<String>)>,
@@ -188,7 +191,15 @@ impl Shared {
     // Reserve the index first: the chunk can reach itself again.
     let index = self.script(String::new());
     self.workers.borrow_mut().insert(key.clone(), index);
-    let (app, map) = bundle(vec![(key.0, None)], key.1, self.clone())?;
+    let entries = vec![(key.0, None)];
+    if realm == Realm::Preload {
+      self
+        .preload_entries
+        .borrow_mut()
+        .push_back((index, entries));
+      return Ok(index);
+    }
+    let (app, map) = bundle(entries, realm, self.clone(), None)?;
     self.keep_map(format!("script-{index}.js"), map);
     self.scripts.borrow_mut()[index] =
       script_source(&BBTreeMap::from([("app.js".into(), app)]), true);
@@ -198,7 +209,15 @@ impl Shared {
   // The source of a bundled page, with its scripts bundled.
   fn html(self: &Rc<Self>, path: &Path) -> Result<String> {
     html::html(path, self)?.finish(|entries, realm| {
-      let (app, map) = bundle(entries, realm, self.clone())?;
+      if realm == Realm::Preload {
+        let index = self.script(String::new());
+        self
+          .preload_entries
+          .borrow_mut()
+          .push_back((index, entries));
+        return Ok(index);
+      }
+      let (app, map) = bundle(entries, realm, self.clone(), None)?;
       let index = self.script(script_source(
         &BBTreeMap::from([("app.js".into(), app)]),
         true,
@@ -377,7 +396,32 @@ impl Shared {
   }
 
   // Adds the pages, script chunks, native addons, assets and package metadata to the output.
-  fn finish(&self, files: &mut BBTreeMap<String, String>, main: Option<&Path>) -> Result<()> {
+  fn finish(
+    self: &Rc<Self>,
+    files: &mut BBTreeMap<String, String>,
+    main: Option<&Path>,
+  ) -> Result<()> {
+    if !self.preload_entries.borrow().is_empty() {
+      let mut groups = Vec::new();
+      let (app, map) = bundle(Vec::new(), Realm::Preload, self.clone(), Some(&mut groups))?;
+      let code = script_source(&BBTreeMap::from([("app.js".into(), app)]), true);
+      let index = if groups.len() == 1 {
+        let index = groups[0].0;
+        self.scripts.borrow_mut()[index] = code;
+        index
+      } else {
+        let registry = self.script(code);
+        let mut scripts = self.scripts.borrow_mut();
+        for (index, entries) in groups {
+          scripts[index] = format!(
+            "{PRELOAD_ENTRY}('script-{registry}.js'))({});",
+            json!(entries)
+          );
+        }
+        registry
+      };
+      self.keep_map(format!("script-{index}.js"), map);
+    }
     // `apps run` keeps the chunks of main code, like the scripts of `fork()`, in a file for children.
     if !self.production {
       let processes: Vec<_> = self
@@ -605,6 +649,7 @@ pub struct Cache {
 
 type Resolved = (PathBuf, Option<PathBuf>, Option<PathBuf>);
 type ResolutionKey = (Realm, PathBuf, String, bool);
+pub(crate) const PRELOAD_ENTRY: &str = "(globalThis.__appsPreloadModules??=globalThis.__appsChunk";
 type Entry = (PathBuf, Option<String>);
 
 #[derive(Default)]
@@ -686,6 +731,9 @@ impl Builder {
     let next = self.graph.ids.len();
     let id = *self.graph.ids.entry(key.clone()).or_insert(next);
     self.ids.insert(key, id);
+    if let Some(members) = &mut self.preload_modules {
+      members.push(id);
+    }
     if self.lines.len() <= id {
       self.lines.resize(id + 1, None);
       self.modules.resize_with(id + 1, Module::default);
@@ -1018,6 +1066,7 @@ pub fn compile_with_maps(
         vec![(entry.clone(), Some(code))],
         Realm::Main,
         shared.clone(),
+        None,
       )?
       .0,
     )]);
@@ -1138,7 +1187,12 @@ pub fn compile_with_maps(
     }
     Some(root.as_path())
   } else {
-    let (app, map) = bundle(vec![(entry.to_owned(), inline)], realm, shared.clone())?;
+    let (app, map) = bundle(
+      vec![(entry.to_owned(), inline)],
+      realm,
+      shared.clone(),
+      None,
+    )?;
     output.insert("app.js".into(), app);
     shared.keep_map("app.js".into(), map);
     entry.parent().filter(|_| realm == Realm::Main)

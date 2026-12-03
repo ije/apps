@@ -721,6 +721,40 @@ fn page_scripts_share_one_module_graph_per_realm() {
 }
 
 #[test]
+fn page_and_preload_share_immutable_dynamic_chunks() {
+  let dir = tempfile::tempdir().unwrap();
+  let entry = dir.path().join("main.js");
+  fs::write(&entry, "import.meta.resolve('./index.html');").unwrap();
+  fs::write(dir.path().join("index.html"), "<script type='module' src='./entry.js'></script><script type='preload' src='./entry.js'></script>").unwrap();
+  fs::write(
+    dir.path().join("entry.js"),
+    "globalThis.read=()=>import('./values.js');",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("values.js"),
+    "export const values=['SHARED_CHUNK_VALUE'];",
+  )
+  .unwrap();
+  for maps in [false, true] {
+    let files =
+      compile_with_maps(&entry, Realm::Main, None, Rc::default(), true, None, maps).unwrap();
+    let names: Vec<_> = files
+      .iter()
+      .filter(|(name, source)| name.ends_with(".js") && source.contains("SHARED_CHUNK_VALUE"))
+      .collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(
+      files
+        .values()
+        .filter(|source| source.contains(&format!("\"{}\"", names[0].0)))
+        .count(),
+      2
+    );
+  }
+}
+
+#[test]
 fn css_imports_keep_layer_supports_and_media_conditions() {
   let dir = tempfile::tempdir().unwrap();
   for (name, rule) in [

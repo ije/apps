@@ -416,13 +416,25 @@ fn window_preload_runs_after_the_package_preload() {
     r#"{"preload":"./shared.ts"}"#,
   )
   .unwrap();
+  fs::write(dir.path().join("state.ts"),
+    "globalThis.loads=(globalThis.loads??0)+1;export const order=[];export const loads=globalThis.loads;").unwrap();
   fs::write(
     dir.path().join("shared.ts"),
-    "globalThis.order = ['package'];",
+    "import {order} from './state';order.push('package');export const read=()=>order.join();",
   )
   .unwrap();
-  fs::write(dir.path().join("preload.ts"), "import {contextBridge} from 'electron';order.push('window');contextBridge.exposeInMainWorld('api',{order:()=>order.join(),node:process.versions.node});").unwrap();
-  fs::write(dir.path().join("index.html"), "<script type='module'>const want=new URLSearchParams(location.search).get('preload')==='1';if(want?window.api?.order()!=='package,window'||api.node!=='24.0.0':'api' in window)throw Error('window preload '+location.search);</script>").unwrap();
+  fs::write(dir.path().join("preload.ts"),
+    "import {contextBridge} from 'electron';import {order,loads} from './state';order.push('window');contextBridge.exposeInMainWorld('api',{loads,node:process.versions.node,dynamic:async()=>(await import('./state')).order.join()});").unwrap();
+  fs::write(dir.path().join("index.html"), r#"
+    <script type="preload">import {order} from './state';order.push('html');</script>
+    <script type="module">
+      import {read} from './shared';import {order,loads} from './state';
+      order.push('page');
+      const want=new URLSearchParams(location.search).get('preload')==='1';
+      const expected=want?'package,html,window':'package,html';
+      if(read()!==expected||order.join()!=='page'||loads!==1||typeof process!=='undefined')throw Error('module state '+location.search);
+      if(want?api.loads!==1||api.node!=='24.0.0'||await api.dynamic()!==expected:'api' in window)throw Error('window preload '+location.search);
+    </script>"#).unwrap();
   let entry = dir.path().join("main.ts");
   fs::write(&entry, r#"
     import {app, BrowserWindow} from 'electron';
@@ -443,6 +455,7 @@ fn window_preload_runs_after_the_package_preload() {
         early(),
       ];
       for (const win of windows) await win.loadFile('./index.html', {query: {preload: '1'}});
+      await windows[0].loadFile('./index.html', {query: {preload: '1'}});
       await windows[0].loadURL('data:text/html,<script type="module">if("api" in window)throw Error("HTML string")</script>');
       await new BrowserWindow().loadFile('./index.html');
       app.exit(7);

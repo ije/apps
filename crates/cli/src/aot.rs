@@ -128,6 +128,7 @@ pub fn compile(files: &mut BBTreeMap<String, String>, runtime: &Path) -> Result<
     // Do not wrap classic scripts: wrappers change their global declarations.
     if name.starts_with("script-")
       && !source.starts_with(loader)
+      && !source.starts_with(crate::bundler::PRELOAD_ENTRY)
       && !source.starts_with("(($appsDefine)=>{\n")
     {
       skipped.push(name);
