@@ -4,7 +4,7 @@ mod textures;
 use crate::{
   Color, Rect, Size,
   gpu::atlas::{self, PageKind, PageList, PageStore, Tile},
-  gpu::frame::{Command, Mask, Pool, RenderFrame, Target},
+  gpu::frame::{Command, FrameHistory, Mask, Pool, RenderFrame, Target},
   gpu::scene::Scene,
   gpu::{ATTRIBUTES, Globals, Instance, bytes},
 };
@@ -175,11 +175,7 @@ pub(crate) struct Renderer {
   last: Option<Texture>,
   // The layer is Display P3.
   wide: bool,
-  // Recent drawables with the frame that each holds, and the regions of recent frames, `None` when
-  // whole. A drawable that comes back draws only what changed since its frame.
-  drawables: Vec<(Texture, u64)>,
-  regions: Vec<(u64, Option<Vec<[i32; 4]>>)>,
-  frames: u64,
+  history: FrameHistory<Texture>,
 }
 
 type Rendered = (
@@ -435,9 +431,7 @@ impl Renderer {
       shot_copies: Vec::new(),
       last: None,
       wide,
-      drawables: Vec::new(),
-      regions: Vec::new(),
-      frames: 0,
+      history: FrameHistory::new(),
     })
   }
 
@@ -455,7 +449,10 @@ impl Renderer {
 
   // Only the drawing thread may change the drawable size, so a frame always fits its scene.
   pub fn set_drawable_size(&mut self, size: CGSize) {
-    self.size = size;
+    if self.size != size {
+      self.forget_frames();
+      self.size = size;
+    }
   }
 
   // Frames queue when they are drawn faster than the display shows them: after a late frame, or
@@ -479,6 +476,7 @@ impl Renderer {
 
   pub fn discard(&mut self, present: Present) {
     present.discard();
+    self.forget_frames();
     self.glass_stale = true;
   }
 
@@ -489,8 +487,7 @@ impl Renderer {
   // Forgets the kept frames, so the next frame draws whole.
   fn forget_frames(&mut self) {
     self.last = None;
-    self.drawables.clear();
-    self.regions.clear();
+    self.history.clear();
   }
 
   pub fn update_transparency(&mut self, transparent: bool) {
@@ -605,12 +602,11 @@ impl Renderer {
         && self.glass.is_empty()
         && [last.width() as u32, last.height() as u32] == window
     });
-    let damage = (last.as_ref()).and_then(|_| scene.damage_regions(window, &[]));
+    let damage = scene.frame_damage(window, last.is_some(), capture);
     // Nothing changed, so the window keeps its last frame.
     if damage.as_ref().is_some_and(Vec::is_empty)
       && self.promoted.iter().all(|promoted| promoted.drawn)
       && (self.frame).skips(self.promoted.iter().map(|promoted| promoted.index))
-      && !scene.shots.iter().any(|shot| shot.read)
     {
       self.last = last;
       return None;
@@ -640,27 +636,15 @@ impl Renderer {
     };
     // A drawable still holds its own frame, so it needs no copy of the last one when the frames
     // since then have regions too.
-    let since = (self.drawables.iter())
-      .find(|(texture, _)| ptr::eq(&**texture, &*frame_texture))
-      .map(|(_, frame)| *frame);
-    // A scroll copies the last frame moved, so the regions of earlier frames don't tell what a drawable lacks.
     let shift = scene.shift.filter(|_| !damage.is_empty() && last.is_some());
-    // WARNING: later frames add the regions of this frame, so it keeps only its own, or they grow each frame.
     let own = damage.clone();
     if !damage.is_empty()
       && shift.is_none()
-      && let Some(since) = since
-      && let Some(extra) = (since + 1..=self.frames)
-        .map(|frame| {
-          let (_, regions) = self.regions.iter().find(|(at, _)| *at == frame)?;
-          regions.as_ref()
-        })
-        .collect::<Option<Vec<_>>>()
+      && let Some(regions) = self
+        .history
+        .repair(scene, window, |old| ptr::eq(&**old, &*frame_texture))
     {
-      let extra: Vec<_> = extra.into_iter().flatten().copied().collect();
-      if let Some(regions) = scene.damage_regions(window, &extra) {
-        (damage, last) = (regions, None);
-      }
+      (damage, last) = (regions, None);
     }
     // Captures are sRGB, so a Display P3 frame draws once more for them. A forced profile captures its pixels.
     let srgb = (capture && !native_capture && self.wide && forced_p3().is_none())
@@ -682,16 +666,6 @@ impl Renderer {
       last.as_deref().map(|last| (last, shift)),
       srgb.as_deref(),
     );
-    self.last = Some(frame_texture.clone());
-    self.frames += 1;
-    let frames = self.frames;
-    self
-      .drawables
-      .retain(|(texture, frame)| !ptr::eq(&**texture, &*frame_texture) && frames - frame < 4);
-    self.drawables.push((frame_texture.clone(), frames));
-    self.regions.retain(|(frame, _)| frames - frame < 4);
-    let regions = (self.frame.damaged() && shift.is_none()).then_some(own);
-    self.regions.push((frames, regions));
     let (commands, sublayers) = match rendered {
       Ok(commands) => commands,
       Err(error) => {
@@ -700,6 +674,11 @@ impl Renderer {
         return capture.then(|| Err(error));
       }
     };
+    self.last = Some(frame_texture.clone());
+    self.history.presented(
+      frame_texture.clone(),
+      (self.frame.damaged() && shift.is_none()).then_some(own),
+    );
     let readback = (capture && !native_capture)
       .then(|| self.read_back(&commands, srgb.as_deref().unwrap_or(&frame_texture), window));
     let mut copies = mem::take(&mut self.shot_copies);

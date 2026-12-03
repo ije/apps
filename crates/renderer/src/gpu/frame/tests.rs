@@ -902,3 +902,45 @@ fn a_frame_recorded_again_without_damage_turns_the_kept_window_once() {
   );
   assert_eq!(run(true), once);
 }
+
+#[test]
+fn buffer_repairs_include_only_changes_since_its_last_present() {
+  let window = [800, 600];
+  let mut scene = Scene::default();
+  scene.drawn();
+  let mut history = super::FrameHistory::new();
+  let a = [10, 20, 5, 6];
+  let b = [90, 80, 3, 4];
+  let c = [50, 60, 7, 8];
+  let repair =
+    |history: &super::FrameHistory<u8>, id| history.repair(&scene, window, |buffer| *buffer == id);
+
+  history.presented(0, None);
+  history.presented(1, Some(vec![a]));
+  history.presented(2, Some(vec![b]));
+  history.presented(3, Some(vec![c]));
+  assert_eq!(repair(&history, 3), Some(vec![]));
+  assert_eq!(repair(&history, 2), Some(vec![c]));
+  assert_eq!(repair(&history, 1), Some(vec![c, b]));
+  assert_eq!(repair(&history, 0), Some(vec![c, b, a]));
+  assert_eq!(repair(&history, 4), None);
+
+  history.presented(2, Some(vec![a]));
+  assert_eq!(repair(&history, 2), Some(vec![]));
+  assert_eq!(repair(&history, 3), Some(vec![a]));
+  assert_eq!(repair(&history, 0), None);
+  history.presented(3, None);
+  assert_eq!(repair(&history, 2), None);
+  assert_eq!(repair(&history, 3), Some(vec![]));
+  history.clear();
+  assert_eq!(repair(&history, 3), None);
+
+  assert_eq!(scene.frame_damage(window, true, false), Some(vec![]));
+  assert_eq!(scene.frame_damage(window, false, false), None);
+  assert_eq!(scene.frame_damage(window, true, true), None);
+  scene.damage.add(bounds([40., 40., 8., 8.]));
+  assert_eq!(
+    scene.frame_damage(window, true, true),
+    scene.damage_regions(window, &[])
+  );
+}

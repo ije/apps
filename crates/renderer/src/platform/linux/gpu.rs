@@ -525,10 +525,15 @@ impl Renderer {
     self.gpu.device.limits().max_texture_dimension_2d
   }
 
+  pub(super) fn forget_frame(&mut self) {
+    self.last = None;
+  }
+
   pub fn resize(&mut self, size: [u32; 2]) {
     let max = self.max_side();
     let [width, height] = size.map(|side| side.clamp(1, max));
     if [width, height] != [self.config.width, self.config.height] {
+      self.forget_frame();
       (self.config.width, self.config.height) = (width, height);
       if let Some(surface) = &self.surface {
         self.gpu.configure(surface, &self.config);
@@ -574,14 +579,9 @@ impl Renderer {
       .last
       .take()
       .filter(|last| [last.width(), last.height()] == window);
-    let damage = last
-      .as_ref()
-      .and_then(|_| scene.damage_regions(window, &[]));
+    let damage = scene.frame_damage(window, last.is_some(), capture);
     // Nothing changed, so the window keeps its last frame.
-    if !capture
-      && damage.as_ref().is_some_and(Vec::is_empty)
-      && !scene.shots.iter().any(|shot| shot.read)
-    {
+    if damage.as_ref().is_some_and(Vec::is_empty) {
       self.last = last;
       return (Drawn::Skipped, None);
     }
@@ -661,6 +661,7 @@ impl Renderer {
           eprintln!("apps: drawing failed: {error:#}");
         }
         // Queue writes wait for a submit, which also releases them when the frame fails.
+        self.frame.clear_pool(&mut self.pool);
         self.gpu.submit(None);
         return (self.wait(), capture.then_some(Err(error)));
       }
@@ -691,6 +692,7 @@ impl Renderer {
 
   fn recover(&mut self) -> Result<()> {
     // A window has one swapchain, so the old surface goes first.
+    self.forget_frame();
     self.surface = None;
     let (gpu, surface) = Gpu::surface(self.display, self.window)?;
     if !Arc::ptr_eq(&gpu, &self.gpu) {
@@ -1062,8 +1064,25 @@ impl Renderer {
     }
     drop(pass);
     if let Some(last) = last {
-      let size = extent(output.width() as i32, output.height() as i32);
-      encoder.copy_texture_to_texture(output.as_image_copy(), last.as_image_copy(), size);
+      let whole = [0, 0, output.width() as i32, output.height() as i32];
+      // A scroll moves pixels outside the damage. The saved texture needs those pixels too.
+      let save = if frame.damaged() && prelude.as_slice() == [([0, 0], whole)] {
+        frame.damage()
+      } else {
+        std::slice::from_ref(&whole)
+      };
+      for &region in save {
+        let origin = at(region);
+        let from = wgpu::TexelCopyTextureInfo {
+          origin,
+          ..output.as_image_copy()
+        };
+        let to = wgpu::TexelCopyTextureInfo {
+          origin,
+          ..last.as_image_copy()
+        };
+        encoder.copy_texture_to_texture(from, to, extent(region[2], region[3]));
+      }
     }
     // Copies the top left `size` pixels of a texture into a buffer that the CPU can read.
     let mut copy = |from: &Texture, [width, height]: [u32; 2]| {

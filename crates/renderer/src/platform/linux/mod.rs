@@ -535,20 +535,19 @@ impl Window {
       self.wait();
     }
     let mut snapshots = Vec::new();
-    let pixels = match self.control.query(|native| native.before_draw()) {
-      Some(Drawable::Ready(pixels)) => pixels,
-      Some(Drawable::Waiting) => return (None, snapshots),
-      Some(Drawable::Hidden) | None => {
-        return (
-          capture.then(|| Err(anyhow::anyhow!("the window is not on screen"))),
-          snapshots,
-        );
-      }
-    };
+    let drawable = self.control.query(|native| native.before_draw());
     let mut renderer = self.renderer.borrow_mut();
     let renderer = renderer
       .as_mut()
       .expect("the render thread owns the window");
+    let Some(Drawable::Ready(pixels)) = drawable else {
+      renderer.forget_frame();
+      let hidden = !matches!(drawable, Some(Drawable::Waiting));
+      return (
+        (capture && hidden).then(|| Err(anyhow::anyhow!("the window is not on screen"))),
+        snapshots,
+      );
+    };
     renderer.resize(pixels);
     let (drawn, image) = renderer.draw(scene, capture, &mut snapshots);
     self.control.post(move |native| native.after_draw(drawn));

@@ -452,6 +452,20 @@ impl Scene {
     }
   }
 
+  pub(crate) fn frame_damage(
+    &self,
+    window: [u32; 2],
+    reusable: bool,
+    read: bool,
+  ) -> Option<Vec<[i32; 4]>> {
+    if !reusable {
+      return None;
+    }
+    self
+      .damage_regions(window, &[])
+      .filter(|regions| !regions.is_empty() || !(read || self.shots.iter().any(|shot| shot.read)))
+  }
+
   // The window regions to draw again, or `None` for the whole window.
   pub(crate) fn damage_regions(
     &self,

@@ -47,6 +47,53 @@ pub enum Mask {
   Layer(Target),
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) struct FrameHistory<T> {
+  frames: std::collections::VecDeque<(T, Option<Vec<[i32; 4]>>)>,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl<T> FrameHistory<T> {
+  pub(crate) fn new() -> Self {
+    Self {
+      frames: std::collections::VecDeque::with_capacity(4),
+    }
+  }
+
+  pub(crate) fn clear(&mut self) {
+    self.frames.clear();
+  }
+
+  #[cfg(windows)]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.frames.is_empty()
+  }
+
+  pub(crate) fn repair(
+    &self,
+    scene: &Scene,
+    window: [u32; 2],
+    current: impl Fn(&T) -> bool,
+  ) -> Option<Vec<[i32; 4]>> {
+    let mut missed = Vec::new();
+    for (buffer, own) in self.frames.iter().rev() {
+      if current(buffer) {
+        return scene.damage_regions(window, &missed);
+      }
+      missed.extend_from_slice(own.as_ref()?);
+    }
+    None
+  }
+
+  // WARNING: store only the scene change. Storing repairs would add old damage again on every rotation.
+  pub(crate) fn presented(&mut self, buffer: T, own: Option<Vec<[i32; 4]>>) {
+    if self.frames.len() == 4 {
+      self.frames.pop_front();
+    }
+    self.frames.push_back((buffer, own));
+  }
+}
+
 pub enum Command {
   Pass(Target, bool),
   Draw {
@@ -71,7 +118,7 @@ pub enum Command {
     index: u32,
   },
   // Draws into the window stay inside this region, and clearing the window clears only it.
-  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  #[cfg_attr(target_os = "macos", allow(dead_code))]
   Scissor(Option<[i32; 4]>),
 }
 
@@ -244,7 +291,6 @@ impl<T> Pool<T> {
   }
 
   // The sizes of textures that hold no cached layer.
-  #[cfg(any(target_os = "macos", target_os = "linux"))]
   fn spare(&self, sizes: &mut Vec<[u32; 2]>) {
     sizes.clear();
     sizes.extend(
@@ -301,7 +347,6 @@ impl RenderFrame {
   }
 
   // New layers take the sizes of the spare textures of `pool` first.
-  #[cfg(any(target_os = "macos", target_os = "linux"))]
   pub(crate) fn take_spare<T>(&mut self, pool: &Pool<T>) {
     pool.spare(&mut self.spare);
   }
@@ -340,10 +385,10 @@ impl RenderFrame {
 
   // The window regions that the next frames draw straight into the window under a scissor, over the last frame,
   // or none for the whole window. `keep` keeps the window below what paints after a scrolled content.
-  #[cfg(target_os = "linux")]
+  #[cfg(any(windows, target_os = "linux"))]
   pub(crate) fn prepare_scissors(&mut self, damage: Vec<[i32; 4]>, keep: bool) {
     self.damage = damage;
-    (self.keeps_under, self.scissors) = (keep, keep);
+    (self.keeps_under, self.scissors) = (keep, true);
   }
 
   // The last record was not drawn, so the layers it kept are in no texture and the kept window didn't turn.
@@ -371,7 +416,7 @@ impl RenderFrame {
     !self.damage.is_empty()
   }
 
-  #[cfg(all(test, target_os = "macos"))]
+  #[cfg(any(windows, target_os = "linux", test))]
   pub(crate) fn damage(&self) -> &[[i32; 4]] {
     &self.damage
   }

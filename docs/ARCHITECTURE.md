@@ -255,6 +255,8 @@ With `background-clip: text`, a box paints its background in its own layer. The 
 
 The backend implementations live in [renderer/src/platform](../crates/renderer/src/platform). On macOS, display links deliver frame requests directly to render threads. On all three platforms, ordinary page frames can continue while main JavaScript runs.
 
+Metal and Direct3D keep the last four scene changes per window. When a buffer returns, the renderer repairs the pixels that changed since that buffer's last frame. Direct3D reports every rectangle it writes to `Present1`. On Linux, wgpu restores the surface from a saved texture. After a partial redraw, it copies only the changed pixels back to that texture. A scroll shift requires a full save.
+
 A display link stays on for 30 ticks after the last frame, because a start takes several milliseconds. A trackpad scroll delta reaches the scroll offset spread over the time between two events, so a 60 Hz scroll moves on each frame of a 120 Hz display. Draws that wait more than 3 ms for a drawable twice in a row skip one tick, which drains the queue of frames and its delay. A skipped tick shows as a dropped frame, so one queued frame, whose waits are shorter, stays.
 
 ### Native content

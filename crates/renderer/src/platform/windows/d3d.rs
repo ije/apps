@@ -1,7 +1,7 @@
 use crate::{
   Color, Rect, Size,
   gpu::atlas::{self, PageKind, PageList, PageStore, Tile},
-  gpu::frame::{Command, Mask, Pool, RenderFrame, Target},
+  gpu::frame::{Command, FrameHistory, Mask, Pool, RenderFrame, Target},
   gpu::scene::Scene,
   gpu::{ATTRIBUTES, Blur, Composite, Globals, Instance, Plain, bytes},
 };
@@ -15,7 +15,7 @@ use std::{
 };
 use windows::{
   Win32::{
-    Foundation::{HMODULE, HWND},
+    Foundation::{HMODULE, HWND, RECT, S_OK},
     Graphics::{
       Direct3D::*,
       Direct3D11::*,
@@ -50,6 +50,8 @@ struct Gpu {
   replace: ID3D11BlendState,
   sampler: ID3D11SamplerState,
   rasterizer: ID3D11RasterizerState,
+  scissor: ID3D11RasterizerState,
+  clear_rect: Option<ID3D11DeviceContext1>,
   // Globals, the composite and the blur, in registers b0 to b2.
   uniforms: [Option<ID3D11Buffer>; 3],
   instances: RefCell<Option<(ID3D11Buffer, usize)>>,
@@ -231,15 +233,33 @@ impl Gpu {
         Some(&mut sampler),
       )?;
       // Composite transforms can mirror quads, so no side is culled.
-      let mut rasterizer = None;
-      device.CreateRasterizerState(
-        &D3D11_RASTERIZER_DESC {
-          FillMode: D3D11_FILL_SOLID,
-          CullMode: D3D11_CULL_NONE,
-          ..Default::default()
-        },
-        Some(&mut rasterizer),
-      )?;
+      let rasterizer = |scissor: bool| -> Result<_> {
+        let mut state = None;
+        device.CreateRasterizerState(
+          &D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            ScissorEnable: scissor.into(),
+            ..Default::default()
+          },
+          Some(&mut state),
+        )?;
+        made(state, "rasterizer state")
+      };
+      let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+      let clear_rect = if device
+        .CheckFeatureSupport(
+          D3D11_FEATURE_D3D11_OPTIONS,
+          (&raw mut options).cast(),
+          size_of_val(&options) as u32,
+        )
+        .is_ok()
+        && options.ClearView.as_bool()
+      {
+        context.cast().ok()
+      } else {
+        None
+      };
       let uniform = |bytes: usize| dynamic(&device, bytes, D3D11_BIND_CONSTANT_BUFFER).map(Some);
       Ok(Self {
         layout: made(layout, "input layout")?,
@@ -252,7 +272,9 @@ impl Gpu {
         over: blend(true)?,
         replace: blend(false)?,
         sampler: made(sampler, "sampler")?,
-        rasterizer: made(rasterizer, "rasterizer state")?,
+        rasterizer: rasterizer(false)?,
+        scissor: rasterizer(true)?,
+        clear_rect,
         uniforms: [
           uniform(size_of::<Globals>())?,
           uniform(size_of::<Composite>())?,
@@ -409,6 +431,7 @@ impl Image {
 // A window has one composition target.
 struct Surface {
   chain: IDXGISwapChain1,
+  next_buffer: u32,
   back: Option<Image>,
   _target: IDCompositionTarget,
   _visual: IDCompositionVisual,
@@ -447,6 +470,7 @@ impl Surface {
       target.SetRoot(&visual)?;
       gpu.composition.Commit()?;
       Ok(Self {
+        next_buffer: 0,
         back: Some(back_buffer(gpu, &chain)?),
         chain,
         _target: target,
@@ -465,8 +489,7 @@ pub(crate) struct Renderer {
   background: [f32; 4],
   size: [u32; 2],
   surface: Option<Surface>,
-  // The window shows the last scene, drawn whole at this size.
-  shown: bool,
+  history: FrameHistory<u32>,
   pool: Pool<Image>,
   frame: RenderFrame,
   pub snapshots: Vec<crate::Snapshot>,
@@ -485,7 +508,7 @@ impl Renderer {
       background: [0., 0., 0., f32::from(u8::from(!transparent))],
       size,
       surface: Some(surface),
-      shown: false,
+      history: FrameHistory::new(),
       pool: Pool::default(),
       frame: RenderFrame::default(),
       snapshots: Vec::new(),
@@ -497,7 +520,7 @@ impl Renderer {
   }
 
   pub fn set_background(&mut self, color: Color) {
-    self.shown = false;
+    self.history.clear();
     self.background = match self.opaque {
       true => [color.r, color.g, color.b, 1.],
       false => [
@@ -515,8 +538,8 @@ impl Renderer {
       return Ok(());
     }
     self.size = size;
-    self.shown = false;
-    let Some(surface) = &mut self.surface else {
+    self.history.clear();
+    let Some(mut surface) = self.surface.take() else {
       return Ok(());
     };
     // The swap chain resizes only once nothing holds its buffers.
@@ -533,6 +556,7 @@ impl Renderer {
       )?;
     }
     surface.back = Some(back_buffer(&self.gpu, &surface.chain)?);
+    self.surface = Some(surface);
     Ok(())
   }
 
@@ -547,6 +571,8 @@ impl Renderer {
     match self.render(scene, capture) {
       Ok(pixels) => pixels.map(|pixels| Ok((self.size, pixels))),
       Err(error) => {
+        self.history.clear();
+        self.frame.clear_pool(&mut self.pool);
         eprintln!("apps: failed to render: {error:#}");
         // SAFETY: a plain device query.
         if unsafe { self.gpu.device.GetDeviceRemovedReason() }.is_err() {
@@ -567,7 +593,7 @@ impl Renderer {
       // The old composition target must go before the window takes a new one.
       self.surface = None;
       self.frame.clear_pool(&mut self.pool);
-      self.shown = false;
+      self.history.clear();
       // The scene reads tiles of the lost atlas, so the windows build again on the empty one.
       let lost = !Rc::ptr_eq(&gpu, &self.gpu);
       if lost {
@@ -581,16 +607,21 @@ impl Renderer {
         return Ok(None);
       }
     }
-    // Nothing changed, so the window keeps its last frame.
-    if self.shown
-      && !capture
-      && !scene.shots.iter().any(|shot| shot.read)
-      && (scene.damage_regions(self.size, &[])).is_some_and(|damage| damage.is_empty())
-    {
+    let own = scene.frame_damage(self.size, !capture && !self.history.is_empty(), capture);
+    if own.as_ref().is_some_and(Vec::is_empty) {
       return Ok(None);
     }
-    self.shown = false;
+    let surface = self.surface.as_ref().context("no surface")?;
+    // WARNING: D3D11 remaps buffer zero across flips. Track successful presents to identify its pixels.
+    let buffer = surface.next_buffer;
+    let damage = if own.is_some() && scene.shift.is_none() && self.gpu.clear_rect.is_some() {
+      self.history.repair(scene, self.size, |old| *old == buffer)
+    } else {
+      None
+    };
     let mut frame = mem::take(&mut self.frame);
+    frame.prepare_scissors(damage.unwrap_or_default(), false);
+    frame.take_spare(&self.pool);
     frame.record(scene, self.size, self.gpu.max_side as u32, true);
     let encoded = self.encode(&frame);
     if encoded.is_ok() {
@@ -607,17 +638,35 @@ impl Renderer {
     }
     self.frame = frame;
     encoded?;
-    let surface = self.surface.as_ref().context("no surface")?;
+    let surface = self.surface.as_mut().context("no surface")?;
     let back = surface.back.as_ref().context("no back buffer")?;
     let pixels = capture
       .then(|| read_back(&self.gpu, &back.pixels, self.size))
       .transpose()?;
     // The pacing thread times frames, so presents don't wait for a vertical blank.
     // SAFETY: presents the back buffer that was just drawn.
-    unsafe { surface.chain.Present(0, DXGI_PRESENT(0)) }.ok()?;
-    #[cfg(feature = "test-frames")]
-    crate::test_frames::submitted();
-    self.shown = true;
+    let mut dirty: Vec<_> = self.frame.damage().iter().copied().map(rectangle).collect();
+    let params = DXGI_PRESENT_PARAMETERS {
+      DirtyRectsCount: dirty.len() as u32,
+      pDirtyRects: if dirty.is_empty() {
+        std::ptr::null_mut()
+      } else {
+        dirty.as_mut_ptr()
+      },
+      ..Default::default()
+    };
+    let status = unsafe { surface.chain.Present1(0, DXGI_PRESENT(0), &params) };
+    status.ok()?;
+    if status == S_OK {
+      surface.next_buffer = (buffer + 1) % SWAP_BUFFERS;
+      self
+        .history
+        .presented(buffer, own.filter(|_| scene.shift.is_none()));
+      #[cfg(feature = "test-frames")]
+      crate::test_frames::submitted();
+    } else {
+      self.history.clear();
+    }
     Ok(pixels)
   }
 
@@ -639,7 +688,7 @@ impl Renderer {
     let pages = self.atlas.pages.borrow();
     let page = |kind, index: Option<u32>| index.and_then(|index| pages.view(kind, index));
     let none: [Option<ID3D11ShaderResourceView>; 3] = Default::default();
-    let bind = |target: Target, clear: bool| -> Result<()> {
+    let bind = |target: Target, clear: bool, scissor: Option<RECT>| -> Result<()> {
       let view = &image(target).draw_to;
       let [width, height] = frame.pixels(target);
       // SAFETY: state changes on live resources. Sources unbind first, since the target can be one.
@@ -652,12 +701,27 @@ impl Renderer {
           MaxDepth: 1.,
           ..Default::default()
         }]));
+        let scissor = scissor.filter(|_| target == Target::Frame);
+        if let Some(rect) = scissor {
+          context.RSSetState(&gpu.scissor);
+          context.RSSetScissorRects(Some(&[rect]));
+        } else {
+          context.RSSetState(&gpu.rasterizer);
+        }
         if clear && let Some(view) = view {
           let color = match target {
             Target::Frame => self.background,
             Target::Layer(_) => [0.; 4],
           };
-          context.ClearRenderTargetView(view, &color);
+          if let Some(rect) = scissor {
+            gpu
+              .clear_rect
+              .as_ref()
+              .context("no rectangular clear")?
+              .ClearView(view, &color, Some(&[rect]));
+          } else {
+            context.ClearRenderTargetView(view, &color);
+          }
         }
       }
       gpu.write(&gpu.uniforms[0], &frame.globals(target, TEXT_CONTRAST))
@@ -679,12 +743,12 @@ impl Renderer {
       context.IASetInputLayout(&gpu.layout);
       context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
       context.IASetVertexBuffers(0, 1, Some(&instances), Some(&stride), Some(&0u32));
-      context.RSSetState(&gpu.rasterizer);
       context.VSSetConstantBuffers(0, Some(&gpu.uniforms));
       context.PSSetConstantBuffers(0, Some(&gpu.uniforms));
       context.PSSetSamplers(0, Some(&[Some(gpu.sampler.clone())]));
     }
     let (mut current, mut bound) = (Target::Frame, false);
+    let mut scissor = None;
     for command in &frame.commands {
       match *command {
         Command::Pass(target, false)
@@ -696,7 +760,7 @@ impl Renderer {
         // Targets clear at once, since a later pass can draw into them.
         Command::Pass(target, clear) => {
           current = target;
-          bind(target, clear)?;
+          bind(target, clear, scissor)?;
           bound = true;
         }
         Command::Draw {
@@ -705,7 +769,7 @@ impl Renderer {
           color_page,
         } => {
           if !bound {
-            bind(current, false)?;
+            bind(current, false, scissor)?;
             bound = true;
           }
           // SAFETY: the instance buffer holds this frame, and the pages are live.
@@ -724,7 +788,7 @@ impl Renderer {
           }
         }
         Command::Blur { src, dst, index } => {
-          bind(dst, true)?;
+          bind(dst, true, None)?;
           gpu.write(&gpu.uniforms[2], &frame.blurs[index as usize])?;
           quad(&gpu.blur, &gpu.replace, &[source(src)]);
           bound = false;
@@ -753,7 +817,10 @@ impl Renderer {
             );
           }
         }
-        Command::Scissor(_) => {}
+        Command::Scissor(region) => {
+          scissor = region.map(rectangle);
+          bound = false;
+        }
         Command::Composite {
           src,
           mask,
@@ -761,7 +828,7 @@ impl Renderer {
           index,
         } => {
           if !bound {
-            bind(current, false)?;
+            bind(current, false, scissor)?;
             bound = true;
           }
           gpu.write(&gpu.uniforms[1], &frame.composites[index as usize])?;
@@ -780,6 +847,15 @@ impl Renderer {
     // SAFETY: unbinds the layers, which the next frame draws into.
     unsafe { context.PSSetShaderResources(0, Some(&none)) };
     Ok(())
+  }
+}
+
+fn rectangle([left, top, width, height]: [i32; 4]) -> RECT {
+  RECT {
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
   }
 }
 
