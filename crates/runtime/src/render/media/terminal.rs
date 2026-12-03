@@ -5,17 +5,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{ffi::c_void, ptr::NonNull, sync::OnceLock};
 
-const ABI: u32 = 4;
+use apps_abi::terminal::{ABI, Host};
+pub(crate) use apps_abi::terminal::{Cell, Frame, Placement};
 
 pub const LICENSE: &str = "Ghostty.LICENSE";
-
-#[repr(C)]
-struct Host {
-  waker: extern "C" fn() -> *mut c_void,
-  wake: extern "C" fn(*mut c_void),
-  drop_waker: extern "C" fn(*mut c_void),
-  decode_png: extern "C" fn(*const u8, usize, *mut u32, *mut c_void, Alloc) -> bool,
-}
 
 static HOST: Host = Host {
   waker,
@@ -81,18 +74,6 @@ extern "C" fn decode_png(
   true
 }
 
-/// One cell of a row. Colors are `0x01RRGGBB`, or 0 for the default color.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Cell {
-  pub ch: u32,
-  pub fg: u32,
-  pub bg: u32,
-  pub underline: u32,
-  pub flags: u16,
-  pub extra: u16,
-}
-
 pub(crate) const BOLD: u16 = 1;
 pub(crate) const ITALIC: u16 = 1 << 1;
 pub(crate) const FAINT: u16 = 1 << 2;
@@ -103,56 +84,6 @@ pub(crate) const OVERLINE: u16 = 1 << 7;
 pub(crate) const UNDERLINE: u16 = 7 << 8;
 pub(crate) const SPACER: u16 = 1 << 12;
 pub(crate) const SELECTED: u16 = 1 << 13;
-
-/// A rectangle of an image on the screen.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Placement {
-  /// The generation of the image, which is the key of its pixels.
-  pub image: u64,
-  pub id: u32,
-  /// 0: below the backgrounds of the cells, 1: below the text, 2: above the text.
-  pub layer: u32,
-  pub z: i32,
-  /// The top left cell, which can be outside the grid.
-  pub col: i32,
-  pub row: i32,
-  /// In the pixels that the program sees: the offset in that cell, the size, and the part of the image.
-  pub x: u32,
-  pub y: u32,
-  pub width: u32,
-  pub height: u32,
-  pub source: [u32; 4],
-}
-
-/// The rows that changed since the last frame. The pointers are valid until the next frame.
-#[repr(C)]
-pub(crate) struct Frame {
-  pub cols: u16,
-  pub rows: u16,
-  pub cursor_x: u16,
-  pub cursor_y: u16,
-  /// 0: no cursor. Else 1 bar, 2 block, 3 underline, 4 hollow block.
-  pub cursor: u8,
-  pub cursor_blinks: u8,
-  pub cursor_wide: u8,
-  pub full: u8,
-  pub foreground: u32,
-  pub background: u32,
-  pub cursor_color: u32,
-  pub count: u32,
-  pub ys: *const u16,
-  pub cells: *const Cell,
-  pub extras: *const u32,
-  /// All images of the screen, in the order to draw them.
-  pub placements: *const Placement,
-  pub placed: u32,
-  /// The time in ms until an animated image has its next picture, or 0. In a frame without data, the
-  /// time until the program stops holding the screen.
-  pub wait: u32,
-  /// In rows: all rows with the scrollback, the first row of the screen, and the rows of the screen.
-  pub scroll: [u32; 3],
-}
 
 type Raw = *mut c_void;
 

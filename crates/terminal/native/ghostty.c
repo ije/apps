@@ -1,6 +1,7 @@
 // A flat API over libghostty-vt for src/lib.rs. All functions except vt_frame_end and vt_png need the lock
 // of the terminal, because the PTY thread writes to it.
 #include <ghostty/vt.h>
+#include "terminal_records.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,52 +14,6 @@ typedef struct {
   // strings: id, app, title, message
   void (*status)(void *user, uint32_t state, uint32_t kind, int32_t progress, const GhosttyString *strings);
 } VtHost;
-
-// Colors are 0x01RRGGBB, or 0 for the default color.
-typedef struct {
-  uint32_t ch, fg, bg, underline;
-  // Bits 0 to 10 are GhosttyStyleFlags. 11: wide, 12: spacer, 13: selected.
-  uint16_t flags;
-  // The count of codepoints after `ch`. They are in `extras`, in cell order.
-  uint16_t extra;
-} VtCell;
-
-// A rectangle of an image on the screen (Kitty graphics).
-typedef struct {
-  // The generation of the image. It is the key of the pixels, and no other image ever has it.
-  uint64_t image;
-  uint32_t id;
-  // 0: below the backgrounds of the cells, 1: below the text, 2: above the text
-  uint32_t layer;
-  int32_t z;
-  // The top left cell, which can be outside the grid.
-  int32_t col, row;
-  // In pixels: the offset in that cell, the size, and the part of the image to show.
-  uint32_t x, y, width, height;
-  uint32_t source[4];
-} VtPlacement;
-
-typedef struct {
-  uint16_t cols, rows;
-  uint16_t cursor_x, cursor_y;
-  // 0: hidden, else 1 + GhosttyCursorStyle
-  uint8_t cursor;
-  uint8_t cursor_blinks;
-  uint8_t cursor_wide;
-  uint8_t full;
-  uint32_t foreground, background, cursor_color;
-  uint32_t count;
-  const uint16_t *ys;
-  const VtCell *cells;
-  const uint32_t *extras;
-  // The images in the order to draw them. All of them are in each frame.
-  const VtPlacement *placements;
-  uint32_t placed;
-  // The time in ms until an animated image has its next picture, or 0.
-  uint32_t wait;
-  // In rows: all rows with the scrollback, the first row of the screen, and the rows of the screen.
-  uint32_t scroll[3];
-} VtFrame;
 
 typedef uint8_t *(*VtAlloc)(void *out, size_t len);
 

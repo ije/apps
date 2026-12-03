@@ -14,20 +14,10 @@ use std::{
 };
 use wgpu::*;
 
-pub const ABI: u32 = 1;
-
-pub type Alloc = extern "C" fn(output: *mut c_void, length: usize) -> *mut u8;
-
-// Only `wake` and `drop_waker` may be called from other threads.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Host {
-  pub read: extern "C" fn(index: usize, length: *mut usize) -> *const u8,
-  pub write: extern "C" fn(bytes: *const u8, length: usize) -> usize,
-  pub waker: extern "C" fn() -> *mut c_void,
-  pub wake: extern "C" fn(waker: *mut c_void),
-  pub drop_waker: extern "C" fn(waker: *mut c_void),
-}
+pub use apps_abi::{
+  Alloc,
+  webgpu::{ABI, Host},
+};
 
 static HOST: OnceLock<Host> = OnceLock::new();
 

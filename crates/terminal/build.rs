@@ -25,7 +25,24 @@ fn main() {
     return;
   }
   println!("cargo:rustc-cfg=ghostty");
+  let records = PathBuf::from(env::var_os("DEP_APPS_PLUGIN_ABI_RECORDS").unwrap());
+  let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+  println!("cargo:rerun-if-changed={}", records.display());
+  let mut config = cbindgen::Config {
+    language: cbindgen::Language::C,
+    documentation: false,
+    ..Default::default()
+  };
+  config.export.include = ["Cell", "Placement", "Frame"].map(str::to_owned).to_vec();
+  config.export.prefix = Some("Vt".into());
+  cbindgen::Builder::new()
+    .with_config(config)
+    .with_src(records)
+    .generate()
+    .unwrap()
+    .write_to_file(out.join("terminal_records.h"));
   cc::Build::new()
+    .include(&out)
     .file(root.join("native/ghostty.c"))
     .include(ghostty.join("include"))
     .define("GHOSTTY_STATIC", None)
@@ -34,7 +51,6 @@ fn main() {
   println!("cargo:rustc-link-search=native={}", lib.display());
   println!("cargo:rustc-link-lib=static={name}");
   // Cargo 1.100 moved the output folder one level down, so find the profile folder by name.
-  let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
   let profile = out
     .ancestors()
     .find(|folder| folder.ends_with("build"))

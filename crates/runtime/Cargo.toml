@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+apps-abi = { path = "../abi" }
 anyhow.workspace = true
 base64.workspace = true
 bbtree.workspace = true

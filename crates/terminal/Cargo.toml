@@ -9,6 +9,9 @@ license.workspace = true
 name = "Ghostty"
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+apps-abi = { path = "../abi" }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
@@ -23,6 +26,7 @@ windows = { workspace = true, features = [
 ] }
 
 [build-dependencies]
+cbindgen = { version = "0.29.4", default-features = false }
 cc.workspace = true
 
 [lints.rust]

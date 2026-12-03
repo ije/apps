@@ -7,18 +7,10 @@ use std::{
   sync::{Arc, OnceLock},
 };
 
-const ABI: u32 = 1;
-
-pub(crate) type Alloc = extern "C" fn(*mut c_void, usize) -> *mut u8;
-
-#[repr(C)]
-struct Host {
-  read: extern "C" fn(usize, *mut usize) -> *const u8,
-  write: extern "C" fn(*const u8, usize) -> usize,
-  waker: extern "C" fn() -> *mut c_void,
-  wake: extern "C" fn(*mut c_void),
-  drop_waker: extern "C" fn(*mut c_void),
-}
+pub(crate) use apps_abi::Alloc;
+#[cfg(not(target_os = "linux"))]
+use apps_abi::webgpu::ABI;
+use apps_abi::webgpu::Host;
 
 static HOST: Host = Host {
   read,
@@ -103,7 +95,6 @@ pub fn library_name(platform: &str) -> Option<&'static str> {
 #[cfg(target_os = "linux")]
 fn load() -> Result<Library> {
   use apps_webgpu as webgpu;
-  ensure!(webgpu::ABI == ABI, "WebGPU does not match this runtime");
   Ok(Library {
     new: webgpu::apps_webgpu_new,
     free: webgpu::apps_webgpu_free,

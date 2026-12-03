@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+apps-abi = { path = "../abi" }
 anyhow.workspace = true
 base64.workspace = true
 pollster.workspace = true
