@@ -22,6 +22,16 @@ pub enum Role {
   Renderer(u64),
 }
 
+impl Role {
+  pub(crate) fn has_node_apis(self) -> bool {
+    !matches!(self, Self::Renderer(_))
+  }
+
+  pub(crate) fn trusts_extra_web_roots(self) -> bool {
+    self == Self::Main
+  }
+}
+
 // Bridge messages name a context as `main`, `preload:<window>` or `renderer:<window>`.
 impl std::fmt::Display for Role {
   fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {

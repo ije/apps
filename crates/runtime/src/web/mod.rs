@@ -432,10 +432,7 @@ impl Drop for Fetch {
 }
 
 pub struct State {
-  renderer: bool,
-  // The main process trusts NODE_EXTRA_CA_CERTS in fetch and WebSocket, as Node.js does. Pages and
-  // preloads have the web fetch and WebSocket, so they don't, though preloads are Node contexts.
-  main: bool,
+  role: crate::jsc::Role,
   // Set by other contexts when they queue a storage event or a channel message for this one.
   pub(crate) events: Arc<std::sync::atomic::AtomicBool>,
   platform: crate::web::platform::State,
@@ -491,19 +488,17 @@ pub(crate) fn url(input: &str, base: Option<&str>, set: Option<(&str, &str)>) ->
 
 impl State {
   pub(crate) fn new(
-    renderer: bool,
-    main: bool,
+    role: crate::jsc::Role,
     assets: std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     run_worker: crate::web::worker::Run,
   ) -> Self {
     let events = Arc::<std::sync::atomic::AtomicBool>::default();
     Self {
-      renderer,
-      main,
+      role,
       platform: Default::default(),
       servers: Default::default(),
       sockets: Default::default(),
-      workers: crate::web::worker::State::new(run_worker, renderer, events.clone()),
+      workers: crate::web::worker::State::new(run_worker, !role.has_node_apis(), events.clone()),
       tcp: Default::default(),
       storage: crate::web::storage::State::new(events.clone()),
       events,
@@ -618,7 +613,7 @@ impl State {
         let mut body = bytes::Bytes::from(bytes(&args[0]["body"])?);
         let redirect = args[0]["redirect"].as_str().unwrap_or("follow").to_owned();
         let network = network()?;
-        let (renderer, main) = (self.renderer, self.main);
+        let renderer = !self.role.has_node_apis();
         let agent = self
           .agent
           .get_or_insert_with(|| {
@@ -626,7 +621,7 @@ impl State {
               .pool_timer(hyper_util::rt::TokioTimer::new())
               .build(hyper_rustls::HttpsConnector::new(
                 Connector(renderer),
-                tls(main),
+                tls(self.role.trusts_extra_web_roots()),
                 false,
                 Arc::new(hyper_rustls::DefaultServerNameResolver::default()),
               ))
@@ -804,7 +799,7 @@ impl State {
         Some(("serve", op)) => self
           .servers
           .call(op, args, &mut self.sockets, &mut self.tcp),
-        Some(("socket", op)) => self.sockets.call(op, args, self.renderer, self.main),
+        Some(("socket", op)) => self.sockets.call(op, args, self.role),
         Some(("crypto", op)) => crate::web::crypto::call(op, args),
         Some(("worker", op)) => self.workers.call(op, args),
         Some(("tcp", op)) => self.tcp.call(op, args),

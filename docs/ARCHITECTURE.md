@@ -127,7 +127,7 @@ Main dispatch uses common run loop modes, so native work continues inside modal 
 
 ## Context roles and feature flags
 
-The runtime defines three [roles](../crates/runtime/src/jsc/mod.rs): main, preload, and renderer. The bundler checks module access, and the native bridge checks each operation again.
+The runtime defines three [roles](../crates/runtime/src/jsc/mod.rs): main, preload, and renderer. Rust derives Node API access and web TLS trust from the role. The bundler checks module access, and the native bridge checks each operation again.
 
 - Main code can use desktop APIs and the supported Node APIs.
 - Preloads can use the supported Node APIs and a limited Electron API. Their `document` proxy accesses the page through the context bridge.
@@ -136,7 +136,7 @@ The runtime defines three [roles](../crates/runtime/src/jsc/mod.rs): main, prelo
 
 Rust calls JavaScript functions for native events, frames and IPC, like `__appsDispatch` and `__appsTick`. These functions are properties of an internal object of each context, which the runtime scripts share. In main and preload contexts this object is the global object. A page or page worker gets a separate object without a prototype, which only the runtime scripts and Rust keep, so page code can't see these functions, call them to fake trusted input, or replace them. Rust finds each function by name on its first call and keeps the protected function until the context closes. The runtime scripts of pages are strict, so a page function can't read them through `caller`. Debug builds of tests put the functions on the global object with `expose_hooks()` or `APPS_EXPOSE_HOOKS=1`.
 
-Preloads run only for bundled pages and files inside the app directory. HTML strings and external files receive no preload. A window with `webPreferences.preload` runs its chunk in the preload context after the preload scripts of the page. A page reaches its preload through the context bridge, and the preload reaches main through IPC.
+Preloads run only for bundled pages and files inside the app directory. HTML strings and external files receive no preload. A window with `webPreferences.preload` runs its chunk in the preload context after the preload scripts of the page. Package, HTML and window preloads share a module registry for the life of that document. A page reaches its preload through the context bridge, and the preload reaches main through IPC.
 
 The `features` array in `package.json` controls optional behavior. Each entry of `Feature` in [bundle.rs](../crates/runtime/src/bundle.rs) is off unless `package.json` turns it on.
 
@@ -149,6 +149,8 @@ The `features` array in `package.json` controls optional behavior. Each entry of
 | `media` | Enables `<video>`, and the audio formats of FFmpeg for `<audio>`. Without it, `<audio>` plays only WAV files |
 | `reactCompiler` | Enables the Oxc React compiler for app page modules |
 | `terminal` | Enables the `<terminal>` element and its sessions, which let preload scripts run programs |
+
+Main, headless Node and Node-enabled workers also trust `NODE_EXTRA_CA_CERTS` for fetch and WebSocket. Pages, page workers and preloads use system roots for these web APIs. Explicit Node TLS calls in a preload use Node trust settings.
 
 Without `localNetwork`, page fetch and WebSocket connections reject private addresses except loopback ports that the app itself serves. System web views use their own engine and security model.
 

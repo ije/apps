@@ -189,13 +189,7 @@ impl State {
     })
   }
 
-  pub(crate) fn call(
-    &mut self,
-    op: &str,
-    args: &Value,
-    renderer: bool,
-    main: bool,
-  ) -> Result<Value> {
+  pub(crate) fn call(&mut self, op: &str, args: &Value, role: crate::jsc::Role) -> Result<Value> {
     match op {
       "connect" => {
         ensure!(self.sockets.len() < 256, "Too many WebSockets");
@@ -212,7 +206,7 @@ impl State {
             .insert("sec-websocket-protocol", protocols.join(", ").parse()?);
         }
         if let Some(headers) = args[2].as_object() {
-          ensure!(!renderer, "Pages can't set WebSocket headers");
+          ensure!(role.has_node_apis(), "Pages can't set WebSocket headers");
           for (name, value) in headers {
             request.headers_mut().append(
               hyper::header::HeaderName::from_bytes(name.as_bytes())?,
@@ -225,12 +219,12 @@ impl State {
           let port = url
             .port_or_known_default()
             .context("Missing WebSocket port")?;
-          let stream = crate::web::connect(host, port, renderer).await?;
+          let stream = crate::web::connect(host, port, !role.has_node_apis()).await?;
           let stream: Box<dyn Io> = if url.scheme() == "wss" {
             let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
             crate::web::load_roots().await;
             Box::new(
-              TlsConnector::from(crate::web::tls(main))
+              TlsConnector::from(crate::web::tls(role.trusts_extra_web_roots()))
                 .connect(name, stream)
                 .await?,
             )

@@ -107,8 +107,22 @@ fn tls_server(cert: &str, key: &str, client: Option<&str>) -> u16 {
             _ => return,
           }
         }
-        let _ =
-          tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let head = String::from_utf8_lossy(&head);
+        if let Some((_, key)) = head
+          .lines()
+          .filter_map(|line| line.split_once(':'))
+          .find(|(name, _)| name.eq_ignore_ascii_case("Sec-WebSocket-Key"))
+        {
+          let accept =
+            tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.trim().as_bytes());
+          let _ = write!(
+            tls,
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+          );
+        } else {
+          let _ =
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
         tls.conn.send_close_notify();
         let _ = tls.flush();
       });
@@ -530,20 +544,25 @@ fn proxy_agents_can_rebuild_the_head() {
 }
 
 #[test]
-fn preload_fetch_does_not_trust_extra_certificates() {
+fn web_tls_roots_follow_the_context_role() {
   let extra = tls_server(EXTRA_CERT, EXTRA_KEY, None);
-  let source = format!("const extra={extra};")
+  let setup = format!("const extra={extra};")
+    + r#"
+    const connected=()=>new Promise(resolve=>{const ws=new WebSocket('wss://127.0.0.1:'+extra);ws.onopen=()=>{resolve(true);ws.close()};ws.onerror=()=>resolve(false)});
+  "#;
+  let source = setup.clone()
     + r#"
         const {assert,https}=__apps;
         assert.strictEqual(await new Promise((resolve,reject)=>https.get({host:'127.0.0.1',port:extra,agent:false},res=>{res.resume();res.on('end',()=>resolve('ok'));}).on('error',reject)),'ok');
         const failed=await fetch(`https://127.0.0.1:${extra}/`).then(()=>'trusted',error=>error.message);
         assert.match(failed,/UnknownIssuer/);
+        assert.strictEqual(await connected(),false);
     "#;
   run_as(Role::Preload(1), &source);
   run(
-    &(format!("const extra={extra};")
+    &(setup
       + r#"
-        const {assert}=__apps;assert.strictEqual((await fetch(`https://127.0.0.1:${extra}/`)).status,200);
+        const {assert}=__apps;assert.strictEqual(await connected(),true);assert.strictEqual((await fetch(`https://127.0.0.1:${extra}/`)).status,200);
     "#),
   );
 }

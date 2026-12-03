@@ -303,8 +303,7 @@ impl JsContext {
       role,
       sqlite: RefCell::default(),
       web: RefCell::new(crate::web::State::new(
-        matches!(role, Role::Renderer(_)),
-        role == Role::Main,
+        role,
         host.borrow().app.assets.clone(),
         super::worker::run,
       )),
@@ -347,15 +346,9 @@ impl JsContext {
     );
     let binding = Rc::new(binding);
     jsc::register(ctx, api.clone(), binding.clone());
-    let napi = if matches!(role, Role::Renderer(_)) {
-      None
-    } else {
-      Some(crate::node::napi::Root::new(
-        api.clone(),
-        ctx,
-        &host.borrow().store,
-      ))
-    };
+    let napi = role
+      .has_node_apis()
+      .then(|| crate::node::napi::Root::new(api.clone(), ctx, &host.borrow().store));
     let interrupt = match interrupt {
       Some(stop) => {
         unsafe extern "C" fn interrupted(_: Ptr, context: Ptr) -> bool {
@@ -396,10 +389,10 @@ impl JsContext {
       ("__appsFFINative", ffi_call),
       ("__appsIsProxy", jsc::context::is_proxy),
     ];
-    let count = if matches!(role, Role::Renderer(_)) {
-      2
-    } else {
+    let count = if role.has_node_apis() {
       natives.len()
+    } else {
+      2
     };
     engine.install(true, &natives[..count]);
     if devtools || matches!(role, Role::Renderer(_)) {
@@ -425,14 +418,15 @@ impl JsContext {
       .collect();
     engine.eval(
       &format!(
-        "globalThis.__appsRole={};globalThis.__appsDisabled={};",
+        "globalThis.__appsRole=[{},{}];globalThis.__appsDisabled={};",
         serde_json::to_string(&role)?,
+        role.has_node_apis(),
         serde_json::to_string(&disabled)?
       ),
       "apps:role",
     )?;
     engine.engine.api().attach_aot(ctx);
-    if !matches!(role, Role::Renderer(_)) {
+    if role.has_node_apis() {
       for (url, source) in runtime_sources(Runtime::Node) {
         engine.run(source(), url)?;
       }

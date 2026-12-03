@@ -2,7 +2,7 @@
 (() => {
   const internal = globalThis.__appsInternal;
   const native = globalThis.__appsNative, clock = globalThis.__appsNow, codec = globalThis.__appsEncoding, apply = Reflect.apply;
-  const role = globalThis.__appsRole, disabled = new Set(globalThis.__appsDisabled);
+  const [role, nodeRole] = globalThis.__appsRole, disabled = new Set(globalThis.__appsDisabled);
   delete globalThis.__appsNative;
   delete globalThis.__appsEncoding;
   delete globalThis.__appsRole;
@@ -48,7 +48,6 @@
   Object.defineProperty(internal, '__appsBridgeDeliver', { value: (...message) => { internal.__appsBridgeReceive(...message); internal.__appsBridgeDrain(); } });
   const inspector = globalThis.__appsInspect, { inspect, formatWithOptions } = inspector;
   delete globalThis.__appsInspect;
-  const nodeRole = !(typeof role === 'object' && 'renderer' in role);
   let group = '';
   // Open developer tools keep the logged values, to show their properties.
   const write = (level, text, args) => call('log', group ? text.replace(/^/gm, group) : text, level, args && globalThis.__appsLogged?.(args));
