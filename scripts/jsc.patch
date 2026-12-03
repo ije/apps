@@ -378,18 +378,19 @@ index f96eb07c459..023862c184b 100644
      auto typeCounts = vm.heap.objectTypeCounts();
      JSObject* objectTypeCounts = constructEmptyObject(globalObject);
 diff --git a/Source/JavaScriptCore/API/JSContextRef.cpp b/Source/JavaScriptCore/API/JSContextRef.cpp
-index b8e3b2619e2..5d9deeaa601 100644
+index b8e3b261..2bc91f4d 100644
 --- a/Source/JavaScriptCore/API/JSContextRef.cpp
 +++ b/Source/JavaScriptCore/API/JSContextRef.cpp
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,8 @@
  
  #include "APICast.h"
  #include "CallFrame.h"
 +#include "DeferredWorkTimer.h"
++#include "WaiterListManager.h"
  #include "InitializeThreading.h"
  #include "IntegrityInlines.h"
  #include "JSAPIGlobalObject.h"
-@@ -39,11 +40,14 @@
+@@ -39,11 +41,14 @@
  #include "JSObjectInlines.h"
  #include "StackVisitor.h"
  #include "StrongInlines.h"
@@ -404,10 +405,23 @@ index b8e3b2619e2..5d9deeaa601 100644
  #include "JSGlobalObjectInspectorController.h"
  #include "JSRemoteInspector.h"
  #endif
-@@ -85,6 +89,28 @@ void JSContextGroupRelease(JSContextGroupRef group)
+@@ -85,6 +90,41 @@ void JSContextGroupRelease(JSContextGroupRef group)
      vm.derefSuppressingSaferCPPChecking();
  }
  
++JSContextGroupRef JSContextGroupCreateWithAsyncWait()
++{
++    JSContextGroupRef group = JSContextGroupCreate();
++    toJS(group)->deferredWorkTimer->allowsAPIWait = true;
++    return group;
++}
++
++double JSContextGroupWaitDelay(JSContextGroupRef group)
++{
++    auto& queue = toJS(group)->deferredWorkTimer->apiWaitQueue;
++    return queue ? queue->delay() : -1;
++}
++
 +void JSContextGroupShrinkFootprint(JSContextGroupRef group)
 +{
 +    VM& vm = *toJS(group);
@@ -433,7 +447,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  static bool internalScriptTimeoutCallback(JSGlobalObject* globalObject, void* callbackPtr, void* callbackData)
  {
      JSShouldTerminateCallback callback = reinterpret_cast<JSShouldTerminateCallback>(callbackPtr);
-@@ -105,6 +131,30 @@ void JSContextGroupSetExecutionTimeLimit(JSContextGroupRef group, double limit,
+@@ -105,6 +145,32 @@ void JSContextGroupSetExecutionTimeLimit(JSContextGroupRef group, double limit,
          watchdog->setTimeLimit(Seconds { limit });
  }
  
@@ -452,6 +466,8 @@ index b8e3b2619e2..5d9deeaa601 100644
 +{
 +    VM& vm = *toJS(group);
 +    JSLockHolder locker(vm);
++    if (vm.deferredWorkTimer->apiWaitQueue)
++        vm.deferredWorkTimer->apiWaitQueue->runDue();
 +    if (vm.deferredWorkTimer->isScheduled()) {
 +        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 +        vm.deferredWorkTimer->doWork(vm);
@@ -464,7 +480,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  void JSContextGroupClearExecutionTimeLimit(JSContextGroupRef group)
  {
      VM& vm = *toJS(group);
-@@ -166,7 +216,7 @@ JSGlobalContextRef JSGlobalContextRetain(JSGlobalContextRef ctx)
+@@ -166,7 +232,7 @@ JSGlobalContextRef JSGlobalContextRetain(JSGlobalContextRef ctx)
  {
      JSGlobalObject* globalObject = toJS(ctx);
      VM& vm = globalObject->vm();
@@ -473,7 +489,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  
      gcProtect(globalObject);
      vm.refSuppressingSaferCPPChecking();
-@@ -177,7 +227,7 @@ void JSGlobalContextRelease(JSGlobalContextRef ctx)
+@@ -177,7 +243,7 @@ void JSGlobalContextRelease(JSGlobalContextRef ctx)
  {
      JSGlobalObject* globalObject = toJS(ctx);
      VM& vm = globalObject->vm();
@@ -482,7 +498,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  
      bool protectCountIsZero = vm.heap.unprotect(globalObject);
      if (protectCountIsZero)
-@@ -192,7 +242,7 @@ JSObjectRef JSContextGetGlobalObject(JSContextRef ctx)
+@@ -192,7 +258,7 @@ JSObjectRef JSContextGetGlobalObject(JSContextRef ctx)
          return nullptr;
      }
      JSGlobalObject* globalObject = toJS(ctx);
@@ -491,7 +507,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  
      return toRef(uncheckedDowncast<JSObject>(JSValue(globalObject).toThis(globalObject, ECMAMode::sloppy())));
  }
-@@ -214,7 +264,7 @@ JSGlobalContextRef JSContextGetGlobalContext(JSContextRef ctx)
+@@ -214,7 +280,7 @@ JSGlobalContextRef JSContextGetGlobalContext(JSContextRef ctx)
          return nullptr;
      }
      JSGlobalObject* globalObject = toJS(ctx);
@@ -500,7 +516,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  
      return toGlobalRef(globalObject);
  }
-@@ -227,6 +277,7 @@ JSStringRef JSGlobalContextCopyName(JSGlobalContextRef ctx)
+@@ -227,6 +293,7 @@ JSStringRef JSGlobalContextCopyName(JSGlobalContextRef ctx)
      }
  
      JSGlobalObject* globalObject = toJS(ctx);
@@ -508,7 +524,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  
      String name = globalObject->name();
      if (name.isNull())
-@@ -243,6 +294,7 @@ void JSGlobalContextSetName(JSGlobalContextRef ctx, JSStringRef name)
+@@ -243,6 +310,7 @@ void JSGlobalContextSetName(JSGlobalContextRef ctx, JSStringRef name)
      }
  
      JSGlobalObject* globalObject = toJS(ctx);
@@ -516,7 +532,7 @@ index b8e3b2619e2..5d9deeaa601 100644
      globalObject->setName(name ? name->string() : String());
  }
  
-@@ -274,6 +326,67 @@ void JSGlobalContextSetInspectable(JSGlobalContextRef ctx, bool inspectable)
+@@ -274,6 +342,67 @@ void JSGlobalContextSetInspectable(JSGlobalContextRef ctx, bool inspectable)
      globalObject->setInspectable(inspectable);
  }
  
@@ -584,7 +600,7 @@ index b8e3b2619e2..5d9deeaa601 100644
  void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef ctx, JSObjectRef function, JSValueRef* exception)
  {
      if (!ctx) {
-@@ -283,7 +396,7 @@ void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef ctx, JSObje
+@@ -283,7 +412,7 @@ void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef ctx, JSObje
  
      JSGlobalObject* globalObject = toJS(ctx);
      VM& vm = globalObject->vm();
@@ -594,10 +610,10 @@ index b8e3b2619e2..5d9deeaa601 100644
      JSObject* object = toJS(function);
      if (!object->isCallable()) {
 diff --git a/Source/JavaScriptCore/API/JSContextRefPrivate.h b/Source/JavaScriptCore/API/JSContextRefPrivate.h
-index c009bb5a2e5..cfb67b43475 100644
+index c009bb5a..97722d92 100644
 --- a/Source/JavaScriptCore/API/JSContextRefPrivate.h
 +++ b/Source/JavaScriptCore/API/JSContextRefPrivate.h
-@@ -69,6 +69,152 @@ JS_EXPORT JSStringRef JSContextCreateBacktrace(JSContextRef ctx, unsigned maxSta
+@@ -69,6 +69,156 @@ JS_EXPORT JSStringRef JSContextCreateBacktrace(JSContextRef ctx, unsigned maxSta
  typedef bool
  (*JSShouldTerminateCallback) (JSContextRef ctx, void* context);
  
@@ -607,6 +623,10 @@ index c009bb5a2e5..cfb67b43475 100644
 +@param group The JavaScript context group to shrink.
 +*/
 +JS_EXPORT void JSContextGroupShrinkFootprint(JSContextGroupRef group);
++
++JS_EXPORT JSContextGroupRef JSContextGroupCreateWithAsyncWait(void);
++// Read on the VM thread. A negative delay means no finite waiter deadline.
++JS_EXPORT double JSContextGroupWaitDelay(JSContextGroupRef group);
 +
 +/*!
 +@function
@@ -1427,11 +1447,49 @@ index 8efc3dcab2f..7fdee2ca1bc 100644
  }
  
  void AgentRegistry::append(UniqueRef<InspectorAgentBase>&& agent)
+diff --git a/Source/JavaScriptCore/runtime/AtomicsObject.cpp b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+index 5e4c4713..9bbc5824 100644
+--- a/Source/JavaScriptCore/runtime/AtomicsObject.cpp
++++ b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+@@ -25,6 +25,7 @@
+
+ #include "config.h"
+ #include "AtomicsObject.h"
++#include "DeferredWorkTimer.h"
+
+ #include "FrameTracers.h"
+ #include "JSCInlines.h"
+@@ -92,7 +93,7 @@ void AtomicsObject::finishCreation(VM& vm, JSGlobalObject* globalObject)
+
+     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("pause"_s, atomicsFuncPause, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, AtomicsPauseIntrinsic);
+
+-    if (vm.vmType == VM::VMType::Default)
++    if (vm.vmType == VM::VMType::Default || vm.deferredWorkTimer->allowsAPIWait)
+         JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("waitAsync"_s, atomicsFuncWaitAsync, static_cast<unsigned>(PropertyAttribute::DontEnum), 4, ImplementationVisibility::Public, AtomicsWaitAsyncIntrinsic);
+     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
+ }
 diff --git a/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp b/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
-index 1aded7422b2..aedb7fa845e 100644
+index 1aded742..81d657af 100644
 --- a/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
 +++ b/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
-@@ -98,6 +98,12 @@ void DeferredWorkTimer::doWork(VM& vm)
+@@ -25,6 +25,7 @@
+
+ #include "config.h"
+ #include "DeferredWorkTimer.h"
++#include "WaiterListManager.h"
+
+ #include "GlobalObjectMethodTable.h"
+ #include "JSGlobalObject.h"
+@@ -87,6 +88,8 @@ DeferredWorkTimer::DeferredWorkTimer(VM& vm)
+ {
+ }
+
++DeferredWorkTimer::~DeferredWorkTimer() = default;
++
+ void DeferredWorkTimer::doWork(VM& vm)
+ {
+     ASSERT(vm.currentThreadIsHoldingAPILock());
+@@ -98,6 +101,12 @@ void DeferredWorkTimer::doWork(VM& vm)
      SUPPRESS_UNCOUNTED_LAMBDA_CAPTURE auto stopRunLoopIfNecessary = makeScopeExit([&] {
          locker.assertIsHolding(m_taskLock);
          if (vm.hasPendingTerminationException()) {
@@ -1444,7 +1502,7 @@ index 1aded7422b2..aedb7fa845e 100644
              vm.setExecutionForbidden();
              if (m_shouldStopRunLoopWhenAllTicketsFinish)
                  RunLoop::currentSingleton().stop();
-@@ -245,10 +251,24 @@ bool DeferredWorkTimer::scheduleWorkSoonIfActive(const WeakTicket& weakTicket, T
+@@ -245,10 +254,24 @@ bool DeferredWorkTimer::scheduleWorkSoonIfActive(const WeakTicket& weakTicket, T
      Locker locker { m_taskLock };
      m_tasks.append(std::make_tuple(ticket.releaseNonNull(), WTF::move(task)));
      if (!isScheduled() && !m_currentlyRunningTask)
@@ -1470,7 +1528,7 @@ index 1aded7422b2..aedb7fa845e 100644
  // Since Ticket is ThreadSafeWeakPtr now, we should optimize the DeferredWorkTimer's
  // workflow, e.g. directly clear the Ticket from cancelPendingWork.
  // https://bugs.webkit.org/show_bug.cgi?id=276538
-@@ -288,7 +308,7 @@ void DeferredWorkTimer::cancelPendingWorkSafe(JSGlobalObject* globalObject)
+@@ -288,7 +311,7 @@ void DeferredWorkTimer::cancelPendingWorkSafe(JSGlobalObject* globalObject)
              cancelPendingWork(ticket.get());
      }
      if (!isScheduled() && !m_currentlyRunningTask)
@@ -1479,7 +1537,7 @@ index 1aded7422b2..aedb7fa845e 100644
  }
  
  void DeferredWorkTimer::cancelPendingWork(VM& vm)
-@@ -330,7 +350,7 @@ void DeferredWorkTimer::cancelPendingWork(VM& vm)
+@@ -330,7 +353,7 @@ void DeferredWorkTimer::cancelPendingWork(VM& vm)
      // we also need to remove the corresponding pending task. Since doWork handles all cases
      // for removal, we should let it handle that for consistency.
      if (needToFire && !isScheduled() && !m_currentlyRunningTask)
@@ -1488,7 +1546,7 @@ index 1aded7422b2..aedb7fa845e 100644
  }
  
  void DeferredWorkTimer::didResumeScriptExecutionOwner()
-@@ -338,7 +358,7 @@ void DeferredWorkTimer::didResumeScriptExecutionOwner()
+@@ -338,7 +361,7 @@ void DeferredWorkTimer::didResumeScriptExecutionOwner()
      ASSERT(!m_currentlyRunningTask);
      Locker locker { m_taskLock };
      if (!isScheduled() && m_tasks.size())
@@ -1498,15 +1556,31 @@ index 1aded7422b2..aedb7fa845e 100644
  
  bool DeferredWorkTimer::hasAnyPendingWork() const
 diff --git a/Source/JavaScriptCore/runtime/DeferredWorkTimer.h b/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
-index 7a808c5a5a6..9acb1d32dc1 100644
+index 7a808c5a..fdfb1708 100644
 --- a/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
 +++ b/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
-@@ -116,10 +116,16 @@ public:
+@@ -42,6 +42,8 @@ class JSCell;
+ class JSObject;
+ class JSGlobalObject;
+
++class APIWaitQueue;
++
+ class DeferredWorkTimer final : public JSRunLoopTimer {
+ public:
+     using Base = JSRunLoopTimer;
+@@ -116,15 +118,32 @@ public:
      WTF::Function<void(Ref<Ticket>&&, WorkType)> onAddPendingWork;
      WTF::Function<void(Ref<Ticket>&&, Task&&)> onScheduleWorkSoon;
      WTF::Function<void(Ticket&)> onCancelPendingWork;
 +
-+    // Without a run loop, the embedder gets this call on any thread when work is due, and runs the work with doWork() on the thread of the VM.
++    ~DeferredWorkTimer() final;
++    // The callback can run on any thread. The host must service the deadline on the VM thread.
++    void wakeEmbedder()
++    {
++        Locker locker { m_taskLock };
++        if (m_workDue)
++            m_workDue(m_workDueInfo);
++    }
 +    JS_EXPORT_PRIVATE void setWorkDueCallback(void (*)(void*), void*);
  private:
      JS_EXPORT_PRIVATE DeferredWorkTimer(VM&);
@@ -1518,6 +1592,15 @@ index 7a808c5a5a6..9acb1d32dc1 100644
      bool m_runTasks { true };
      bool m_shouldStopRunLoopWhenAllTicketsFinish { false };
      bool m_currentlyRunningTask { false };
+     Deque<std::tuple<Ref<Ticket>, Task>> m_tasks WTF_GUARDED_BY_LOCK(m_taskLock);
+     UncheckedKeyHashSet<Ref<Ticket>> m_pendingTickets;
++
++public:
++    bool allowsAPIWait { false };
++    std::unique_ptr<APIWaitQueue> apiWaitQueue;
+ };
+
+ // target() reads m_dependencies, which cancelAndClear() can free concurrently.
 diff --git a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
 index 110236ea101..bba5c6670c2 100644
 --- a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
@@ -1730,6 +1813,159 @@ index 8d0361de015..5cbfd80d166 100644
  };
  
  } // namespace JSC
+diff --git a/Source/JavaScriptCore/runtime/VM.cpp b/Source/JavaScriptCore/runtime/VM.cpp
+index 82c42074..a9ccc185 100644
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -743,8 +743,9 @@ VM::~VM()
+
+     Locker destructionLocker { s_destructionLock.read() };
+
+-    if (vmType == VMType::Default)
++    if (vmType == VMType::Default || deferredWorkTimer->apiWaitQueue)
+         WaiterListManager::singleton().unregister(this);
++    deferredWorkTimer->apiWaitQueue = nullptr;
+
+     Gigacage::removePrimitiveDisableCallback(primitiveGigacageDisabledCallback, this);
+     deferredWorkTimer->stopRunningTasks();
+diff --git a/Source/JavaScriptCore/runtime/WaiterListManager.cpp b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
+index a7317203..3491aba3 100644
+--- a/Source/JavaScriptCore/runtime/WaiterListManager.cpp
++++ b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
+@@ -46,6 +46,7 @@ namespace WaiterListsManagerInternal {
+ static constexpr bool verbose = false;
+ }
+
++WTF_MAKE_TZONE_ALLOCATED_IMPL(APIWaitQueue);
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(Waiter);
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(WaiterList);
+
+@@ -65,6 +66,29 @@ Waiter::Waiter(JSPromise* promise)
+
+ Waiter::~Waiter() = default;
+
++double APIWaitQueue::delay()
++{
++    Locker locker { m_lock };
++    return m_timers.empty() ? -1 : std::max(0., (m_timers.begin()->first - MonotonicTime::now()).milliseconds());
++}
++
++void APIWaitQueue::runDue()
++{
++    while (true) {
++        void* address;
++        RefPtr<Waiter> waiter;
++        {
++            Locker locker { m_lock };
++            if (m_timers.empty() || m_timers.begin()->first > MonotonicTime::now())
++                return;
++            address = m_timers.begin()->second.first;
++            waiter = m_timers.begin()->second.second.ptr();
++        }
++        // Release the queue lock before the waiter-list lock. Notification takes those locks in the opposite order.
++        WaiterListManager::singleton().timeoutAsyncWaiter(address, waiter.releaseNonNull());
++    }
++}
++
+ void Waiter::setParkedList(RefPtr<WaiterList>&& list)
+ {
+     ASSERT(!m_isAsync);
+@@ -206,7 +230,22 @@ JSValue WaiterListManager::waitAsyncImpl(JSGlobalObject* globalObject, VM& vm, V
+             Ref<Waiter> waiter = adoptRef(*new Waiter(promise));
+             list->addLast(listLocker, waiter);
+
+-            if (timeout != Seconds::infinity()) {
++            if (vm.deferredWorkTimer->allowsAPIWait) {
++                auto& queue = vm.deferredWorkTimer->apiWaitQueue;
++                if (!queue)
++                    queue = makeUnique<APIWaitQueue>();
++                if (timeout != Seconds::infinity()) {
++                    bool first;
++                    {
++                        Locker locker { queue->m_lock };
++                        auto it = queue->m_timers.emplace(MonotonicTime::now() + timeout, std::make_pair(static_cast<void*>(ptr), waiter.copyRef()));
++                        waiter->m_apiTimer = it;
++                        first = it == queue->m_timers.begin();
++                    }
++                    if (first)
++                        vm.deferredWorkTimer->wakeEmbedder();
++                }
++            } else if (timeout != Seconds::infinity()) {
+                 Ref<RunLoop::DispatchTimer> timer = RunLoop::currentSingleton().scheduleTimer(timeout, [this, ptr, waiter = waiter.copyRef()]() mutable {
+                     timeoutAsyncWaiter(ptr, WTF::move(waiter));
+                 });
+diff --git a/Source/JavaScriptCore/runtime/WaiterListManager.h b/Source/JavaScriptCore/runtime/WaiterListManager.h
+index 8926ad03..abcce0f7 100644
+--- a/Source/JavaScriptCore/runtime/WaiterListManager.h
++++ b/Source/JavaScriptCore/runtime/WaiterListManager.h
+@@ -25,6 +25,7 @@
+ #pragma once
+
+ #include "DeferredWorkTimer.h"
++#include <map>
+ #include "JSPromise.h"
+ #include <wtf/Condition.h>
+ #include <wtf/HashMap.h>
+@@ -38,6 +39,21 @@ enum class AtomicsWaitType : uint8_t { Sync, Async };
+ enum class AtomicsWaitValidation : uint8_t { Pass, Fail };
+
+ class WaiterList;
++class Waiter;
++
++class APIWaitQueue {
++    WTF_MAKE_TZONE_ALLOCATED(APIWaitQueue);
++public:
++    using Timers = std::multimap<MonotonicTime, std::pair<void*, Ref<Waiter>>>;
++    double delay();
++    void runDue();
++
++private:
++    friend class Waiter;
++    friend class WaiterListManager;
++    Lock m_lock;
++    Timers m_timers WTF_GUARDED_BY_LOCK(m_lock);
++};
+
+ class Waiter final : public WTF::BasicRawSentinelNode<Waiter>, public ThreadSafeRefCounted<Waiter> {
+     WTF_MAKE_TZONE_ALLOCATED(Waiter);
+@@ -95,12 +111,19 @@ public:
+
+     bool hasTimer(const AbstractLocker&)
+     {
+-        return !!m_timer;
++        return m_apiTimer.has_value() || !!m_timer;
+     }
+
+     void clearTimer(const AbstractLocker&)
+     {
+         ASSERT(m_isAsync);
++        if (m_apiTimer) {
++            auto& queue = *m_vm->deferredWorkTimer->apiWaitQueue;
++            Locker locker { queue.m_lock };
++            queue.m_timers.erase(*m_apiTimer);
++            m_apiTimer.reset();
++            return;
++        }
+         // If the timeout for AsyncWaiter is infinity, we won't dispatch any timer.
+         if (!m_timer)
+             return;
+@@ -124,6 +147,8 @@ private:
+     // is added to any list, so readers acquiring list->lock always see the completed write.
+     JSGlobalObject* m_globalObject { nullptr };
+     ThreadSafeWeakPtr<DeferredWorkTimer::Ticket> m_ticket { nullptr };
++    friend class WaiterListManager;
++    std::optional<APIWaitQueue::Timers::iterator> m_apiTimer;
+     RefPtr<RunLoop::DispatchTimer> m_timer { nullptr };
+     Condition m_condition;
+     // Sync waiter only: the list it is parked on, for notifyOfTerminationRequest() to lock.
+@@ -217,6 +242,7 @@ private:
+ class WaiterListManager {
+     WTF_MAKE_TZONE_ALLOCATED(WaiterListManager);
+ public:
++    friend class APIWaitQueue;
+     static WaiterListManager& singleton();
+
+     enum class WaitSyncResult : int32_t {
 diff --git a/Source/cmake/OptionsJSCOnly.cmake b/Source/cmake/OptionsJSCOnly.cmake
 index 236626fbf25..4ef33ef89f3 100644
 --- a/Source/cmake/OptionsJSCOnly.cmake

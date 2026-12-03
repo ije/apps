@@ -2310,6 +2310,76 @@ fn worker_messages_ports_and_listener_errors() {
 }
 
 #[test]
+fn async_atomic_waits_use_the_host_deadline() {
+  let engine = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+  engine.eval(
+    "globalThis.cells = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(cells, 0, 0, 60000);",
+    "atomics",
+  ).unwrap();
+  assert!((30_000..=60_000).contains(&engine.tick().unwrap()));
+  {
+    let other = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+    assert_eq!(other.tick().unwrap(), -1);
+    other
+      .eval(
+        "Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000)",
+        "atomics",
+      )
+      .unwrap();
+  }
+  engine
+    .eval("Atomics.waitAsync(cells, 0, 0, 10000)", "atomics")
+    .unwrap();
+  assert!((1..=10_000).contains(&engine.tick().unwrap()));
+  assert_eq!(
+    engine.eval("Atomics.notify(cells, 0)", "atomics").unwrap(),
+    "2"
+  );
+  assert_eq!(engine.tick().unwrap(), -1);
+}
+
+#[test]
+fn async_atomic_waits_resolve_on_timeout_and_worker_notification() {
+  run(
+    r#"
+    const {assert, worker_threads: {Worker}} = __apps;
+    for (const [Type, zero, one] of [[Int32Array, 0, 1], [BigInt64Array, 0n, 1n]]) {
+      const cells = new Type(new SharedArrayBuffer(16), 8);
+      assert.deepStrictEqual(Atomics.waitAsync(cells, 0, one), {async: false, value: 'not-equal'});
+      assert.deepStrictEqual(Atomics.waitAsync(cells, 0, zero, 0), {async: false, value: 'timed-out'});
+      const finite = Atomics.waitAsync(cells, 0, zero, 10);
+      assert.strictEqual(finite.async, true);
+      assert.strictEqual(await finite.value, 'timed-out');
+      assert.strictEqual(Atomics.notify(cells, 0), 0);
+
+      const first = Atomics.waitAsync(cells, 0, zero, 60000);
+      const second = Atomics.waitAsync(cells, 0, zero);
+      const worker = new Worker(`
+        const {parentPort, workerData} = require('node:worker_threads');
+        parentPort.postMessage(Atomics.notify(workerData, 0, 1));
+      `, {eval: true, workerData: cells});
+      assert.strictEqual(await new Promise(resolve => worker.once('message', resolve)), 1);
+      assert.strictEqual(await first.value, 'ok');
+      assert.strictEqual(Atomics.notify(cells, 0), 1);
+      assert.strictEqual(await second.value, 'ok');
+    }
+    const cells = new Int32Array(new SharedArrayBuffer(4));
+    const waiting = new Worker(`
+      const {parentPort, workerData} = require('node:worker_threads');
+      Atomics.waitAsync(workerData, 0, 0);
+      Atomics.waitAsync(workerData, 0, 0, 60000);
+      parentPort.postMessage('armed');
+    `, {eval: true, workerData: cells});
+    assert.deepStrictEqual(await Promise.all([
+      new Promise(resolve => waiting.once('message', resolve)),
+      new Promise(resolve => waiting.once('exit', resolve)),
+    ]), ['armed', 0]);
+    assert.strictEqual(Atomics.notify(cells, 0), 0);
+  "#,
+  );
+}
+
+#[test]
 fn workers_share_and_move_memory() {
   run(
     r#"

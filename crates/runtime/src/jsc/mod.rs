@@ -182,6 +182,7 @@ pub struct JavaScriptCore {
   terminate: unsafe extern "C" fn(Ptr),
   set_deferred: unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
   run_deferred: unsafe extern "C" fn(Ptr) -> bool,
+  wait_delay: unsafe extern "C" fn(Ptr) -> f64,
   deferred_waker: std::cell::OnceCell<Box<Waker>>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
@@ -398,7 +399,7 @@ impl JavaScriptCore {
           .with_context(|| format!("Cannot load Bun JavaScriptCore from {}", path.display()))?;
         // The newest function of jsc.patch.
         ensure!(
-          unsafe { library.get::<Ptr>(b"JSContextGroupRunDeferredWork\0") }.is_ok(),
+          unsafe { library.get::<Ptr>(b"JSContextGroupCreateWithAsyncWait\0") }.is_ok(),
           "{} is older than this runtime. Run bash scripts/build-jsc.sh",
           path.display()
         );
@@ -422,7 +423,8 @@ impl JavaScriptCore {
       })
     });
     unsafe {
-      let group_create: unsafe extern "C" fn() -> Ptr = *library.get(b"JSContextGroupCreate\0")?;
+      let group_create: unsafe extern "C" fn() -> Ptr =
+        *library.get(b"JSContextGroupCreateWithAsyncWait\0")?;
       // Set JSC options before the first group and before other threads start. Only then is set_var
       // sound.
       // JSC reads the environment of the C runtime, which `std::env` doesn't change on Windows.
@@ -476,6 +478,7 @@ impl JavaScriptCore {
         terminate: *library.get(b"JSContextGroupTerminate\0")?,
         set_deferred: *library.get(b"JSContextGroupSetDeferredWorkCallback\0")?,
         run_deferred: *library.get(b"JSContextGroupRunDeferredWork\0")?,
+        wait_delay: *library.get(b"JSContextGroupWaitDelay\0")?,
         deferred_waker: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
@@ -697,6 +700,15 @@ impl JavaScriptCore {
     Terminator(self.group as usize, self.terminate)
   }
 
+  pub(crate) fn next_delay(&self, delay: i64) -> i64 {
+    let wait = unsafe { (self.wait_delay)(self.group) };
+    if wait < 0. {
+      return delay;
+    }
+    let wait = wait.ceil().min(i32::MAX as f64) as i64;
+    if delay < 0 { wait } else { delay.min(wait) }
+  }
+
   fn quiet_deadline(&self) -> std::time::Instant {
     self.quiet.get() + std::time::Duration::from_secs(if self.burst.get() { 5 } else { 30 })
   }
@@ -733,6 +745,7 @@ impl JavaScriptCore {
     let shrink = self
       .shrink_at()
       .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+    let delay = self.next_delay(delay);
     (delay >= 0)
       .then(|| std::time::Duration::from_millis(delay as u64))
       .into_iter()

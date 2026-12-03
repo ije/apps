@@ -125,6 +125,10 @@ setTimeout(async () => {
         assert.equal(asset.exports.run(10000), 50005000);
         assert.equal((await WebAssembly.instantiate(await (await fetch(wasmURL)).arrayBuffer())).instance.exports.run(100), 5050);
         assert.equal((await WebAssembly.instantiate(bytes)).instance.exports.sum(100), 5050);
+        const cells = new Int32Array(new SharedArrayBuffer(4));
+        const wait = Atomics.waitAsync(cells, 0, 0, 10);
+        assert.equal(wait.async, true);
+        assert.equal(await wait.value, 'timed-out');
         let released = 0;
         const registry = new FinalizationRegistry(() => released++);
         for (let round = 0; released < 1000 && round < 500; round++) {

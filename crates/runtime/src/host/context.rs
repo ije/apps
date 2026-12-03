@@ -621,11 +621,12 @@ impl JsContext {
         .inspect_err(|error| self.log("apps:tick", &error.to_string()))?;
       if delay != -2. {
         // Delays can be fractional, so round up or the loop wakes before the timer is due.
-        return Ok(Some(if delay.is_finite() {
+        let delay = if delay.is_finite() {
           delay.ceil() as i64
         } else {
           -1
-        }));
+        };
+        return Ok(Some(self.engine.api().next_delay(delay)));
       }
       if renderer::work_waiting() {
         break;

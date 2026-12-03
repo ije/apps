@@ -36,13 +36,19 @@ using namespace JSC;
 
 static void initializeAOT()
 {
+    static std::once_flag once;
+    std::call_once(once, [] {
 #if OS(LINUX) && !APPS_JSC_AOT_RUNTIME
-    // The CLI also runs libJavaScriptCore. Engines that share the default signal deadlock when they suspend threads.
-    JSConfigureSignalForGC(SIGUSR2);
+        // The CLI also runs libJavaScriptCore. Engines that share the default signal deadlock when they suspend threads.
+        JSConfigureSignalForGC(SIGUSR2);
+#elif OS(DARWIN) && APPS_JSC_AOT_RUNTIME
+        // AOT removes the JIT by design. Without a host policy JSC treats that as a restriction on shared memory.
+        if (Options::machExceptionHandlerSandboxPolicy == Options::SandboxPolicy::Unknown)
+            Options::machExceptionHandlerSandboxPolicy = Options::SandboxPolicy::Allow;
 #endif
-    initialize();
-    static std::once_flag helpers;
-    std::call_once(helpers, [] { AOT::BuiltinBindings::bindNativeHelpersOfEngine(); });
+        initialize();
+        AOT::BuiltinBindings::bindNativeHelpersOfEngine();
+    });
 }
 
 static JSValue requireSpecifier(JSGlobalObject* global, JSObject*, JSValue specifier)
