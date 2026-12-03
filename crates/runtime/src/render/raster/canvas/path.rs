@@ -1,7 +1,7 @@
 use super::super::svg::svg_tree;
 use tiny_skia as skia;
 
-// The codes and argument counts must match `CanvasRenderingContext2D` and `Path2D` in `dom.js`.
+// The codes and argument counts must match `CanvasRenderingContext2D` and `Path2D` in `dom/canvas-2d.js`.
 pub(super) const ARGS: [usize; 45] = [
   0, 0, 6, 6, 1, 1, 1, 1, 1, 1, 1, 0, 0, 2, 2, 4, 6, 4, 1, 0, 1, 4, 4, 4, 4, 11, 5, 4, 6, 8, 5, 12,
   1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 4, 1,

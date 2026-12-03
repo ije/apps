@@ -376,7 +376,7 @@ pub(super) fn client(
   let bars = (state.geometry.scroll.get(&id)).map_or([0.; 4], |handle| {
     crate::render::paint::scrollbar::room(style, computed.extras(id), units, handle, true)
   });
-  // Warning: `dom.js` takes the band from the client height for the scroll height.
+  // Warning: `dom/geometry.js` takes the band from the client height for the scroll height.
   let band = crate::render::layout::size::band(doc, &computed, id).unwrap_or(0.);
   // Like offsetWidth, client sizes ignore transforms, so a transformed box takes its layout size,
   // and the shift from its bounds to its own untransformed corner.

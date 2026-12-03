@@ -56,7 +56,7 @@ pub(super) fn ranged(node: &crate::dom::Node) -> bool {
       || node.attrs.contains_key("max"))
 }
 
-// Match `disabled` in dom.js: a disabled fieldset disables the controls in it, except in its first legend,
+// Match `disabled` in dom/activation.js: a disabled fieldset disables the controls in it, except in its first legend,
 // and a disabled optgroup its options.
 pub(super) fn disabled(doc: &Document, id: usize, memo: &mut SelectorCache) -> bool {
   let tag = doc.nodes[id].tag.as_str();
@@ -86,7 +86,7 @@ pub(super) fn disabled(doc: &Document, id: usize, memo: &mut SelectorCache) -> b
   false
 }
 
-// Match the `submit` type of buttons in dom.js.
+// Match the `submit` type of buttons in dom/forms.js.
 pub(super) fn submits(node: &crate::dom::Node) -> bool {
   let kind = node.attrs.get("type").map_or("", String::as_str);
   match node.tag.as_str() {
@@ -109,7 +109,7 @@ fn submittable(node: &crate::dom::Node) -> bool {
   ) || node.state & crate::dom::FORM_ASSOCIATED != 0
 }
 
-// Match `candidate` in dom.js, which also sets the validity bit.
+// Match `candidate` in dom/forms.js, which also sets the validity bit.
 fn validated(doc: &Document, id: usize, memo: &mut SelectorCache) -> bool {
   memo.depend(id, 0);
   memo.depend(id, 1);
@@ -131,7 +131,7 @@ fn validated(doc: &Document, id: usize, memo: &mut SelectorCache) -> bool {
     && !disabled(doc, id, memo)
 }
 
-// Match `formOf` in dom.js.
+// Match `formOf` in dom/forms.js.
 fn form_of(doc: &Document, id: usize, memo: &mut SelectorCache) -> Option<usize> {
   memo.depend(id, 0);
   if doc.nodes[id].attrs.contains_key("form") {

@@ -281,7 +281,7 @@ impl PageState {
     }
   }
 
-  // Applies a batch of tree changes from dom.js. Returns whether the page changed, and the errors.
+  // Applies a batch of tree changes from dom/host.js. Returns whether the page changed, and the errors.
   pub(crate) fn batch(
     &mut self,
     doc: &mut Document,

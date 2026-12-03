@@ -156,7 +156,7 @@ Without `localNetwork`, page fetch and WebSocket connections reject private addr
 
 The custom page pipeline has four stages:
 
-1. [DOM](../crates/runtime/src/dom) stores nodes, attributes, text, state, and revision counters. JavaScript wrappers in [dom.js](../crates/runtime/js/dom.js) expose these nodes to page code.
+1. [DOM](../crates/runtime/src/dom) stores nodes, attributes, text, state, and revision counters. JavaScript wrappers in [js/dom](../crates/runtime/js/dom) expose these nodes to page code. The [runtime build script](../crates/runtime/build.rs) joins the files in initialization order and packs them as one `apps:dom` script.
 2. [Style](../crates/runtime/src/style) matches selectors and computes the cascade, inheritance, custom properties, animations, and Tailwind utilities.
 3. [Render](../crates/runtime/src/render) converts styled DOM nodes into renderer nodes, text, controls, images, and effects.
 4. [Renderer](../crates/renderer/src) retains the box tree, lays out boxes, shapes text, and submits GPU commands.
@@ -237,7 +237,7 @@ After prepaint, [anchor.rs](../crates/runtime/src/render/frame/anchor.rs) finds 
 
 ### View transitions
 
-[transition.rs](../crates/runtime/src/render/transition.rs) and `dom.js` run same-document view transitions. The pseudo-elements are nodes under the root that dom.js doesn't link, so page APIs don't find them. The `::view-transition` node is in the top layer. Each node takes the rules that its kind matched on the root, and the styles of the transition, like its size and the start of its group animation, from attributes named like the properties, as hints. The frame after `startViewTransition()` reads the old state: the page and each named element paint into layers that the window shows and that are read back, and the layer of the page leaves out the named elements. Frames draw nothing while the update callback runs. Then the page and its named elements draw only into such layers, which are read back when they change, and the image pseudo-elements show them as images. Pages without a transition skip all of this.
+[transition.rs](../crates/runtime/src/render/transition.rs) and [view-transition.js](../crates/runtime/js/dom/view-transition.js) run same-document view transitions. The pseudo-elements are nodes under the root that the DOM tree doesn't link, so page APIs don't find them. The `::view-transition` node is in the top layer. Each node takes the rules that its kind matched on the root, and the styles of the transition, like its size and the start of its group animation, from attributes named like the properties, as hints. The frame after `startViewTransition()` reads the old state: the page and each named element paint into layers that the window shows and that are read back, and the layer of the page leaves out the named elements. Frames draw nothing while the update callback runs. Then the page and its named elements draw only into such layers, which are read back when they change, and the image pseudo-elements show them as images. Pages without a transition skip all of this.
 
 ### Floats, columns and text masks
 

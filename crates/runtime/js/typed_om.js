@@ -1,5 +1,5 @@
 'use strict';
-// CSS Typed OM. dom.js makes the globals lazy, so `make` runs only when a page first uses them.
+// CSS Typed OM. dom/fonts-and-viewport.js makes the globals lazy, so `make` runs only when a page first uses them.
 globalThis.__appsTypedOM = {
   names: 'CSSStyleValue CSSNumericValue CSSUnitValue CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSNumericArray CSSKeywordValue CSSUnparsedValue CSSVariableReferenceValue CSSImageValue CSSPositionValue CSSTransformValue CSSTransformComponent CSSTranslate CSSRotate CSSScale CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent StylePropertyMapReadOnly StylePropertyMap',
   // The unit functions of `CSS`, by base type: number, percent, length, angle, time, frequency, resolution, flex.

@@ -153,7 +153,7 @@ impl Host {
     }
   }
 
-  // Only dom.batch and dom.html can change page trees: dom.js mirrors them for reads.
+  // Only dom.batch and dom.html can change page trees: dom/host.js mirrors them for reads.
   pub(crate) fn batch(&mut self, id: u64, codes: &[u8], text: &str) -> Result<Value> {
     let mut store = self.store.try_borrow_mut().context("Host is busy")?;
     let page = store.pages.get_mut(&id).context("Window is closed")?;
