@@ -379,7 +379,7 @@ fn rebuilt_scenes_redraw_only_what_changed_like_a_full_frame() {
       scene.clear();
       build(&mut scene, step);
       scene.diff(Some(&[]));
-      let committed = renderer.committed;
+      let committed = renderer.atlas.pages.borrow().committed;
       renderer.draw(&scene, false);
       scene.drawn();
       if step.name == "part of a shadowed layer" {
@@ -393,7 +393,7 @@ fn rebuilt_scenes_redraw_only_what_changed_like_a_full_frame() {
           "the layer draws whole: {blurred}"
         );
       }
-      let drawn = (renderer.committed != committed).then(|| {
+      let drawn = (renderer.atlas.pages.borrow().committed != committed).then(|| {
         let frame = &renderer.frame;
         (frame.damage().to_vec(), frame.instances.len())
       });

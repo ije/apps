@@ -574,7 +574,7 @@ impl Window {
     }
     self.quiet.set(None);
     // wgpu orders the writes to freed tiles after the frames that read them.
-    self.atlas.release(scene.texels(), || {});
+    self.atlas.release(scene.texels());
     if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
       renderer.release();
     }

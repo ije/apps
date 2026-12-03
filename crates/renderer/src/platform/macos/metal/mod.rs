@@ -166,8 +166,6 @@ pub(crate) struct Renderer {
   waits: u8,
   caret: Option<(Retained<CALayer>, Rect<f32>, Color, std::time::Instant)>,
   restacked: bool,
-  committed: u64,
-  completed: Arc<AtomicU64>,
   snapshots: Vec<crate::Snapshot>,
   // Copies of the snapshot layers of the last frame that read them, for the next one with the same sizes.
   shot_copies: Vec<Texture>,
@@ -390,6 +388,8 @@ impl Renderer {
     let shared = device.supportsFamily(MTLGPUFamily::Apple1);
     let queue = device.newCommandQueue().context("no Metal command queue")?;
     let pages = Pages {
+      committed: 0,
+      completed: Arc::default(),
       device: device.clone(),
       shared,
       pages: Default::default(),
@@ -425,8 +425,6 @@ impl Renderer {
       waits: 0,
       caret: None,
       restacked: false,
-      committed: 0,
-      completed: Arc::default(),
       snapshots: Vec::new(),
       shot_copies: Vec::new(),
       last: None,
@@ -499,20 +497,12 @@ impl Renderer {
   // Free only retired tiles here. Keep buffers, textures and spare pages until release to avoid churn
   // between frame bursts.
   pub fn trim(&mut self) {
-    if self.completed.load(Ordering::Acquire) == self.committed {
-      self.atlas.free_retired(|| {});
-    }
+    self.atlas.free_retired();
   }
 
   pub fn release(&mut self, scene: &crate::Scene) {
     self.shot_copies.clear();
-    // An empty command buffer waits for earlier frames on the same queue.
-    self.atlas.release(scene.texels(), || {
-      if let Some(commands) = self.queue.commandBuffer() {
-        commands.commit();
-        commands.waitUntilCompleted();
-      }
-    });
+    self.atlas.release(scene.texels());
     self.frame.clear_pool(&mut self.pool);
     self.forget_frames();
     BUFFERS.with(|buffers| buffers.borrow_mut().reset(MIN_INSTANCE_BUFFER));
@@ -993,8 +983,9 @@ impl Renderer {
     // Metal completes on its own thread, while the buffers belong to the drawing thread.
     let done = Cell::new(instances.map(super::Sendable::new));
     let thread = crate::platform::app_thread();
-    self.committed += 1;
-    let (frame, completed) = (self.committed, self.completed.clone());
+    let mut pages = self.atlas.pages.borrow_mut();
+    pages.committed += 1;
+    let (frame, completed) = (pages.committed, pages.completed.clone());
     let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
       completed.fetch_max(frame, Ordering::Release);
       if let Some(buffer) = done.take() {
@@ -1360,6 +1351,8 @@ fn metal_layer(
 }
 
 pub(crate) struct Pages {
+  committed: u64,
+  completed: Arc<AtomicU64>,
   device: Device,
   shared: bool,
   // Indexed by `PageKind`.
@@ -1377,6 +1370,10 @@ impl Pages {
 // Mask pages keep coverage in red, which all backends sample alike.
 
 impl PageStore for Pages {
+  fn submissions(&self) -> (u64, u64) {
+    (self.committed, self.completed.load(Ordering::Acquire))
+  }
+
   fn insert(
     &mut self,
     kind: PageKind,

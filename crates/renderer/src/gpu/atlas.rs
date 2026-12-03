@@ -7,14 +7,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
   borrow::Cow,
   cell::{Cell, RefCell},
+  collections::VecDeque,
   mem,
 };
 
 const MAX_GLYPH_PIXELS: usize = 4 << 20;
 const MAX_AGE: u32 = 60;
-// Keep retired tiles until in-flight frames finish. Increase this delay if a window uses more than 3
-// drawables.
-const IN_FLIGHT: u32 = 2;
+const PENDING_SUBMISSION: u64 = u64::MAX;
 const MIN_TEXTURE_SIDE: i32 = 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -59,6 +58,10 @@ pub(crate) trait PageStore {
     size: Size<i32>,
     surface: &std::sync::Arc<dyn crate::Surface>,
   ) -> Result<(usize, Rect<i32>, u32)>;
+  // Queue-ordered texture writes can reuse space after submission. CPU writes must wait for completion.
+  fn submissions(&self) -> (u64, u64) {
+    (0, 0)
+  }
   fn remove(&mut self, tile: Tile);
   fn max_side(&self) -> i32;
   // Drops the spare empty pages.
@@ -79,7 +82,7 @@ type Freed = FxHashMap<(bool, u32), (Rect<i32>, u32)>;
 
 pub(crate) struct Atlas<B> {
   tiles: RefCell<FxHashMap<TileKey, Entry>>,
-  retired: RefCell<Vec<(u32, Tile)>>,
+  retired: RefCell<VecDeque<(u64, Tile)>>,
   frame: Cell<u32>,
   glyph_pixels: Cell<usize>,
   swept: Cell<u32>,
@@ -243,7 +246,10 @@ impl<B: PageStore> Atlas<B> {
       tile: Some(tile), ..
     }) = self.tiles.borrow_mut().remove(key)
     {
-      self.retired.borrow_mut().push((self.frame.get(), tile));
+      self
+        .retired
+        .borrow_mut()
+        .push_back((PENDING_SUBMISSION, tile));
       (self.removed.borrow_mut()).push((
         matches!(tile.kind, PageKind::Color),
         tile.page,
@@ -255,17 +261,7 @@ impl<B: PageStore> Atlas<B> {
   // `read` holds the tiles that the scene of this frame reads, which the next paint copies spans from.
   pub fn finish_frame(&self, read: impl IntoIterator<Item = (bool, u32, Rect<f32>)>) {
     let frame = self.frame.replace(self.frame.get().wrapping_add(1));
-    let mut retired = self.retired.borrow_mut();
-    if !retired.is_empty() {
-      let mut pages = self.pages.borrow_mut();
-      retired.retain(|(removed, tile)| {
-        let keep = frame.wrapping_sub(*removed) < IN_FLIGHT;
-        if !keep {
-          self.free(&mut pages, *tile);
-        }
-        keep
-      });
-    }
+    self.free_retired();
     // Freed places matter while the window or cached layers can still show their old pixels.
     let mut freed = self.freed.borrow_mut();
     if !freed.is_empty() {
@@ -301,6 +297,7 @@ impl<B: PageStore> Atlas<B> {
         unread.remove(&(color, page, texels.origin.map(|value| value as i32)));
       }
     }
+    let mut retired = self.retired.borrow_mut();
     tiles.retain(|key, entry| {
       if !old(key, entry) {
         return true;
@@ -313,33 +310,34 @@ impl<B: PageStore> Atlas<B> {
         return true;
       }
       glyph_pixels -= pixels(&tile);
-      retired.push((frame, tile));
+      retired.push_back((PENDING_SUBMISSION, tile));
       false
     });
     self.glyph_pixels.set(glyph_pixels);
   }
 
-  pub fn free_retired(&self, wait: impl FnOnce()) {
+  pub fn free_retired(&self) {
     let mut retired = self.retired.borrow_mut();
     if retired.is_empty() {
       return;
     }
-    wait();
     let mut pages = self.pages.borrow_mut();
-    for (_, tile) in retired.drain(..) {
+    let (submitted, complete) = pages.submissions();
+    for (serial, _) in retired
+      .iter_mut()
+      .rev()
+      .take_while(|entry| entry.0 == PENDING_SUBMISSION)
+    {
+      *serial = submitted;
+    }
+    while let Some((_, tile)) = retired.pop_front_if(|entry| entry.0 <= complete) {
       self.free(&mut pages, tile);
     }
   }
 
-  // Gives back the images that the last frames didn't draw, the retired tiles and the spare pages, for an
-  // idle window. `wait` returns when the GPU no longer reads retired tiles.
-  pub fn release(
-    &self,
-    read: impl IntoIterator<Item = (bool, u32, Rect<f32>)>,
-    wait: impl FnOnce(),
-  ) {
+  pub fn release(&self, read: impl IntoIterator<Item = (bool, u32, Rect<f32>)>) {
     self.release_images(read);
-    self.free_retired(wait);
+    self.free_retired();
     self.pages.borrow_mut().trim();
   }
 
@@ -374,7 +372,7 @@ impl<B: PageStore> Atlas<B> {
       if !unread.contains(&(tile.page, tile.rect)) {
         return true;
       }
-      retired.push((frame, tile));
+      retired.push_back((PENDING_SUBMISSION, tile));
       false
     });
   }
@@ -539,6 +537,7 @@ mod tests {
     list: PageList<Size<i32>>,
     made: usize,
     freed: Vec<Tile>,
+    submissions: (u64, u64),
   }
 
   fn raster(width: i32, height: i32) -> Option<Raster<Cow<'static, [u8]>>> {
@@ -548,6 +547,10 @@ mod tests {
   }
 
   impl PageStore for Fake {
+    fn submissions(&self) -> (u64, u64) {
+      self.submissions
+    }
+
     fn insert(
       &mut self,
       _: PageKind,
@@ -627,7 +630,7 @@ mod tests {
     atlas.finish_frame([]);
     let shown = insert(2);
     atlas.finish_frame([]);
-    atlas.release([], || {});
+    atlas.release([]);
     {
       let freed = &atlas.pages.borrow().freed;
       assert_eq!(freed.len(), 1);
@@ -636,11 +639,27 @@ mod tests {
     assert!(atlas.tiles.borrow().get(&TileKey::Image(1)).is_none());
     let page = shown.page as usize;
     atlas.remove(&TileKey::Image(2));
-    atlas.release([], || {});
+    atlas.release([]);
     assert!(
       atlas.pages.borrow().list.pages[page].is_none(),
       "the spare empty page goes"
     );
+  }
+
+  #[test]
+  fn skipped_draws_do_not_complete_a_submission() {
+    let atlas = Atlas::new(Fake::default());
+    atlas.get_or_insert_with(&TileKey::Image(1), &mut || Ok(raster(8, 8)));
+    atlas.remove(&TileKey::Image(1));
+    atlas.pages.borrow_mut().submissions = (7, 6);
+    for _ in 0..5 {
+      atlas.finish_frame([]);
+    }
+    atlas.release([]);
+    assert!(atlas.pages.borrow().freed.is_empty());
+    atlas.pages.borrow_mut().submissions = (9, 7);
+    atlas.finish_frame([]);
+    assert_eq!(atlas.pages.borrow().freed.len(), 1);
   }
 
   #[test]
@@ -656,9 +675,10 @@ mod tests {
         .unwrap()
         .0;
       inserted.push(tile);
+      atlas.pages.borrow_mut().submissions = (frame, frame.saturating_sub(2));
       atlas.finish_frame([]);
       let backend = atlas.pages.borrow();
-      assert!(backend.freed.len() as u64 <= frame.saturating_sub(IN_FLIGHT as u64));
+      assert_eq!(backend.freed.len() as u64, frame.saturating_sub(2));
       let key = |tile: &Tile| (tile.page, tile.id, tile.rect);
       assert!(
         backend
@@ -668,7 +688,7 @@ mod tests {
           .eq(inserted.iter().map(key).take(backend.freed.len()))
       );
     }
-    assert!(atlas.pages.borrow().made <= IN_FLIGHT as usize + 2);
+    assert!(atlas.pages.borrow().made <= 4);
     let tile = atlas
       .get_or_insert_with(&TileKey::Image(1000), &mut || Ok(raster(10, 10)))
       .unwrap()
@@ -736,8 +756,8 @@ mod tests {
         let at = *retired_at.get_or_insert(pass);
         assert_eq!(
           freed,
-          pass - at >= IN_FLIGHT,
-          "freed after frames in flight"
+          pass > at,
+          "the ordered backend frees swept glyphs at the next boundary"
         );
       }
     }
@@ -745,7 +765,7 @@ mod tests {
     assert!(atlas.tiles.borrow().get(&glyph(1)).is_some());
     assert!(!atlas.evicted(), "copies never read the swept glyph");
     {
-      atlas.release(scene.texels(), || {});
+      atlas.release(scene.texels());
       let tiles = atlas.tiles.borrow();
       assert!(tiles.get(&TileKey::Image(1)).is_some());
       assert!(tiles.get(&TileKey::Image(2)).is_none());
@@ -784,9 +804,7 @@ mod tests {
     };
     let old = insert(1);
     atlas.remove(&TileKey::Image(1));
-    for _ in 0..=IN_FLIGHT {
-      atlas.finish_frame(scene.texels());
-    }
+    atlas.finish_frame(scene.texels());
     assert_eq!(insert(2).rect, old.rect);
     assert_eq!(atlas.take_fresh().unwrap().len(), 1);
     for _ in 0..MAX_AGE {

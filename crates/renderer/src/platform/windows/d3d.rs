@@ -563,7 +563,7 @@ impl Renderer {
   // Layers go; the swap chain keeps the last frame on screen. Direct3D orders the writes to freed tiles
   // after the frames that read them.
   pub fn release(&mut self, scene: &Scene) {
-    self.atlas.release(scene.texels(), || {});
+    self.atlas.release(scene.texels());
     self.frame.clear_pool(&mut self.pool);
   }
 
