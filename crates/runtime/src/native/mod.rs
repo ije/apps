@@ -118,7 +118,10 @@ fn validate_menu(template: &Value) -> Result<()> {
   Ok(())
 }
 
+include!(concat!(env!("OUT_DIR"), "/electron_platform.rs"));
+
 pub(crate) fn native_call(operation: &str, arguments: &Value) -> Result<Value> {
+  let (operation, unsupported) = native_operation(operation);
   if operation.starts_with("tray.") {
     ensure!(
       arguments["id"].as_u64().is_some_and(|id| id > 0),
@@ -387,6 +390,9 @@ pub(crate) fn native_call(operation: &str, arguments: &Value) -> Result<Value> {
     }
     _ => bail!("Unknown native operation: {operation}"),
   }
+  if let Some(method) = unsupported {
+    bail!("{method}{UNSUPPORTED}");
+  }
   #[cfg(target_os = "macos")]
   {
     let operation = CString::new(operation)?;
@@ -404,13 +410,18 @@ pub(crate) fn native_call(operation: &str, arguments: &Value) -> Result<Value> {
   #[cfg(not(target_os = "macos"))]
   {
     if operation == "image" {
+      if arguments["op"] == "fileIcon"
+        && let (_, Some(method)) = native_operation("image.fileIcon")
+      {
+        bail!("{method}{UNSUPPORTED}");
+      }
       return image(arguments);
     }
     #[cfg(target_os = "linux")]
     if let Some(value) = linux::call(operation, arguments)? {
       return Ok(value);
     }
-    bail!("This native desktop operation is currently available on macOS");
+    bail!("Unknown native operation: {operation}");
   }
 }
 
@@ -480,7 +491,7 @@ fn image(arguments: &Value) -> Result<Value> {
       image = imageops::crop_imm(&image, x, y, width, height).to_image();
       ensure!(image.width() > 0 && image.height() > 0, "Empty crop area");
     }
-    _ => bail!("This native desktop operation is currently available on macOS"),
+    _ => bail!("Unknown image operation: {operation}"),
   }
   let (width, height) = image.dimensions();
   let image = tiny_skia::IntSize::from_wh(width, height)

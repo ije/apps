@@ -6,6 +6,8 @@ mod napi_exports;
 #[path = "src/style/tailwind/text.rs"]
 mod tailwind;
 
+mod electron_platform;
+
 use std::{env, fs, path::PathBuf};
 
 fn main() {
@@ -56,6 +58,7 @@ fn main() {
   };
   for file in [
     "js",
+    "electron_platform.rs",
     "src/dom/html/entities.rs",
     "src/style/tailwind/text.rs",
     "src/style/tailwind/theme.css",
@@ -79,6 +82,8 @@ fn main() {
     ]
     .join("\0"),
   );
+  let platform = electron_platform::Platform::new(&target);
+  fs::write(out.join("electron_platform.rs"), platform.native_dispatch()).unwrap();
   let mut scripts = 0u64;
   let mut hash = |path: &std::path::Path, text: &str| {
     let bytes = path.to_string_lossy().into_owned() + text;
@@ -93,7 +98,10 @@ fn main() {
       if path.extension().is_some_and(|extension| extension == "js") {
         // Strip whitespace and comments and shorten local names, but don't compress:
         // compression loses script completion values.
-        let source = fs::read_to_string(&path).unwrap();
+        let mut source = fs::read_to_string(&path).unwrap();
+        if source.contains("__platform") {
+          source = platform.javascript(&source);
+        }
         let allocator = oxc_allocator::Allocator::default();
         let parsed = oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script())
           .with_options(oxc_parser::ParseOptions {

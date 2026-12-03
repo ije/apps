@@ -107,6 +107,7 @@ globalThis.__appsChildProcess = (call, EventEmitter, stream, fail, view) => {
     const fd = typeof stdio === 'number' ? stdio : typeof stdio?.fd === 'number' && typeof stdio.on === 'function' ? stdio.fd : -1;
     return index < 3 && fd >= 0 && fd <= 2 ? fd : null;
   };
+  const utilityFork = __platformAvailable('utilityProcess.fork') ? null : Symbol();
   const config = (options, sync) => {
     const result = { detached: !!options.detached, windowsHide: !!options.windowsHide };
     if (options.cwd != null) {
@@ -135,7 +136,7 @@ globalThis.__appsChildProcess = (call, EventEmitter, stream, fail, view) => {
     if (ipc !== -1) {
       if (list.includes('ipc', ipc + 1)) throw Object.assign(new Error('Child process can have only one IPC pipe'), { code: 'ERR_IPC_ONE_PIPE' });
       if ((options.serialization ?? 'json') !== 'json') throw Object.assign(new TypeError(`The property 'options.serialization' must be 'json'. Received ${String(options.serialization)}`), { code: 'ERR_INVALID_ARG_VALUE' });
-      if (process.platform === 'win32') throw Object.assign(new Error('IPC channels are not supported on Windows'), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });
+      if (!__platformAvailable('utilityProcess.fork')) throw Object.assign(new Error(options[utilityFork] ? 'utilityProcess.fork' + __platformErrorSuffix : 'IPC channels are not supported on Windows'), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });
       Object.assign(result.env ??= Object.create(null), { NODE_CHANNEL_FD: String(ipc), NODE_CHANNEL_SERIALIZATION_MODE: 'json' });
       result.ipc = ipc;
     }
@@ -268,6 +269,7 @@ globalThis.__appsChildProcess = (call, EventEmitter, stream, fail, view) => {
   const utilityProcess = Object.freeze({ fork(modulePath, args, options) {
     if (!Array.isArray(args)) { options = args; args = []; }
     const { stdio = 'inherit', env = process.env, ...rest } = options ?? {}, [, stdout = 'inherit', stderr = 'inherit'] = typeof stdio === 'string' ? [, stdio, stdio] : stdio;
+    if (!__platformAvailable('utilityProcess.fork')) rest[utilityFork] = true;
     return new UtilityProcess(fork(modulePath, args, { ...rest, env: { ...env, APPS_PARENT_PORT: '1' }, stdio: ['ignore', stdout, stderr, 'ipc'] }));
   } });
   // A thread of its own reads stdin from the first read on, so no thread of the shared pool waits for input.

@@ -71,7 +71,13 @@ fn web_contents_view_matches_electron_api() {
   )
   .unwrap();
   engine
-    .eval(include_str!("../../js/browser.js"), "browser")
+    .eval(
+      apps_runtime::jsc::runtime_scripts()
+        .find(|(url, _)| *url == "apps:browser")
+        .unwrap()
+        .1,
+      "browser",
+    )
     .unwrap();
   engine
     .eval(include_str!("browser.js"), "browser-tests")

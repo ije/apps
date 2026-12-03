@@ -4,8 +4,7 @@ These parts differ from Electron:
 
 | Feature | Support |
 |---|---|
-| Platforms | `activate`, `open-url`, `open-file`, `second-instance`, the about panel, login items, the single instance lock, `Menu`, `Tray`, `Notification`, `globalShortcut`, `safeStorage`, `powerMonitor`, `powerSaveBlocker`, `systemPreferences` and `screen` work on macOS only. On Windows and Linux the events don't fire, the methods throw an error, and `Notification` emits `failed`, but `Menu.setApplicationMenu()` keeps the menu and shows nothing, and `app.requestSingleInstanceLock()` returns `true` in each instance. `clipboard`, `shell`, `nativeTheme` and the file dialogs of `dialog` work on macOS and Linux. On Windows they throw an error, and `nativeTheme` returns light defaults |
-| Linux desktop | The file dialogs, `shell.openExternal()` and `nativeTheme` use the XDG desktop portal on the session bus. The file dialogs need a portal with a file chooser, like `xdg-desktop-portal-gtk`, and they have no parent window. `shell.openExternal()` falls back to `xdg-open`, and `openPath()` uses `xdg-open`. `showItemInFolder()` asks the file manager over `org.freedesktop.FileManager1`, or else opens the folder. `nativeTheme` follows the `color-scheme` and `contrast` settings of the portal, and so does `prefers-color-scheme` in pages. `showMessageBox()`, `showMessageBoxSync()` and `showErrorBox()` throw an error. The clipboard works on Wayland and X11. On Wayland a write needs a window of the app with the keyboard focus |
+| Linux desktop | The file dialogs, `shell.openExternal()` and `nativeTheme` use the XDG desktop portal on the session bus. The file dialogs need a portal with a file chooser, like `xdg-desktop-portal-gtk`, and they have no parent window. `shell.openExternal()` falls back to `xdg-open`, and `openPath()` uses `xdg-open`. `showItemInFolder()` asks the file manager over `org.freedesktop.FileManager1`, or else opens the folder. `nativeTheme` follows the `color-scheme` and `contrast` settings of the portal, and so does `prefers-color-scheme` in pages. The clipboard works on Wayland and X11. On Wayland a write needs a window of the app with the keyboard focus |
 | Exports | `BaseWindow`, `BrowserView`, `ImageView`, `TouchBar`, `ShareMenu`, `MessageChannelMain`, `MessagePortMain`, `webFrameMain`, `crashReporter`, `contentTracing`, `netLog`, `inAppPurchase` and `pushNotifications` are not supported. Importing them fails at build time |
 | `utilityProcess` | `fork()` runs the script headless with the Node.js APIs, like `child_process.fork()`. Messages are copied as JSON, not by structured clone, and `postMessage()` can't transfer `MessagePortMain` objects. `serviceName` and the other Chromium options are ignored. A child stopped by a signal exits with the signal number as its code. Not supported on Windows |
 | `protocol` | `handle()` answers `BrowserWindow` `loadURL()` and `net.fetch()` in main, and the response loads as an HTML string. Pages can't load files from such a scheme by `src` or `href` |
@@ -38,6 +37,64 @@ These parts differ from Electron:
 | Frameless windows | On Linux, `frame: false` and a hidden title bar remove the window border, so the window can't be resized from its edges |
 | `will-resize`, `will-move` | Fire for resizes and moves by the user on macOS, not while a main script waits in a nested loop. `details.edge` is `right` or `bottom`, and `preventDefault()` doesn't stop a move, both as in Electron on macOS |
 | Recent documents | `app.addRecentDocument()` needs the file type in the app's `Info.plist`, which `apps build` doesn't add |
-| `BrowserWindow` on Windows and Linux | Sizes and bounds are the content area. `setHasShadow()`, `setIgnoreMouseEvents()`, `setFocusable()`, `setAspectRatio()`, `setProgressBar()`, `flashFrame()`, `setSkipTaskbar()`, `setIcon()`, `setMenu()` and `removeMenu()` throw an error, and so do `setOpacity()` on Windows, and `setPosition()`, `center()`, `hide()`, `showInactive()`, `moveTop()`, `blur()`, `unmaximize()`, the size limit setters, `setResizable()`, `setMovable()`, `setMinimizable()`, `setMaximizable()`, `setClosable()`, `setAlwaysOnTop()` and `setVisibleOnAllWorkspaces()` on Linux. On Windows, `setAlwaysOnTop()` ignores the level. The `opacity`, `hasShadow`, `focusable`, `skipTaskbar`, `icon` and `vibrancy` options are ignored, and on Linux also the size limit, `maximizable`, `closable` and `alwaysOnTop` options. Modal windows don't block their parent, and on Wayland `parent` has no effect. As in Electron, `setVibrancy()` does nothing there, and neither do `setOpacity()` and `setContentProtection()` on Linux. `isMinimized()` is always `false`, and `restore()` focuses the window |
+| `BrowserWindow` on Windows and Linux | Sizes and bounds are the content area. On Windows, `setAlwaysOnTop()` ignores the level. The `opacity`, `hasShadow`, `focusable`, `skipTaskbar`, `icon` and `vibrancy` options are ignored, and on Linux also the size limit, `maximizable`, `closable` and `alwaysOnTop` options. Modal windows don't block their parent, and on Wayland `parent` has no effect. `isMinimized()` is always `false`, and `restore()` focuses the window |
 | `getAppMetrics()` | Returns one entry for the whole app, with its memory only. The CPU values are 0 |
 | Not supported | Jump lists, user activities, `setAppLogsPath()`, GPU info, proxy, certificates and accessibility APIs. In `app`: `isInApplicationsFolder()`, `moveToApplicationsFolder()`, `getApplicationNameForProtocol()`, `setSecureKeyboardEntryEnabled()`, and the events `did-become-active`, `did-resign-active`, `login`, `render-process-gone`, `child-process-gone` and `session-created`. `removeAsDefaultProtocolClient()` does nothing. In `BrowserWindow`: `setKiosk()`, `setFullScreenable()`, `setSimpleFullScreen()`, `setEnabled()`, `getBackgroundColor()`, `capturePage()` (use `webContents.capturePage()`), tabs, properties like `title` and `resizable` (use the methods), and the events `unresponsive`, `swipe`, `app-command` and `new-window-for-tab`. `setAutoHideCursor()`, `setTitleBarOverlay()`, `setOverlayIcon()`, `setSheetOffset()`, `invalidateShadow()`, `moveAbove()` and `setRepresentedFilename()` do nothing, and `getNativeWindowHandle()` returns the window ID, not an `NSWindow` |
+
+## Platform support
+
+The runtime uses these rules when an Electron operation depends on the desktop platform.
+
+<!-- electron-platform -->
+| API | Members | macOS | Windows | Linux |
+|---|---|---|---|---|
+| `BrowserWindow` | `setSkipTaskbar`, `setIcon`, `removeMenu` | No effect | Throws | Throws |
+| `BrowserWindow` | `setVibrancy` | Supported | No effect | No effect |
+| `BrowserWindow` | `setVisibleOnAllWorkspaces` | Supported | No effect | Throws |
+| `BrowserWindow` | `isVisibleOnAllWorkspaces` | Supported | Returns false | Supported |
+| `BrowserWindow` | `setContentProtection` | Supported | Supported | No effect |
+| `BrowserWindow` | `getOpacity` | Supported | Supported | Returns 1 |
+| `BrowserWindow` | `isContentProtected` | Supported | Supported | Returns false |
+| `BrowserWindow` | `setBounds`, `setContentBounds`, `setPosition` | Supported | Supported | Same position only |
+| `BrowserWindow` | `center`, `unmaximize`, `showInactive`, `moveTop`, `hide`, `blur`, `setMinimumSize`, `setMaximumSize`, `setResizable`, `setMovable`, `setMinimizable`, `setMaximizable`, `setClosable`, `setAlwaysOnTop` | Supported | Supported | Throws |
+| `BrowserWindow` | `setHasShadow`, `setIgnoreMouseEvents`, `setFocusable`, `setAspectRatio`, `flashFrame`, `setProgressBar` | Supported | Throws | Throws |
+| `BrowserWindow` | `setOpacity` | Supported | Throws | Validates opacity only |
+| `BrowserWindow` | `setMenu` | Validates menu only | Throws | Throws |
+| `Menu` | `setApplicationMenu` | Supported | Process-local | Process-local |
+| `Menu` | `popup` | Supported | Throws | Throws |
+| `Notification` | `show` | Supported | Emits `failed` | Emits `failed` |
+| `Notification` | `close` | Supported | No active registration | No active registration |
+| `Notification` | `isSupported` | Supported | Returns false | Returns false |
+| `Tray` | `destroy`, `setImage`, `setPressedImage`, `setToolTip`, `setTitle`, `getTitle`, `getGUID`, `getBounds`, `setIgnoreDoubleClickEvents`, `getIgnoreDoubleClickEvents`, `setContextMenu`, `popUpContextMenu`, `closeContextMenu` | Supported | No tray instance | No tray instance |
+| `Tray` | `constructor` | Supported | Throws | Throws |
+| `app` | `dock`, `getBadgeCount`, `badgeCount`, `isEmojiPanelSupported`, `hide`, `show`, `isHidden`, `isActive`, `setActivationPolicy`, `setBadgeCount`, `showEmojiPanel`, `addRecentDocument`, `clearRecentDocuments` | Supported | Absent | Absent |
+| `app` | `getFileIcon` | Supported | Empty image | Empty image |
+| `app` | `activate`, `open-url`, `open-file`, `second-instance` | Supported | Event does not fire | Event does not fire |
+| `app` | `getLocale`, `getSystemLocale`, `getPreferredSystemLanguages`, `getLocaleCountryCode` | Supported | Host locale | Host locale |
+| `app` | `requestSingleInstanceLock`, `releaseSingleInstanceLock`, `hasSingleInstanceLock` | Supported | Process-local | Process-local |
+| `app` | `setAsDefaultProtocolClient`, `isDefaultProtocolClient` | Supported | Returns false | Returns false |
+| `app` | `showAboutPanel`, `setAboutPanelOptions`, `getLoginItemSettings`, `setLoginItemSettings` | Supported | Throws | Throws |
+| `app.dock` | `bounce`, `cancelBounce`, `downloadFinished`, `setIcon` | Supported | Absent | Absent |
+| `clipboard` | `readText`, `readHTML`, `readRTF`, `readImage`, `readBuffer`, `write`, `writeText`, `writeHTML`, `writeRTF`, `writeImage`, `writeBuffer`, `availableFormats`, `has`, `clear` | Supported | Throws | Supported |
+| `dialog` | `showMessageBox` | Supported | Rejects promise | Rejects promise |
+| `dialog` | `showOpenDialog`, `showSaveDialog` | Supported | Rejects promise | Supported |
+| `dialog` | `showOpenDialogSync`, `showSaveDialogSync` | Supported | Throws | Supported |
+| `dialog` | `showMessageBoxSync`, `showErrorBox` | Supported | Throws | Throws |
+| `globalShortcut` | `unregister`, `unregisterAll` | Supported | No active registration | No active registration |
+| `globalShortcut` | `register`, `registerAll` | Supported | Throws | Throws |
+| `nativeTheme` | `themeSource`, `shouldUseDarkColors`, `shouldUseHighContrastColors`, `shouldUseDarkColorsForSystemIntegratedUI`, `shouldUseInvertedColorScheme`, `inForcedColorsMode`, `prefersReducedTransparency`, `shouldDifferentiateWithoutColor` | Supported | Local theme defaults | Supported |
+| `net` | `isOnline`, `online` | Supported | Returns true | Supported |
+| `powerMonitor` | `on`, `addListener`, `prependListener`, `getSystemIdleTime`, `getSystemIdleState`, `getCurrentThermalState`, `isOnBatteryPower` | Supported | Throws | Throws |
+| `powerSaveBlocker` | `stop` | Supported | No active registration | No active registration |
+| `powerSaveBlocker` | `start` | Supported | Throws | Throws |
+| `safeStorage` | `isEncryptionAvailable`, `encryptString`, `decryptString` | Supported | Throws | Throws |
+| `screen` | `getAllDisplays`, `getPrimaryDisplay`, `getDisplayNearestPoint`, `getDisplayMatching`, `on`, `addListener`, `prependListener`, `getCursorScreenPoint` | Supported | Throws | Throws |
+| `session` | `clearStorageData`, `clearCache`, `cookies.get`, `cookies.remove` | Supported | Empty until first view¹ | Empty until first view¹ |
+| `shell` | `openExternal`, `openPath` | Supported | Rejects promise | Supported |
+| `shell` | `showItemInFolder` | Supported | Throws | Supported |
+| `systemPreferences` | `askForMediaAccess`, `promptTouchID` | Supported | Rejects promise | Rejects promise |
+| `systemPreferences` | `getAccentColor`, `getColor`, `getSystemColor`, `getEffectiveAppearance`, `effectiveAppearance`, `getMediaAccessStatus`, `canPromptTouchID`, `isTrustedAccessibilityClient`, `getUserDefault`, `setUserDefault`, `removeUserDefault`, `registerDefaults`, `isSwipeTrackingFromScrollEventsEnabled`, `getAnimationSettings` | Supported | Throws | Throws |
+| `utilityProcess` | `fork` | Supported | Throws | Supported |
+<!-- /electron-platform -->
+
+¹ An in-memory session without a view has no data. Persistent sessions can use a hidden view.

@@ -1,6 +1,6 @@
 // The desktop services of Linux: the clipboard of the display, and portals and the file manager on the session bus.
 use super::dbus::{Bus, Value};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
 use serde_json::{Value as Json, json};
 use std::path::Path;
@@ -376,7 +376,6 @@ pub(crate) fn call(operation: &str, args: &Json) -> Result<Option<Json>> {
       Json::Null
     }
     "dialog.open" | "dialog.save" => dialog(operation == "dialog.open", args)?,
-    "dialog.message" => bail!("dialog.showMessageBox() is not supported on Linux"),
     _ => return Ok(None),
   }))
 }

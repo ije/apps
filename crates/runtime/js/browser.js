@@ -306,7 +306,7 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
     // hidden web view holds it, so a partition in memory, which has no data before its first view, starts none.
     #contents() { return this.#live() ?? partitions.set(this.#partition, new WebContents({ partition: this.#partition, store: true })).get(this.#partition); }
     #live() { if (partitions.has(this.#partition)) return partitions.get(this.#partition); for (const item of contents.values()) if (item.session === this) return item; }
-    #data(operation, arguments_, empty = null) { return this.#live() || process.platform === 'darwin' || this.isPersistent() ? this.#contents()._request(operation, arguments_) : Promise.resolve(empty); }
+    #data(operation, arguments_, empty = null) { return this.#live() || __platformAvailable('session.clearStorageData') || this.isPersistent() ? this.#contents()._request(operation, arguments_) : Promise.resolve(empty); }
     get storagePath() { return null; }
     get availableSpellCheckerLanguages() { return []; }
     clearStorageData() { return this.#data('clearStorage', {}); }
@@ -363,24 +363,22 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     nativeApp = app;
     focused = focusedWindow;
     let ownsInstance = false, badge = '', badgeCount = 0;
-    // Windows and Linux have no lock yet, so each instance owns it.
-    const darwin = process.platform === 'darwin';
     app.requestSingleInstanceLock = (additionalData = null) => {
-      ownsInstance = !darwin || native('app.singleInstance', { id: String(identifier), argv: process.argv, cwd: process.cwd(), data: additionalData });
-      observeApp ||= darwin; return ownsInstance;
+      ownsInstance = !__platformAvailable('app.requestSingleInstanceLock') || native('app.singleInstance', { id: String(identifier), argv: process.argv, cwd: process.cwd(), data: additionalData });
+      observeApp ||= __platformAvailable('app.requestSingleInstanceLock'); return ownsInstance;
     };
     app.hasSingleInstanceLock = () => ownsInstance;
-    app.releaseSingleInstanceLock = () => { if (darwin) native('app.releaseInstance'); ownsInstance = false; };
-    app.setAsDefaultProtocolClient = scheme => process.platform === 'darwin' && native('app.protocolClient', { action: 'set', scheme: String(scheme) });
-    app.isDefaultProtocolClient = scheme => process.platform === 'darwin' && native('app.protocolClient', { action: 'is', scheme: String(scheme) });
+    app.releaseSingleInstanceLock = () => { if (__platformAvailable('app.releaseSingleInstanceLock')) native('app.releaseInstance'); ownsInstance = false; };
+    app.setAsDefaultProtocolClient = scheme => __platformAvailable('app.setAsDefaultProtocolClient') && native('app.protocolClient', { action: 'set', scheme: String(scheme) });
+    app.isDefaultProtocolClient = scheme => __platformAvailable('app.isDefaultProtocolClient') && native('app.protocolClient', { action: 'is', scheme: String(scheme) });
     app.removeAsDefaultProtocolClient = () => false;
     app.userAgentFallback = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ${identifier}`;
-    app.showAboutPanel = () => native('app.about');
-    app.setAboutPanelOptions = options => native('app.about', { ...options });
-    app.getLoginItemSettings = () => native('app.loginItem');
-    app.setLoginItemSettings = settings => { native('app.loginItem', !!settings?.openAtLogin); };
+    app.showAboutPanel = () => native(__platformOperation('app.showAboutPanel'));
+    app.setAboutPanelOptions = options => native(__platformOperation('app.setAboutPanelOptions'), { ...options });
+    app.getLoginItemSettings = () => native(__platformOperation('app.getLoginItemSettings'));
+    app.setLoginItemSettings = settings => { native(__platformOperation('app.setLoginItemSettings'), !!settings?.openAtLogin); };
     Object.defineProperty(app, 'applicationMenu', { enumerable: true, get: () => Menu.getApplicationMenu(), set: menu => Menu.setApplicationMenu(menu) });
-    if (process.platform !== 'darwin') return;
+    if (!__platformAvailable('app.dock')) return;
     const setBadge = text => { native('app.badge', badge = String(text)); };
     Object.assign(app, {
       hide: () => native('app.hidden', true),
@@ -414,23 +412,23 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
   };
   const pasteboard = { text: 'public.utf8-plain-text', html: 'public.html', rtf: 'public.rtf', image: 'public.png' };
   const formats = { 'public.utf8-plain-text': 'text/plain', 'public.html': 'text/html', 'public.rtf': 'text/rtf', 'public.png': 'image/png', 'public.tiff': 'image/png', 'public.file-url': 'text/uri-list' };
-  const read = type => Buffer.from(native('clipboard.read', type), 'base64');
-  const write = data => {
+  const read = (operation, type) => Buffer.from(native(operation, type), 'base64');
+  const write = (operation, data) => {
     const items = {};
     for (const key in pasteboard) if (data?.[key] != null) items[pasteboard[key]] = (key === 'image' ? data.image.toPNG() : Buffer.from(String(data[key]))).toString('base64');
-    native('clipboard.write', items);
+    native(operation, items);
   };
   const clipboard = Object.freeze({
-    readText: () => native('clipboard.readText'), writeText: text => write({ text }),
-    readHTML: () => native('clipboard.readHTML'), writeHTML: html => write({ html }),
-    readRTF: () => read('public.rtf').toString(), writeRTF: rtf => write({ rtf }),
-    readImage() { const png = read('public.png'); return nativeImage.createFromBuffer(png.length ? png : read('public.tiff')); },
-    writeImage: image => write({ image }),
-    readBuffer: format => read(String(format)),
-    writeBuffer: (format, buffer) => native('clipboard.write', { [format]: Buffer.from(buffer).toString('base64') }),
+    readText: () => native('clipboard.readText'), writeText: text => write(__platformOperation('clipboard.writeText'), { text }),
+    readHTML: () => native('clipboard.readHTML'), writeHTML: html => write(__platformOperation('clipboard.writeHTML'), { html }),
+    readRTF: () => read(__platformOperation('clipboard.readRTF'), 'public.rtf').toString(), writeRTF: rtf => write(__platformOperation('clipboard.writeRTF'), { rtf }),
+    readImage() { const png = read(__platformOperation('clipboard.readImage'), 'public.png'); return nativeImage.createFromBuffer(png.length ? png : read(__platformOperation('clipboard.readImage'), 'public.tiff')); },
+    writeImage: image => write(__platformOperation('clipboard.writeImage'), { image }),
+    readBuffer: format => read(__platformOperation('clipboard.readBuffer'), String(format)),
+    writeBuffer: (format, buffer) => native(__platformOperation('clipboard.writeBuffer'), { [format]: Buffer.from(buffer).toString('base64') }),
     availableFormats: () => [...new Set(native('clipboard.formats').map(type => formats[type]).filter(Boolean))],
-    has: format => native('clipboard.formats').includes(format) || clipboard.availableFormats().includes(format),
-    clear: () => native('clipboard.clear'), write,
+    has: format => native(__platformOperation('clipboard.has')).includes(format) || clipboard.availableFormats().includes(format),
+    clear: () => native('clipboard.clear'), write: data => write(__platformOperation('clipboard.write'), data),
   });
   const shell = Object.freeze({
     async openExternal(url) { if (!native('shell.openExternal', String(url))) throw new Error('Could not open URL'); },
@@ -448,25 +446,29 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
   });
   // Not frozen, as in Electron, where tests replace its functions.
   const dialog = {
-    showOpenDialog: async (...args) => later('dialog.open', options(args)),
-    showOpenDialogSync: (...args) => { const result = native('dialog.open', options(args)); return result.canceled ? undefined : result.filePaths; },
-    showSaveDialog: async (...args) => later('dialog.save', options(args)),
-    showSaveDialogSync: (...args) => { const result = native('dialog.save', options(args)); return result.canceled ? undefined : result.filePath; },
-    showMessageBox: async (...args) => later('dialog.message', options(args)),
-    showMessageBoxSync: (...args) => native('dialog.message', options(args)).response,
-    showErrorBox: (title, content) => native('dialog.message', { message: String(title), detail: String(content), type: 'error' }),
+    showOpenDialog: async (...args) => later(__platformOperation('dialog.showOpenDialog'), options(args)),
+    showOpenDialogSync: (...args) => { const result = native(__platformOperation('dialog.showOpenDialogSync'), options(args)); return result.canceled ? undefined : result.filePaths; },
+    showSaveDialog: async (...args) => later(__platformOperation('dialog.showSaveDialog'), options(args)),
+    showSaveDialogSync: (...args) => { const result = native(__platformOperation('dialog.showSaveDialogSync'), options(args)); return result.canceled ? undefined : result.filePath; },
+    showMessageBox: async (...args) => later(__platformOperation('dialog.showMessageBox'), options(args)),
+    showMessageBoxSync: (...args) => native(__platformOperation('dialog.showMessageBoxSync'), options(args)).response,
+    showErrorBox: (title, content) => native(__platformOperation('dialog.showErrorBox'), { message: String(title), detail: String(content), type: 'error' }),
   };
   const nativeTheme = new EventEmitter();
   let themeSource = 'system';
-  const theme = () => { try { return native('theme.get'); } catch { return { themeSource, shouldUseDarkColors: themeSource === 'dark', shouldUseHighContrastColors: false, shouldUseDarkColorsForSystemIntegratedUI: themeSource === 'dark', shouldUseInvertedColorScheme: false, inForcedColorsMode: false, prefersReducedTransparency: false, shouldDifferentiateWithoutColor: false }; } };
-  for (const method of ['on', 'addListener', 'prependListener', 'prependOnceListener']) nativeTheme[method] = function (...args) { theme(); observeTheme = true; return EventEmitter.prototype[method].apply(this, args); };
+  const theme = () => {
+    if (__platformAvailable('nativeTheme.shouldUseDarkColors')) try { return native('theme.get'); } catch {}
+    return { themeSource, shouldUseDarkColors: themeSource === 'dark', shouldUseHighContrastColors: false, shouldUseDarkColorsForSystemIntegratedUI: themeSource === 'dark', shouldUseInvertedColorScheme: false, inForcedColorsMode: false, prefersReducedTransparency: false, shouldDifferentiateWithoutColor: false };
+  };
+  for (const method of ['on', 'addListener', 'prependListener', 'prependOnceListener']) nativeTheme[method] = function (...args) { theme(); observeTheme = __platformAvailable('nativeTheme.themeSource'); return EventEmitter.prototype[method].apply(this, args); };
   for (const name of ['shouldUseDarkColors', 'shouldUseHighContrastColors', 'shouldUseDarkColorsForSystemIntegratedUI', 'shouldUseInvertedColorScheme', 'inForcedColorsMode', 'prefersReducedTransparency', 'shouldDifferentiateWithoutColor']) {
     Object.defineProperty(nativeTheme, name, { enumerable: true, get: () => theme()[name] });
   }
   Object.defineProperty(nativeTheme, 'themeSource', {
     enumerable: true, get: () => theme().themeSource, set: value => {
       if (!['system', 'light', 'dark'].includes(value)) throw new TypeError('Invalid theme source');
-      try { native('theme.set', value); } catch { themeSource = value; }
+      if (__platformAvailable('nativeTheme.themeSource')) try { native('theme.set', value); return; } catch {}
+      themeSource = value;
     },
   });
   const safeStorage = Object.freeze({
@@ -480,7 +482,7 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
   });
   class Notification extends EventEmitter {
     #id;
-    static isSupported() { return process.platform === 'darwin'; }
+    static isSupported() { return __platformAvailable('Notification.isSupported'); }
     constructor(options = {}) { super(); this.options = { ...options }; }
     show() {
       try { this.#id = native('notification.show', this.options); notifications.set(this.#id, this); }
@@ -564,8 +566,7 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     }
     static setApplicationMenu(menu) {
       if (menu != null && !(menu instanceof Menu)) throw new TypeError('Expected a Menu');
-      // Windows and Linux windows have no menu bar yet, so they keep the menu only.
-      if (process.platform === 'darwin' && (menuReady || nativeApp?.isReady())) { applicationItems = new Map(); native('menu.set', menu ? serialize(menu, applicationItems) : null); menuReady = true; }
+      if (__platformAvailable('Menu.setApplicationMenu') && (menuReady || nativeApp?.isReady())) { applicationItems = new Map(); native('menu.set', menu ? serialize(menu, applicationItems) : null); menuReady = true; }
       applicationMenu = menu ?? null;
       menuActive = menuReady && [...applicationItems.values()].some(item => !item.submenu && item.type !== 'separator' && (!item.role || /^((force)?reload|resetzoom|zoomin|zoomout)$/i.test(item.role)));
     }
@@ -637,15 +638,16 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     menuReady = true;
     Menu.setApplicationMenu(applicationMenu);
   };
+  const register = (operation, accelerator, callback) => {
+    if (typeof accelerator !== 'string' || typeof callback !== 'function') throw new TypeError('Expected accelerator and callback');
+    if (shortcuts.has(accelerator)) return false;
+    const id = ++nextNativeID;
+    if (!native(operation, { id, accelerator })) return false;
+    shortcuts.set(accelerator, { id, callback }); return true;
+  };
   const globalShortcut = Object.freeze({
-    register(accelerator, callback) {
-      if (typeof accelerator !== 'string' || typeof callback !== 'function') throw new TypeError('Expected accelerator and callback');
-      if (shortcuts.has(accelerator)) return false;
-      const id = ++nextNativeID;
-      if (!native('shortcut.register', { id, accelerator })) return false;
-      shortcuts.set(accelerator, { id, callback }); return true;
-    },
-    registerAll(accelerators, callback) { for (const accelerator of accelerators) this.register(accelerator, callback); },
+    register(accelerator, callback) { return register(__platformOperation('globalShortcut.register'), accelerator, callback); },
+    registerAll(accelerators, callback) { for (const accelerator of accelerators) register(__platformOperation('globalShortcut.registerAll'), accelerator, callback); },
     unregister(accelerator) { const item = shortcuts.get(accelerator); if (item) { native('shortcut.unregister', item.id); shortcuts.delete(accelerator); } },
     unregisterAll() { for (const accelerator of [...shortcuts.keys()]) this.unregister(accelerator); },
     isRegistered: accelerator => shortcuts.has(accelerator),
@@ -664,12 +666,12 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
   const defaults = { string: value => typeof value === 'string', boolean: value => typeof value === 'boolean', integer: Number.isInteger, float: Number.isFinite, double: Number.isFinite, url: value => typeof value === 'string', array: Array.isArray, dictionary: value => value !== null && typeof value === 'object' && !Array.isArray(value) };
   const defaultType = type => { if (!Object.hasOwn(defaults, type)) throw new TypeError(`Invalid type: ${type}`); return type; };
   const camel = name => name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
-  const color = (name, kind, selector) => { name = String(name); const value = /^[a-z]+(-[a-z]+)*$/.test(name) ? native('prefs.color', selector(camel(name))) : null; if (value === null) throw new Error(`Unknown ${kind}: ${name}`); return value; };
+  const color = (operation, name, kind, selector) => { name = String(name); const value = /^[a-z]+(-[a-z]+)*$/.test(name) ? native(operation, selector(camel(name))) : null; if (value === null) throw new Error(`Unknown ${kind}: ${name}`); return value; };
   const systemPreferences = Object.assign(new EventEmitter(), {
-    getAccentColor: () => native('prefs.color', 'controlAccentColor').slice(1),
-    getColor: name => color(name, 'color', name => name + 'Color'),
-    getSystemColor: name => color(name, 'system color', name => 'system' + name[0].toUpperCase() + name.slice(1) + 'Color'),
-    getEffectiveAppearance: () => native('prefs.appearance'),
+    getAccentColor: () => native(__platformOperation('systemPreferences.getAccentColor'), 'controlAccentColor').slice(1),
+    getColor: name => color(__platformOperation('systemPreferences.getColor'), name, 'color', name => name + 'Color'),
+    getSystemColor: name => color(__platformOperation('systemPreferences.getSystemColor'), name, 'system color', name => 'system' + name[0].toUpperCase() + name.slice(1) + 'Color'),
+    getEffectiveAppearance: () => native(__platformOperation('systemPreferences.getEffectiveAppearance')),
     getMediaAccessStatus: type => native('prefs.media', String(type)),
     askForMediaAccess: async type => later('prefs.askMedia', { type: String(type) }),
     isTrustedAccessibilityClient: prompt => !!native('prefs.trusted', !!prompt),
@@ -682,25 +684,25 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     canPromptTouchID: () => native('prefs.touchID'),
     promptTouchID: async reason => { const value = await later('prefs.promptTouchID', { reason: String(reason) }); if (value !== true) throw new Error(value); },
   });
-  Object.defineProperty(systemPreferences, 'effectiveAppearance', { enumerable: true, get: () => native('prefs.appearance') });
+  Object.defineProperty(systemPreferences, 'effectiveAppearance', { enumerable: true, get: () => native(__platformOperation('systemPreferences.effectiveAppearance')) });
   const powerMonitor = new EventEmitter();
   Object.assign(powerMonitor, {
     isOnBatteryPower: () => native('power.battery'),
-    getSystemIdleTime: () => Math.floor(native('power.idle')),
+    getSystemIdleTime: () => Math.floor(native(__platformOperation('powerMonitor.getSystemIdleTime'))),
     getSystemIdleState: threshold => {
       if (!Number.isInteger(threshold) || threshold <= 0) throw new TypeError('Expected positive idle threshold');
-      return native('power.idle') >= threshold ? 'idle' : 'active';
+      return native(__platformOperation('powerMonitor.getSystemIdleState')) >= threshold ? 'idle' : 'active';
     },
     getCurrentThermalState: () => native('power.thermal'),
   });
-  for (const method of ['on', 'addListener', 'prependListener']) powerMonitor[method] = function (...args) { native('power.init'); observePower = true; return EventEmitter.prototype[method].apply(this, args); };
+  for (const [method, operation] of [['on', __platformOperation('powerMonitor.on')], ['addListener', __platformOperation('powerMonitor.addListener')], ['prependListener', __platformOperation('powerMonitor.prependListener')]]) powerMonitor[method] = function (...args) { native(operation); observePower = true; return EventEmitter.prototype[method].apply(this, args); };
   let displays = null;
   const screen = new EventEmitter();
   const distance = (display, x, y) => { const { x: left, y: top, width, height } = display.bounds; return Math.hypot(Math.max(left - x, 0, x - left - width), Math.max(top - y, 0, y - top - height)); };
-  const nearest = (x, y) => native('screen.displays').reduce((best, display) => distance(display, x, y) < distance(best, x, y) ? display : best);
+  const nearest = (x, y) => native(__platformOperation('screen.getDisplayNearestPoint')).reduce((best, display) => distance(display, x, y) < distance(best, x, y) ? display : best);
   Object.assign(screen, {
-    getAllDisplays: () => native('screen.displays'),
-    getPrimaryDisplay: () => native('screen.displays')[0],
+    getAllDisplays: () => native(__platformOperation('screen.getAllDisplays')),
+    getPrimaryDisplay: () => native(__platformOperation('screen.getPrimaryDisplay'))[0],
     getCursorScreenPoint: () => native('screen.cursor'),
     getDisplayNearestPoint: point => nearest(point.x, point.y),
     screenToDipPoint: point => ({ ...point }),
@@ -709,11 +711,11 @@ globalThis.__appsNativeShell = (call, EventEmitter, preload = false, nativeImage
     dipToScreenRect: (_window, rect) => ({ ...rect }),
     getDisplayMatching(rect) {
       const area = display => { const bounds = display.bounds; return Math.max(0, Math.min(bounds.x + bounds.width, rect.x + rect.width) - Math.max(bounds.x, rect.x)) * Math.max(0, Math.min(bounds.y + bounds.height, rect.y + rect.height) - Math.max(bounds.y, rect.y)); };
-      const best = native('screen.displays').reduce((best, display) => area(display) > area(best) ? display : best);
+      const best = native(__platformOperation('screen.getDisplayMatching')).reduce((best, display) => area(display) > area(best) ? display : best);
       return area(best) > 0 ? best : nearest(rect.x + rect.width / 2, rect.y + rect.height / 2);
     },
   });
-  for (const method of ['on', 'addListener', 'prependListener']) screen[method] = function (...args) { displays ??= native('screen.displays'); return EventEmitter.prototype[method].apply(this, args); };
+  for (const [method, operation] of [['on', __platformOperation('screen.on')], ['addListener', __platformOperation('screen.addListener')], ['prependListener', __platformOperation('screen.prependListener')]]) screen[method] = function (...args) { displays ??= native(operation); return EventEmitter.prototype[method].apply(this, args); };
   const poll = () => {
     if (!menuActive && !popups.size && !trays.size && !shortcuts.size && !notifications.size && !replies.size && !observeTheme && !observePower && !observeApp && !displays) return;
     for (const event of native('poll')) {

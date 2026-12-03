@@ -752,6 +752,8 @@ mod tests {
       ("app.x", [true, false, false]),
       ("native.dialog", [true, false, false]),
       ("native.clipboard.read", [true, true, false]),
+      ("native.clipboard.writeBuffer", [true, true, false]),
+      ("native.dialog.showMessageBoxSync", [true, false, false]),
       ("native.image", [true, true, false]),
       ("native.imagex", [true, false, false]),
       ("bridge.expose", [false, true, false]),

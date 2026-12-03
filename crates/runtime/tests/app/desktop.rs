@@ -1,3 +1,30 @@
+#[path = "../../electron_platform.rs"]
+mod electron_platform;
+
+fn load_macos_shell(engine: &apps_runtime::host::context::JsContext) {
+  engine
+    .eval(
+      &electron_platform::Platform::new("macos").javascript(include_str!("../../js/browser.js")),
+      "browser",
+    )
+    .unwrap();
+}
+
+fn wait_for(engine: &apps_runtime::host::context::JsContext, condition: &str) {
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+  loop {
+    let delay = engine.tick_all().unwrap();
+    if engine.eval(condition, "platform").unwrap() == "true" {
+      return;
+    }
+    assert!(
+      std::time::Instant::now() < deadline,
+      "Timed out waiting for {condition}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(delay.clamp(1, 10) as u64));
+  }
+}
+
 #[test]
 #[cfg(target_os = "macos")]
 #[ignore = "requires the macOS window server"]
@@ -11,9 +38,7 @@ fn native_desktop_dispatches_application_events() {
     apps_runtime::jsc::Role::Main,
   )
   .unwrap();
-  engine
-    .eval(include_str!("../../js/browser.js"), "browser")
-    .unwrap();
+  load_macos_shell(&engine);
   engine.eval(include_str!("menu.js"), "menu-tests").unwrap();
   let template = output.path().join("menu.json");
   std::fs::write(
@@ -77,9 +102,7 @@ fn application_menu_defaults_and_overrides() {
     apps_runtime::jsc::Role::Main,
   )
   .unwrap();
-  engine
-    .eval(include_str!("../../js/browser.js"), "browser")
-    .unwrap();
+  load_macos_shell(&engine);
   engine.eval(include_str!("menu.js"), "menu-tests").unwrap();
 }
 
@@ -91,12 +114,17 @@ fn native_theme_properties_and_events() {
     apps_runtime::jsc::Role::Main,
   )
   .unwrap();
-  engine
-    .eval(include_str!("../../js/browser.js"), "browser")
-    .unwrap();
+  load_macos_shell(&engine);
   engine
     .eval(include_str!("native_theme.js"), "native-theme-tests")
     .unwrap();
+  wait_for(&engine, "notificationFailures.length > 0");
+  assert_eq!(
+    engine
+      .eval("notificationFailures.join()", "notification")
+      .unwrap(),
+    "function:Notifications require an app bundle identifier"
+  );
 }
 
 #[test]
@@ -107,9 +135,7 @@ fn power_save_blocker_and_system_preferences() {
     apps_runtime::jsc::Role::Main,
   )
   .unwrap();
-  engine
-    .eval(include_str!("../../js/browser.js"), "browser")
-    .unwrap();
+  load_macos_shell(&engine);
   engine
     .eval(include_str!("native_shell.js"), "native-shell-tests")
     .unwrap();
@@ -1127,5 +1153,79 @@ fn session_data_works_without_a_web_view_and_stays_on_disk() {
       output.status.success() && text.contains("SESSION_OK"),
       "{text}"
     );
+  }
+}
+
+#[test]
+fn public_electron_platform_behavior() {
+  use apps_runtime::{
+    host::context::JsContext,
+    jsc::{JavaScriptCore, Role},
+  };
+  let engine = JsContext::new(
+    JavaScriptCore::load().unwrap(),
+    Default::default(),
+    Role::Main,
+  )
+  .unwrap();
+  engine
+    .eval(include_str!("platform.js"), "platform")
+    .unwrap();
+  wait_for(&engine, "typeof platformResult !== 'undefined'");
+  assert_eq!(
+    engine
+      .eval("globalThis.platformResult", "platform")
+      .unwrap(),
+    "ok"
+  );
+}
+
+#[test]
+fn platform_methods_use_the_target_dispatch() {
+  use apps_runtime::{
+    host::context::JsContext,
+    jsc::{JavaScriptCore, Role},
+  };
+  let engine = JsContext::new(
+    JavaScriptCore::load().unwrap(),
+    Default::default(),
+    Role::Main,
+  )
+  .unwrap();
+  for (target, os) in [
+    ("macos", "darwin"),
+    ("windows", "win32"),
+    ("linux", "linux"),
+  ] {
+    let platform = electron_platform::Platform::new(target);
+    let source = platform.javascript(include_str!("../../js/browser.js"));
+    engine.eval(&source, "browser").unwrap();
+    engine
+      .eval(&format!("globalThis.testPlatform = '{os}'"), "platform")
+      .unwrap();
+    engine.eval(r#"
+      (() => {
+        const calls = [];
+        const shell = __appsNativeShell((name, value) => { calls.push(name); throw Error('Backend failure'); }, __apps.events.EventEmitter);
+        const app = {};
+        shell.bindApp(app, 'platform');
+        if (('dock' in app) !== (testPlatform === 'darwin')) throw Error('Dock presence');
+        try { shell.dialog.showErrorBox('x', 'y'); } catch (error) { if (error.message !== 'Backend failure') throw error; }
+        try { shell.dialog.showMessageBoxSync({}); } catch (error) { if (error.message !== 'Backend failure') throw error; }
+        const mac = testPlatform === 'darwin';
+        const expected = mac ? 'native.dialog.message,native.dialog.message' : 'native.dialog.showErrorBox,native.dialog.showMessageBoxSync';
+        if (calls.join() !== expected) throw Error(calls);
+        if (shell.Notification.isSupported() !== mac) throw Error('Notification support');
+        if (!mac && (!app.requestSingleInstanceLock() || !app.hasSingleInstanceLock() || app.releaseSingleInstanceLock() || app.hasSingleInstanceLock())) throw Error('Local lock');
+      })();
+    "#,"platform").unwrap();
+    let dispatch = platform.native_dispatch();
+    assert_eq!(
+      dispatch
+        .contains("\"dialog.showErrorBox\" => (\"dialog.message\", Some(\"dialog.showErrorBox\"))"),
+      target != "macos"
+    );
+    let window = platform.javascript(include_str!("../../js/bootstrap.js"));
+    assert!(!window.contains("__platform"));
   }
 }

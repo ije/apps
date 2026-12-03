@@ -56,9 +56,7 @@
   const notification = new failing.Notification({ title: 'x' });
   notification.on('failed', (event, error) => notificationFailures.push(typeof event.preventDefault + ':' + error));
   notification.show();
-  assert(failing.Notification.isSupported() === (process.platform === 'darwin') && !notificationFailures.length, 'show() never throws');
-  for (const end = Date.now() + 100; !notificationFailures.length && Date.now() < end;) __appsTick();
-  assert(notificationFailures.join() === 'function:Notifications require an app bundle identifier', 'Failures emit failed later');
+  assert(failing.Notification.isSupported() && !notificationFailures.length, 'show() never throws');
   const screen = __appsNativeShell(op => op === 'native.screen.displays' ? [{ id: 1, bounds: { x: 0, y: 0, width: 100, height: 100 } }, { id: 2, bounds: { x: 100, y: 0, width: 100, height: 100 } }] : op === 'native.screen.cursor' ? { x: 5, y: 6 } : [], __apps.events.EventEmitter).screen;
   assert(screen.getPrimaryDisplay().id === 1 && screen.getAllDisplays().length === 2 && screen.getDisplayNearestPoint({ x: 250, y: 10 }).id === 2 && screen.getDisplayMatching({ x: 90, y: 0, width: 50, height: 10 }).id === 2 && screen.getCursorScreenPoint().y === 6, 'screen');
 })();

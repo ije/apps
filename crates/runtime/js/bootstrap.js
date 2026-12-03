@@ -420,7 +420,7 @@
     followRedirect() {}
     getUploadProgress() { const total = this._chunks.reduce((size, chunk) => size + chunk.length, 0); return { active: this.headersSent && !this.res, started: this.headersSent, current: this.res ? total : 0, total }; }
   });
-  const isOnline = () => info.platform === 'win32' || Object.values(node.os.networkInterfaces()).flat().some(item => !item.internal && !/^(169\.254\.|fe80:)/i.test(item.address));
+  const isOnline = () => !__platformAvailable('net.isOnline') || Object.values(node.os.networkInterfaces()).flat().some(item => !item.internal && !/^(169\.254\.|fe80:)/i.test(item.address));
   const electron = globalThis.__appsElectron(call, events.EventEmitter, () => ready);
   delete globalThis.__appsElectron;
   const electronNet = Object.freeze({ fetch: async (input, init) => { const handler = electron.handled(input); return handler ? handler(new Request(input, init)) : fetch(input, init); }, request: options => new (clientRequest())(options), isOnline,
@@ -512,7 +512,7 @@
     else if (!desktop) return false;
     else {
       console.error('Uncaught Exception:', error);
-      if (info.isPackaged && info.platform === 'darwin') try { nativeShell.dialog.showErrorBox('A JavaScript error occurred in the main process', `Uncaught Exception:\n${error}\n${error?.stack ?? ''}`); } catch {}
+      if (info.isPackaged && __platformAvailable('dialog.showErrorBox')) try { nativeShell.dialog.showErrorBox('A JavaScript error occurred in the main process', `Uncaught Exception:\n${error}\n${error?.stack ?? ''}`); } catch {}
     }
     return true;
   };
@@ -841,11 +841,11 @@
   const orphan = win => { for (const child of win.getChildWindows()) { states.get(child).parent = 0; call('window', 'parent', child.id, null); } };
   // Electron reads 4 and 8 digit hex colors as ARGB, CSS reads them as RGBA.
   const argb = color => /^#([\da-f]{4}|[\da-f]{8})$/i.test(color) ? '#' + color.slice(color.length === 5 ? 2 : 3) + color.slice(1, color.length === 5 ? 2 : 3) : color;
-  const resize = (win, next, content) => {
+  const resize = (win, next, content, method) => {
     const windowState = state(win), { bounds, content: inner } = windowState, base = content ? inner : bounds, target = { ...base };
     for (const key of ['x', 'y', 'width', 'height']) if (next?.[key] !== undefined) target[key] = int(next[key], key);
     const moved = target.x !== base.x || target.y !== base.y;
-    if (info.platform === 'linux' && moved) throw Error('Moving a window is not supported on Linux');
+    if (!__platformAvailable('BrowserWindow.setBounds') && moved) throw Error('BrowserWindow.' + method + __platformErrorSuffix);
     const [dx, dy, dw, dh] = [inner.x - bounds.x, inner.y - bounds.y, bounds.width - inner.width, bounds.height - inner.height];
     if (content) Object.assign(target, { x: target.x - dx, y: target.y - dy, width: target.width + dw, height: target.height + dh });
     target.width = Math.min(Math.max(target.width, windowState.min[0], 1), windowState.max[0] || 16384);
@@ -931,15 +931,15 @@
     setTitle(title) { const windowState = state(this); windowState.title = String(title); call('window', 'title', this.id, windowState.title); }
     setBackgroundColor(color) { const windowState = state(this), background = argb(String(color)); call('window', 'background', this.id, background); windowState.background = background; }
     getBounds() { return { ...state(this).bounds }; }
-    setBounds(bounds) { resize(this, bounds, false); }
+    setBounds(bounds) { resize(this, bounds, false, 'setBounds'); }
     getContentBounds() { return { ...state(this).content }; }
-    setContentBounds(bounds) { resize(this, bounds, true); }
+    setContentBounds(bounds) { resize(this, bounds, true, 'setContentBounds'); }
     getSize() { const { width, height } = state(this).bounds; return [width, height]; }
     setSize(width, height) { resize(this, { width, height }, false); }
     getContentSize() { const { width, height } = state(this).content; return [width, height]; }
     setContentSize(width, height) { resize(this, { width, height }, true); }
     getPosition() { const { x, y } = state(this).bounds; return [x, y]; }
-    setPosition(x, y) { resize(this, { x, y }, false); }
+    setPosition(x, y) { resize(this, { x, y }, false, 'setPosition'); }
     center() { state(this); call('window', 'center', this.id); }
     getMinimumSize() { return [...state(this).min]; }
     setMinimumSize(width, height) { const windowState = state(this), min = [int(width, 'width'), int(height, 'height')]; call('window', 'limits', this.id, ...min, ...windowState.max); windowState.min = min; }
@@ -1027,20 +1027,12 @@
     static fromWebContents(webContents) { for (const win of windows.values()) if (win.webContents === webContents) return win; return null; }
     static getFocusedWindow() { for (const win of windows.values()) if (states.get(win).focused) return win; return null; }
   }
-  if (info.platform !== 'darwin') {
-    const win32 = info.platform === 'win32';
-    for (const method of [...win32 ? ['setOpacity'] : ['center', 'unmaximize', 'showInactive', 'moveTop', 'hide', 'blur', 'setMinimumSize', 'setMaximumSize', 'setResizable', 'setMovable', 'setMinimizable', 'setMaximizable', 'setClosable', 'setAlwaysOnTop', 'setVisibleOnAllWorkspaces'],
-      'setHasShadow', 'setIgnoreMouseEvents', 'setFocusable', 'setAspectRatio', 'setProgressBar', 'flashFrame', 'setSkipTaskbar', 'setIcon', 'setMenu', 'removeMenu'])
-      BrowserWindow.prototype[method] = () => { throw Error(`BrowserWindow.${method}() is not supported on ${info.platform}`); };
-    Object.assign(BrowserWindow.prototype, { setVibrancy() { state(this); } }, win32
-      ? { setVisibleOnAllWorkspaces() { state(this); }, isVisibleOnAllWorkspaces() { state(this); return false; } }
-      : { setOpacity(opacity) { state(this); num(opacity, 'opacity'); }, getOpacity() { state(this); return 1; }, setContentProtection() { state(this); }, isContentProtected() { state(this); return false; } });
-  }
+  __platformWindowOverrides();
   const app = new events.EventEmitter();
   const event = () => ({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
   const switches = new Map(info.argv.slice(1).flatMap(arg => { const match = /^--([^=]+)(?:=(.*))?$/s.exec(arg); return match ? [[match[1], match[2] ?? '']] : []; }));
   let quitting = false, name = info.appName, locale;
-  const locales = () => locale ??= info.platform === 'darwin' ? call('native.app.locale', null) : info.locale;
+  const locales = () => locale ??= __platformAvailable('app.getLocale') ? call('native.app.locale', null) : info.locale;
   const willQuit = () => {
     const will = event();
     app.emit('will-quit', will);

@@ -58,6 +58,12 @@ globalThis.__appsElectron = (call, EventEmitter, ready) => {
     get types() { return [...this.#items.keys()]; }
     async getType(type) { const item = await this.#items.get(type); if (item === undefined) throw new DOMException('The type was not found', 'NotFoundError'); return item instanceof Blob ? item : new Blob([item], { type }); }
   }
-  const fileIcon = async path => { try { return result(native('image', { op: 'fileIcon', path: String(path), data: '' })); } catch { return empty(); } };
+  const fileIcon = async path => {
+    try {
+      path = String(path);
+      if (__platformAvailable('app.getFileIcon')) return result(native('image', { op: 'fileIcon', path, data: '' }));
+    } catch {}
+    return empty();
+  };
   return { nativeImage, protocol, handled, autoUpdater, desktopCapturer, ClipboardItem, fileIcon };
 };
