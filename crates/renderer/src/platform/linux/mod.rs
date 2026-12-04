@@ -4,8 +4,8 @@ mod video;
 mod wayland;
 mod x11;
 
-use super::post;
 use super::threads::{self, Task};
+use super::{Quiet, post};
 use crate::{Cursor, Event, Pixels, Point, Rect, Scene, Size, WindowChange, WindowOptions};
 use crate::{
   WindowState,
@@ -17,7 +17,7 @@ use gpu::{Capture, Drawn, Renderer};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::{cell::Cell, cell::RefCell, collections::BTreeMap, collections::VecDeque};
 use std::{rc::Rc, time::Duration, time::Instant};
@@ -52,15 +52,17 @@ thread_local! {
 pub mod clipboard {
   use super::{display_call, with_display};
 
+  // The display thread only starts a read. The caller waits for the owner of the clipboard.
   pub fn text() -> Option<String> {
-    display_call(|| with_display(|display| display.read_clipboard())).flatten()
+    display_call(|| with_display(|display| display.read_clipboard()))?()
   }
   pub fn types() -> Vec<String> {
-    display_call(|| with_display(|display| display.clipboard_types())).unwrap_or_default()
+    display_call(|| with_display(|display| display.clipboard_types()))
+      .map_or_else(Vec::new, |read| read())
   }
   pub fn read(kind: &str) -> Option<Vec<u8>> {
     let kind = kind.to_owned();
-    display_call(move || with_display(|display| display.read_clipboard_data(&kind))).flatten()
+    display_call(move || with_display(|display| display.read_clipboard_data(&kind)))?()
   }
   pub fn write(items: Vec<(String, Vec<u8>)>) {
     display_call(move || with_display(|display| display.write_clipboard(items)));
@@ -108,13 +110,30 @@ pub(super) fn send(calls: Callbacks, event: Event) {
 }
 
 fn deliver(calls: Callbacks, event: Event) {
+  to_page(calls, move || {
+    events().input(calls, event);
+  });
+}
+
+// Input that waits on main to go to a page.
+static ON_MAIN: AtomicUsize = AtomicUsize::new(0);
+
+// Input goes straight to the page, so a busy main script doesn't hold it back. While keys wait on main for its
+// key filter, other input follows them there, so the page gets all input in order.
+pub(super) fn to_page(calls: Callbacks, job: impl FnOnce() + Send + 'static) {
+  let send = move || post(calls.thread, Box::new(job));
+  match ON_MAIN.load(Ordering::Acquire) {
+    0 => send(),
+    _ => via_main(send),
+  }
+}
+
+/// Runs input on main on its way to the page: keys, for the key filter, and the input that comes after them.
+pub(super) fn via_main(job: impl FnOnce() + Send + 'static) {
+  ON_MAIN.fetch_add(1, Ordering::AcqRel);
   native_post(Box::new(move || {
-    post(
-      calls.thread,
-      Box::new(move || {
-        events().input(calls, event);
-      }),
-    )
+    job();
+    ON_MAIN.fetch_sub(1, Ordering::AcqRel);
   }));
 }
 
@@ -181,10 +200,10 @@ trait Display {
   /// False when the connection broke.
   fn prepare(&self) -> bool;
   fn finish(&self, readable: bool) -> bool;
-  fn read_clipboard(&self) -> Option<String>;
+  fn read_clipboard(&self) -> Read<Option<String>>;
   /// The MIME types on the clipboard, with all text types as `text/plain`.
-  fn clipboard_types(&self) -> Vec<String>;
-  fn read_clipboard_data(&self, kind: &str) -> Option<Vec<u8>>;
+  fn clipboard_types(&self) -> Read<Vec<String>>;
+  fn read_clipboard_data(&self, kind: &str) -> Read<Option<Vec<u8>>>;
   /// Each item is a MIME type and its data. `text/plain` is also offered under the other text types.
   fn write_clipboard(&self, items: Vec<(String, Vec<u8>)>);
   fn set_cursor(&self, cursor: Cursor);
@@ -193,6 +212,9 @@ trait Display {
 }
 
 type Opened = (Rc<dyn Native>, Handles);
+
+/// A clipboard read that runs off the display thread, since the owner of the clipboard can take seconds to answer.
+type Read<T> = Box<dyn FnOnce() -> T + Send>;
 
 struct Handles(RawDisplayHandle, RawWindowHandle);
 // SAFETY: the display thread keeps the connection and window alive until the render thread drops its renderer.
@@ -464,7 +486,7 @@ impl Platform {
       renderer: RefCell::new(Some(renderer)),
       control,
       calls,
-      quiet: Cell::default(),
+      quiet: Quiet::default(),
       initial: (size, scale),
     })
   }
@@ -477,7 +499,7 @@ pub(crate) struct Window {
   control: WindowControl,
   calls: Callbacks,
   // `None` without a timer, else whether a frame came since the timer started.
-  quiet: Cell<Option<bool>>,
+  quiet: Quiet,
 }
 
 // The control's calls work on the window too, as on macOS.
@@ -531,9 +553,7 @@ impl Window {
     _: Option<(Size<Pixels>, f32)>,
     capture: bool,
   ) -> (Capture, Vec<crate::Snapshot>) {
-    if self.quiet.replace(Some(true)).is_none() {
-      self.wait();
-    }
+    self.quiet.frame(self.calls);
     let mut snapshots = Vec::new();
     let drawable = self.control.query(|native| native.before_draw());
     let mut renderer = self.renderer.borrow_mut();
@@ -541,6 +561,7 @@ impl Window {
       .as_mut()
       .expect("the render thread owns the window");
     let Some(Drawable::Ready(pixels)) = drawable else {
+      renderer.flush();
       renderer.forget_frame();
       let hidden = !matches!(drawable, Some(Drawable::Waiting));
       return (
@@ -550,6 +571,7 @@ impl Window {
     };
     renderer.resize(pixels);
     let (drawn, image) = renderer.draw(scene, capture, &mut snapshots);
+    renderer.flush();
     self.control.post(move |native| native.after_draw(drawn));
     match drawn {
       Drawn::Again => events().appearance_changed(self.calls),
@@ -562,17 +584,10 @@ impl Window {
     (image, snapshots)
   }
 
-  fn wait(&self) {
-    let calls = self.calls;
-    threads::run_after(crate::platform::QUIET, move || events().release(calls));
-  }
-
   pub fn release(&self, scene: &Scene) {
-    // Frames came since the timer started, so the quiet second starts again.
-    if self.quiet.replace(Some(false)) == Some(true) {
-      return self.wait();
+    if !self.quiet.release(self.calls) {
+      return;
     }
-    self.quiet.set(None);
     // wgpu orders the writes to freed tiles after the frames that read them.
     self.atlas.release(scene.texels());
     if let Some(renderer) = self.renderer.borrow_mut().as_mut() {

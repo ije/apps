@@ -85,6 +85,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn screens_changed(&self, _: &AnyObject) {
+            screen::measure_screens();
+        }
+
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _: &AnyObject, visible: bool) -> bool {
             crate::native::reopen(visible);

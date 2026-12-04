@@ -493,6 +493,8 @@ pub(crate) struct Renderer {
   pool: Pool<Image>,
   frame: RenderFrame,
   pub snapshots: Vec<crate::Snapshot>,
+  // Staging textures of the snapshot layers of the last frame, for the next one with the same sizes.
+  staging: Vec<ID3D11Texture2D>,
 }
 
 impl Renderer {
@@ -512,6 +514,7 @@ impl Renderer {
       pool: Pool::default(),
       frame: RenderFrame::default(),
       snapshots: Vec::new(),
+      staging: Vec::new(),
     })
   }
 
@@ -565,6 +568,8 @@ impl Renderer {
   pub fn release(&mut self, scene: &Scene) {
     self.atlas.release(scene.texels());
     self.frame.clear_pool(&mut self.pool);
+    self.staging.clear();
+    self.gpu.instances.take();
   }
 
   pub fn draw(&mut self, scene: &Scene, capture: bool) -> Option<Result<([u32; 2], Vec<u8>)>> {
@@ -597,6 +602,7 @@ impl Renderer {
       // The scene reads tiles of the lost atlas, so the windows build again on the empty one.
       let lost = !Rc::ptr_eq(&gpu, &self.gpu);
       if lost {
+        self.staging.clear();
         self.atlas.clear(Pages::new(&gpu));
         super::run_after(Duration::ZERO, || crate::platform::events().device_lost());
       }
@@ -624,24 +630,24 @@ impl Renderer {
     frame.take_spare(&self.pool);
     frame.record(scene, self.size, self.gpu.max_side as u32, true);
     let encoded = self.encode(&frame);
-    if encoded.is_ok() {
-      for &(key, target, region) in &frame.shots {
+    // The CPU reads the copies after the present, so the GPU has the frame first.
+    let mut spare = mem::take(&mut self.staging);
+    let shots: Vec<_> = (frame.shots.iter())
+      .filter(|_| encoded.is_ok())
+      .filter_map(|&(key, target, region)| {
         let size = [region[2] as u32, region[3] as u32];
-        let Some(layer) = frame.pooled(&self.pool, target) else {
-          continue;
-        };
-        match read_back(&self.gpu, &layer.pixels, size) {
-          Ok(pixels) => self.snapshots.push(crate::Snapshot { key, size, pixels }),
-          Err(error) => eprintln!("apps: failed to read a layer: {error:#}"),
-        }
-      }
-    }
+        let layer = frame.pooled(&self.pool, target)?;
+        let copy = copy_out(&self.gpu, &layer.pixels, size, &mut spare);
+        let copy = copy.inspect_err(|error| eprintln!("apps: failed to read a layer: {error:#}"));
+        Some((key, size, copy.ok()?))
+      })
+      .collect();
     self.frame = frame;
     encoded?;
     let surface = self.surface.as_mut().context("no surface")?;
     let back = surface.back.as_ref().context("no back buffer")?;
-    let pixels = capture
-      .then(|| read_back(&self.gpu, &back.pixels, self.size))
+    let whole = capture
+      .then(|| copy_out(&self.gpu, &back.pixels, self.size, &mut Vec::new()))
       .transpose()?;
     // The pacing thread times frames, so presents don't wait for a vertical blank.
     // SAFETY: presents the back buffer that was just drawn.
@@ -667,7 +673,16 @@ impl Renderer {
     } else {
       self.history.clear();
     }
-    Ok(pixels)
+    for (key, size, copy) in shots {
+      match read_out(&self.gpu, &copy, size) {
+        Ok(pixels) => self.snapshots.push(crate::Snapshot { key, size, pixels }),
+        Err(error) => eprintln!("apps: failed to read a layer: {error:#}"),
+      }
+      self.staging.push(copy);
+    }
+    whole
+      .map(|copy| read_out(&self.gpu, &copy, self.size))
+      .transpose()
   }
 
   fn encode(&mut self, frame: &RenderFrame) -> Result<()> {
@@ -859,9 +874,23 @@ fn rectangle([left, top, width, height]: [i32; 4]) -> RECT {
   }
 }
 
-// Reads the top left `size` pixels of a texture.
-fn read_back(gpu: &Gpu, source: &ID3D11Texture2D, size: [u32; 2]) -> Result<Vec<u8>> {
-  let copy = texture(&gpu.device, size, FORMAT, D3D11_BIND_FLAG(0))?;
+// Copies the top left `size` pixels of a texture into a staging texture, from `spare` when one has the size.
+fn copy_out(
+  gpu: &Gpu,
+  source: &ID3D11Texture2D,
+  size: [u32; 2],
+  spare: &mut Vec<ID3D11Texture2D>,
+) -> Result<ID3D11Texture2D> {
+  let sized = |copy: &ID3D11Texture2D| {
+    let mut spec = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a plain query into a local.
+    unsafe { copy.GetDesc(&mut spec) };
+    [spec.Width, spec.Height] == size
+  };
+  let copy = match spare.iter().position(sized) {
+    Some(at) => spare.swap_remove(at),
+    None => texture(&gpu.device, size, FORMAT, D3D11_BIND_FLAG(0))?,
+  };
   let part = D3D11_BOX {
     left: 0,
     top: 0,
@@ -872,7 +901,12 @@ fn read_back(gpu: &Gpu, source: &ID3D11Texture2D, size: [u32; 2]) -> Result<Vec<
   };
   // SAFETY: the copy has the format of the source, which is at least as large.
   unsafe { (gpu.context).CopySubresourceRegion(&copy, 0, 0, 0, 0, source, 0, Some(&part)) };
-  let open = map(&gpu.context, &copy, D3D11_MAP_READ)?;
+  Ok(copy)
+}
+
+// Reads the pixels of a staging texture, as RGBA, once the GPU has written them.
+fn read_out(gpu: &Gpu, copy: &ID3D11Texture2D, size: [u32; 2]) -> Result<Vec<u8>> {
+  let open = map(&gpu.context, copy, D3D11_MAP_READ)?;
   let row = size[0] as usize * 4;
   let mut pixels = vec![0u8; row * size[1] as usize];
   for (y, line) in pixels.chunks_exact_mut(row).enumerate() {
@@ -883,7 +917,7 @@ fn read_back(gpu: &Gpu, source: &ID3D11Texture2D, size: [u32; 2]) -> Result<Vec<
     }
   }
   // SAFETY: ends the mapping made above.
-  unsafe { gpu.context.Unmap(&copy, 0) };
+  unsafe { gpu.context.Unmap(copy, 0) };
   for bgra in pixels.as_chunks_mut::<4>().0 {
     bgra.swap(0, 2);
   }

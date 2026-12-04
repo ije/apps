@@ -1,6 +1,6 @@
 use crate::gpu::atlas::{self, PageKind, PageList, PageStore, Tile};
 use crate::gpu::frame::{Command, Mask, Pool, RenderFrame, Target};
-use crate::gpu::scene::Scene;
+use crate::gpu::scene::{Scene, shift_copies};
 use crate::gpu::{ATTRIBUTES, Blur, Composite, Globals, Instance, Plain, bytes};
 use crate::{Rect, Size};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -384,7 +384,7 @@ impl Gpu {
     surface.configure(&self.device, config);
   }
 
-  pub(super) fn submit(&self, commands: Option<wgpu::CommandBuffer>) {
+  pub(super) fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
     let _guard = crate::platform::lock(&self.submitting);
     self.queue.submit(commands);
   }
@@ -616,29 +616,10 @@ impl Renderer {
     let mut prelude = Prelude::new();
     if !damage.is_empty() {
       let whole = [0, 0, size[0] as i32, size[1] as i32];
-      match scene.shift {
-        Some(([x, y, width, height], by)) if width > by[0].abs() && height > by[1].abs() => {
-          let area = [
-            x + (-by[0]).max(0),
-            y + (-by[1]).max(0),
-            width - by[0].abs(),
-            height - by[1].abs(),
-          ];
-          let [x, y, width, height] = area;
-          let [right, bottom] = [whole[2], whole[3]];
-          for part in [
-            [0, 0, right, y],
-            [0, y + height, right, bottom - y - height],
-            [0, y, x, height],
-            [x + width, y, right - x - width, height],
-          ] {
-            if part[2] > 0 && part[3] > 0 {
-              prelude.push(([0, 0], part));
-            }
-          }
-          prelude.push((by, area));
-        }
-        _ => prelude.push(([0, 0], whole)),
+      let copies = (scene.shift).and_then(|shift| shift_copies(shift, [whole[2], whole[3]]));
+      match copies {
+        Some(copies) => prelude.extend(copies),
+        None => prelude.push(([0, 0], whole)),
       }
     }
     // The copies to and from the last frame need a surface that allows them.
@@ -662,7 +643,7 @@ impl Renderer {
         }
         // Queue writes wait for a submit, which also releases them when the frame fails.
         self.frame.clear_pool(&mut self.pool);
-        self.gpu.submit(None);
+        self.atlas.pages.borrow_mut().videos.submit(&self.gpu, None);
         return (self.wait(), capture.then_some(Err(error)));
       }
     };
@@ -681,6 +662,11 @@ impl Renderer {
       }
     }
     (Drawn::Shown, read.map(|buffer| self.read(buffer?, size)))
+  }
+
+  // Runs the video draws of the atlas that no frame took, so their decoder surfaces come free.
+  pub fn flush(&self) {
+    self.atlas.pages.borrow_mut().videos.submit(&self.gpu, None);
   }
 
   // Each failure in a row waits longer, from 250 ms up to 8 s.
@@ -1116,7 +1102,9 @@ impl Renderer {
         Some((key, size, copy(layer, size)))
       })
       .collect();
-    gpu.submit(Some(encoder.finish()));
+    drop(pages);
+    let videos = &mut self.atlas.pages.borrow_mut().videos;
+    videos.submit(&gpu, Some(encoder.finish()));
     Ok((read, shots))
   }
 }
@@ -1127,6 +1115,7 @@ pub(crate) struct Pages {
   pages: [PageList<(Texture, TextureView)>; 2],
   // Changes whenever a page comes or goes, so cached bind groups never read a dropped texture.
   generation: u64,
+  videos: super::video::Videos,
 }
 
 impl Pages {
@@ -1135,6 +1124,7 @@ impl Pages {
       gpu,
       pages: Default::default(),
       generation: 0,
+      videos: Default::default(),
     }
   }
 
@@ -1224,8 +1214,9 @@ impl PageStore for Pages {
   ) -> Result<(usize, Rect<i32>, u32)> {
     let gpu = self.gpu.clone();
     let (index, rect, id) = self.allocate(PageKind::Color, size, gpu.color)?;
-    let drawn = match self.view(true, index as u32) {
-      Some(view) => super::video::draw(&gpu, surface, view, rect),
+    let view = self.pages[PageKind::Color as usize].get(index);
+    let drawn = match view {
+      Some((_, view)) => super::video::draw(&gpu, &mut self.videos, surface, view, rect),
       None => Err(anyhow!("the page is missing")),
     };
     if drawn.is_err() {

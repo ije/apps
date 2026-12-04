@@ -1,11 +1,11 @@
 use super::{
   controls,
   events::{
-    BUTTONS, NOT_FOUND, TISCopyCurrentKeyboardInputSource, TISGetInputSourceProperty,
+    NOT_FOUND, TISCopyCurrentKeyboardInputSource, TISGetInputSourceProperty,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_range, plain, span, translate,
   },
-  glass, lock, native_after,
+  glass, lock,
   screen::{Shared, Snapshot, cg_size, flip, primary_top},
   vsync::Pacer,
 };
@@ -841,7 +841,6 @@ impl AppsWindow {
 
 // How long a live resize waits for the app thread to draw the new size.
 const RESIZE_WAIT: Duration = Duration::from_millis(8);
-const DRAG_REPEAT: Duration = Duration::from_millis(16);
 
 pub(crate) struct Input {
   callbacks: Callbacks,
@@ -853,7 +852,6 @@ pub(crate) struct Input {
   motion: RefCell<Option<Motion>>,
   press: RefCell<Option<Retained<NSEvent>>>,
   pub files_over: Cell<bool>,
-  drag_serial: Cell<usize>,
   flags: RefCell<Option<Event>>,
   equivalent: RefCell<Option<Event>>,
   command: RefCell<Option<(Key, Modifiers)>>,
@@ -1142,29 +1140,6 @@ impl AppsOverlayView {
   }
 }
 
-fn repeat_drag(view: Weak<AppsView>, serial: usize, held: Button, event: Event) {
-  native_after(DRAG_REPEAT, move || {
-    let Some(view) = view.load() else {
-      return;
-    };
-    let ivars = view.ivars();
-    if ivars.drag_serial.get() != serial {
-      return;
-    }
-    // A menu can take the button up.
-    let bit = BUTTONS
-      .iter()
-      .position(|button| *button == held)
-      .unwrap_or(0);
-    if NSEvent::pressedMouseButtons() & (1 << bit) == 0 {
-      ivars.drag_serial.set(serial + 1);
-      return;
-    }
-    view.send_pointer(event.clone(), Instant::now());
-    repeat_drag(Weak::new(&*view), serial, held, event);
-  });
-}
-
 pub(crate) fn set_cursor(cursor: Cursor) {
   let app = NSApp(MainThreadMarker::new().unwrap());
   let ours = [app.keyWindow(), app.mainWindow()]
@@ -1198,7 +1173,6 @@ impl AppsView {
       motion: RefCell::new(None),
       press: RefCell::new(None),
       files_over: Cell::new(false),
-      drag_serial: Cell::new(0),
       flags: RefCell::new(None),
       equivalent: RefCell::new(None),
       command: RefCell::new(None),
@@ -1410,14 +1384,6 @@ impl AppsView {
         }
         self.handle_in_context(event);
       }
-      Event::PointerMove {
-        held: Some(held), ..
-      } if !ivars.files_over.get() => {
-        let serial = ivars.drag_serial.get() + 1;
-        ivars.drag_serial.set(serial);
-        repeat_drag(Weak::new(self), serial, *held, input.clone());
-      }
-      Event::PointerUp { .. } => ivars.drag_serial.set(ivars.drag_serial.get() + 1),
       Event::ModifiersChanged { .. } => {
         if ivars.flags.borrow().as_ref() == Some(&input) {
           return;

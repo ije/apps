@@ -131,6 +131,33 @@ impl Under {
 // A viewport region in device pixels, and how far its content moved.
 pub(crate) type Shift = ([i32; 4], [i32; 2]);
 
+/// The copies from the last frame that start a scrolled one, as offsets of the source and regions of the window:
+/// the parts around the moved area in place, then the area from the pixels `by` further. `None` when no pixels of
+/// the area stay in view.
+#[cfg(not(windows))]
+pub(crate) fn shift_copies(
+  ([x, y, width, height], by): Shift,
+  [right, bottom]: [i32; 2],
+) -> Option<impl Iterator<Item = ([i32; 2], [i32; 4])>> {
+  let [x, y] = [x + (-by[0]).max(0), y + (-by[1]).max(0)];
+  let [width, height] = [width - by[0].abs(), height - by[1].abs()];
+  if width <= 0 || height <= 0 {
+    return None;
+  }
+  let around = [
+    [0, 0, right, y],
+    [0, y + height, right, bottom - y - height],
+    [0, y, x, height],
+    [x + width, y, right - x - width, height],
+  ];
+  let around = around.into_iter().filter(|part| part[2] > 0 && part[3] > 0);
+  Some(
+    around
+      .map(|part| ([0, 0], part))
+      .chain([(by, [x, y, width, height])]),
+  )
+}
+
 // The instances and nested layers of the window layer that a scroll container paints. `shift` added to their
 // places gives places in the content, which scrolling doesn't change.
 #[derive(Clone, Copy, Debug)]

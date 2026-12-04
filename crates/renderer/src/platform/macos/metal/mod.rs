@@ -5,7 +5,7 @@ use crate::{
   Color, Rect, Size,
   gpu::atlas::{self, PageKind, PageList, PageStore, Tile},
   gpu::frame::{Command, FrameHistory, Mask, Pool, RenderFrame, Target},
-  gpu::scene::Scene,
+  gpu::scene::{Scene, shift_copies},
   gpu::{ATTRIBUTES, Globals, Instance, bytes},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -166,6 +166,8 @@ pub(crate) struct Renderer {
   waits: u8,
   caret: Option<(Retained<CALayer>, Rect<f32>, Color, std::time::Instant)>,
   restacked: bool,
+  // The caret layer changed, so the next frame presents in its transaction. The window pixels stay valid.
+  caret_moved: bool,
   snapshots: Vec<crate::Snapshot>,
   // Copies of the snapshot layers of the last frame that read them, for the next one with the same sizes.
   shot_copies: Vec<Texture>,
@@ -180,6 +182,46 @@ type Rendered = (
   Retained<ProtocolObject<dyn MTLCommandBuffer>>,
   Vec<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
 );
+
+// Pixels for the CPU, which it reads after the frame completes.
+enum Readback {
+  Texture(Texture),
+  Buffer(Buffer),
+}
+
+impl Readback {
+  // RGBA rows of `size`.
+  fn pixels(&self, [width, height]: [u32; 2]) -> Vec<u8> {
+    let row = width as usize * 4;
+    let mut pixels = vec![0u8; row * height as usize];
+    match self {
+      // SAFETY: the GPU finished the texture, and `pixels` holds every row of it.
+      Self::Texture(texture) => unsafe {
+        texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+          NonNull::from(&mut pixels[..]).cast::<c_void>(),
+          row,
+          MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+              width: width as usize,
+              height: height as usize,
+              depth: 1,
+            },
+          },
+          0,
+        )
+      },
+      // SAFETY: the GPU finished writing the shared buffer, which is as long as `pixels`.
+      Self::Buffer(buffer) => pixels.copy_from_slice(unsafe {
+        slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
+      }),
+    }
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+      pixel.swap(0, 2);
+    }
+    pixels
+  }
+}
 
 struct Promoted {
   key: u64,
@@ -431,6 +473,7 @@ impl Renderer {
       waits: 0,
       caret: None,
       restacked: false,
+      caret_moved: false,
       snapshots: Vec::new(),
       shot_copies: Vec::new(),
       last: None,
@@ -609,9 +652,10 @@ impl Renderer {
     }
     let damage = damage.unwrap_or_default();
     let last = last.filter(|_| !damage.is_empty());
-    // Present the frame in the same transaction that adds or removes promoted sublayers.
+    // Present the frame in the same transaction that adds or removes promoted sublayers or moves the caret.
     let resizing = self.in_transaction;
-    let transact = resizing || mem::take(&mut self.restacked) || native_transaction;
+    let restacked = mem::take(&mut self.restacked) | mem::take(&mut self.caret_moved);
+    let transact = resizing || restacked || native_transaction;
     self.layer.setPresentsWithTransaction(transact);
     let asked = Instant::now();
     let next = self.layer.nextDrawable();
@@ -675,45 +719,18 @@ impl Renderer {
       frame_texture.clone(),
       (self.frame.damaged() && shift.is_none()).then_some(own),
     );
-    let readback = (capture && !native_capture)
-      .then(|| self.read_back(&commands, srgb.as_deref().unwrap_or(&frame_texture), window));
+    let readback = (capture && !native_capture).then(|| {
+      let source = srgb.as_deref().unwrap_or(&frame_texture);
+      self.read_back(&commands, source, window, &mut Vec::new())
+    });
     let mut copies = mem::take(&mut self.shot_copies);
     let shots: Vec<_> = (self.frame.shots.iter())
       .filter_map(|&(key, target, region)| {
         let size = [region[2] as u32, region[3] as u32];
         let layer = self.frame.pooled(&self.pool, target)?;
-        // A blit encoder keeps much memory in the Apple GPU driver, so there a draw copies the layer
-        // into a texture that the CPU can read.
-        let read = if self.atlas.pages.borrow().shared {
-          let kept =
-            (copies.iter()).position(|copy| [copy.width() as u32, copy.height() as u32] == size);
-          kept
-            .map(|at| Ok(copies.swap_remove(at)))
-            .unwrap_or_else(|| {
-              new_texture(
-                &self.device,
-                size.map(|side| side as usize),
-                FORMAT,
-                MTLTextureUsage::RenderTarget,
-                MTLStorageMode::Shared,
-              )
-            })
-            .and_then(|copy| {
-              let area = [0, 0, region[2], region[3]];
-              let load = MTLLoadAction::DontCare;
-              (self.pipelines).copy(&commands, layer, [0, 0], &copy, area, load)?;
-              Ok(Ok(copy))
-            })
-        } else {
-          self.read_back(&commands, layer, size).map(Err)
-        };
-        match read {
-          Ok(read) => Some((key, size, read)),
-          Err(error) => {
-            eprintln!("apps: failed to read a layer: {error:#}");
-            None
-          }
-        }
+        let read = self.read_back(&commands, layer, size, &mut copies);
+        let read = read.inspect_err(|error| eprintln!("apps: failed to read a layer: {error:#}"));
+        Some((key, size, read.ok()?))
       })
       .collect();
     if transact {
@@ -746,51 +763,17 @@ impl Renderer {
       commands.waitUntilCompleted();
     }
     for (key, size, read) in shots {
-      let row = size[0] as usize * 4;
-      let mut pixels = vec![0u8; row * size[1] as usize];
-      match &read {
-        // SAFETY: the GPU finished the texture, and `pixels` holds every row of it.
-        Ok(texture) => unsafe {
-          texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-            NonNull::from(&mut pixels[..]).cast::<c_void>(),
-            row,
-            MTLRegion {
-              origin: MTLOrigin { x: 0, y: 0, z: 0 },
-              size: MTLSize {
-                width: size[0] as usize,
-                height: size[1] as usize,
-                depth: 1,
-              },
-            },
-            0,
-          )
-        },
-        // SAFETY: the GPU finished writing the shared buffer, which is as long as `pixels`.
-        Err(buffer) => pixels.copy_from_slice(unsafe {
-          slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-        }),
-      }
-      for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-      }
+      let pixels = read.pixels(size);
       self.snapshots.push(crate::Snapshot { key, size, pixels });
-      if let Ok(texture) = read {
+      if let Readback::Texture(texture) = read {
         self.shot_copies.push(texture);
       }
     }
     readback
-      .map(|buffer| {
-        let buffer = buffer?;
+      .map(|read| {
+        let read = read?;
         commands.waitUntilCompleted();
-        // SAFETY: the GPU finished writing the shared buffer.
-        let bgra = unsafe {
-          slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-        };
-        let mut pixels = bgra.to_vec();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-          pixel.swap(0, 2);
-        }
-        Ok((window, pixels))
+        Ok((window, read.pixels(window)))
       })
       .or_else(|| {
         native_capture.then(|| {
@@ -801,41 +784,62 @@ impl Renderer {
       })
   }
 
+  // Copies `size` pixels of `source` where the CPU can read them once the frame completes. Apple GPUs copy with
+  // a draw into a shared texture, from `spare` when one has the size, as a blit encoder keeps much memory in their
+  // driver. Other GPUs blit into a buffer.
   fn read_back(
     &self,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
-    drawn: &ProtocolObject<dyn MTLTexture>,
-    window: [u32; 2],
-  ) -> Result<Buffer> {
-    let row = window[0] as usize * 4;
+    source: &ProtocolObject<dyn MTLTexture>,
+    size: [u32; 2],
+    spare: &mut Vec<Texture>,
+  ) -> Result<Readback> {
+    let [width, height] = size.map(|side| side as usize);
+    if self.atlas.pages.borrow().shared {
+      let kept = (spare.iter()).position(|copy| [copy.width(), copy.height()] == [width, height]);
+      let copy = match kept {
+        Some(at) => spare.swap_remove(at),
+        None => new_texture(
+          &self.device,
+          [width, height],
+          FORMAT,
+          MTLTextureUsage::RenderTarget,
+          MTLStorageMode::Shared,
+        )?,
+      };
+      let area = [0, 0, size[0] as i32, size[1] as i32];
+      (self.pipelines).copy(
+        commands,
+        source,
+        [0, 0],
+        &copy,
+        area,
+        MTLLoadAction::DontCare,
+      )?;
+      return Ok(Readback::Texture(copy));
+    }
+    let row = width * 4;
     let buffer = self
       .device
-      .newBufferWithLength_options(
-        row * window[1] as usize,
-        MTLResourceOptions::StorageModeShared,
-      )
+      .newBufferWithLength_options(row * height, MTLResourceOptions::StorageModeShared)
       .context("allocating capture buffer")?;
     let blit = commands.blitCommandEncoder().context("no blit encoder")?;
-    // SAFETY: the buffer holds every row of the drawable.
+    // SAFETY: the buffer holds every row of the region.
     unsafe {
       blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                drawn,
-                0,
-                0,
-                MTLOrigin { x: 0, y: 0, z: 0 },
-                MTLSize {
-                    width: window[0] as usize,
-                    height: window[1] as usize,
-                    depth: 1,
-                },
-                &buffer,
-                0,
-                row,
-                row * window[1] as usize,
-            );
+        source,
+        0,
+        0,
+        MTLOrigin { x: 0, y: 0, z: 0 },
+        MTLSize { width, height, depth: 1 },
+        &buffer,
+        0,
+        row,
+        row * height,
+      );
     }
     blit.endEncoding();
-    Ok(buffer)
+    Ok(Readback::Buffer(buffer))
   }
 
   fn render_frame(
@@ -887,15 +891,7 @@ impl Renderer {
       && let Some((last, shift)) = last
     {
       let whole = [0, 0, window[0] as i32, window[1] as i32];
-      let moved = shift.map(|([x, y, width, height], by)| {
-        let area = [
-          x + (-by[0]).max(0),
-          y + (-by[1]).max(0),
-          width - by[0].abs(),
-          height - by[1].abs(),
-        ];
-        (by, area)
-      });
+      let moved = shift.and_then(|shift| shift_copies(shift, [whole[2], whole[3]]));
       let source = match ptr::eq(last, drawable) {
         false => last,
         // The last drawable can't read itself, so its pixels move through a copy.
@@ -916,24 +912,9 @@ impl Renderer {
         true => drawable,
       };
       match moved {
-        Some((by, area)) if area[2] > 0 && area[3] > 0 => {
-          // Only the parts of the window outside the moved area copy in place.
-          let [x, y, width, height] = area;
-          let [right, bottom] = [whole[2], whole[3]];
-          for part in [
-            [0, 0, right, y],
-            [0, y + height, right, bottom - y - height],
-            [0, y, x, height],
-            [x + width, y, right - x - width, height],
-          ] {
-            if part[2] > 0 && part[3] > 0 && !ptr::eq(source, drawable) {
-              prelude.push((source, [0, 0], part));
-            }
-          }
-          prelude.push((source, by, area));
-        }
-        _ if !ptr::eq(source, drawable) => prelude.push((source, [0, 0], whole)),
-        _ => {}
+        Some(copies) => prelude.extend(copies.map(|(by, area)| (source, by, area))),
+        None if !ptr::eq(source, drawable) => prelude.push((source, [0, 0], whole)),
+        None => {}
       }
     }
     // The sRGB copy draws first, so layers keep the pixels of the window.
@@ -1027,6 +1008,8 @@ impl Renderer {
     let texture =
       |target: Target| (frame.pooled(&self.pool, target)).map_or(drawable, |texture| texture);
     let pages = self.atlas.pages.borrow();
+    // A blit encoder keeps much memory in the Apple GPU driver, so there copies between layers are draws.
+    let shared = pages.shared;
     let page = |kind, index: Option<u32>| {
       index
         .and_then(|index| pages.get(kind, index))
@@ -1160,8 +1143,9 @@ impl Renderer {
         end!();
         copying = None;
       }
-      // A copy between layers blits only its region, since a pass loads and stores all of its target.
-      let blits = matches!(command, Command::Copy { src, dst, .. }
+      // Elsewhere a copy between layers blits only its region, since a pass loads and stores all of its target.
+      let blits = !shared
+        && matches!(command, Command::Copy { src, dst, .. }
                 if frame.texture(*src).is_some() && frame.texture(*dst).is_some());
       if !blits && let Some(open) = blit.take() {
         open.endEncoding();
