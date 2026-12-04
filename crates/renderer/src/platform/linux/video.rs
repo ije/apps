@@ -2,9 +2,12 @@ use super::gpu::{Gpu, extent};
 use crate::{ColorMatrix, Planes, Rect, Surface};
 use anyhow::{Context as _, Result, bail, ensure};
 use ash::vk;
+use rustc_hash::FxHashMap;
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, atomic::AtomicBool};
-use wgpu::{BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, BufferUsages};
+use wgpu::{
+  BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferUsages,
+};
 use wgpu::{RenderPipeline, ShaderStages, Texture, TextureFormat, TextureUsages, TextureView};
 
 /// The GPU can read dma-bufs.
@@ -14,6 +17,33 @@ const FORMATS: [(TextureFormat, vk::Format); 2] = [
   (TextureFormat::R8Unorm, vk::Format::R8_UNORM),
   (TextureFormat::Rg8Unorm, vk::Format::R8G8_UNORM),
 ];
+
+/// The video frames that an atlas draws into its pages before the next submit, which holds them until the GPU
+/// has read them.
+#[derive(Default)]
+pub(super) struct Videos {
+  encoder: Option<wgpu::CommandEncoder>,
+  held: Vec<Arc<dyn Surface>>,
+  // A uniform buffer for each frame of a batch, kept for the next batches.
+  uniforms: Vec<Buffer>,
+  // Whether the driver lists a format and modifier.
+  readable: FxHashMap<(vk::Format, u64), bool>,
+}
+
+impl Videos {
+  /// Submits the frames with `commands`, and releases them once the GPU is done.
+  pub(super) fn submit(&mut self, gpu: &Gpu, commands: Option<wgpu::CommandBuffer>) {
+    let videos = self.encoder.take().map(wgpu::CommandEncoder::finish);
+    if videos.is_none() && commands.is_none() {
+      return;
+    }
+    gpu.submit(videos.into_iter().chain(commands));
+    let held = std::mem::take(&mut self.held);
+    if !held.is_empty() {
+      gpu.queue.on_submitted_work_done(move || drop(held));
+    }
+  }
+}
 
 pub(super) fn pipeline(gpu: &Gpu) -> RenderPipeline {
   let device = &gpu.device;
@@ -78,7 +108,7 @@ pub(super) fn pipeline(gpu: &Gpu) -> RenderPipeline {
 }
 
 // Imports with a modifier that the driver doesn't list are undefined behavior.
-fn readable(hal: &wgpu::hal::vulkan::Device, format: vk::Format, modifier: u64) -> bool {
+fn readable(hal: &wgpu::hal::vulkan::Device, (format, modifier): (vk::Format, u64)) -> bool {
   let instance = hal.shared_instance().raw_instance();
   let physical = hal.raw_physical_device();
   let query = |list: &mut vk::DrmFormatModifierPropertiesListEXT| {
@@ -103,13 +133,20 @@ fn readable(hal: &wgpu::hal::vulkan::Device, format: vk::Format, modifier: u64) 
     })
 }
 
-fn import(gpu: &Gpu, planes: &Planes) -> Result<[Texture; 2]> {
+fn import(
+  gpu: &Gpu,
+  planes: &Planes,
+  known: &mut FxHashMap<(vk::Format, u64), bool>,
+) -> Result<[Texture; 2]> {
   // SAFETY: the device is not destroyed here.
   let hal = unsafe { gpu.device.as_hal::<wgpu::hal::api::Vulkan>() }.context("no Vulkan")?;
-  let plane = |at: usize| {
+  let mut plane = |at: usize| {
     let (format, raw) = FORMATS[at];
     let modifier = planes.modifiers[at];
-    ensure!(readable(&hal, raw, modifier), "the modifier {modifier:x}");
+    let readable = *known
+      .entry((raw, modifier))
+      .or_insert_with_key(|&key| readable(&hal, key));
+    ensure!(readable, "the modifier {modifier:x}");
     let [width, height] = planes.size.map(|side| side.div_ceil(1 << at));
     let size = extent(width as i32, height as i32);
     let described = wgpu::hal::TextureDescriptor {
@@ -169,16 +206,17 @@ fn uniforms(planes: &Planes, place: Rect<i32>) -> [f32; 16] {
   std::array::from_fn(|at| rows[at / 4][at % 4])
 }
 
-// Draws the surface at `place` of `target`, and holds it until the GPU has read it.
+// Records a draw of the surface at `place` of `target`, which the next submit of `videos` runs.
 pub(super) fn draw(
   gpu: &Gpu,
+  videos: &mut Videos,
   surface: &Arc<dyn Surface>,
   target: &TextureView,
   place: Rect<i32>,
 ) -> Result<()> {
   let planes = surface.planes();
   let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-  let textures = import(gpu, &planes);
+  let textures = import(gpu, &planes, &mut videos.readable);
   if let Some(error) = pollster::block_on(scope.pop()) {
     bail!("importing a surface: {error}");
   }
@@ -186,8 +224,13 @@ pub(super) fn draw(
   let pipeline = gpu.video.get_or_init(|| pipeline(gpu));
   let data = uniforms(&planes, place);
   let data: Vec<u8> = data.iter().flat_map(|value| value.to_ne_bytes()).collect();
-  let buffer = gpu.buffer(data.len() as u64, BufferUsages::UNIFORM);
-  gpu.queue.write_buffer(&buffer, 0, &data);
+  let at = videos.held.len();
+  if at == videos.uniforms.len() {
+    let buffer = gpu.buffer(data.len() as u64, BufferUsages::UNIFORM);
+    videos.uniforms.push(buffer);
+  }
+  let buffer = &videos.uniforms[at];
+  gpu.queue.write_buffer(buffer, 0, &data);
   let resources = [
     buffer.as_entire_binding(),
     BindingResource::Sampler(&gpu.sampler),
@@ -207,7 +250,8 @@ pub(super) fn draw(
     layout: &pipeline.get_bind_group_layout(0),
     entries: &entries,
   });
-  let mut encoder = gpu.device.create_command_encoder(&Default::default());
+  let encoder =
+    (videos.encoder).get_or_insert_with(|| gpu.device.create_command_encoder(&Default::default()));
   let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
       view: target,
@@ -226,8 +270,6 @@ pub(super) fn draw(
   pass.set_bind_group(0, &group, &[]);
   pass.draw(0..4, 0..1);
   drop(pass);
-  gpu.submit(Some(encoder.finish()));
-  let surface = surface.clone();
-  gpu.queue.on_submitted_work_done(move || drop(surface));
+  videos.held.push(surface.clone());
   Ok(())
 }

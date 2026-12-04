@@ -384,7 +384,7 @@ impl Gpu {
     surface.configure(&self.device, config);
   }
 
-  pub(super) fn submit(&self, commands: Option<wgpu::CommandBuffer>) {
+  pub(super) fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
     let _guard = crate::platform::lock(&self.submitting);
     self.queue.submit(commands);
   }
@@ -643,7 +643,7 @@ impl Renderer {
         }
         // Queue writes wait for a submit, which also releases them when the frame fails.
         self.frame.clear_pool(&mut self.pool);
-        self.gpu.submit(None);
+        self.atlas.pages.borrow_mut().videos.submit(&self.gpu, None);
         return (self.wait(), capture.then_some(Err(error)));
       }
     };
@@ -662,6 +662,11 @@ impl Renderer {
       }
     }
     (Drawn::Shown, read.map(|buffer| self.read(buffer?, size)))
+  }
+
+  // Runs the video draws of the atlas that no frame took, so their decoder surfaces come free.
+  pub fn flush(&self) {
+    self.atlas.pages.borrow_mut().videos.submit(&self.gpu, None);
   }
 
   // Each failure in a row waits longer, from 250 ms up to 8 s.
@@ -1097,7 +1102,9 @@ impl Renderer {
         Some((key, size, copy(layer, size)))
       })
       .collect();
-    gpu.submit(Some(encoder.finish()));
+    drop(pages);
+    let videos = &mut self.atlas.pages.borrow_mut().videos;
+    videos.submit(&gpu, Some(encoder.finish()));
     Ok((read, shots))
   }
 }
@@ -1108,6 +1115,7 @@ pub(crate) struct Pages {
   pages: [PageList<(Texture, TextureView)>; 2],
   // Changes whenever a page comes or goes, so cached bind groups never read a dropped texture.
   generation: u64,
+  videos: super::video::Videos,
 }
 
 impl Pages {
@@ -1116,6 +1124,7 @@ impl Pages {
       gpu,
       pages: Default::default(),
       generation: 0,
+      videos: Default::default(),
     }
   }
 
@@ -1205,8 +1214,9 @@ impl PageStore for Pages {
   ) -> Result<(usize, Rect<i32>, u32)> {
     let gpu = self.gpu.clone();
     let (index, rect, id) = self.allocate(PageKind::Color, size, gpu.color)?;
-    let drawn = match self.view(true, index as u32) {
-      Some(view) => super::video::draw(&gpu, surface, view, rect),
+    let view = self.pages[PageKind::Color as usize].get(index);
+    let drawn = match view {
+      Some((_, view)) => super::video::draw(&gpu, &mut self.videos, surface, view, rect),
       None => Err(anyhow!("the page is missing")),
     };
     if drawn.is_err() {

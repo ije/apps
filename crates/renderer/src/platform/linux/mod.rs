@@ -561,6 +561,7 @@ impl Window {
       .as_mut()
       .expect("the render thread owns the window");
     let Some(Drawable::Ready(pixels)) = drawable else {
+      renderer.flush();
       renderer.forget_frame();
       let hidden = !matches!(drawable, Some(Drawable::Waiting));
       return (
@@ -570,6 +571,7 @@ impl Window {
     };
     renderer.resize(pixels);
     let (drawn, image) = renderer.draw(scene, capture, &mut snapshots);
+    renderer.flush();
     self.control.post(move |native| native.after_draw(drawn));
     match drawn {
       Drawn::Again => events().appearance_changed(self.calls),
