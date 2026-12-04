@@ -739,7 +739,11 @@ impl Tree {
 
   pub(crate) fn begin(&mut self, scale: f32, fonts: usize) {
     if mem::replace(&mut self.measured_with, (scale, fonts)) != (scale, fonts) {
+      for hooks in self.slots.iter().filter_map(|slot| slot.hooks.as_ref()) {
+        hooks.release();
+      }
       self.slots.clear();
+      self.layers.clear();
       self.pending_motion.clear();
       (self.chunks, self.spare_chunks) = Default::default();
       self.free.clear();

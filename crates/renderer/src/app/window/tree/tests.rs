@@ -287,3 +287,23 @@ fn a_new_overflow_clears_the_far_corners_of_all_boxes() {
   tree.commit_root(page(crate::Overflow::Hidden, true), viewport, 1.);
   assert!(tree.slots.iter().all(|slot| slot.far() == [None; 2]));
 }
+
+#[test]
+fn a_new_scale_releases_the_hooks_of_all_boxes() {
+  use std::{cell::Cell, rc::Rc};
+  struct Counted(Rc<Cell<u32>>);
+  impl crate::Hooks for Counted {
+    fn release(&self) {
+      self.0.set(self.0.get() + 1);
+    }
+  }
+  let released = Rc::new(Cell::new(0));
+  let mut tree = Tree::default();
+  let page = node()
+    .id(0usize)
+    .child(node().id(1usize).hooks(Counted(released.clone())));
+  tree.begin(1., 0);
+  tree.commit_root(page.into(), size(px(100.), px(100.)), 1.);
+  tree.begin(2., 0);
+  assert_eq!(released.get(), 1);
+}
