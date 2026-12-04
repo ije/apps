@@ -577,19 +577,20 @@ impl JavaScriptCore {
       buffer[..text.len()].copy_from_slice(text.as_bytes());
       return unsafe { (self.string_create_utf8)(buffer.as_ptr().cast()) };
     }
-    self.string_owned(text.to_owned())
+    // Room for the NUL, so the text is copied once.
+    let mut owned = String::with_capacity(text.len() + 1);
+    owned.push_str(text);
+    self.string_owned(owned)
   }
 
   pub(crate) fn string_owned(&self, text: String) -> Ptr {
-    match std::ffi::CString::new(text) {
-      Ok(text) => unsafe { (self.string_create_utf8)(text.as_ptr()) },
-      Err(error) => {
-        let utf16: Vec<_> = String::from_utf8_lossy(&error.into_vec())
-          .encode_utf16()
-          .collect();
-        unsafe { (self.string_create)(utf16.as_ptr(), utf16.len()) }
-      }
+    if text.as_bytes().contains(&0) {
+      let utf16: Vec<_> = text.encode_utf16().collect();
+      return unsafe { (self.string_create)(utf16.as_ptr(), utf16.len()) };
     }
+    let mut bytes = text.into_bytes();
+    bytes.push(0);
+    unsafe { (self.string_create_utf8)(bytes.as_ptr().cast()) }
   }
 
   pub(crate) fn text(&self, ctx: Ptr, value: Ptr) -> String {
@@ -1279,6 +1280,23 @@ mod tests {
   fn run(api: &JavaScriptCore, ms: u64) {
     let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     api.timed(|| while std::time::Instant::now() < end {});
+  }
+
+  #[test]
+  fn strings_of_any_length_keep_nul_and_wide_characters() {
+    let api = JavaScriptCore::load().unwrap();
+    let context = context::Context::new(api.clone(), "test", false).unwrap();
+    for text in [
+      "short",
+      "a\0b",
+      &"\u{4f60}x".repeat(100),
+      &"y\0".repeat(100),
+    ] {
+      let string = api.string(text);
+      let value = unsafe { (api.make_string)(context.ptr(), string) };
+      unsafe { (api.string_release)(string) };
+      assert_eq!(api.text(context.ptr(), value), text);
+    }
   }
 
   #[test]
