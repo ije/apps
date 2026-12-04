@@ -52,6 +52,11 @@ globalThis.testStep = 'base64';
     const empty = await collect(new Blob([]).stream().pipeThrough(new CompressionStream(format)).pipeThrough(new DecompressionStream(format)));
     assert(empty.length === 0, 'empty ' + format + ' stream');
   }
+  const zeros = new Uint8Array(3 << 20);
+  const packed = await collect(new Blob([zeros]).stream().pipeThrough(new CompressionStream('gzip')));
+  const inflated = await collect(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')));
+  assert(inflated.length === zeros.length && inflated.every(value => value === 0), 'large inflated output');
+  await rejects(() => collect(new Blob([packed, packed]).stream().pipeThrough(new DecompressionStream('gzip'))), 'TypeError');
   const known = Uint8Array.from(atob('H4sIAAAAAAAAA8tIzcnJBwCGphA2BQAAAA=='), c => c.charCodeAt(0));
   assert(new TextDecoder().decode(await collect(new Blob([known]).stream().pipeThrough(new DecompressionStream('gzip')))) === 'hello', 'external gzip vector');
   known[known.length - 8] ^= 1;

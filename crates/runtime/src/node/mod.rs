@@ -35,7 +35,64 @@ unsafe extern "system" {
   fn WaitForSingleObject(handle: std::os::windows::io::RawHandle, milliseconds: u32) -> u32;
 }
 
+// Calls `done` once the child exits, and leaves it to its owner to reap. On macOS and Linux the network thread waits
+// for a kqueue or a pidfd of the child, so children need no threads of their own.
 pub(crate) fn on_exit(child: Exit, done: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+  #[cfg(any(target_os = "macos", target_os = "linux"))]
+  {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    #[cfg(target_os = "macos")]
+    let fd = unsafe {
+      use std::os::fd::AsRawFd;
+      let queue = libc::kqueue();
+      if queue < 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      let queue = OwnedFd::from_raw_fd(queue);
+      let mut change: libc::kevent = std::mem::zeroed();
+      change.ident = child as usize;
+      change.filter = libc::EVFILT_PROC;
+      change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+      change.fflags = libc::NOTE_EXIT;
+      if libc::kevent(
+        queue.as_raw_fd(),
+        &change,
+        1,
+        std::ptr::null_mut(),
+        0,
+        std::ptr::null(),
+      ) < 0
+      {
+        let error = std::io::Error::last_os_error();
+        // The child has already exited.
+        if error.raw_os_error() == Some(libc::ESRCH) {
+          done();
+          return Ok(());
+        }
+        return Err(error);
+      }
+      Some(queue)
+    };
+    // Kernels before 5.3 have no pidfd, and use a thread below.
+    #[cfg(target_os = "linux")]
+    let fd = match unsafe { libc::syscall(libc::SYS_pidfd_open, child as libc::pid_t, 0) } {
+      fd if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd as i32) }),
+      _ => None,
+    };
+    if let Some(fd) = fd {
+      let runtime = crate::web::network().map_err(std::io::Error::other)?;
+      let _guard = runtime.enter();
+      // SAFETY: the `AsyncFd` owns the descriptor, so it stays open while it is registered.
+      let fd = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+      }?;
+      runtime.spawn(crate::web::boxed(async move {
+        let _ = fd.readable().await;
+        done();
+      }));
+      return Ok(());
+    }
+  }
   std::thread::Builder::new()
     .name("apps-exit".into())
     .spawn(move || {
@@ -785,7 +842,16 @@ impl State {
             previous: [None; 32],
           });
           extern "C" fn caught(signal: libc::c_int) {
-            unsafe { libc::write(PIPE.load(Relaxed), [signal as u8].as_ptr().cast(), 1) };
+            // The interrupted code can still read errno, so the write must not change it.
+            #[cfg(target_os = "macos")]
+            let errno = unsafe { libc::__error() };
+            #[cfg(not(target_os = "macos"))]
+            let errno = unsafe { libc::__errno_location() };
+            unsafe {
+              let saved = *errno;
+              libc::write(PIPE.load(Relaxed), [signal as u8].as_ptr().cast(), 1);
+              *errno = saved;
+            }
           }
           let name = args[0].as_str().context("Expected signal name")?;
           let signal = SIGNALS
@@ -871,5 +937,44 @@ impl State {
       }
       _ => self.files.call(op, args),
     }
+  }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+  #[test]
+  fn exits_are_seen_without_a_thread_for_each_child() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut children = Vec::new();
+    for _ in 0..3 {
+      let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 3"])
+        .spawn()
+        .unwrap();
+      let sender = sender.clone();
+      super::on_exit(child.id(), move || sender.send(()).unwrap()).unwrap();
+      children.push(child);
+    }
+    for _ in &children {
+      receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    }
+    // The children stay to their owner to reap.
+    for mut child in children {
+      assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(3));
+    }
+    // A child that has already exited calls at once.
+    let mut child = std::process::Command::new("/bin/sh")
+      .args(["-c", "exit 0"])
+      .spawn()
+      .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let sender = sender.clone();
+    super::on_exit(child.id(), move || sender.send(()).unwrap()).unwrap();
+    receiver
+      .recv_timeout(std::time::Duration::from_secs(5))
+      .unwrap();
+    child.wait().unwrap();
   }
 }

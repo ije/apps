@@ -603,9 +603,14 @@ impl State {
         Ok(Value::Null)
       }
       "poll" => {
-        let (mut events, mut tree) = (String::from("["), Vec::new());
+        let (mut events, mut tree, mut more) = (String::from("["), Vec::new(), false);
         self.workers.retain(|id, link| {
-          for _ in 0..64 {
+          for index in 0..=64 {
+            // The rest waits for the next tick, and nothing else wakes the thread for it.
+            if index == 64 {
+              more = true;
+              break;
+            }
             let event = match link.events.try_recv() {
               Ok(event) => event,
               Err(mpsc::TryRecvError::Empty) => break,
@@ -642,6 +647,9 @@ impl State {
           }
           true
         });
+        if more {
+          crate::jsc::Waker::current().wake();
+        }
         events.push(']');
         Ok(crate::jsc::payload::raw(events, Value::Array(tree)))
       }
@@ -663,6 +671,47 @@ mod tests {
     assert!(super::CHANNELS.lock().unwrap().contains_key(&id));
     drop(state);
     assert!(!super::CHANNELS.lock().unwrap().contains_key(&id));
+  }
+
+  #[test]
+  fn a_poll_that_leaves_messages_wakes_the_thread_again() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let woken = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = woken.clone();
+    crate::jsc::Waker::install(move || flag.store(true, Relaxed));
+    let mut state = super::State::new(
+      |_| {
+        for index in 0..100 {
+          super::notify(None, super::Event::Message(index.to_string(), Vec::new()));
+        }
+        Ok(())
+      },
+      false,
+      Default::default(),
+    );
+    let mut start = serde_json::json!(["", true, false, false, null]);
+    state.call("start", &mut start).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let (mut events, mut full) = (String::new(), false);
+    for _ in 0..500 {
+      woken.store(false, Relaxed);
+      let poll = state.call("poll", &mut serde_json::Value::Null).unwrap();
+      let text = poll["$appsRaw"].as_str().unwrap();
+      if text.matches(r#""kind":"message""#).count() == 64 {
+        assert!(
+          woken.load(Relaxed),
+          "a full poll must wake the thread again"
+        );
+        full = true;
+      }
+      events += text;
+      if events.contains(r#""kind":"exit""#) {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(full, "{events}");
+    assert_eq!(events.matches(r#""kind":"message""#).count(), 100);
   }
 
   #[test]

@@ -205,9 +205,10 @@ impl Input {
   }
 
   fn drop_files(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let mut files = Vec::new();
+    // The bytes go to the page as array buffers, as one JSON array of numbers would be many times their size.
+    let (mut files, mut buffers) = (Vec::new(), Vec::new());
     for path in self.dropped.take() {
-      let result = (|| -> Result<serde_json::Value> {
+      let result = (|| -> Result<(serde_json::Value, Vec<u8>)> {
         let metadata = std::fs::metadata(&path)?;
         let directory = metadata.is_dir();
         ensure!(
@@ -227,25 +228,34 @@ impl Input {
         let mut host = self.host.borrow_mut();
         let paths = host.dropped.entry(self.id).or_default();
         paths.push(path.to_string_lossy().into_owned());
-        Ok(
-          serde_json::json!({"directory":directory,"name":path.file_name().unwrap_or_default().to_string_lossy(),"file":paths.len() - 1,"bytes":bytes,"lastModified":modified}),
-        )
+        Ok((
+          serde_json::json!({"directory":directory,"name":path.file_name().unwrap_or_default().to_string_lossy(),"file":paths.len() - 1,"lastModified":modified}),
+          bytes,
+        ))
       })();
       match result {
-        Ok(file) => files.push(file),
+        Ok((file, bytes)) => {
+          files.push(file);
+          buffers.push(bytes::Bytes::from(bytes));
+        }
         Err(error) => eprintln!("apps: drop: {error}"),
       }
     }
-    self.run(
-      "__appsDrop",
-      &[
-        &serde_json::json!(files).to_string(),
-        &serde_json::json!(f32::from(position.x)).to_string(),
-        &serde_json::json!(f32::from(position.y)).to_string(),
-      ],
-      window,
-      cx,
-    );
+    let markers: Vec<_> = (0..buffers.len())
+      .map(|index| serde_json::json!({"$appsBytes": index}))
+      .collect();
+    let payload = crate::jsc::payload::Payload {
+      value: serde_json::json!([files, markers, f32::from(position.x), f32::from(position.y)]),
+      buffers,
+    };
+    if let Err(error) = scripted(cx, Some(window), || {
+      let renderer = self.renderer().context("Page is not loaded")?;
+      renderer.deliver("__appsDrop", payload)
+    }) {
+      eprintln!("apps: {error}");
+    }
+    self.defer_drive(cx);
+    window.refresh();
   }
 
   fn screen(&self, window: &Window, at: Point<Pixels>) -> [f32; 2] {

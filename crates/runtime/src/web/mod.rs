@@ -133,14 +133,21 @@ impl NativeRoots {
 }
 
 // Loading the OS root certificates takes about 100 ms, so it runs on a thread of its own, not on the network thread.
+// One thread loads them, and all connections that start meanwhile wait for it.
 pub(crate) async fn load_roots() {
+  static LOADING: OnceLock<tokio::sync::watch::Receiver<bool>> = OnceLock::new();
   if LOADED.get().is_none() {
-    let (done, loaded) = tokio::sync::oneshot::channel();
-    let _ = std::thread::Builder::new().spawn(move || {
-      roots(false).verifier();
-      let _ = done.send(());
-    });
-    let _ = loaded.await;
+    let mut loaded = LOADING
+      .get_or_init(|| {
+        let (done, loaded) = tokio::sync::watch::channel(false);
+        let _ = std::thread::Builder::new().spawn(move || {
+          roots(false).verifier();
+          done.send_replace(true);
+        });
+        loaded
+      })
+      .clone();
+    let _ = loaded.wait_for(|loaded| *loaded).await;
   }
 }
 
