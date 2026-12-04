@@ -2149,3 +2149,66 @@ fn block_spacers_in_a_column_flex_box_that_does_not_stretch_them_answer_their_he
   lay_out(&mut tree, node().id(2usize).w(px(400.)).child(column), 400.);
   assert_eq!(tree.contents(3usize)[4..6], [400., 50.]);
 }
+
+#[test]
+fn compaction_keeps_the_areas_of_a_kept_grid() {
+  // Boxes before the grid leave, so the grid and its items move to other slots without a new layout.
+  let style = columns(vec![fixed(30.), fixed(50.)], vec![fixed(20.)]);
+  let page = |kept: bool| {
+    let boxes = (100usize..2200)
+      .filter(|_| !kept)
+      .map(|id| node().id(id).into());
+    let grid: Child = match kept {
+      true => Child::Kept(1usize.into()),
+      false => grid(style.clone())
+        .children([node().id(2usize), node().id(3usize)])
+        .into(),
+    };
+    node()
+      .id(0usize)
+      .children(boxes.chain([grid]).collect::<Vec<Child>>())
+      .into()
+  };
+  let mut tree = Tree::default();
+  let viewport = crate::size(px(400.), px(600.));
+  tree.begin(1., 0);
+  let root = tree.commit_root(page(false), viewport, 1.).unwrap();
+  let space = taffy::Size {
+    width: taffy::AvailableSpace::Definite(400.),
+    height: taffy::AvailableSpace::Definite(600.),
+  };
+  taffy::compute_root_layout(&mut layout_tree(&mut tree, 400.), root, space);
+  let areas = |tree: &Tree| [2usize, 3].map(|id| tree.area(tree.index(id.into()).unwrap()));
+  let before = areas(&tree);
+  let index = tree.index(3usize.into()).unwrap();
+  tree.begin(1., 0);
+  tree.commit_root(page(true), viewport, 1.).unwrap();
+  tree.bury();
+  assert_ne!(tree.index(3usize.into()).unwrap(), index);
+  assert_eq!(areas(&tree), before);
+  assert_eq!(before, [Some([30., 20.]), Some([50., 20.])]);
+}
+
+#[test]
+fn rows_that_overflow_shrink_their_items_like_taffy() {
+  // Shrinks scale with the inner flex basis, and stop at the min-content width of an item.
+  let mut a = words(2, &[40., 40.]);
+  a.style().padding.left = px(6.).into();
+  let mut b = words(3, &[20., 20., 20.]).flex_shrink(2.);
+  b.style().flex_basis = px(70.).into();
+  let c = words(4, &[30., 30.]).min_w(px(50.));
+  let row = node()
+    .id(1usize)
+    .flex()
+    .flex_row()
+    .flex_nowrap()
+    .w(px(100.))
+    .h(px(20.))
+    .children([a, b, c]);
+  let tree = laid_out(row, 400.);
+  // As in Chrome: b and c stop at their minimums, then a takes the rest of the shrink down to its own.
+  assert_eq!(
+    [2, 3, 4].map(|id| place(&tree, id)),
+    [[0., 0., 46., 20.], [46., 0., 20., 20.], [66., 0., 50., 20.]]
+  );
+}

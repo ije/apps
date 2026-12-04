@@ -105,15 +105,73 @@ impl LayoutTree<'_> {
       sides: f32,
       scrolls: bool,
       grow: f32,
+      shrink: f32,
       basis: f32,
-      floor: f32,
+      // The padding and borders on the main axis, summed as Taffy sums them for the inner flex basis and for the
+      // automatic minimum.
+      edges: f32,
+      inset: f32,
+      // The automatic minimum, which only a shrink needs when the basis comes from the content.
+      floor: Option<f32>,
+      width: Option<f32>,
       limit: Option<f32>,
+      known: taffy::Size<Option<f32>>,
+      spaced: taffy::AvailableSpace,
       hypothetical: f32,
       target: f32,
       frozen: bool,
       violation: f32,
     }
-    let mut items = Vec::with_capacity(self.slots[index].children.len());
+    let measure = |tree: &mut Self, item: &Item, width: taffy::AvailableSpace| {
+      tree
+        .compute(
+          item.node,
+          LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::ContentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: item.known,
+            known_dimensions_are_definite: taffy::Size {
+              width: true,
+              height: true,
+            },
+            parent_size: taffy::Size {
+              width: None,
+              height: inner.1,
+            },
+            available_space: taffy::Size {
+              width,
+              height: item.spaced,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+          },
+          None,
+        )
+        .size
+        .width
+    };
+    // The minimum of an item without one in its style: its min-content width, at most its width and max width.
+    let automatic = |tree: &mut Self, item: &Item| {
+      measure(tree, item, taffy::AvailableSpace::MinContent)
+        .maybe_min(item.width)
+        .maybe_min(item.limit)
+        .maybe_max(Some(item.inset))
+    };
+    let stretches = |child: &taffy::Style| {
+      child.display != taffy::Display::None
+        && matches!(
+          child.align_self.unwrap_or(align_items).keyword,
+          AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch
+        )
+        && child.size.height.is_auto()
+    };
+    let children = &self.slots[index].children;
+    if inner.1.is_none()
+      && (children.iter()).any(|&child| stretches(self.slots[usize::from(child)].taffy()))
+    {
+      return None;
+    }
+    let mut items = Vec::with_capacity(children.len());
     for order in 0..self.slots[index].children.len() {
       let child = self.slots[index].children[order];
       let style = self.slots[usize::from(child)].taffy();
@@ -131,23 +189,12 @@ impl LayoutTree<'_> {
       let [min, max] =
         [style.min_size, style.max_size].map(|size| size.maybe_resolve(percents, calc));
       let align = style.align_self.unwrap_or(align_items).keyword;
-      let stretch = matches!(
-        align,
-        AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch
-      ) && style.size.height.is_auto();
-      if stretch && inner.1.is_none() {
-        return None;
-      }
-      let automatic = min
+      let stretch = stretches(style);
+      let floor = min
         .width
         .or(style.overflow.x.is_scroll_container().then_some(0.));
       let basis = style.flex_basis.maybe_resolve(Some(inner.0), calc);
-      let (grow, shrink, auto) = (
-        style.flex_grow,
-        style.flex_shrink,
-        style.flex_basis.is_auto(),
-      );
-      let scrolls = style.overflow.y.is_scroll_container();
+      let auto = style.flex_basis.is_auto();
       let edges = padding + border;
       let lines = taffy::Size {
         width: (padding.left + padding.right) + (border.left + border.right),
@@ -159,59 +206,7 @@ impl LayoutTree<'_> {
         ),
         other => other,
       };
-      let known = taffy::Size {
-        width: None,
-        height: size
-          .height
-          .or(stretch.then(|| spaced.into_option()).flatten()),
-      };
-      let measure = |tree: &mut Self, width: taffy::AvailableSpace| {
-        tree
-          .compute(
-            child,
-            LayoutInput {
-              run_mode: RunMode::ComputeSize,
-              sizing_mode: taffy::SizingMode::ContentSize,
-              axis: taffy::RequestedAxis::Horizontal,
-              known_dimensions: known,
-              known_dimensions_are_definite: taffy::Size {
-                width: true,
-                height: true,
-              },
-              parent_size: taffy::Size {
-                width: None,
-                height: inner.1,
-              },
-              available_space: taffy::Size {
-                width,
-                height: spaced,
-              },
-              vertical_margins_are_collapsible: taffy::Line::FALSE,
-            },
-            None,
-          )
-          .size
-          .width
-      };
-      let (basis, set) = match (basis, size.width) {
-        (Some(basis), _) => (basis, true),
-        (None, Some(width)) if auto => (width, false),
-        _ => (measure(self, taffy::AvailableSpace::MaxContent), false),
-      };
-      let basis = basis.max(lines.width);
-      let floor = match automatic {
-        Some(floor) => floor,
-        None if set => measure(self, taffy::AvailableSpace::MinContent)
-          .maybe_min(size.width)
-          .maybe_min(max.width)
-          .maybe_max(Some(edges.left + edges.right)),
-        None => 0.,
-      };
-      let lowest = floor
-        .maybe_max(min.width)
-        .maybe_max(Some(edges.left + edges.right));
-      let hypothetical = basis.maybe_clamp(Some(lowest), max.width);
-      items.push(Item {
+      let mut item = Item {
         node: child,
         order: order as u32,
         margin,
@@ -221,16 +216,46 @@ impl LayoutTree<'_> {
         center: align == AlignItemsKeyword::Center,
         cross: size.height.map(|height| height.max(lines.height)),
         sides: lines.height,
-        scrolls,
-        grow,
-        basis,
+        scrolls: style.overflow.y.is_scroll_container(),
+        grow: style.flex_grow,
+        shrink: style.flex_shrink,
+        basis: 0.,
+        edges: lines.width,
+        inset: edges.left + edges.right,
         floor,
+        width: size.width,
         limit: max.width,
-        hypothetical,
-        target: hypothetical,
-        frozen: grow == 0. && shrink == 0.,
+        known: taffy::Size {
+          width: None,
+          height: size
+            .height
+            .or(stretch.then(|| spaced.into_option()).flatten()),
+        },
+        spaced,
+        hypothetical: 0.,
+        target: 0.,
+        frozen: style.flex_grow == 0. && style.flex_shrink == 0.,
         violation: 0.,
-      });
+      };
+      let (basis, set) = match (basis, size.width) {
+        (Some(basis), _) => (basis, true),
+        (None, Some(width)) if auto => (width, false),
+        _ => (
+          measure(self, &item, taffy::AvailableSpace::MaxContent),
+          false,
+        ),
+      };
+      // A basis from the content is at least the automatic minimum, so only a shrink reads that minimum.
+      if set && item.floor.is_none() {
+        item.floor = Some(automatic(self, &item));
+      }
+      item.basis = basis.max(lines.width);
+      let lowest = (item.floor.unwrap_or(0.))
+        .maybe_max(min.width)
+        .maybe_max(Some(edges.left + edges.right));
+      item.hypothetical = item.basis.maybe_clamp(Some(lowest), max.width);
+      item.target = item.hypothetical;
+      items.push(item);
     }
     let gaps = if items.len() <= 1 {
       0.
@@ -242,12 +267,18 @@ impl LayoutTree<'_> {
         .iter()
         .map(|item| item.hypothetical + (item.margin.left + item.margin.right))
         .sum::<f32>();
-    if used > inner.0 {
-      return None;
+    let (growing, shrinking) = (used < inner.0, used > inner.0);
+    if shrinking {
+      for item in items.iter_mut().filter(|item| item.floor.is_none()) {
+        item.floor = Some(automatic(self, item));
+      }
     }
-    if used < inner.0 {
+    if growing || shrinking {
       for item in &mut items {
-        item.frozen |= item.basis > item.hypothetical;
+        item.frozen |= match growing {
+          true => item.basis > item.hypothetical,
+          false => item.basis < item.hypothetical,
+        };
       }
       let taken = |items: &[Item]| {
         gaps
@@ -262,25 +293,29 @@ impl LayoutTree<'_> {
       let initial = inner.0 - taken(&items);
       while !items.iter().all(|item| item.frozen) {
         let used = taken(&items);
-        let grows = items
-          .iter()
-          .filter(|item| !item.frozen)
-          .fold(0., |sum, item| sum + item.grow);
-        let free = match grows < 1. {
-          true => (initial * grows - gaps).min(inner.0 - used),
-          false => inner.0 - used,
+        let unfrozen = || items.iter().filter(|item| !item.frozen);
+        let grows = unfrozen().fold(0., |sum, item| sum + item.grow);
+        let shrinks = unfrozen().fold(0., |sum, item| sum + item.shrink);
+        let free = match (growing, grows < 1., shrinks < 1.) {
+          (true, true, _) => (initial * grows - gaps).min(inner.0 - used),
+          (false, _, true) => (initial * shrinks - gaps).max(inner.0 - used),
+          _ => inner.0 - used,
         };
-        if free.is_normal() && grows > 0. {
+        let scaled: f32 = unfrozen()
+          .map(|item| (item.basis - item.edges) * item.shrink)
+          .sum();
+        if free.is_normal() {
           for item in items.iter_mut().filter(|item| !item.frozen) {
-            item.target = item.basis + free * (item.grow / grows);
+            if growing && grows > 0. {
+              item.target = item.basis + free * (item.grow / grows);
+            } else if shrinking && shrinks > 0. && scaled > 0. {
+              item.target = item.basis + free * ((item.basis - item.edges) * item.shrink / scaled);
+            }
           }
         }
         let mut total = 0.;
         for item in items.iter_mut().filter(|item| !item.frozen) {
-          let clamped = item
-            .target
-            .maybe_clamp(Some(item.floor), item.limit)
-            .max(0.);
+          let clamped = item.target.maybe_clamp(item.floor, item.limit).max(0.);
           item.violation = clamped - item.target;
           item.target = clamped;
           total += item.violation;
@@ -301,16 +336,21 @@ impl LayoutTree<'_> {
     };
     let stretched =
       fixed.map(|height| (height.maybe_clamp(min.height, max.height) - cross).max(0.));
+    let height = |item: &Item| match (item.stretch, item.cross) {
+      (true, _) => stretched.map(|line| (line - (item.margin.top + item.margin.bottom)).max(0.)),
+      (false, height) => height,
+    };
+    // A known height below the padding and borders needs Taffy, so this is checked before any item lays out.
+    if (items.iter()).any(|item| height(item).is_some_and(|height| height < item.sides)) {
+      return None;
+    }
     let mut outputs = Vec::with_capacity(items.len());
     for item in &items {
       let margins = item.margin.top + item.margin.bottom;
       let available = space
         .map_definite_value(|value| (value - margins).max(0.))
         .maybe_max(item.sides);
-      let height = match (item.stretch, item.cross) {
-        (true, _) => stretched.map(|line| (line - margins).max(0.)),
-        (false, height) => height,
-      };
+      let height = height(item);
       let output = self.compute(
         item.node,
         LayoutInput {
@@ -336,9 +376,6 @@ impl LayoutTree<'_> {
         },
         None,
       );
-      if output.size.height.max(item.sides) != output.size.height {
-        return None;
-      }
       outputs.push(output);
     }
     let line = match stretched {

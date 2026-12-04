@@ -7,7 +7,7 @@ use crate::{
     snap_width,
   },
   gpu::atlas::TileKey,
-  gpu::scene::{self, BackdropState, EffectState, Scene},
+  gpu::scene::{self, BackdropState, EffectState, OPEN, Scene},
   platform, point, px, size,
   text::{DecorationStyle, FontId, GlyphId, GlyphRaster, SUBPIXEL_STEPS, TextSystem},
 };
@@ -655,6 +655,8 @@ pub struct Window {
   group_clips: Vec<Clip<Pixels>>,
   // The viewports of the scrolls whose content paints in a larger interest area, or `None` for other scrolls.
   viewports: Vec<Option<Rect<Pixels>>>,
+  // The viewports that `hide_viewports` took out, for `show_viewports`.
+  hidden_viewports: Vec<Option<Rect<Pixels>>>,
   offsets: Vec<Point<Pixels>>,
   font_smoothing: bool,
   hit_transform: Option<Rc<HitTransform>>,
@@ -761,6 +763,7 @@ impl Window {
       content_masks: Vec::new(),
       group_clips: Vec::new(),
       viewports: Vec::new(),
+      hidden_viewports: Vec::new(),
       unsettled: 0,
       transforms: 0,
       offsets: Vec::new(),
@@ -1948,17 +1951,18 @@ impl Window {
     result
   }
 
-  // Takes the scroll viewports inside the first `depth` out of the clips until `show_viewports`.
-  pub(crate) fn hide_viewports(&mut self, depth: usize) -> Vec<Option<Rect<Pixels>>> {
+  // Takes the scroll viewports inside the first `depth` out of the clips until `show_viewports` gets the mark that
+  // this returns. Calls nest.
+  pub(crate) fn hide_viewports(&mut self, depth: usize) -> usize {
+    let start = self.hidden_viewports.len();
     let depth = depth.min(self.viewports.len());
-    self.viewports[depth..]
-      .iter_mut()
-      .map(Option::take)
-      .collect()
+    (self.hidden_viewports).extend(self.viewports[depth..].iter_mut().map(Option::take));
+    start
   }
 
-  pub(crate) fn show_viewports(&mut self, hidden: Vec<Option<Rect<Pixels>>>) {
-    let depth = self.viewports.len() - hidden.len();
+  pub(crate) fn show_viewports(&mut self, start: usize) {
+    let depth = self.viewports.len() - (self.hidden_viewports.len() - start);
+    let hidden = self.hidden_viewports.drain(start..);
     for (viewport, old) in self.viewports[depth..].iter_mut().zip(hidden) {
       *viewport = old;
     }
@@ -2285,11 +2289,13 @@ impl raw_window_handle::HasWindowHandle for Window {
   }
 }
 
-// Masks at least this wide are open.
-const OPEN: f32 = 1e6;
-
 fn unbounded_mask() -> Clip<Pixels> {
-  Clip::from(crate::rect(px(-1e6), px(-1e6), px(2e6), px(2e6)))
+  Clip::from(crate::rect(
+    px(-OPEN),
+    px(-OPEN),
+    px(2. * OPEN),
+    px(2. * OPEN),
+  ))
 }
 
 #[cfg(test)]

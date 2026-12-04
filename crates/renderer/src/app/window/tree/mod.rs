@@ -137,7 +137,7 @@ struct Slot {
   // The count of scroll viewports around the containing block of an out-of-flow box, whose clips it escapes.
   cut: u32,
   // The outermost containing block around the box that an out-of-flow box in it reads, as `escape` counts them.
-  escaping: Option<u32>,
+  escaping: u32,
   // The window regions of the last prepaint of the box, which a calm box copies when `skips`, and the boxes
   // in `touched` of that pass.
   regions: Option<(u32, [u32; 2])>,
@@ -167,8 +167,9 @@ struct Slot {
   lively: bool,
   // Scroll viewports between its stacking context and its containing block cut the mask of the box.
   cuts: bool,
-  // The containing blocks of the out-of-flow boxes in it are in it too, so its paint takes no clip from outside.
-  contained: bool,
+  // Like `escaping`, for the out-of-flow boxes in it that paint in their parents, or `NONE`. Without it, its paint
+  // takes no clip from outside.
+  foreign: u32,
   kind: Kind,
   // The direction of the text around a mark in a line, when it is mixed.
   turned: Option<bool>,
@@ -385,8 +386,8 @@ impl Slot {
       base_touched: [0; 2],
       own_regions: None,
       own_touched: [0; 2],
-      contained: false,
-      escaping: None,
+      foreign: NONE,
+      escaping: NONE,
       inner: Point::default(),
       cut: 0,
       unscroll: Point::default(),
@@ -455,6 +456,10 @@ impl Slot {
     self.regions = None;
     self.base_regions = None;
     self.own_regions = None;
+    (self.touched, self.own_touched, self.base_touched) = Default::default();
+    (self.chunk, self.escaping, self.foreign, self.cut, self.cuts) = (NONE, NONE, NONE, 0, false);
+    (self.inner, self.reach, self.viewport) = Default::default();
+    (self.measured, self.unlaid) = (taffy::Size::ZERO, false);
   }
 
   fn taffy(&self) -> &taffy::Style {
@@ -671,9 +676,9 @@ pub struct Tree {
   // The outermost containing block that an out-of-flow box in the current box reads: its place in `blocks` plus
   // one, or 0 for the viewport. A box can skip only if no such block is outside it.
   escapes: Option<usize>,
-  // For each out-of-flow box that prepaint visits, the scroll viewports inside its containing block, which don't
-  // clip the boxes in it.
-  hidden: Vec<Vec<Option<Rect<Pixels>>>>,
+  // For each out-of-flow box that prepaint visits, the mark of the scroll viewports inside its containing block,
+  // which don't clip the boxes in it.
+  hidden: Vec<usize>,
   // The move of the box that `keep` visits when its layout stayed and only the scroll offset moved it.
   delta: Option<Point<Pixels>>,
   // For each box that `keep` goes through, how far scrolls moved it without a prepaint of the boxes in it.
@@ -738,7 +743,11 @@ impl Tree {
 
   pub(crate) fn begin(&mut self, scale: f32, fonts: usize) {
     if mem::replace(&mut self.measured_with, (scale, fonts)) != (scale, fonts) {
+      for hooks in self.slots.iter().filter_map(|slot| slot.hooks.as_ref()) {
+        hooks.release();
+      }
       self.slots.clear();
+      self.layers.clear();
       self.pending_motion.clear();
       (self.chunks, self.spare_chunks) = Default::default();
       self.free.clear();
@@ -1179,61 +1188,45 @@ impl Tree {
       ),
       _ => (true, true),
     };
-    let free = slot
-      .children
-      .iter()
-      .fold([wide, tall], |[wide, tall], &child| {
-        let child = self.slots[index_of(child) as usize].free;
-        [wide && child[0], tall && child[1]]
-      });
-    let below = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.reuse.placed.is_none() || child.reuse.below
-    });
-    let lively = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.volatile || child.lively
-    });
-    let floats = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.style.flow & Flow::FLOAT != 0
-        || child.flow_state & HAS_FLOATS != 0 && child.style.flow & Flow::BLOCK != 0
-    });
-    let adjoining = slot.style.collapse & crate::Collapse::BLOCK != 0
-      && slot.children.iter().any(|&kid| {
-        let kid = &self.slots[usize::from(kid)];
-        let style = kid.taffy();
-        style.position != taffy::Position::Absolute
-          && style.display != taffy::Display::None
-          && kid.style.flow & Flow::FLOAT == 0
-          && (kid.style.collapse & crate::Collapse::STAND_IN != 0
-            || kid.flow_state & ADJOINING != 0
-              && kid.style.collapse & (crate::Collapse::START | crate::Collapse::END) != 0
-            || [style.margin.top, style.margin.bottom]
-              .into_iter()
-              .any(|margin| !margin.is_auto() && margin != taffy::LengthPercentageAuto::length(0.)))
-      });
+    let block = slot.style.collapse & crate::Collapse::BLOCK != 0;
     let empty_inline = slot.style.collapse & crate::Collapse::EMPTY_LINE != 0;
-    let may_be_empty = empty_inline && slot.style.inline != crate::Inline::Lines
-      || (empty_inline
-        || slot.style.collapse & (crate::Collapse::START | crate::Collapse::END)
-          == (crate::Collapse::START | crate::Collapse::END))
+    let both = crate::Collapse::START | crate::Collapse::END;
+    let mut may_be_empty = empty_inline && slot.style.inline != crate::Inline::Lines
+      || (empty_inline || slot.style.collapse & both == both)
         && slot.measure.is_none()
         && [
           slot.taffy().size.height.into_raw(),
           slot.taffy().min_size.height.into_raw(),
         ]
         .into_iter()
-        .all(|len| len.tag() != taffy::CompactLength::LENGTH_TAG || len.value() == 0.)
-        && slot.children.iter().all(|&kid| {
-          let kid = &self.slots[usize::from(kid)];
-          kid.style.mark.is_some()
-            || kid.style.position == Position::Absolute
-            || kid.style.display == Display::None
-            || kid.style.flow & Flow::FLOAT != 0
-            || kid.flow_state & MAY_BE_EMPTY != 0
-            || kid.style.collapse & crate::Collapse::STAND_IN != 0
-        });
+        .all(|len| len.tag() != taffy::CompactLength::LENGTH_TAG || len.value() == 0.);
+    let (mut free, mut below, mut lively, mut floats, mut adjoining) =
+      ([wide, tall], false, false, false, false);
+    for &kid in &slot.children {
+      let kid = &self.slots[usize::from(kid)];
+      let style = kid.taffy();
+      let floated = kid.style.flow & Flow::FLOAT != 0;
+      let stand_in = kid.style.collapse & crate::Collapse::STAND_IN != 0;
+      free = [free[0] && kid.free[0], free[1] && kid.free[1]];
+      below |= kid.reuse.placed.is_none() || kid.reuse.below;
+      lively |= kid.volatile || kid.lively;
+      floats |= floated || kid.flow_state & HAS_FLOATS != 0 && kid.style.flow & Flow::BLOCK != 0;
+      adjoining |= block
+        && style.position != taffy::Position::Absolute
+        && style.display != taffy::Display::None
+        && !floated
+        && (stand_in
+          || kid.flow_state & ADJOINING != 0 && kid.style.collapse & both != 0
+          || [style.margin.top, style.margin.bottom]
+            .into_iter()
+            .any(|margin| !margin.is_auto() && margin != taffy::LengthPercentageAuto::length(0.)));
+      may_be_empty &= kid.style.mark.is_some()
+        || kid.style.position == Position::Absolute
+        || kid.style.display == Display::None
+        || floated
+        || kid.flow_state & MAY_BE_EMPTY != 0
+        || stand_in;
+    }
     let slot = &mut self.slots[index as usize];
     (slot.free, slot.reuse.below, slot.lively) = (free, below, lively);
     let state = (slot.flow_state & THROUGH)
@@ -1375,6 +1368,15 @@ impl Tree {
       slot.children.iter_mut().for_each(map);
       if slot.parent != NONE {
         slot.parent = moved[slot.parent as usize];
+      }
+      if let Some(cold) = &mut slot.cold {
+        cold
+          .listing
+          .iter_mut()
+          .for_each(|at| *at = moved[*at as usize]);
+        if let Some(grid) = &mut cold.grid {
+          grid.remap(&moved);
+        }
       }
     }
     for index in self.keys.values_mut() {
@@ -2555,15 +2557,12 @@ impl LayoutTree<'_> {
     let output = if quiet {
       let [x, y] = self.origin;
       self.floats.clear();
-      match self.cache_get(node, &inputs) {
-        Some(output)
-          if (self.slots[index].cold.as_ref()).is_some_and(|cold| cold.spill.is_some()) =>
-        {
-          let spill = self.slots[index]
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.spill.as_ref());
-          let (floats, ceiling, reach, shaped) = spill.unwrap();
+      let kept = self.cache_get(node, &inputs);
+      match (
+        kept,
+        (self.slots[index].cold.as_ref()).and_then(|cold| cold.spill.as_ref()),
+      ) {
+        (Some(output), Some((floats, ceiling, reach, shaped))) => {
           self.shaped_floats |= *shaped;
           self.floats.extend(floats.iter().map(|f| f.shifted(x, y)));
           (self.ceiling, self.reach) = (self.ceiling.max(ceiling + y), self.reach.max(reach + y));

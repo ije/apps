@@ -338,10 +338,11 @@ impl Tree {
     let painted = own.filter(|_| slot.style.z_index.is_none());
     let inner_foreign = self.foreign;
     self.foreign = min(min(foreign, painted), inner_foreign);
-    slot.contained = inner_foreign.is_none_or(|at| at > self.blocks.len());
-    slot.escaping = inner
-      .filter(|&at| at <= self.blocks.len())
-      .map(|at| at as u32);
+    let outside = |at: Option<usize>| {
+      at.filter(|&at| at <= self.blocks.len())
+        .map_or(NONE, |at| at as u32)
+    };
+    (slot.escaping, slot.foreign) = (outside(inner), outside(inner_foreign));
     let skips = mem::replace(&mut self.skips, outer)
       && slot.hooks.as_ref().is_none_or(|hooks| hooks.skippable());
     let list = match (self.stacks.last(), listed) {
@@ -375,11 +376,12 @@ impl Tree {
   }
 
   fn prepaint_box(&mut self, index: u32, style: &Style, covered: bool, window: &mut Window) {
-    if style.inline_atoms {
+    if style.inline_atoms
+      && let Some(hooks) = self.slots[index as usize].hooks.clone()
+    {
       let scale = window.scale_factor();
       let slot = &self.slots[index as usize];
       let parent = slot.layout.size;
-      let hooks = slot.hooks.clone().unwrap();
       let mut moved = false;
       for at in 0..slot.children.len() {
         let child = usize::from(self.slots[index as usize].children[at]);
@@ -535,14 +537,12 @@ impl Tree {
         }
       }
     });
-    let below = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.reuse.below
-    });
-    let lively = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.volatile || child.lively
-    });
+    let (mut below, mut lively) = (false, false);
+    for &child in &self.slots[index as usize].children {
+      let child = &self.slots[usize::from(child)];
+      below |= child.reuse.below;
+      lively |= child.volatile || child.lively;
+    }
     let slot = &mut self.slots[index as usize];
     (slot.reuse.below, slot.lively) = (below, lively);
   }
@@ -696,10 +696,9 @@ impl Tree {
     // An out-of-flow box whose containing block is outside the scroll container counts where layout placed it.
     let escape = slot.style.escape & Escape::PLACED;
     let escapes = escape != 0
-      && std::iter::successors(Some(slot.parent), |&at| {
-        Some(self.slots[at as usize].parent)
+      && std::iter::successors(Some(slot.parent).filter(|&at| at != NONE), |&at| {
+        Some(self.slots[at as usize].parent).filter(|&at| at != NONE)
       })
-      .take_while(|&at| at != NONE)
       .map(|at| &self.slots[at as usize].style)
       .find(|style| {
         style.contains & escape != 0
@@ -1128,9 +1127,20 @@ impl Tree {
       if slot.escaped().is_some() {
         self.unescape(window);
       }
-      self.escapes = escapes.into_iter().chain(own).min();
-      let painted = own.filter(|_| self.slots[index as usize].style.z_index.is_none());
-      self.foreign = foreign.into_iter().chain(painted).min();
+      // The out-of-flow boxes inside read the containing blocks that the last prepaint through them found.
+      let slot = &self.slots[index as usize];
+      let inner = |at: u32| (at != NONE).then_some(at as usize);
+      self.escapes = escapes
+        .into_iter()
+        .chain(own)
+        .chain(inner(slot.escaping))
+        .min();
+      let painted = own.filter(|_| slot.style.z_index.is_none());
+      self.foreign = foreign
+        .into_iter()
+        .chain(painted)
+        .chain(inner(slot.foreign))
+        .min();
       self.still &= delta == self.delta;
       return;
     }
@@ -1195,14 +1205,15 @@ impl Tree {
   // no box that tells.
   fn based(&self, index: u32, by: Point<Pixels>) -> bool {
     let near = |a: Pixels, b: Pixels| (a - b).0.abs() < 1e-3;
-    self.slots[index as usize].escaping.is_none_or(|at| {
+    let at = self.slots[index as usize].escaping;
+    at == NONE || {
       at > 0
         && (self.blocks.get(at as usize - 1..)).is_some_and(|blocks| {
           blocks
             .iter()
             .all(|block| (block.4).is_some_and(|moved| near(moved.x, by.x) && near(moved.y, by.y)))
         })
-    })
+    }
   }
 
   // The scroll containers in a box, and their scroll bars among the hooks that skip inside, are as their last

@@ -190,7 +190,7 @@ impl Tree {
     if escaped.is_some() {
       window.pop_content_mask();
     }
-    let slot_contained = self.slots[index as usize].contained;
+    let slot_contained = self.slots[index as usize].foreign == NONE;
     // Floats that the box leaves to an ancestor are not in its chunk.
     let span = (self.deferred.len() <= deferred)
       .then(|| window.paint_span(mark))
