@@ -228,6 +228,8 @@ impl StyleCache {
       }
       self.matches.forget(id);
       self.sized.remove(&id);
+      self.queries.remove(&id);
+      self.containers.remove(&id);
     }
   }
 
@@ -241,6 +243,8 @@ impl StyleCache {
     }
     self.matches.trim(len);
     self.sized.retain(|&id| id < len);
+    self.queries.retain(|&id, _| id < len);
+    self.containers.retain(|&id, _| id < len);
   }
 
   pub(crate) fn uncache(&mut self) {
@@ -259,7 +263,10 @@ impl StyleCache {
     if self.scopes.len() < count {
       let live: rustc_hash::FxHashSet<_> = self.scopes.iter().map(|scope| scope.id).collect();
       self.values.retain(|key, _| live.contains(&key.scope));
-      self.queries.retain(|key, _| live.contains(&key.0));
+      self.queries.retain(|_, queries| {
+        queries.retain(|key, _| live.contains(&key.0));
+        !queries.is_empty()
+      });
       self.matches.forget_selectors();
     }
     self.sheets.retain(|_, (used, ..)| *used == pass);
@@ -444,7 +451,10 @@ fn choose<'a>(
       style_cache.matches.forget_selectors();
     }
     let live: rustc_hash::FxHashSet<_> = style_cache.scopes.iter().map(|scope| scope.id).collect();
-    style_cache.queries.retain(|key, _| live.contains(&key.0));
+    style_cache.queries.retain(|_, queries| {
+      queries.retain(|key, _| live.contains(&key.0));
+      !queries.is_empty()
+    });
   }
   let (chosen, scheme, theme) = style_cache.choose_scopes(
     doc,

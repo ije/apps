@@ -747,3 +747,29 @@ fn view_transition_selectors_and_values_parse_as_in_chrome() {
     assert_eq!(supports(name, value), Some(valid), "{name}: {value}");
   }
 }
+
+#[test]
+fn only_the_document_element_sets_rem() {
+  let mut doc = Document::parse(
+    "<html style='font-size:20px'><body><section style='font-size:10px'><i style='font-size:1rem'></i></section><p style='font-size:2rem'></p></body></html>",
+  );
+  // Like `document.createElement('html')` in the body.
+  let nested = element(&doc, "section");
+  doc.nodes[nested].tag = "html".into();
+  let mut cache = StyleCache::default();
+  let mut last = None;
+  for step in 0..2 {
+    let out = incremental(&doc, &mut cache, &mut last, [800., 600.]);
+    for (selector, size) in [("i", "20px"), ("p", "40px")] {
+      let id = element(&doc, selector);
+      assert_eq!(
+        out.values[id].get(Prop::FONT_SIZE),
+        Some(size),
+        "{selector} {step}"
+      );
+    }
+    doc.nodes[nested]
+      .attrs
+      .insert("style".into(), "font-size:12px".into());
+  }
+}

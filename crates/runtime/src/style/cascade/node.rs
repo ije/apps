@@ -151,10 +151,12 @@ impl NodePass<'_> {
       };
     }
     let mut counters = false;
-    let html: Vec<usize> = walk.special[0]
+    // The document element sets the root font size, whatever its tag.
+    let html: Vec<usize> = doc.nodes[0]
+      .children
       .iter()
       .copied()
-      .filter(|&id| doc.nodes[id].tag == "html")
+      .filter(|&id| !doc.nodes[id].tag.starts_with('#'))
       .collect();
     // Named `style()` queries put the values of containers into the chain, so all chains change with them.
     let named_queries = style_cache.scopes.iter().any(|scope| scope.named);
@@ -1012,7 +1014,7 @@ impl NodePass<'_> {
             ..cached.lengths
           },
         );
-        if id == 0 || node.tag == "html" {
+        if id == 0 || html.contains(&id) {
           root = cached.lengths.font;
         }
         if let Some(values) = &cached.extras {

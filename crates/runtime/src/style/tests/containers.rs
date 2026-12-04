@@ -337,3 +337,27 @@ fn new_containers_restyle_the_descendants_that_query_them() {
   assert_ne!(color(&out).as_deref(), Some("red"));
   assert!(!out.values[item].contains(Prop::WIDTH));
 }
+
+#[test]
+fn removed_containers_leave_the_query_cache() {
+  let doc = Document::parse(
+    "<style>@container (width > 1000px){.item{color:red}}</style><div id=a style='container-type:inline-size'><p class=item></p></div><div id=b style='container-type:inline-size'><p class=item></p></div>",
+  );
+  let [a, b] = ["#a", "#b"].map(|selector| element(&doc, selector));
+  let mut cache = StyleCache::default();
+  let compute = |cache: &mut StyleCache| {
+    compute_styles(&doc, 800., 600., None, &mut HashMap::new(), cache, None);
+    cache.finish();
+  };
+  compute(&mut cache);
+  let sizes = rustc_hash::FxHashMap::from_iter([(a, [500., 50.]), (b, [500., 50.])]);
+  assert!(!cache.set_containers(&sizes, &doc));
+  compute(&mut cache);
+  assert!(cache.queries.contains_key(&a) && cache.queries.contains_key(&b));
+  cache.forget(&[a]);
+  assert!(!cache.queries.contains_key(&a) && !cache.containers.contains_key(&a));
+  let sizes = rustc_hash::FxHashMap::from_iter([(b, [500., 50.])]);
+  assert!(!cache.set_containers(&sizes, &doc));
+  assert!(cache.set_containers(&rustc_hash::FxHashMap::from_iter([(b, [1200., 50.])]), &doc));
+  assert!(!cache.queries.contains_key(&b));
+}

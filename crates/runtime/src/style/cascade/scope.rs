@@ -1089,31 +1089,41 @@ impl StyleCache {
     if *sizes == self.containers {
       return false;
     }
+    let changed: Vec<usize> = (sizes.iter())
+      .filter(|&(id, size)| self.containers.get(id) != Some(size))
+      .map(|(&id, _)| id)
+      .chain(
+        self
+          .containers
+          .keys()
+          .filter(|id| !sizes.contains_key(id))
+          .copied(),
+      )
+      .collect();
     // Styles with container units are not shared, so only the nodes in a resized container need a new style.
-    let mut flipped: rustc_hash::FxHashSet<usize> = self
-      .sized
-      .iter()
-      .copied()
-      .filter(|id| sizes.get(id) != self.containers.get(id))
+    let mut flipped: rustc_hash::FxHashSet<usize> = (changed.iter().copied())
+      .filter(|id| self.sized.contains(id))
       .collect();
     self.units.extend(&flipped);
-    for (&(scope, order, index, container), &(inline, matched, lengths)) in &self.queries {
-      let query = self
-        .scopes
+    for &container in &changed {
+      let Some(queries) = self.queries.get(&container) else {
+        continue;
+      };
+      let size = sizes.get(&container);
+      let flips = queries
         .iter()
-        .find(|cached| cached.id == scope)
-        .and_then(|scope| scope.containers.get(order)?.as_ref()?.get(index));
-      if query.is_none_or(|(_, _, query)| {
-        sizes.get(&container).is_some_and(|size| {
-          query.matches(
-            size[0],
-            if inline { f32::NAN } else { size[1] },
-            false,
-            0,
-            lengths,
-          ) == Some(true)
-        }) != matched
-      }) {
+        .any(|(&(scope, order, index), &(inline, matched, lengths))| {
+          let query = (self.scopes.iter())
+            .find(|cached| cached.id == scope)
+            .and_then(|scope| scope.containers.get(order)?.as_ref()?.get(index));
+          query.is_none_or(|(_, _, query)| {
+            size.is_some_and(|size| {
+              let height = if inline { f32::NAN } else { size[1] };
+              query.matches(size[0], height, false, 0, lengths) == Some(true)
+            }) != matched
+          })
+        });
+      if flips {
         flipped.insert(container);
       }
     }
@@ -1121,9 +1131,9 @@ impl StyleCache {
     if flipped.is_empty() {
       return false;
     }
-    self
-      .queries
-      .retain(|&(_, _, _, container), _| !flipped.contains(&container));
+    for container in &flipped {
+      self.queries.remove(container);
+    }
     let mut pending: Vec<_> = flipped.iter().map(|&id| (id, true)).collect();
     while let Some((id, root)) = pending.pop() {
       // A flipped container inside another one is walked once, as its own root.

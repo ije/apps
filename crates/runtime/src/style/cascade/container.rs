@@ -3,7 +3,6 @@ use crate::css::{
 };
 use crate::style::vars::var;
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
 use std::rc::Rc;
 #[derive(PartialEq, Eq)]
 pub(crate) struct Container {
@@ -131,10 +130,8 @@ pub(crate) fn query_containers(
               lengths,
             ) == Some(true)
           });
-          queries.insert(
-            (scope, order, index, container.id),
-            (!container.size, matched, lengths),
-          );
+          (queries.entry(container.id).or_default())
+            .insert((scope, order, index), (!container.size, matched, lengths));
           return matched;
         }
         link = container.up.as_deref();
@@ -143,6 +140,8 @@ pub(crate) fn query_containers(
     })
 }
 
-pub(crate) type QueryCache = HashMap<(usize, usize, usize, usize), (bool, bool, Lengths)>;
+// The size query results of each container, by scope, rule and condition.
+pub(crate) type QueryCache =
+  FxHashMap<usize, FxHashMap<(usize, usize, usize), (bool, bool, Lengths)>>;
 
 pub(crate) type ContainerQuery = Rc<[(Option<String>, bool, MediaQuery)]>;
