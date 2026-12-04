@@ -339,16 +339,21 @@ impl LayoutTree<'_> {
     };
     let stretched =
       fixed.map(|height| (height.maybe_clamp(min.height, max.height) - cross).max(0.));
+    let height = |item: &Item| match (item.stretch, item.cross) {
+      (true, _) => stretched.map(|line| (line - (item.margin.top + item.margin.bottom)).max(0.)),
+      (false, height) => height,
+    };
+    // A known height below the padding and borders needs Taffy, so this is checked before any item lays out.
+    if (items.iter()).any(|item| height(item).is_some_and(|height| height < item.sides)) {
+      return None;
+    }
     let mut outputs = Vec::with_capacity(items.len());
     for item in &items {
       let margins = item.margin.top + item.margin.bottom;
       let available = space
         .map_definite_value(|value| (value - margins).max(0.))
         .maybe_max(item.sides);
-      let height = match (item.stretch, item.cross) {
-        (true, _) => stretched.map(|line| (line - margins).max(0.)),
-        (false, height) => height,
-      };
+      let height = height(item);
       let output = self.compute(
         item.node,
         LayoutInput {
@@ -374,9 +379,6 @@ impl LayoutTree<'_> {
         },
         None,
       );
-      if output.size.height.max(item.sides) != output.size.height {
-        return None;
-      }
       outputs.push(output);
     }
     let line = match stretched {
