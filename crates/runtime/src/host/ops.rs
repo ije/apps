@@ -1042,7 +1042,10 @@ impl Host {
               }
               None
             } else if url.scheme() == "apps" {
-              let text = self.app.scripts.get(&format!("sheet-{}", &url.path()[1..]));
+              let text = url
+                .path()
+                .strip_prefix('/')
+                .and_then(|path| self.app.scripts.get(&format!("sheet-{path}")));
               text.map(|text| parse(&String::from_utf8_lossy(text)))
             } else {
               // A local page links only the files in its own folder.

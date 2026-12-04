@@ -1195,6 +1195,13 @@ mod tests {
       .eval("link.href = '/themes/dark.css'; ''", "test")
       .unwrap();
     assert_eq!(page.eval(width, "test").unwrap(), "30px");
+    // URLs of the app scheme without a path load no sheet.
+    for href in ["apps:", "apps:?a", "apps://host"] {
+      page
+        .eval(&format!("link.href = '{href}'; ''"), "test")
+        .unwrap();
+      assert_eq!(page.eval(width, "test").unwrap(), "40px", "{href}");
+    }
   }
 
   #[test]
