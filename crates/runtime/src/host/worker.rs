@@ -59,65 +59,54 @@ pub(crate) fn run(mut job: Job) -> Result<()> {
   job.online();
   engine.eval_page(std::str::from_utf8(&job.source)?, &job.url)?;
   while engine.eval_page(NEXT, &job.url)? == "true" {}
-  while !job.stop.load(Ordering::Acquire) {
-    let mut delay = engine.tick()?;
-    if job.ends && delay != 0 {
-      if !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
-        break;
-      }
-      // The deferred work above can queue timers.
-      delay = engine
-        .call("__appsDelay", &[])?
-        .parse::<f64>()
-        .map_or(-1, |next| next.ceil() as i64);
-    }
-    crate::jsc::idle(true);
-    let wait = api.wait(delay);
-    let message = match wait {
-      Some(wait) => job.inbox.recv_timeout(wait),
-      None => job
-        .inbox
+  let (stop, inbox) = (&job.stop, &job.inbox);
+  if stop.load(Ordering::Acquire) {
+    return Ok(());
+  }
+  engine.run_idle(
+    job.ends,
+    false,
+    |wait| match wait {
+      Some(wait) => inbox.recv_timeout(wait),
+      None => inbox
         .recv()
         .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-    };
-    if api.shrink_due() {
-      api.shrink();
-      #[cfg(target_os = "macos")]
-      crate::malloc::flush();
-    }
-    crate::jsc::idle(false);
-    match message {
-      Ok(message) => {
-        for message in std::iter::once(message).chain(job.inbox.try_iter().take(63)) {
-          // A message has its text and, from a shared worker connection, its port. A port alone connects.
-          let port = message.value[1].as_u64().unwrap_or(0);
-          match &message.value[0] {
-            // The text goes to JavaScript as a string with one copy, and the buffers as an array after it.
-            Value::String(_) => {
-              let Payload { mut value, buffers } = message;
-              if let Some(items) = value.as_array_mut() {
-                items.resize(2, Value::Null);
-                items.push(
-                  (0..buffers.len())
-                    .map(|index| json!({"$appsBytes": index}))
-                    .collect(),
-                );
+    },
+    |message| {
+      match message {
+        Ok(message) => {
+          for message in std::iter::once(message).chain(inbox.try_iter().take(63)) {
+            // A message has its text and, from a shared worker connection, its port. A port alone connects.
+            let port = message.value[1].as_u64().unwrap_or(0);
+            match &message.value[0] {
+              // The text goes to JavaScript as a string with one copy, and the buffers as an array after it.
+              Value::String(_) => {
+                let Payload { mut value, buffers } = message;
+                if let Some(items) = value.as_array_mut() {
+                  items.resize(2, Value::Null);
+                  items.push(
+                    (0..buffers.len())
+                      .map(|index| json!({"$appsBytes": index}))
+                      .collect(),
+                  );
+                }
+                engine.deliver("__appsWorkerReceive", Payload { value, buffers })?;
               }
-              engine.deliver("__appsWorkerReceive", Payload { value, buffers })?;
+              Value::Number(port) => {
+                engine.call("__appsWorkerConnect", &[&port.to_string()])?;
+              }
+              Value::Null if message.value[1].is_u64() => {
+                engine.call("__appsWorkerDisconnect", &[&port.to_string()])?;
+              }
+              _ => {}
             }
-            Value::Number(port) => {
-              engine.call("__appsWorkerConnect", &[&port.to_string()])?;
-            }
-            Value::Null if message.value[1].is_u64() => {
-              engine.call("__appsWorkerDisconnect", &[&port.to_string()])?;
-            }
-            _ => {}
           }
         }
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
       }
-      Err(mpsc::RecvTimeoutError::Timeout) => {}
-      Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-    }
-  }
+      Ok(!stop.load(Ordering::Acquire))
+    },
+  )?;
   Ok(())
 }

@@ -486,8 +486,48 @@ impl JsContext {
     self.evaluate(source, url, self.engine.has_scope())
   }
 
-  pub fn addons_pending(&self) -> bool {
-    self.napi.as_ref().is_some_and(|napi| napi.pending())
+  // The loop of a context without frames: it runs due tasks, then gives `wait` the time to the next timer or shrink,
+  // and `handle` what `wait` got, until `handle` returns false. With `ends`, it also returns once no work is left,
+  // with the exit code of `__appsFinish` when `finish`, else 0.
+  pub(crate) fn run_idle<M>(
+    &self,
+    ends: bool,
+    finish: bool,
+    mut wait: impl FnMut(Option<std::time::Duration>) -> M,
+    mut handle: impl FnMut(M) -> Result<bool>,
+  ) -> Result<i32> {
+    let api = self.engine.api();
+    loop {
+      let mut delay = self.tick()?;
+      if ends && delay != 0 && !self.napi.as_ref().is_some_and(|napi| napi.pending()) {
+        if !api.run_deferred() && self.call("__appsAlive", &[])? != "true" {
+          if !finish {
+            return Ok(0);
+          }
+          let code = self.call("__appsFinish", &[])?;
+          if code != "-1" {
+            return Ok(code.parse().unwrap_or(0));
+          }
+          continue;
+        }
+        // The deferred work above can queue timers.
+        delay = self
+          .call("__appsDelay", &[])?
+          .parse::<f64>()
+          .map_or(-1, |next| next.ceil() as i64);
+      }
+      jsc::idle(true);
+      let got = wait(api.wait(delay));
+      if api.shrink_due() {
+        api.shrink();
+        #[cfg(target_os = "macos")]
+        crate::malloc::flush();
+      }
+      jsc::idle(false);
+      if !handle(got)? {
+        return Ok(0);
+      }
+    }
   }
 
   // Calls a function of the internal object with JSON arguments. Unlike a script of new text, it compiles nothing.
