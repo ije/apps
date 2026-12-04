@@ -41,7 +41,7 @@ zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Security", "Win32_System_JobObjects"] }
 
 [dev-dependencies]
 apps-media = { path = "../media" }

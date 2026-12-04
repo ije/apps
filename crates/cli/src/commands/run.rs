@@ -259,13 +259,12 @@ pub fn run(
             .iter()
             .filter(|(key, _)| std::env::var_os(key).is_none()),
         );
-        child = Some(
+        child = Some(App::spawn(
           cmd
             .args(args)
             .env("APPS_JSC_LIBRARY", &library)
-            .current_dir(root)
-            .spawn()?,
-        );
+            .current_dir(root),
+        )?);
         drop(reader);
         let dev_bundle = dev_bundle.clone();
         running = watch.then(|| files.clone());
@@ -315,10 +314,15 @@ pub fn run(
           None
         };
       }
-      if let Some(process) = &mut child
-        && let Some(status) = process.try_wait()?
+      if let Some(app) = &mut child
+        && let Some(status) = app.process.try_wait()?
       {
-        child = None;
+        child.take().unwrap().end();
+        // Ctrl+C goes to the app, which owns the terminal, so its end by SIGINT ends the run.
+        #[cfg(unix)]
+        if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGINT) {
+          return Ok(130);
+        }
         if !watch {
           return Ok(status.code().unwrap_or(1));
         }
@@ -466,9 +470,8 @@ pub fn run(
             match binary.take().map_or_else(build, Ok) {
               Ok(path) => {
                 binary = Some(path);
-                if let Some(mut process) = child.take() {
-                  let _ = process.kill();
-                  let _ = process.wait();
+                if let Some(app) = child.take() {
+                  app.end();
                 }
                 if let Some(writer) = writer.take() {
                   let _ = writer.join();
@@ -493,15 +496,113 @@ pub fn run(
       }
     }
   })();
-  if let Some(mut process) = child {
-    let _ = process.kill();
-    let _ = process.wait();
+  if let Some(app) = child {
+    app.end();
   }
   if let Some(writer) = writer {
     let _ = writer.join();
   }
   drop(dev_folder);
   result
+}
+
+// The app runs in a process group of its own, or a job object on Windows, so its end also ends the processes that
+// it started.
+struct App {
+  process: std::process::Child,
+  // The app took the terminal from the CLI, as a shell gives it to its foreground job.
+  #[cfg(unix)]
+  foreground: bool,
+  #[cfg(windows)]
+  job: windows::Win32::Foundation::HANDLE,
+}
+
+impl App {
+  fn spawn(cmd: &mut Command) -> Result<Self> {
+    #[cfg(unix)]
+    let foreground = unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() };
+    // Both sides take the terminal, as a shell does, so the app never reads it as a background job.
+    #[cfg(unix)]
+    unsafe {
+      use std::os::unix::process::CommandExt;
+      cmd.process_group(0).pre_exec(move || {
+        if foreground {
+          let mut ttou: libc::sigset_t = std::mem::zeroed();
+          libc::sigemptyset(&mut ttou);
+          libc::sigaddset(&mut ttou, libc::SIGTTOU);
+          libc::sigprocmask(libc::SIG_BLOCK, &ttou, std::ptr::null_mut());
+          libc::tcsetpgrp(0, libc::getpid());
+          libc::sigprocmask(libc::SIG_UNBLOCK, &ttou, std::ptr::null_mut());
+        }
+        Ok(())
+      });
+    }
+    let process = cmd.spawn()?;
+    #[cfg(unix)]
+    if foreground {
+      let pid = process.id() as i32;
+      unsafe {
+        libc::setpgid(pid, pid);
+        libc::tcsetpgrp(0, pid);
+      }
+    }
+    #[cfg(windows)]
+    let job = unsafe {
+      use std::os::windows::io::AsRawHandle;
+      use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+      let job = CreateJobObjectW(None, windows::core::PCWSTR::null())?;
+      let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        (&raw const limits).cast(),
+        size_of_val(&limits) as u32,
+      )?;
+      AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+      job
+    };
+    Ok(Self {
+      process,
+      #[cfg(unix)]
+      foreground,
+      #[cfg(windows)]
+      job,
+    })
+  }
+
+  // Sends SIGTERM to the group, and SIGKILL to what is left of it after 1 second.
+  fn end(mut self) {
+    #[cfg(unix)]
+    unsafe {
+      let group = -(self.process.id() as i32);
+      libc::kill(group, libc::SIGTERM);
+      let deadline = Instant::now() + Duration::from_secs(1);
+      while self.process.try_wait().is_ok()
+        && libc::kill(group, 0) == 0
+        && Instant::now() < deadline
+      {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+      libc::kill(group, libc::SIGKILL);
+      // The CLI is in the background now, so it takes the terminal back with SIGTTOU blocked.
+      if self.foreground {
+        let mut ttou: libc::sigset_t = std::mem::zeroed();
+        let mut old = ttou;
+        libc::sigemptyset(&mut ttou);
+        libc::sigaddset(&mut ttou, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut old);
+        libc::tcsetpgrp(0, libc::getpgrp());
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+      }
+    }
+    #[cfg(windows)]
+    unsafe {
+      let _ = windows::Win32::Foundation::CloseHandle(self.job);
+    }
+    let _ = self.process.kill();
+    let _ = self.process.wait();
+  }
 }
 
 // The chunks that main and children like `fork()` can run without a window, with what they load.
