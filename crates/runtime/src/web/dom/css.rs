@@ -1242,12 +1242,9 @@ pub(super) fn font_check(args: &Value, state: &mut PageState) -> Result<Value> {
     .unwrap_or(family);
   Ok(json!(
     matches!(family, "serif" | "sans-serif" | "monospace" | "system-ui")
-      || crate::render::raster::svg::fonts(true)
-        .0
-        .faces()
-        .any(|face| face
-          .families
-          .iter()
-          .any(|(name, _)| name.eq_ignore_ascii_case(family)))
+      || state.fonts.system.as_ref().is_some_and(|system| system
+        .families()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(family)))
   ))
 }

@@ -44,6 +44,8 @@ pub use text::{
   TextLine, TextOverrides, TextRun, TextStyle, TextSystem, TextWrap, WhiteSpace, WordBreak,
   Wrapping, reorders, right_to_left, warm, widest_piece,
 };
+#[cfg(target_os = "macos")]
+pub use text::{fallback_file, font_files};
 
 /// Counts layout work for `APPS_TRACE_LAYOUT` in debug builds.
 #[macro_export]

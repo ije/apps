@@ -1,17 +1,69 @@
 use super::{RASTER_MAX, render_image};
 use anyhow::{Context, Result};
+use rustc_hash::FxHashSet;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use tiny_skia as skia;
 
-pub fn fonts(system: bool) -> MutexGuard<'static, (Arc<usvg::fontdb::Database>, bool)> {
-  static FONTS: LazyLock<Mutex<(Arc<usvg::fontdb::Database>, bool)>> =
-    LazyLock::new(Mutex::default);
-  let mut fonts = FONTS.lock().unwrap();
-  if system && !fonts.1 {
-    Arc::make_mut(&mut fonts.0).load_system_fonts();
-    fonts.1 = true;
+type Fonts = (Arc<usvg::fontdb::Database>, FxHashSet<String>);
+
+/// The database of web fonts and of the installed faces that SVG text loaded, with the keys of these loads.
+pub fn fonts() -> MutexGuard<'static, Fonts> {
+  static FONTS: LazyLock<Mutex<Fonts>> = LazyLock::new(Mutex::default);
+  FONTS.lock().unwrap()
+}
+
+// The shared database after `load` added the installed faces of `key` to it, once.
+fn installed(
+  key: &str,
+  load: impl FnOnce(&mut usvg::fontdb::Database),
+) -> Arc<usvg::fontdb::Database> {
+  let mut fonts = fonts();
+  if fonts.1.insert(key.to_owned()) {
+    load(Arc::make_mut(&mut fonts.0));
   }
-  fonts
+  fonts.0.clone()
+}
+
+// Scanning all installed fonts takes about 20 ms on macOS, so SVG text loads the files of the families it
+// asks for, and of the faces that CoreText finds for other characters.
+#[cfg(target_os = "macos")]
+fn font_resolver() -> usvg::FontResolver<'static> {
+  use usvg::{FontFamily, FontResolver, fontdb::Family};
+  let add = |name: &str| {
+    installed(name, |db| {
+      for file in renderer::font_files(name) {
+        let _ = db.load_font_file(file);
+      }
+    })
+  };
+  FontResolver {
+    select_font: Box::new(move |font, db| {
+      // usvg falls back to the serif family.
+      for family in font.families().iter().chain([&FontFamily::Serif]) {
+        let name = match family {
+          FontFamily::Named(name) => name.clone(),
+          FontFamily::Serif => db.family_name(&Family::Serif).to_owned(),
+          FontFamily::SansSerif => db.family_name(&Family::SansSerif).to_owned(),
+          FontFamily::Cursive => db.family_name(&Family::Cursive).to_owned(),
+          FontFamily::Fantasy => db.family_name(&Family::Fantasy).to_owned(),
+          FontFamily::Monospace => db.family_name(&Family::Monospace).to_owned(),
+        };
+        *db = add(&name);
+      }
+      FontResolver::default_font_selector()(font, db)
+    }),
+    select_fallback: Box::new(|ch, used, db| {
+      let fallback = FontResolver::default_fallback_selector();
+      fallback(ch, used, db).or_else(|| {
+        let family = db.face(*used.first()?)?.families.first()?.0.clone();
+        let file = renderer::fallback_file(&family, ch)?;
+        *db = installed(&file.to_string_lossy(), |db| {
+          let _ = db.load_font_file(&file);
+        });
+        fallback(ch, used, db)
+      })
+    }),
+  }
 }
 
 pub fn svg(source: &str, width: u32, height: u32) -> Result<Arc<renderer::RenderImage>> {
@@ -35,9 +87,19 @@ pub fn svg_gradient(
 // hands their pixels to the page, and a UNC path sends the user's credentials to its host.
 pub fn svg_options(text: bool) -> usvg::Options<'static> {
   let mut options = usvg::Options {
-    fontdb: fonts(text).0.clone(),
+    fontdb: fonts().0.clone(),
     ..Default::default()
   };
+  if text {
+    #[cfg(target_os = "macos")]
+    {
+      options.font_resolver = font_resolver();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+      options.fontdb = installed("", usvg::fontdb::Database::load_system_fonts);
+    }
+  }
   options.image_href_resolver.resolve_string = Box::new(|_, _| None);
   options
 }
@@ -247,5 +309,15 @@ mod tests {
     let tree = svg_tree(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="2000"><feComposite in="SourceGraphic" in2="SourceGraphic" operator="arithmetic" k2="1"/></filter><rect x="20" y="20" width="160" height="160" fill="#2e8b57" filter="url(#f)"/></svg>"##).unwrap();
     let pixels = svg_pixels(&tree, 200, 200, None).unwrap();
     assert_eq!(pixels.pixel(100, 100).unwrap().alpha(), 255);
+  }
+
+  #[test]
+  fn text_draws_with_its_family_and_fallback_faces() {
+    let tree = svg_tree(r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="0" y="32" font-family="Helvetica, sans-serif" font-size="32">I水</text></svg>"##).unwrap();
+    let pixels = svg_pixels(&tree, 120, 40, None).unwrap();
+    let ink =
+      |x0: u32, x1: u32| (x0..x1).any(|x| (0..40).any(|y| pixels.pixel(x, y).unwrap().alpha() > 0));
+    assert!(ink(0, 10), "the family draws the Latin letter");
+    assert!(ink(16, 120), "a fallback face draws the Han character");
   }
 }

@@ -281,7 +281,7 @@ impl PageState {
       }
       _ => anyhow::bail!("Unsupported font format"),
     };
-    let mut fonts = crate::render::raster::svg::fonts(false);
+    let mut fonts = crate::render::raster::svg::fonts();
     let database = std::sync::Arc::make_mut(&mut fonts.0);
     let ids = database.load_font_source(usvg::fontdb::Source::Binary(std::sync::Arc::new(
       bytes.clone(),

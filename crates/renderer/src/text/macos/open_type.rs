@@ -3,8 +3,6 @@ use objc2_core_text::{
   CTFont, CTFontDescriptor, CTFontTableOptions, kCTFontFeatureSelectorIdentifierKey,
   kCTFontFeatureSettingsAttribute, kCTFontFeatureTypeIdentifierKey, kCTFontFeatureTypeSelectorsKey,
   kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue, kCTFontVariationAttribute,
-  kCTFontVariationAxisDefaultValueKey, kCTFontVariationAxisIdentifierKey,
-  kCTFontVariationAxisMaximumValueKey, kCTFontVariationAxisMinimumValueKey,
 };
 use std::ptr;
 
@@ -68,29 +66,26 @@ pub(super) fn with_variations(font: &CTFont, axes: &[(u32, f32)]) -> CFRetained<
   }
 }
 
-/// Tag, minimum, default and maximum of each variation axis.
+/// Tag, minimum, default and maximum of each variation axis, from `fvar`. `CTFontCopyVariationAxes()` also
+/// reads the localized axis names, which costs about a millisecond for each face.
 pub(super) fn axes(font: &CTFont) -> Vec<(u32, [f32; 3])> {
-  // SAFETY: CoreText returns an array of axis dictionaries or nothing.
-  let Some(axes) = (unsafe { font.variation_axes() }) else {
+  let tag = u32::from_be_bytes(*b"fvar");
+  // SAFETY: the table is copied out of the font.
+  let Some(table) = (unsafe { font.table(tag, CTFontTableOptions::NoOptions) }) else {
     return Vec::new();
   };
-  let axes = unsafe { axes.cast_unchecked::<CFDictionary<CFString, CFType>>() };
-  // SAFETY: the keys are CoreText constants.
-  let keys = unsafe {
-    [
-      kCTFontVariationAxisIdentifierKey,
-      kCTFontVariationAxisMinimumValueKey,
-      kCTFontVariationAxisDefaultValueKey,
-      kCTFontVariationAxisMaximumValueKey,
-    ]
+  let bytes = table.to_vec();
+  let u16_at =
+    |at: usize| Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize);
+  let u32_at = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+  let (Some(offset), Some(count), Some(size)) = (u16_at(4), u16_at(8), u16_at(10)) else {
+    return Vec::new();
   };
-  axes
-    .iter()
-    .filter_map(|axis| {
-      let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
-      let tag = u32::try_from(number(keys[0])?.as_i64()?).ok()?;
-      let [min, default, max] = [1, 2, 3].map(|at| number(keys[at]).and_then(|n| n.as_f32()));
-      Some((tag, [min?, default?, max?]))
+  (0..count)
+    .map_while(|index| {
+      let at = offset + index * size;
+      let fixed = |field: usize| Some(u32_at(at + 4 * field)? as i32 as f32 / 65536.);
+      Some((u32_at(at)?, [fixed(1)?, fixed(2)?, fixed(3)?]))
     })
     .collect()
 }
@@ -108,30 +103,6 @@ pub(super) fn variation(font: &CTFont) -> Vec<(u32, f32)> {
     .zip(&values)
     .filter_map(|(tag, value)| Some((u32::try_from(tag.as_i64()?).ok()?, value.as_f32()?)))
     .collect()
-}
-
-/// The default of the `wght` axis when it is on the CSS scale. Old Apple fonts like Skia use 0.5 to 3.2 and
-/// keep their named faces.
-pub(super) fn default_weight(font: &CTFont) -> Option<f32> {
-  // SAFETY: CoreText returns an array of axis dictionaries or nothing.
-  let axes = unsafe { font.variation_axes()? };
-  let axes = unsafe { axes.cast_unchecked::<CFDictionary<CFString, CFType>>() };
-  let number = |axis: &CFDictionary<CFString, CFType>, key: &CFString| {
-    axis.get(key)?.downcast::<CFNumber>().ok()
-  };
-  axes
-    .iter()
-    .find_map(|axis| {
-      // SAFETY: the keys are CoreText constants.
-      let (id, default) = unsafe {
-        (
-          kCTFontVariationAxisIdentifierKey,
-          kCTFontVariationAxisDefaultValueKey,
-        )
-      };
-      (number(&axis, id)?.as_i64()? == WGHT.into()).then(|| number(&axis, default)?.as_f32())?
-    })
-    .filter(|weight| *weight >= 100.)
 }
 
 /// The tags of the AAT small capitals of a font.

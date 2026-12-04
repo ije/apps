@@ -35,6 +35,7 @@ objc2-core-foundation = { workspace = true, features = [
     "CFNumber",
     "CFPreferences",
     "CFString",
+    "CFURL",
 ] }
 objc2-core-text = { workspace = true, features = [
     "CTFontCollection",

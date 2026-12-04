@@ -30,6 +30,8 @@ pub use breaks::{Indent, RowHeight, Wrapping};
 pub use cache::Span;
 pub use draw::TextCanvas;
 pub use hyphen::*;
+#[cfg(target_os = "macos")]
+pub use macos::{fallback_file, font_files};
 
 pub use line::*;
 pub use paragraph::*;

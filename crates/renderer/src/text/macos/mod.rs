@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Context as _, Result, bail};
 use objc2_core_foundation::{
   CFArray, CFData, CFDictionary, CFIndex, CFLocale, CFMutableAttributedString, CFNumber, CFRange,
-  CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+  CFRetained, CFString, CFType, CFURL, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
   CGBitmapContextCreate, CGColorSpace, CGContext, CGPathDrawingMode, CGPathElement,
@@ -26,8 +26,8 @@ use objc2_core_text::{
   CTFont, CTFontCollection, CTFontDescriptor, CTFontManagerCopyAvailableFontFamilyNames,
   CTFontManagerCreateFontDescriptorsFromData, CTFontOrientation, CTFontSymbolicTraits,
   CTFontTableOptions, CTLine, CTRun, kCTFontAttributeName, kCTFontCascadeListAttribute,
-  kCTFontFamilyNameAttribute, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
-  kCTFontWidthTrait,
+  kCTFontFamilyNameAttribute, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontURLAttribute,
+  kCTFontWeightTrait, kCTFontWidthTrait,
 };
 use rustc_hash::FxHashMap;
 use std::{
@@ -68,13 +68,11 @@ impl<K: Hash + Eq, V: Clone> Process<K, V> {
 type Faces = Option<Vec<(Shared, String, SharedAxes)>>;
 
 static SYSTEM_FACES: Process<(String, Vec<(String, u32)>), Faces> = Process::new();
-/// Keyed by font pointer. The faces stay alive in `SYSTEM_FACES`.
-static AXES: Process<usize, Option<f32>> = Process::new();
 /// Axis tags and value bits.
 type Coords = Vec<(u32, u32)>;
 /// Tags with minimum, default and maximum.
 type Axes = Arc<[(u32, [f32; 3])]>;
-/// Reading axes costs about a millisecond for a system face, so threads and variation instances share them.
+/// Threads and variation instances share the axes of a system face.
 type SharedAxes = Arc<OnceLock<Axes>>;
 
 static INSTANCES: Process<(usize, Coords), (Shared, String)> = Process::new();
@@ -663,12 +661,13 @@ impl Book {
     if axes.is_empty() {
       return Some(id);
     }
-    let default = if face.local {
-      open_type::default_weight(&face.font)
-    } else {
-      let pointer = CFRetained::as_ptr(&face.font).as_ptr() as usize;
-      AXES.get(pointer, || open_type::default_weight(&face.font))
-    };
+    // The default of `wght` when it is on the CSS scale. Old Apple fonts like Skia use 0.5 to 3.2 and keep
+    // their named faces.
+    let default = axes
+      .iter()
+      .find(|(tag, _)| *tag == open_type::WGHT)
+      .map(|(_, [_, default, _])| *default)
+      .filter(|weight| *weight >= 100.);
     let current = open_type::variation(&face.font);
     let mut wanted = Vec::new();
     let mut same = true;
@@ -873,6 +872,34 @@ impl Book {
   }
 }
 
+/// The files of the installed faces of `family`.
+pub fn font_files(family: &str) -> Vec<std::path::PathBuf> {
+  let mut files: Vec<_> = installed(family)
+    .unwrap_or_default()
+    .iter()
+    .filter_map(file)
+    .collect();
+  files.dedup();
+  files
+}
+
+/// The file of the face that CoreText draws `ch` with after the faces of `family`.
+pub fn fallback_file(family: &str, ch: char) -> Option<std::path::PathBuf> {
+  let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
+  // SAFETY: the range covers the string.
+  let font = unsafe {
+    let base = CTFont::with_name(&CFString::from_str(family), 16., ptr::null());
+    base.for_string(&text, CFRange::new(0, text.length()))
+  };
+  file(&font)
+}
+
+fn file(font: &CFRetained<CTFont>) -> Option<std::path::PathBuf> {
+  // SAFETY: CoreText returns a URL for this attribute or nothing.
+  let url = unsafe { font.attribute(kCTFontURLAttribute) }?;
+  url.downcast::<CFURL>().ok()?.to_file_path()
+}
+
 fn installed(family: &str) -> Option<Vec<CFRetained<CTFont>>> {
   let name = CFString::from_str(family);
   // SAFETY: a descriptor and collection query with valid attributes.
@@ -902,7 +929,10 @@ fn usable<'a>(
 ) -> impl Iterator<Item = (CFRetained<CTFont>, String)> + 'a {
   let mut seen = Vec::<String>::new();
   faces.filter_map(move |face| {
-    let face = open_type::with_features(&face, features);
+    let face = match features {
+      [] => face,
+      _ => open_type::with_features(&face, features),
+    };
     // SAFETY: plain CoreText queries.
     let traits = unsafe { face.traits() };
     let traits = unsafe { traits.cast_unchecked::<CFString, CFType>() };
