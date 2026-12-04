@@ -92,7 +92,7 @@ fn opacity_patches_redraw_only_their_region_like_a_full_frame() {
     gpu::scene::{EffectState, Scene, effect},
     gpu::{BOX, Instance, rect},
   };
-  use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
+  use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
   let (send, receive) = std::sync::mpsc::channel();
   let job = move || {
     let mut renderer = super::Renderer::new(false).unwrap();
@@ -140,17 +140,10 @@ fn opacity_patches_redraw_only_their_region_like_a_full_frame() {
       );
       let last = renderer.last.clone().unwrap();
       let commands = renderer.queue.commandBuffer().unwrap();
-      let buffer = renderer.read_back(&commands, &last, [200, 120]).unwrap();
+      let read = (renderer.read_back(&commands, &last, [200, 120], &mut Vec::new())).unwrap();
       commands.commit();
       commands.waitUntilCompleted();
-      // SAFETY: the GPU finished writing the shared buffer.
-      let mut pixels = unsafe {
-        std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-      }
-      .to_vec();
-      for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-      }
+      let pixels = read.pixels([200, 120]);
       let (_, full) = renderer.draw(&scene, true).unwrap().unwrap();
       send.send((damage, drawn, pixels == full)).unwrap();
     }
@@ -173,7 +166,7 @@ fn rebuilt_scenes_redraw_only_what_changed_like_a_full_frame() {
     gpu::scene::{BackdropState, EffectState, Scene, effect},
     gpu::{BOX, IMAGE, Instance, rect},
   };
-  use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
+  use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
   #[derive(Clone, Copy)]
   struct Step {
     name: &'static str,
@@ -375,18 +368,10 @@ fn rebuilt_scenes_redraw_only_what_changed_like_a_full_frame() {
     let read = |renderer: &super::Renderer| {
       let last = renderer.last.clone().unwrap();
       let commands = renderer.queue.commandBuffer().unwrap();
-      let buffer = renderer.read_back(&commands, &last, [200, 120]).unwrap();
+      let read = (renderer.read_back(&commands, &last, [200, 120], &mut Vec::new())).unwrap();
       commands.commit();
       commands.waitUntilCompleted();
-      // SAFETY: the GPU finished writing the shared buffer.
-      let mut pixels = unsafe {
-        std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-      }
-      .to_vec();
-      for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-      }
-      pixels
+      read.pixels([200, 120])
     };
     let mut scene = Scene::default();
     for step in steps {
@@ -467,7 +452,7 @@ fn returned_drawables_draw_what_changed_since_their_frame() {
     gpu::scene::Scene,
     gpu::{BOX, Instance, rect},
   };
-  use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
+  use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
   let (send, receive) = std::sync::mpsc::channel();
   let job = move || {
     let size = objc2_core_foundation::CGSize::new(200., 120.);
@@ -503,17 +488,10 @@ fn returned_drawables_draw_what_changed_since_their_frame() {
         (renderer.frame.damage().iter()).fold(widest, |widest, region| widest.max(region[2]));
       let last = renderer.last.clone().unwrap();
       let commands = renderer.queue.commandBuffer().unwrap();
-      let buffer = renderer.read_back(&commands, &last, [200, 120]).unwrap();
+      let read = (renderer.read_back(&commands, &last, [200, 120], &mut Vec::new())).unwrap();
       commands.commit();
       commands.waitUntilCompleted();
-      // SAFETY: the GPU finished writing the shared buffer.
-      let mut pixels = unsafe {
-        std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-      }
-      .to_vec();
-      for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-      }
+      let pixels = read.pixels([200, 120]);
       let (_, full) = reference.draw(&scene, true).unwrap().unwrap();
       send.send((frame, damaged, pixels == full)).unwrap();
     }
@@ -538,7 +516,7 @@ fn scrolled_content_copies_the_last_frame_moved() {
     gpu::{BOX, Instance, rect},
     point,
   };
-  use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
+  use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
   let (send, receive) = std::sync::mpsc::channel();
   // Scroll offsets in device pixels, and a change: 1 and 2 recolor a row (2 one under the bar), 3 the bar. A
   // part of a pixel can't be copied, and a change inside the content draws it. The kept window turns past its
@@ -577,18 +555,10 @@ fn scrolled_content_copies_the_last_frame_moved() {
     let read = |renderer: &super::Renderer| {
       let last = renderer.last.clone().unwrap();
       let commands = renderer.queue.commandBuffer().unwrap();
-      let buffer = renderer.read_back(&commands, &last, [200, 120]).unwrap();
+      let read = (renderer.read_back(&commands, &last, [200, 120], &mut Vec::new())).unwrap();
       commands.commit();
       commands.waitUntilCompleted();
-      // SAFETY: the GPU finished writing the shared buffer.
-      let mut pixels = unsafe {
-        std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-      }
-      .to_vec();
-      for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-      }
-      pixels
+      read.pixels([200, 120])
     };
     let mut scene = Scene::default();
     for (offset, changed) in steps {
@@ -705,7 +675,7 @@ fn paired_entries_draw_only_where_they_differ_like_a_full_frame() {
     gpu::{BOX, Instance, SHADOW, rect},
     point,
   };
-  use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
+  use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
   // What the content of the scroll draws: a box that scrolls or stays in the window, under one of three clips.
   #[derive(Clone, Copy)]
   struct Item {
@@ -729,18 +699,10 @@ fn paired_entries_draw_only_where_they_differ_like_a_full_frame() {
     let read = |renderer: &super::Renderer| {
       let last = renderer.last.clone().unwrap();
       let commands = renderer.queue.commandBuffer().unwrap();
-      let buffer = renderer.read_back(&commands, &last, [200, 120]).unwrap();
+      let read = (renderer.read_back(&commands, &last, [200, 120], &mut Vec::new())).unwrap();
       commands.commit();
       commands.waitUntilCompleted();
-      // SAFETY: the GPU finished writing the shared buffer.
-      let mut pixels = unsafe {
-        std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), buffer.length())
-      }
-      .to_vec();
-      for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-      }
-      pixels
+      read.pixels([200, 120])
     };
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut random = move |below: u32| {
