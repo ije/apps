@@ -672,9 +672,9 @@ pub struct Tree {
   // The outermost containing block that an out-of-flow box in the current box reads: its place in `blocks` plus
   // one, or 0 for the viewport. A box can skip only if no such block is outside it.
   escapes: Option<usize>,
-  // For each out-of-flow box that prepaint visits, the scroll viewports inside its containing block, which don't
-  // clip the boxes in it.
-  hidden: Vec<Vec<Option<Rect<Pixels>>>>,
+  // For each out-of-flow box that prepaint visits, the mark of the scroll viewports inside its containing block,
+  // which don't clip the boxes in it.
+  hidden: Vec<usize>,
   // The move of the box that `keep` visits when its layout stayed and only the scroll offset moved it.
   delta: Option<Point<Pixels>>,
   // For each box that `keep` goes through, how far scrolls moved it without a prepaint of the boxes in it.
