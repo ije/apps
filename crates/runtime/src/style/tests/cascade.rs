@@ -464,6 +464,39 @@ fn conditional_rules_keep_their_scope_and_starting_style() {
 }
 
 #[test]
+fn nested_rules_keep_the_scope_limit_and_starting_style() {
+  let doc = Document::parse(
+    "<style>@scope (.card) to (.content) { div { img { width: 1px } } } @starting-style { #o { opacity: 0; img { opacity: 0.5 } } } #a { @starting-style { opacity: 0.25 } }</style><div class=card><div><img id=a><div class=content><img id=b></div></div></div><div id=o><img id=i></div>",
+  );
+  let styles = styles(&doc, 800., 600.);
+  let get = |selector, name| styles[element(&doc, selector)].get(name).cloned();
+  assert_eq!(get("#a", "width").as_deref(), Some("1px"));
+  assert_eq!(get("#b", "width"), None);
+  for selector in ["#o", "#i", "#a"] {
+    assert_eq!(get(selector, "opacity"), None, "{selector}");
+  }
+  let computed = compute_styles(
+    &doc,
+    800.,
+    600.,
+    None,
+    &mut HashMap::new(),
+    &mut StyleCache::default(),
+    None,
+  );
+  let starting = |selector, prop| {
+    computed
+      .extras(element(&doc, selector))
+      .starting
+      .as_ref()
+      .and_then(|style| style.get(prop).map(str::to_owned))
+  };
+  assert_eq!(starting("#o", Prop::OPACITY).as_deref(), Some("0"));
+  assert_eq!(starting("#i", Prop::OPACITY).as_deref(), Some("0.5"));
+  assert_eq!(starting("#a", Prop::OPACITY).as_deref(), Some("0.25"));
+}
+
+#[test]
 fn pseudo_elements_match_through_buckets() {
   let doc = Document::parse(
     "<style>.a::before{content:'a'}#i::after{content:'i'}p::before{content:'p'}[data-x]::after{content:'x'}</style><div class=a id=i></div><p></p><span data-x></span><b></b>",

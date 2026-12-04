@@ -14,7 +14,7 @@ use std::rc::Rc;
 pub(crate) const FONT_FORMATS: [&str; 5] = ["collection", "opentype", "truetype", "woff", "woff2"];
 pub(crate) const FONT_TECHS: [&str; 2] = ["features-opentype", "variations"];
 
-type Checked = (Vec<u8>, rustc_hash::FxHashMap<Box<[u8]>, bool>);
+type Checked = (Vec<u8>, crate::css::Memo<Box<[u8]>, bool, 4096>);
 
 thread_local! {
     static VALID: std::cell::RefCell<Checked> = Default::default();
@@ -145,17 +145,17 @@ impl<'i> DeclarationParser<'i> for Rules {
     let custom = name.starts_with("--");
     input.skip_whitespace();
     let mut value = String::new();
-    let separator = if custom { "/**/" } else { " " };
-    let delimiters = if custom {
-      Delimiter::Bang
-    } else {
-      Delimiter::Bang | Delimiter::CurlyBracketBlock
-    };
     let start = input.position();
-    input.parse_until_before(delimiters, |input| source(input, &mut value, separator))?;
     // Like Chrome, a custom property keeps its text as written.
     if custom {
+      input.parse_until_before(Delimiter::Bang, |input| {
+        input.expect_no_error_token().map_err(ParseError::from)
+      })?;
       value = input.slice_from(start).to_owned();
+    } else {
+      input.parse_until_before(Delimiter::Bang | Delimiter::CurlyBracketBlock, |input| {
+        source(input, &mut value, " ")
+      })?;
     }
     value.truncate(value.trim_end().len());
     if value.contains("-webkit-calc(") {
@@ -272,10 +272,7 @@ pub(crate) fn invalid(name: &str, plain: &str) -> bool {
         .any(|function| plain.contains(function))
         && supports(name, plain) == Some(false)
     });
-    if valid.len() > 8192 {
-      valid.clear();
-    }
-    if shared.is_none() || valid.is_empty() {
+    if shared.is_none() {
       valid.insert(key[exact..].into(), result);
     }
     valid.insert(key[..exact].into(), result);
@@ -284,13 +281,18 @@ pub(crate) fn invalid(name: &str, plain: &str) -> bool {
 }
 
 impl<'i> QualifiedRuleParser<'i> for Rules {
-  type Prelude = SelectorList;
+  // The selectors, and for a pseudo-element suffix the selectors without it, which nested rules take.
+  type Prelude = (SelectorList, Option<SelectorList>);
   type QualifiedRule = Item;
   type Error = ();
 
-  fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<SelectorList, ParseError<()>> {
+  fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Self::Prelude, ParseError<()>> {
     let mut value = String::new();
     source(input, &mut value, "/**/")?;
+    let nest = self
+      .suffix
+      .starts_with("::")
+      .then(|| Rc::new(Selector::parse(&value, self.parent.as_ref())));
     if self.scope.is_some() || !self.suffix.is_empty() {
       let mut depth = 0;
       // Each selector, and whether it has `&` or `:scope` outside of functions.
@@ -330,17 +332,20 @@ impl<'i> QualifiedRuleParser<'i> for Rules {
     if selectors.is_empty() {
       return Err(ParseError::unexpected_token());
     }
-    Ok(Rc::new(selectors))
+    Ok((Rc::new(selectors), nest))
   }
 
   fn parse_block(
     &mut self,
-    selectors: SelectorList,
+    (selectors, nest): Self::Prelude,
     _: &ParserState,
     input: &mut Parser<'i>,
   ) -> Result<Item, ParseError<()>> {
+    // Nested rules stay in the scope, and take the suffix themselves.
     let children = Rules {
-      parent: Some(selectors.clone()),
+      parent: Some(nest.unwrap_or_else(|| selectors.clone())),
+      scope: self.scope.clone(),
+      suffix: self.suffix.clone(),
       ..Rules::default()
     }
     .body(input);
@@ -685,22 +690,23 @@ impl<'i> AtRuleParser<'i> for Rules {
         .body(input);
         Rule::Style(root, children)
       }
-      Item::Starting => Rule::Starting(match &self.parent {
-        Some(parent) => {
-          let own = Rc::new(Selector::parse("&::starting-style", Some(parent)));
-          let children = Rules {
-            parent: Some(own.clone()),
-            ..Rules::default()
-          }
-          .body(input);
-          vec![Rule::Style(own, children)]
-        }
-        None => Rules {
+      Item::Starting => {
+        let mut rules = Rules {
+          parent: self.parent.clone(),
           suffix: "::starting-style".into(),
           ..Rules::default()
         }
-        .body(input),
-      }),
+        .body(input);
+        // The declarations of a nested `@starting-style` apply to its parent.
+        if let Some(parent) = &self.parent {
+          let own = Rc::new(Selector::parse("&::starting-style", Some(parent)));
+          let declarations = rules
+            .extract_if(.., |rule| matches!(rule, Rule::Declarations(_)))
+            .collect();
+          rules.insert(0, Rule::Style(own, declarations));
+        }
+        Rule::Starting(rules)
+      }
       Item::Rule(Rule::Layer(names, _)) => Rule::Layer(names, nested(input)),
       Item::Rule(Rule::Supports(condition, supported, _)) => {
         Rule::Supports(condition, supported, nested(input))
@@ -1333,7 +1339,7 @@ mod tests {
       ("round(DOWN, 39px, 10px)", 30.),
       ("round(to-zero, -39px, 10px)", -30.),
       ("round(nearest, 15px, 10px)", 20.),
-      ("round(-2.5px)", -2.),
+      ("calc(round(-2.5) * 1px)", -2.),
       ("round(33%, 10px)", 130.),
       ("calc(2px * round(1.5))", 4.),
       ("abs(-5px)", 5.),
@@ -1357,8 +1363,8 @@ mod tests {
       ("calc(log(8, 2) * 1px)", 3.),
       ("calc(exp(0) * 1px)", 1.),
       ("calc(1px / infinity)", 0.),
-      ("calc(-min(1px, 2px))", -1.),
-      ("max(1px, -min(-5px, -6px))", 6.),
+      ("calc(-1 * min(1px, 2px))", -1.),
+      ("calc(1px * -infinity)", -33_554_428.),
       ("clamp(1px, calc(abs(-2) * (1px + 1px)), 50px)", 4.),
     ] {
       let actual = units.resolve(source, 400.).unwrap_or(f32::NAN);
@@ -1418,6 +1424,11 @@ mod tests {
       "mod(5px, 0px)",
       "mod(5px, 2)",
       "rem(1px)",
+      "round(2.5px)",
+      "calc(-min(1px, 2px))",
+      "calc(-(1px))",
+      "calc(-pi * 1px)",
+      "calc(-infinityx * 1px)",
       "abs(1px, 2px)",
       "calc(asin(2) * 1px)",
       "calc(sqrt(-1) * 1px)",
@@ -1711,5 +1722,84 @@ mod tests {
       unreachable!()
     };
     assert_eq!(queries[0].source(), "(style: x)");
+  }
+
+  #[test]
+  fn shorthands_math_and_colors_reject_like_chrome() {
+    use crate::css::value::{grammar::fold, grammar::supports, shorthand::expand};
+    let font_style = |value: &str| {
+      let mut out = Vec::new();
+      expand("font", value, &mut out);
+      out
+        .into_iter()
+        .find(|(name, _)| name == "font-style")
+        .map(|(_, value)| value)
+    };
+    for (value, expected) in [
+      ("oblique 10deg 16px serif", Some("oblique 10deg")),
+      ("Oblique -90DEG 16px serif", Some("oblique -90deg")),
+      ("oblique 16px serif", Some("oblique")),
+      ("oblique 91deg 16px serif", None),
+      ("italic italic 12px serif", None),
+      ("italic oblique 12px serif", None),
+      ("small-caps small-caps 12px serif", None),
+      ("bold bold 12px serif", None),
+      ("condensed expanded 12px serif", None),
+    ] {
+      assert_eq!(font_style(value).as_deref(), expected, "{value}");
+    }
+    for (name, value, valid) in [
+      ("border", "1px solid red", true),
+      ("border", "1px 2px solid", false),
+      ("border", "red blue", false),
+      ("outline", "solid dashed", false),
+      ("border-top", "thin thick", false),
+      ("column-rule", "red 1px red", false),
+      ("border-inline-start", "solid solid", false),
+      ("color", "color-mix(in srgb, red 50%, blue)", true),
+      ("color", "color-mix(in srgb, currentcolor 50%, blue)", true),
+      (
+        "color",
+        "color-mix(in srgb, light-dark(red, blue), blue)",
+        true,
+      ),
+      ("color", "color-mix(in srgb, red 150%, blue)", false),
+      ("color", "color-mix(garbage)", false),
+      ("width", "calc(-1 * min(1px, 2px))", true),
+      ("width", "calc(-min(1px, 2px))", false),
+      ("width", "round(2.5px)", false),
+      ("height", "calc-size(auto, size + é)", false),
+    ] {
+      assert_eq!(supports(name, value), Some(valid), "{name}: {value}");
+    }
+    for (value, expected) in [
+      ("calc(-2.5)", "-2"),
+      ("calc(-0.5)", "0"),
+      ("calc(2.5)", "3"),
+    ] {
+      assert_eq!(fold("z-index", value).as_deref(), Some(expected), "{value}");
+    }
+  }
+
+  #[test]
+  fn keyframe_offsets_print_like_chrome() {
+    let sheet = Stylesheet::parse("@keyframes a { 30%, 70% { opacity: 0 } }");
+    let source = sheet.0[0].source();
+    assert!(
+      source.contains("30%{") && source.contains("70%{"),
+      "{source}"
+    );
+  }
+
+  #[test]
+  fn custom_properties_keep_their_text_and_reject_bad_tokens() {
+    let values = Declarations::parse("--a: { b }  /* c */ d; --e: url(f g)").0;
+    assert_eq!(
+      values,
+      [Declaration::Property(
+        "--a".into(),
+        "{ b }  /* c */ d".into()
+      )]
+    );
   }
 }

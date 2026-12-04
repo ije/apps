@@ -568,11 +568,13 @@ pub(crate) fn resolved(
     Some(sum) => percent_text(sum),
     None => match part
       .get(..5)
-      .is_some_and(|start| start.eq_ignore_ascii_case("calc("))
+      .filter(|start| start.eq_ignore_ascii_case("calc("))
+      .and_then(|_| part[5..].strip_suffix(')'))
     {
-      true => math_sum(&part[5..part.len() - 1], Some(units))
-        .map_or_else(|| part.to_owned(), |sum| format!("calc({sum})")),
-      false => part.to_owned(),
+      Some(inner) => {
+        math_sum(inner, Some(units)).map_or_else(|| part.to_owned(), |sum| format!("calc({sum})"))
+      }
+      None => part.to_owned(),
     },
   };
   let length = |value: &str| {
@@ -1096,7 +1098,7 @@ pub(crate) fn resolved(
       };
       match value.strip_prefix(['\'', '"']) {
         Some(text) => {
-          let text = &text[..text.len().saturating_sub(1)];
+          let text = text.strip_suffix(['\'', '"']).unwrap_or(text);
           let text = crate::css::selector::unescape(text, |_| false).0;
           format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
         }

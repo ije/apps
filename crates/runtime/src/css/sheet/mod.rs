@@ -5,6 +5,7 @@ use crate::css::{
   properties::Prop, properties::Style, selector::Selector, selector::SelectorList, value::anchor,
   value::grammar::computed, value::grammar::fold, value::grammar::supports,
   value::shorthand::BORDER_IMAGE, value::shorthand::BORDER_IMAGE_INITIAL, value::shorthand::expand,
+  value::tokens::number,
 };
 use std::rc::Rc;
 // The last field is the position of the declaration in its block, which breaks ties between properties.
@@ -216,7 +217,7 @@ impl Rule {
         "@keyframes {name}{{{}}}",
         frames
           .iter()
-          .map(|(at, values)| format!("{}%{{{}}}", at * 100., values.source()))
+          .map(|(at, values)| format!("{}%{{{}}}", number(f64::from(*at) * 100.), values.source()))
           .collect::<String>()
       ),
       Self::Style(selectors, children) => format!(
@@ -407,7 +408,10 @@ impl Rule {
         name,
         frames
           .iter()
-          .map(|(at, values)| json!([format!("{}%", at * 100.), declarations(values)]))
+          .map(|(at, values)| json!([
+            format!("{}%", number(f64::from(*at) * 100.)),
+            declarations(values)
+          ]))
           .collect::<Vec<_>>()
       ]),
       Self::PositionTry(name, values) => {

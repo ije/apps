@@ -76,7 +76,10 @@ pub(crate) fn with_size(calculation: &str, size: &str) -> String {
   let mut out = String::new();
   let mut rest = calculation;
   while !rest.is_empty() {
-    let end = rest.find(|c| !word(c)).unwrap_or(rest.len()).max(1);
+    let end = match rest.find(|c| !word(c)) {
+      Some(0) => rest.chars().next().map_or(1, char::len_utf8),
+      end => end.unwrap_or(rest.len()),
+    };
     match &rest[..end] {
       part if part.eq_ignore_ascii_case("size") => {
         out.push_str(size);
@@ -143,7 +146,7 @@ pub(crate) fn subgrid_lists(value: &str) -> (Vec<&str>, Option<(usize, Vec<&str>
   (lists, fill)
 }
 
-type ShadowMemo = rustc_hash::FxHashMap<u64, (Box<str>, bool, [u32; 20], Vec<renderer::BoxShadow>)>;
+type ShadowMemo = crate::css::Memo<u64, (Box<str>, bool, [u32; 20], Vec<renderer::BoxShadow>), 512>;
 
 thread_local! {
     static SHADOWS: std::cell::RefCell<ShadowMemo> = Default::default();
@@ -167,7 +170,7 @@ pub(crate) fn box_shadows(sizes: &Lengths, value: &str, inset: bool) -> Vec<rend
     (value, inset, units).hash(&mut hasher);
     hasher.finish()
   };
-  if let Some(shadows) = SHADOWS.with_borrow(|memo| {
+  if let Some(shadows) = SHADOWS.with_borrow_mut(|memo| {
     memo
       .get(&hash)
       .filter(|(old, flag, bits, _)| **old == *value && *flag == inset && *bits == units)
@@ -206,12 +209,7 @@ pub(crate) fn box_shadows(sizes: &Lengths, value: &str, inset: bool) -> Vec<rend
       inset,
     });
   }
-  SHADOWS.with_borrow_mut(|memo| {
-    if memo.len() >= 1024 {
-      memo.clear();
-    }
-    memo.insert(hash, (value.into(), inset, units, shadows.clone()));
-  });
+  SHADOWS.with_borrow_mut(|memo| memo.insert(hash, (value.into(), inset, units, shadows.clone())));
   shadows
 }
 
@@ -349,4 +347,14 @@ fn grid_area_rows_split_dots_from_names() {
   );
   assert_eq!(area_cells("  a  ...b  c-1 "), ["a", ".", "b", "c-1"]);
   assert!(area_cells("   ").is_empty());
+}
+
+#[test]
+fn calc_size_takes_any_text() {
+  assert_eq!(with_size("size + é", "(1px)"), "(1px) + é");
+  assert_eq!(with_size("é", "x"), "é");
+  assert_eq!(
+    crate::css::value::grammar::supports("height", "calc-size(auto, size + é)"),
+    Some(false)
+  );
 }

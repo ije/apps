@@ -117,6 +117,7 @@ pub(crate) fn specified(name: &str, value: &str) -> String {
       [quoted]
         if quoted.len() > 2
           && quoted.starts_with('"')
+          && quoted.ends_with('"')
           && quoted[1..quoted.len() - 1]
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')

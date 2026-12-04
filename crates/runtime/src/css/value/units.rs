@@ -226,8 +226,12 @@ impl Math<'_> {
 
   pub(crate) fn atom(&mut self) -> Option<(f64, Kind)> {
     self.rest = self.rest.trim_start();
+    // Of the words with a sign, only `-infinity` is a keyword. `-pi` and `-min(` are not.
     if let Some(rest) = self.rest.strip_prefix('-')
-      && rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '(')
+      && rest
+        .get(..8)
+        .is_some_and(|word| word.eq_ignore_ascii_case("infinity"))
+      && !rest[8..].starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '('))
     {
       self.rest = rest;
       let (value, kind) = self.atom()?;
@@ -316,7 +320,7 @@ impl Math<'_> {
         ("round", 1 | 2) => {
           let step = if count == 2 && same {
             b.abs()
-          } else if count == 1 {
+          } else if count == 1 && number {
             1.
           } else {
             return None;
