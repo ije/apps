@@ -24,8 +24,9 @@ struct Screen {
   windows: Mutex<Vec<Arc<Pulse>>>,
 }
 
+// A display without a display link, like some virtual ones, ticks from a thread at 60 Hz.
 struct Link {
-  display: CFRetained<CVDisplayLink>,
+  display: Option<CFRetained<CVDisplayLink>>,
   running: bool,
 }
 
@@ -82,7 +83,7 @@ impl Screen {
     // SAFETY: CoreVideo copies the block, which only reads a screen that lives for good.
     match unsafe { display.set_output_handler(RcBlock::as_ptr(&handler)) } {
       code if code == kCVReturnSuccess => Ok(Link {
-        display,
+        display: Some(display),
         running: false,
       }),
       code => Err(format!(
@@ -92,25 +93,55 @@ impl Screen {
     }
   }
 
-  fn join(&'static self, pulse: &Arc<Pulse>) -> Result<(), String> {
+  fn join(&'static self, pulse: &Arc<Pulse>) {
     let mut link = lock(&self.link);
-    if link.is_none() {
-      *link = Some(self.make_link()?);
-    }
-    let link = link.as_mut().unwrap();
+    let link = link.get_or_insert_with(|| {
+      self.make_link().unwrap_or_else(|error| {
+        eprintln!("apps: {error}, so its windows draw at 60 Hz");
+        Link {
+          display: None,
+          running: false,
+        }
+      })
+    });
     lock(&self.windows).push(pulse.clone());
-    if !link.running {
-      let code = link.display.start();
-      if code != kCVReturnSuccess {
-        lock(&self.windows).retain(|other| !Arc::ptr_eq(other, pulse));
-        return Err(format!(
-          "the display link of display {} did not start: error {code}",
-          self.id
-        ));
-      }
-      link.running = true;
+    if link.running {
+      return;
     }
-    Ok(())
+    let started = link.display.as_ref().map(|display| display.start());
+    if let Some(code) = started.filter(|code| *code != kCVReturnSuccess) {
+      eprintln!(
+        "apps: the display link of display {} did not start: error {code}, so its windows draw at 60 Hz",
+        self.id
+      );
+      link.display = None;
+    }
+    if link.display.is_none() {
+      std::thread::spawn(move || self.tick());
+    }
+    link.running = true;
+  }
+
+  // Ticks until no window is left.
+  fn tick(&self) {
+    const PERIOD: Duration = Duration::from_nanos(16_666_667);
+    let mut next = Instant::now();
+    loop {
+      // A late tick doesn't make the next ones come faster.
+      next = (next + PERIOD).max(Instant::now());
+      std::thread::sleep(next.saturating_duration_since(Instant::now()));
+      let mut link = lock(&self.link);
+      let windows = lock(&self.windows);
+      if windows.is_empty() {
+        if let Some(link) = link.as_mut() {
+          link.running = false;
+        }
+        return;
+      }
+      drop(link);
+      let at = Instant::now();
+      windows.iter().for_each(|pulse| pulse.beat(at));
+    }
   }
 
   fn part(&self, pulse: &Arc<Pulse>) {
@@ -120,9 +151,11 @@ impl Screen {
     let idle = windows.is_empty();
     drop(windows);
     if let Some(link) = link.as_mut().filter(|link| idle && link.running) {
-      // A last handler call can still come. It finds no windows.
-      link.display.stop();
-      link.running = false;
+      // A last handler call can still come. It finds no windows. A ticking thread ends itself.
+      if let Some(display) = &link.display {
+        display.stop();
+        link.running = false;
+      }
     }
   }
 }
@@ -208,10 +241,8 @@ impl Pacer {
       return;
     };
     let screen = Screen::of(id);
-    match screen.join(&self.pulse) {
-      Ok(()) => self.on = Some(screen),
-      Err(error) => eprintln!("apps: display link: {error}"),
-    }
+    screen.join(&self.pulse);
+    self.on = Some(screen);
   }
 }
 
