@@ -463,19 +463,23 @@ pub(super) fn forget(
     .mask_sources
     .borrow_mut()
     .retain(|key, _| dom.rasters.masks.contains_key(key));
-  for id in flips.into_iter().filter(|&id| !cx.shown(id)) {
+  let hidden: rustc_hash::FxHashSet<usize> =
+    flips.into_iter().filter(|&id| !cx.shown(id)).collect();
+  for &id in &hidden {
     cx.view.svgs.borrow_mut().remove(&id);
     cx.view.kept.borrow_mut().remove(&id);
     cx.view.patches.borrow_mut().remove(&id);
     cx.view.outs.borrow_mut().remove(&id);
     cx.view.fields.borrow_mut().remove(&id);
-    cx.view
-      .decoding
-      .borrow_mut()
-      .retain(|_, (node, _)| *node != id);
     dom.layout.containers.remove(&id);
     dom.layout.tracks.remove(&id);
     dom.layout.areas.remove(&id);
+  }
+  if !hidden.is_empty() {
+    cx.view
+      .decoding
+      .borrow_mut()
+      .retain(|_, (node, _)| !hidden.contains(node));
   }
   if flipped {
     cx.view.svgs.borrow_mut().retain(|&id, _| cx.shown(id));

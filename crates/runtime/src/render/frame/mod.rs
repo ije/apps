@@ -203,11 +203,19 @@ impl ViewState {
       self.shared.borrow_mut().clear();
     }
     visibility::wake(self, &doc, dom, &styles);
+    // The build reads the composed children in the document. The lists of the last frame keep their memory.
+    let mut lists = self.composed.take();
     let mut children: Vec<_> = styles
       .children
       .iter()
-      .map(|(&node, children)| (node, doc.nodes.compose_children(node, children.clone())))
+      .map(|(&node, composed)| {
+        let mut list = lists.remove(&node).unwrap_or_default();
+        list.clear();
+        list.extend_from_slice(composed);
+        (node, doc.nodes.compose_children(node, list))
+      })
       .collect();
+    lists.clear();
     let seen = (doc.nodes.latest(), dom.interaction.focus);
     // Remove cull.seen's extra Rc during the frame so animated styles can swap values without copying.
     let last = dom.layout.cull.seen.take();
@@ -328,8 +336,12 @@ impl ViewState {
       motion::swap(dom, &mut styles, animated, pseudos, &mut lengths);
     let relaid = !restore.is_empty() || !lengths.is_empty();
     let frame = [width, height, window.scale_factor(), dom.fonts.loads as f32];
+    // The mirror has the places of the last frame, so the view moved by the scroll since then.
     let near = dom.layout.cull.enabled.then(|| {
-      let moved = dom.layout.cull.scrolled.get(&0).copied().unwrap_or(0.);
+      let moved = (dom.geometry.scroll.get(&0))
+        .zip(dom.layout.cull.offsets.get(&0))
+        .filter(|_| !window.redrawing())
+        .map_or(0., |(handle, last)| f32::from(last.y - handle.offset().y));
       [moved - height, moved + 2. * height]
     });
     let fcx = Cx {
@@ -662,9 +674,10 @@ impl ViewState {
     let mut reads = reads.into_inner();
     reads.clear();
     *self.reads.borrow_mut() = reads;
-    for (node, children) in children.into_iter().rev() {
-      doc.nodes.compose_children(node, children);
+    for (node, light) in children.into_iter().rev() {
+      lists.insert(node, doc.nodes.compose_children(node, light));
     }
+    *self.composed.borrow_mut() = lists;
     let repass = {
       let mut store = self.store.borrow_mut();
       let dom = store.state(self.id);

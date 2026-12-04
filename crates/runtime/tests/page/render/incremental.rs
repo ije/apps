@@ -2857,3 +2857,37 @@ fn far_grid_items_that_a_new_width_woke_stay_kept_boxes_over_a_scroll_while_the_
     );
   }
 }
+
+#[test]
+#[ignore = "requires the macOS window server"]
+fn boxes_in_view_build_in_place_in_the_frame_after_a_scroll() {
+  let rows: String = (0..60)
+    .map(|row| format!("<div class=row id=r{row}></div>"))
+    .collect();
+  let page = format!(
+    "<style>body {{ margin: 0; }} .row {{ height: 20px; background: rgb(255, 255, 255); }}</style>\
+     <div id=page>{rows}</div>"
+  );
+  // The change comes in the frame after the one that scrolled by more than a view.
+  let text = run_hidden(
+    &format!(
+      r#"{STEPS}
+            await load('rows.html');
+            await step('paint', () => run(`window.scrollTo(0, 450);
+                requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById('r23').style.background = 'rgb(0, 255, 0)'))`));
+            await wait(100);
+            await win.webContents.capturePage();
+            console.log('PAINT ' + await pixel(100, 15));
+            "#
+    ),
+    &[("rows.html", &page)],
+  );
+  assert!(text.contains("PAINT 0,255,0"), "{text}");
+  // Only debug builds name the boxes they build. The scroll builds the page with the rows that come into view, and
+  // in the next frame the row builds in place.
+  if cfg!(debug_assertions) {
+    let built = built(&text, "paint");
+    let pages = built.iter().filter(|&&name| name == "page").count();
+    assert!(built.ends_with(&["r23"]) && pages == 1, "{built:?}");
+  }
+}
