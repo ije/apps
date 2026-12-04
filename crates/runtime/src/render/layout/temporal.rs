@@ -79,9 +79,8 @@ pub(crate) fn parts(node: &Node) -> Vec<Part> {
   let year = date
     .next()
     .filter(|year| digits(year) && year.len() >= 4 && year.len() <= 6);
-  let mut next = |max: u32| {
-    let text = date.next()?;
-    let number = text.strip_prefix('W').unwrap_or(text);
+  let mut next = |max: u32, prefix: &str| {
+    let number = date.next()?.strip_prefix(prefix)?;
     (digits(number) && number.len() == 2)
       .then(|| number.parse::<u32>().ok())
       .flatten()
@@ -89,21 +88,24 @@ pub(crate) fn parts(node: &Node) -> Vec<Part> {
   };
   let count = year.and_then(|year| year.parse::<u64>().ok()).unwrap_or(0);
   let weekday = |year: u64| (year + year / 4 - year / 100 + year / 400) % 7;
-  let second = next(match kind.as_str() {
-    "week" if weekday(count) == 4 || weekday(count.max(1) - 1) == 3 => 53,
-    "week" => 52,
-    _ => 12,
-  });
+  let second = match kind.as_str() {
+    "week" if weekday(count) == 4 || weekday(count.max(1) - 1) == 3 => next(53, "W"),
+    "week" => next(52, "W"),
+    _ => next(12, ""),
+  };
   let leap = count.is_multiple_of(4) && (!count.is_multiple_of(100) || count.is_multiple_of(400));
-  let day = next(match second {
-    Some(2) if leap => 29,
-    Some(2) => 28,
-    Some(4 | 6 | 9 | 11) => 30,
-    _ => 31,
-  });
+  let day = next(
+    match second {
+      Some(2) if leap => 29,
+      Some(2) => 28,
+      Some(4 | 6 | 9 | 11) => 30,
+      _ => 31,
+    },
+    "",
+  );
   let whole = match kind.as_str() {
     "month" | "week" => second.is_some(),
-    _ => day.is_some(),
+    _ => second.is_some() && day.is_some(),
   };
   let year = year.filter(|_| whole).map(str::to_owned);
   let (second, day) = (
@@ -111,12 +113,18 @@ pub(crate) fn parts(node: &Node) -> Vec<Part> {
     day.filter(|_| year.is_some()),
   );
   let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
-  let clock: Vec<u32> = clock
+  // Like Chrome, a malformed time shows empty fields.
+  let clock: Option<Vec<u32>> = clock
     .split(':')
-    .filter(|part| digits(part) && part.len() == 2)
-    .filter_map(|part| part.parse().ok())
+    .map(|part| (digits(part) && part.len() == 2).then(|| part.parse().ok())?)
     .collect();
-  let clock = (clock.len() >= 2 && clock[0] < 24 && clock[1] < 60).then_some(clock);
+  let clock = clock.filter(|clock| {
+    matches!(clock.len(), 2 | 3)
+      && clock[0] < 24
+      && clock[1] < 60
+      && clock.get(2).is_none_or(|&seconds| seconds < 60)
+      && (fraction.is_empty() || clock.len() == 3 && digits(fraction) && fraction.len() <= 3)
+  });
   let seconds = clock.as_ref().and_then(|clock| clock.get(2)).copied();
   let millis = format!("{fraction:0<3}")
     .get(..3)
@@ -244,4 +252,42 @@ pub(crate) fn size(
     .sum();
   let (room, ..) = icon(node, em);
   [fields + room[0], (line + 2.).max(room[1])]
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn texts(kind: &str, value: &str) -> Vec<String> {
+    let mut node = Node {
+      tag: "input".into(),
+      ..Node::default()
+    };
+    node.attrs.set("type", kind);
+    node.attrs.set("value", value);
+    (parts(&node).into_iter())
+      .filter(|part| part.field)
+      .map(|part| part.text)
+      .collect()
+  }
+
+  #[test]
+  fn malformed_values_show_empty_fields() {
+    assert!(texts("week", "2024-W05").contains(&"05".into()));
+    assert!(!texts("week", "2024-05").contains(&"2024".into()));
+    assert!(texts("month", "2024-05").contains(&"2024".into()));
+    assert!(!texts("month", "2024-W05").contains(&"2024".into()));
+    assert!(!texts("date", "2024-W05-01").contains(&"2024".into()));
+    assert!(!texts("date", "2024-13-01").contains(&"2024".into()));
+    assert!(texts("time", "12:30").contains(&"30".into()));
+    for value in [
+      "12:5:30",
+      "12:30:61",
+      "12:30.5",
+      "12:30:00:00",
+      "12:30:00.5x",
+    ] {
+      assert!(!texts("time", value).contains(&"30".into()), "{value}");
+    }
+  }
 }
