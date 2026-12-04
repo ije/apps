@@ -133,14 +133,12 @@ impl Media {
       size,
     );
     let mut cache = self.sources.try_borrow_mut().ok()?;
-    let fresh = match cache.get(&id) {
-      Some((old, _, pixels)) if *old == key => return Some(Source::Shared(pixels.clone())),
-      Some(_) => {
-        cache.remove(&id);
-        false
-      }
-      None => true,
-    };
+    if let Some((old, _, pixels)) = cache.get(&id)
+      && *old == key
+    {
+      return Some(Source::Shared(pixels.clone()));
+    }
+    cache.remove(&id);
     let pixels = Rc::new(match (image, svg) {
       (Some(image), _) => raster::pixmap(image)?,
       (_, Some((source, _))) => {
@@ -149,16 +147,14 @@ impl Media {
       }
       _ => return None,
     });
-    if fresh {
-      let kept: usize = cache.values().map(|(.., pixels)| pixels.data().len()).sum();
-      if kept + pixels.data().len() > 64 << 20 {
-        cache.clear();
-      }
-      cache.insert(
-        id,
-        (key, svg.map(|(source, _)| source.clone()), pixels.clone()),
-      );
+    let kept: usize = cache.values().map(|(.., pixels)| pixels.data().len()).sum();
+    if kept + pixels.data().len() > 64 << 20 {
+      cache.clear();
     }
+    cache.insert(
+      id,
+      (key, svg.map(|(source, _)| source.clone()), pixels.clone()),
+    );
     Some(Source::Shared(pixels))
   }
 
@@ -215,5 +211,25 @@ impl Media {
       wake.wake();
     }));
     json!(request)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use crate::render::raster::canvas::Source;
+
+  #[test]
+  fn source_pixels_keep_the_raster_of_a_new_size() {
+    let mut media = super::Media::default();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+    media.svg_images.insert(1, (svg.into(), [10.; 2]));
+    let shared = |size| match media.source_pixels(1, Some(size)) {
+      Some(Source::Shared(pixels)) => pixels,
+      _ => panic!("no pixels"),
+    };
+    let small = shared([10; 2]);
+    let large = shared([20; 2]);
+    assert_eq!((small.width(), large.width()), (10, 20));
+    assert!(std::rc::Rc::ptr_eq(&large, &shared([20; 2])));
   }
 }

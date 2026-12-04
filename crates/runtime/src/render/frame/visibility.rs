@@ -206,6 +206,7 @@ pub(super) fn drop_hidden_images(
       false
     }
   });
+  (dom.rasters.svg_trees).retain(|id, _| visible.get(*id) == Some(&true));
   dom.rasters.masks.retain(|&(id, slot), (_, image)| {
     let masked = |style: &css::properties::Style, props: &[Prop]| {
       props
@@ -459,6 +460,8 @@ pub(super) fn forget(
       false
     }
   });
+  (dom.rasters.svg_trees)
+    .retain(|&id, _| !crate::render::element::svg::far(&dom.geometry.mirror, id, viewport, 2.));
   cx.view
     .mask_sources
     .borrow_mut()

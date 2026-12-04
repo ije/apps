@@ -1315,6 +1315,41 @@ fn boxes_beside_floats_take_their_auto_margins_and_alignment_in_the_room_beside_
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn svg_boxes_keep_their_sizes_from_zero_to_past_the_raster_limit_like_chrome() {
+  // An empty sprite sheet takes no room, and drawings sized by their size or ratio keep it past the raster limit.
+  // Numbers from Chrome on the same page.
+  let text = run_hidden(
+    &format!(
+      r#"{RECTS}
+            await load('page.html');
+            await win.webContents.capturePage();
+            console.log('RECTS ' + await rects());
+            "#
+    ),
+    &[(
+      "page.html",
+      "<body style='margin:0'><style>.w{width:300px}svg{display:block}</style>\
+       <div class=w><svg id=a width=0 height=0></svg></div>\
+       <div class=w><svg id=b width=5000 height=10></svg></div>\
+       <div class=w><svg id=c style='width:6000px;height:10px'></svg></div>\
+       <div class=w style='width:6000px'><svg id=d viewBox='0 0 10 1'></svg></div>\
+       <div class=w><svg id=e viewBox='0 0 1 10' style='width:500px'></svg></div></body>",
+    )],
+  );
+  let rects = rects(&text);
+  for (id, want) in [
+    ("a", "0,0,0,0"),
+    ("b", "0,0,5000,10"),
+    ("c", "0,0,6000,10"),
+    ("d", "0,0,6000,600"),
+    ("e", "0,0,500,5000"),
+  ] {
+    assert_eq!(rects[id], want, "{id}\n{text}");
+  }
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn content_keyword_widths_keep_their_flex_controls_and_percentages_like_chrome() {
   // A max-content flex item shrinks, a fit-content one fits the row, a textarea and an svg keep their natural widths, percentages inside a
   // fit-content box resolve against its width, a multi-column fit-content box fits the room, a fieldset keeps its
