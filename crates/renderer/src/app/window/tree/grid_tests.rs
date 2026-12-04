@@ -2188,3 +2188,27 @@ fn compaction_keeps_the_areas_of_a_kept_grid() {
   assert_eq!(areas(&tree), before);
   assert_eq!(before, [Some([30., 20.]), Some([50., 20.])]);
 }
+
+#[test]
+fn rows_that_overflow_shrink_their_items_like_taffy() {
+  // Shrinks scale with the inner flex basis, and stop at the min-content width of an item.
+  let mut a = words(2, &[40., 40.]);
+  a.style().padding.left = px(6.).into();
+  let mut b = words(3, &[20., 20., 20.]).flex_shrink(2.);
+  b.style().flex_basis = px(70.).into();
+  let c = words(4, &[30., 30.]).min_w(px(50.));
+  let row = node()
+    .id(1usize)
+    .flex()
+    .flex_row()
+    .flex_nowrap()
+    .w(px(100.))
+    .h(px(20.))
+    .children([a, b, c]);
+  let tree = laid_out(row, 400.);
+  // As in Chrome: b and c stop at their minimums, then a takes the rest of the shrink down to its own.
+  assert_eq!(
+    [2, 3, 4].map(|id| place(&tree, id)),
+    [[0., 0., 46., 20.], [46., 0., 20., 20.], [66., 0., 50., 20.]]
+  );
+}
