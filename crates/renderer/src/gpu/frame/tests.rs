@@ -679,43 +679,6 @@ fn blurred_layers_that_scroll_across_the_window_edge_keep_their_pixels() {
 }
 
 #[test]
-fn damage_regions_copy_into_the_window_in_one_pass() {
-  let mask = Clip::from(bounds([0., 0., 400., 300.]));
-  let mut scene = Scene::default();
-  scene.push(Instance::new(BOX, bounds([0., 0., 400., 300.]), mask));
-  scene.push_effect(
-    EffectState {
-      opacity: 0.5,
-      ..effect(mask)
-    },
-    None,
-  );
-  scene.push(Instance::new(BOX, bounds([20., 20., 300., 200.]), mask));
-  scene.pop_effect();
-  let mut frame = RenderFrame {
-    damage: vec![[0, 0, 50, 50], [200, 200, 50, 50]],
-    ..Default::default()
-  };
-  frame.record(&scene, [400, 300], 4096, true);
-  let copies = (frame.commands.iter())
-    .map(|command| {
-      matches!(
-        command,
-        Command::Copy {
-          dst: super::Target::Frame,
-          ..
-        }
-      )
-    })
-    .collect::<Vec<_>>();
-  assert_eq!(copies.iter().filter(|copy| **copy).count(), 2);
-  assert!(
-    copies.ends_with(&[true, true]),
-    "the copies come last, together"
-  );
-}
-
-#[test]
 fn layers_that_read_below_draw_whole_with_damage_that_reaches_them() {
   let mask = Clip::from(bounds([0., 0., 400., 300.]));
   let mut scene = Scene::default();
@@ -763,7 +726,6 @@ fn scissor_regions_draw_into_the_window() {
   scene.push(Instance::new(BOX, bounds([0., 0., 400., 300.]), mask));
   let mut frame = RenderFrame {
     damage: vec![[10, 10, 50, 50]],
-    scissors: true,
     ..Default::default()
   };
   frame.record(&scene, [400, 300], 16384, true);
@@ -798,7 +760,6 @@ fn a_frame_recorded_again_without_damage_draws_each_layer_it_composites() {
   scene.pop_effect();
   scene.diff(Some(&[]));
   let mut frame = RenderFrame {
-    scissors: true,
     ..Default::default()
   };
   frame.record(&scene, [400, 300], 16384, true);
@@ -841,7 +802,6 @@ fn a_frame_recorded_again_without_damage_keeps_the_layers_of_earlier_frames() {
   scene.pop_effect();
   scene.diff(Some(&[]));
   let mut frame = RenderFrame {
-    scissors: true,
     ..Default::default()
   };
   frame.record(&scene, [400, 300], 16384, true);
@@ -882,7 +842,6 @@ fn a_frame_recorded_again_without_damage_turns_the_kept_window_once() {
   let run = |again: bool| {
     let (mut scene, mut frame) = (Scene::default(), RenderFrame::default());
     frame.keeps_under = true;
-    frame.scissors = true;
     for offset in [0., 10., 20., 30.] {
       paint(&mut scene, offset);
       frame.damage = scene.damage_regions([200, 120], &[]).unwrap_or_default();

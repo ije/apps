@@ -200,6 +200,8 @@ struct Pipelines {
   composite: Pipeline,
   blur: Pipeline,
   copy: Pipeline,
+  // Clears a damage region of an opaque window, and of a transparent one.
+  clear: [Pipeline; 2],
 }
 
 impl Pipelines {
@@ -264,6 +266,10 @@ impl Pipelines {
       composite: pipeline("composite", true, None)?,
       blur: pipeline("blur", false, None)?,
       copy: pipeline("copy", false, None)?,
+      clear: [
+        pipeline("clear", false, None)?,
+        pipeline("erase", false, None)?,
+      ],
     })
   }
 
@@ -1058,11 +1064,16 @@ impl Renderer {
         height: drawable.height(),
       });
     };
+    // The damage region that draws straight into the drawable.
+    let clip: Cell<Option<[i32; 4]>> = Cell::new(None);
     // Draws stay in the texels of their layer, as a pooled texture can be larger.
     let scissor = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, target: Target| {
       let full = texture(target);
-      let [x, y, width, height] = frame
-        .scissor(target)
+      let region = match (target, clip.get()) {
+        (Target::Frame, Some(region)) => Some(region.map(|value| value.max(0) as u32)),
+        _ => frame.scissor(target),
+      };
+      let [x, y, width, height] = region
         .unwrap_or([0, 0, u32::MAX, u32::MAX])
         .map(|value| value as usize);
       let [x, y] = [x.min(full.width()), y.min(full.height())];
@@ -1073,7 +1084,18 @@ impl Renderer {
         height: height.min(full.height() - y),
       });
     };
+    // A damage region clears only its own pixels of the drawable.
+    let erase = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, target: Target| {
+      let transparent = !(self.opaque && frame.bases.contains(&target));
+      encoder.setRenderPipelineState(&self.pipelines.clear[usize::from(transparent)]);
+      // SAFETY: the clear reads no buffers or textures.
+      unsafe {
+        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4)
+      };
+    };
     let begin = |target: Target, clear: bool| -> Result<_> {
+      let erases = clear && target == Target::Frame && clip.get().is_some();
+      let clear = clear && !erases;
       let descriptor = MTLRenderPassDescriptor::new();
       // SAFETY: index zero is within the color attachment array.
       let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
@@ -1102,6 +1124,9 @@ impl Renderer {
       pending.set(pending.get() && !first);
       uniforms(&encoder, bytes(&[globals(target)]), 1);
       scissor(&encoder, target);
+      if erases {
+        erase(&encoder, target);
+      }
       Ok(encoder)
     };
     let mut encoder: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> = None;
@@ -1179,12 +1204,17 @@ impl Renderer {
             }
           }
         }
-        Command::Pass(target, false)
+        // A damage region clears its pixels in the open pass of the drawable.
+        Command::Pass(target, clear)
           if let Some(encoder) = &encoder
-            && frame.texture(*target) == frame.texture(current.0) =>
+            && frame.texture(*target) == frame.texture(current.0)
+            && (!clear || *target == Target::Frame && clip.get().is_some()) =>
         {
           uniforms(encoder, bytes(&[globals(*target)]), 1);
           scissor(encoder, *target);
+          if *clear {
+            erase(encoder, *target);
+          }
           current = (*target, false);
         }
         // Targets are cleared right away, since a later pass may draw into them.
@@ -1257,7 +1287,14 @@ impl Renderer {
             [region[0] - to[0], region[1] - to[1], region[2], region[3]],
           );
         }
-        Command::Scissor(_) => {}
+        Command::Scissor(region) => {
+          clip.set(*region);
+          if let Some(encoder) = &encoder
+            && frame.texture(current.0).is_none()
+          {
+            scissor(encoder, current.0);
+          }
+        }
         Command::Composite {
           src,
           mask,

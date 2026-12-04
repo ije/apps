@@ -118,7 +118,6 @@ pub enum Command {
     index: u32,
   },
   // Draws into the window stay inside this region, and clearing the window clears only it.
-  #[cfg_attr(target_os = "macos", allow(dead_code))]
   Scissor(Option<[i32; 4]>),
 }
 
@@ -164,8 +163,6 @@ pub struct RenderFrame {
   // Set by a backend that draws damage regions over the last frame: it then keeps the window below what paints
   // after a scrolled content, so a scroll draws again only what changed there and what paints after it.
   keeps_under: bool,
-  // Set by a backend that draws damage regions straight into the window under a scissor, with no layer for each.
-  scissors: bool,
   under: Option<KeptUnder>,
   // The last id and the kept window before the last record, which `clear_damage` takes back.
   before: (u64, Option<KeptUnder>),
@@ -388,7 +385,7 @@ impl RenderFrame {
   #[cfg(any(windows, target_os = "linux"))]
   pub(crate) fn prepare_scissors(&mut self, damage: Vec<[i32; 4]>, keep: bool) {
     self.damage = damage;
-    (self.keeps_under, self.scissors) = (keep, true);
+    self.keeps_under = keep;
   }
 
   // The last record was not drawn, so the layers it kept are in no texture and the kept window didn't turn.
@@ -461,36 +458,22 @@ impl RenderFrame {
         None => self.record_layer(scene, 0, Target::Frame, true, 0),
       }
     }
-    if self.scissors && !self.damage.is_empty() {
+    if !self.damage.is_empty() {
       self.bases.push(Target::Frame);
     }
-    // The regions copy into the window together, since each pass into a target loads and stores all of it.
-    let mut copies = Vec::with_capacity(self.damage.len());
+    // Damage regions draw straight into the window under a scissor.
     for at in 0..self.damage.len() {
       let region = self.damage[at];
-      if self.scissors {
-        self.commands.push(Command::Scissor(Some(region)));
-        match under {
-          Some(split) => {
-            self.copy_kept(Target::Frame, region, false);
-            self.record_region(scene, Target::Frame, region, Some((split, true)), false);
-          }
-          None => self.record_region(scene, Target::Frame, region, None, true),
-        }
-        self.commands.push(Command::Scissor(None));
-        continue;
-      }
-      let base = self.region_base(region);
+      self.commands.push(Command::Scissor(Some(region)));
       match under {
         Some(split) => {
-          self.copy_kept(base, region, false);
-          self.record_region(scene, base, region, Some((split, true)), false);
+          self.copy_kept(Target::Frame, region, false);
+          self.record_region(scene, Target::Frame, region, Some((split, true)), false);
         }
-        None => self.record_region(scene, base, region, None, true),
+        None => self.record_region(scene, Target::Frame, region, None, true),
       }
-      copies.push((base, region));
+      self.commands.push(Command::Scissor(None));
     }
-    self.copy_bases(&copies, Target::Frame);
     self.promoted.clear();
     for index in 0..self.content.len() {
       let layer = self.content[index];
@@ -647,15 +630,6 @@ impl RenderFrame {
           region: [left, top, right - left, bottom - top],
         });
       }
-    }
-  }
-
-  fn copy_bases(&mut self, copies: &[(Target, [i32; 4])], dst: Target) {
-    for &(src, region) in copies {
-      self.commands.push(Command::Copy { src, dst, region });
-    }
-    for &(base, _) in copies {
-      self.release(base);
     }
   }
 

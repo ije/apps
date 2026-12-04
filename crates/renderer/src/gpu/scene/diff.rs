@@ -1329,24 +1329,30 @@ impl Walk<'_> {
       let clip = (self.uncut.get(&(parent as u32, index as u32, true)))
         .map_or(nested.clip.bounds, |clip| rect(*clip));
       let base = if parent == 0 { base - shift } else { base };
+      // Places in the content come from window places and the offset, whose float error differs at each offset, so
+      // they count in steps of a 64th of a pixel.
+      let snap = |value: f64| ((value * 64.).round() as f32).to_bits();
       let rect = |rect: Rect<f32>| {
-        bits([
-          rect.origin.x - base.x,
-          rect.origin.y - base.y,
-          rect.size.width,
-          rect.size.height,
-        ])
+        [
+          [rect.origin.x, base.x],
+          [rect.origin.y, base.y],
+          [rect.size.width, 0.],
+          [rect.size.height, 0.],
+        ]
+        .map(|[value, from]| snap(f64::from(value) - f64::from(from)))
       };
       let spreads = effect.blur != 0. || effect.shadow.is_some() || effect.backdrop.is_some();
       let mut hasher = rustc_hash::FxHasher::default();
       effect
         .transform
-        .map(|mut m| {
-          let [x, y] = [shift.x, shift.y];
-          m[12] += x - (m[0] * x + m[4] * y);
-          m[13] += y - (m[1] * x + m[5] * y);
-          m[14] -= m[2] * x + m[6] * y;
-          bits(m)
+        .map(|m| {
+          let [x, y] = [f64::from(shift.x), f64::from(shift.y)];
+          let at = |index: usize| f64::from(m[index]);
+          let mut out = bits(m);
+          out[12] = snap(at(12) + x - (at(0) * x + at(4) * y));
+          out[13] = snap(at(13) + y - (at(1) * x + at(5) * y));
+          out[14] = snap(at(14) - (at(2) * x + at(6) * y));
+          out
         })
         .hash(&mut hasher);
       effect_hash(effect, rect, &mut hasher);
