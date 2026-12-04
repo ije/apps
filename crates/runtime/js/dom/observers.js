@@ -103,6 +103,7 @@ class ResizeObserver {
     if (this.targets.has(target._m.ref) && (this._boxes ??= new WeakMap()).get(target) === box) return;
     (this._boxes ??= new WeakMap()).set(target, box);
     watch(this, target, null, resizeObservers);
+    resizeSeen = '';
     host('dom.observe', true);
   }
   unobserve(target) {

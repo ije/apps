@@ -300,7 +300,7 @@ fn animated_styles_drop_values_that_stop_animating() {
       &doc,
       &styles,
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       start + Duration::from_secs_f64(seconds),
       false,
@@ -332,7 +332,7 @@ fn transitions_start_reverse_and_finish() {
       doc,
       styles,
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       at(time),
       false,
@@ -387,7 +387,7 @@ fn registered_custom_properties_animate_and_transition() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     start,
     false,
@@ -398,7 +398,7 @@ fn registered_custom_properties_animate_and_transition() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     at,
     false,
@@ -429,7 +429,7 @@ fn registered_custom_properties_animate_and_transition() {
     &doc,
     &on,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     at,
     false,
@@ -439,7 +439,7 @@ fn registered_custom_properties_animate_and_transition() {
     &doc,
     &on,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     at + Duration::from_millis(500),
     false,
@@ -479,7 +479,7 @@ fn starting_styles_transition_new_and_shown_elements() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     start,
     false,
@@ -489,7 +489,7 @@ fn starting_styles_transition_new_and_shown_elements() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     start + Duration::from_millis(500),
     false,
@@ -507,7 +507,7 @@ fn starting_styles_transition_new_and_shown_elements() {
     &doc,
     &computed_styles(&doc),
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     start + Duration::from_secs(2),
     false,
@@ -518,7 +518,7 @@ fn starting_styles_transition_new_and_shown_elements() {
     &doc,
     &computed_styles(&doc),
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     start + Duration::from_secs(3),
     false,
@@ -528,7 +528,7 @@ fn starting_styles_transition_new_and_shown_elements() {
     &doc,
     &computed_styles(&doc),
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     start + Duration::from_millis(3250),
     false,
@@ -560,7 +560,7 @@ fn lifecycle_events_follow_delays_iterations_and_cancels() {
       doc,
       &computed_styles(doc),
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       start + Duration::from_secs_f64(time),
       false,
@@ -613,7 +613,7 @@ fn frames(html: &str, seconds: f64) -> (usize, Vec<Option<f64>>) {
       &doc,
       &styles,
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       now,
       false,
@@ -695,23 +695,35 @@ fn animations_wake_the_view_only_when_their_output_can_change() {
 }
 
 #[test]
-fn animations_of_unshown_boxes_wait_unless_they_move_the_box() {
+fn animations_of_unshown_boxes_wait_unless_they_move_the_box_out_of_its_clip() {
   let page = |html: &str| {
     Document::parse(&format!(
       "<style>@keyframes spin{{to{{transform:rotate(360deg)}}}}@keyframes slide{{to{{transform:translateX(9px)}}}}@keyframes blink{{50%{{opacity:0}}}}@keyframes grow{{to{{width:10px}}}}</style>{html}"
     ))
   };
   let start = Instant::now();
-  for (html, parked) in [
-    ("<p style='animation:spin 1s linear infinite'></p>", true),
-    ("<p style='animation:blink 1s infinite'></p>", true),
-    ("<p style='animation:slide 1s linear infinite'></p>", false),
-    ("<p style='animation:grow 1s infinite'></p>", false),
+  // Every box is out of view, and a moving box waits on the `div` that clips it, as render finds it.
+  for (html, watched) in [
+    (
+      "<p style='animation:spin 1s linear infinite'></p>",
+      Some("p"),
+    ),
+    ("<p style='animation:blink 1s infinite'></p>", Some("p")),
+    ("<p style='animation:slide 1s linear infinite'></p>", None),
+    ("<p style='animation:grow 1s infinite'></p>", None),
+    (
+      "<div><p style='animation:slide 1s linear infinite'></p></div>",
+      Some("div"),
+    ),
+    (
+      "<div><p style='animation:grow 1s infinite'></p></div>",
+      None,
+    ),
   ] {
     let doc = page(html);
     let styles = computed_styles(&doc);
     let visible = vec![true; doc.nodes.len()];
-    let p = doc.nodes.iter().position(|node| node.tag == "p").unwrap();
+    let find = |tag: &str| doc.nodes.iter().position(|node| node.tag == tag);
     let mut motion = Motion::default();
     let Frame {
       animated: _, next, ..
@@ -719,15 +731,16 @@ fn animations_of_unshown_boxes_wait_unless_they_move_the_box() {
       &doc,
       &styles,
       &visible,
-      &|_| false,
+      &|id, moves| if moves { find("div") } else { Some(id) },
       &|_| f32::INFINITY,
       start,
       false,
       &mut Vec::new(),
     );
+    let watched = watched.and_then(find);
     assert_eq!(
-      (next.is_none(), motion.parked == [p]),
-      (parked, parked),
+      (next.is_none(), motion.parked.first().copied()),
+      (watched.is_some(), watched),
       "{html}"
     );
   }
@@ -739,7 +752,7 @@ fn animations_of_unshown_boxes_wait_unless_they_move_the_box() {
     &doc,
     &styles,
     &visible,
-    &|_| false,
+    &|id, _| Some(id),
     &|_| f32::INFINITY,
     start,
     false,
@@ -750,7 +763,7 @@ fn animations_of_unshown_boxes_wait_unless_they_move_the_box() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     later,
     false,
@@ -776,7 +789,7 @@ fn inherited_colors_animate_without_layout() {
         doc,
         &computed_styles(doc),
         &visible,
-        &|_| true,
+        &|_, _| None,
         &|_| f32::INFINITY,
         start + Duration::from_millis(time),
         false,
@@ -820,7 +833,7 @@ fn inherited_transitions_skip_children_that_declare_the_value() {
         doc,
         &computed_styles(doc),
         &visible,
-        &|_| true,
+        &|_, _| None,
         &|_| f32::INFINITY,
         start + Duration::from_millis(time),
         false,
@@ -855,7 +868,7 @@ fn filled_animations_keep_one_style_while_unchanged() {
       &doc,
       &styles,
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       now,
       false,
@@ -945,7 +958,7 @@ fn script_animations_follow_web_animations_timing() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     Instant::now(),
     false,
@@ -969,7 +982,7 @@ fn script_animations_follow_web_animations_timing() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     Instant::now(),
     false,
@@ -1033,7 +1046,7 @@ fn css_animations_of_elements_and_pseudo_elements_answer_script() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     Instant::now(),
     false,
@@ -1073,7 +1086,7 @@ fn css_animations_of_elements_and_pseudo_elements_answer_script() {
     &doc,
     &styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     Instant::now(),
     false,
@@ -1185,7 +1198,7 @@ fn frame(
     doc,
     styles,
     &visible,
-    &|_| true,
+    &|_, _| None,
     &|_| f32::INFINITY,
     at,
     false,
@@ -1650,7 +1663,7 @@ fn script_animations_that_set_display_show_hidden_boxes() {
       &doc,
       &styles,
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       start + Duration::from_secs_f64(seconds),
       false,
@@ -1759,7 +1772,7 @@ fn exits_keep_their_subtree_painted_until_they_end() {
       doc,
       &styles,
       &visible,
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       at(seconds),
       false,

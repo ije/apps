@@ -370,7 +370,7 @@ fn animations_leave_important_declarations() {
         &doc,
         &styles,
         &visible,
-        &|_| true,
+        &|_, _| None,
         &|_| f32::INFINITY,
         start + std::time::Duration::from_secs_f64(seconds),
         false,

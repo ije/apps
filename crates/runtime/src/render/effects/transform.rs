@@ -225,7 +225,7 @@ mod tests {
       &doc,
       &styles,
       &vec![true; doc.nodes.len()],
-      &|_| true,
+      &|_, _| None,
       &|_| f32::INFINITY,
       now,
       false,

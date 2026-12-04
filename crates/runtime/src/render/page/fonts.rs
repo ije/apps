@@ -157,6 +157,30 @@ impl PageState {
     (self.fonts.loads != loads, faces)
   }
 
+  // Loads the faces of a page before its first style pass. A face that loads after a pass styles the page again.
+  pub(crate) fn load_first_fonts(
+    &mut self,
+    doc: &mut Document,
+    viewport: [f32; 2],
+    assets: &HashMap<String, PathBuf>,
+  ) {
+    if self.fonts.system.is_none() || self.styles.last().is_some() {
+      return;
+    }
+    self.drop_removed(doc);
+    let key = (viewport, Some(self.pixel_ratio), self.theme());
+    let page = style::Page {
+      shadows: &self.tree.shadows,
+      hosts: &self.tree.hosts,
+      top_layer: &self.interaction.top_layer,
+      font_aliases: &self.fonts.aliases,
+      text_system: self.fonts.system.as_deref(),
+      bounds: &mut self.geometry.mirror,
+    };
+    self.styles.prepare(doc, key, &page);
+    self.load_fonts(doc, assets);
+  }
+
   pub(crate) fn add_font(
     &mut self,
     family: &str,

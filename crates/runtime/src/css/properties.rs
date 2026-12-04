@@ -25,13 +25,19 @@ macro_rules! props {
 }
 
 fn known(name: &str) -> Option<Prop> {
-  NAMES
-    .binary_search(&name)
-    .ok()
-    .map(|index| Prop(index as u32, PhantomData))
+  static INDEX: std::sync::LazyLock<FxHashMap<&str, u32>> = std::sync::LazyLock::new(|| {
+    (0..)
+      .zip(NAMES)
+      .map(|(index, name)| (name, index))
+      .collect()
+  });
+  if name.starts_with("--") {
+    return None;
+  }
+  INDEX.get(name).map(|&index| Prop(index, PhantomData))
 }
 
-// Keep sorted: lookups binary-search the names. Only properties that apply have a grammar, which `@supports` and the
+// Keep sorted. Only properties that apply have a grammar, which `@supports` and the
 // parser check values against.
 props! {
     CANVAS_CONTENT "-canvas-content" inherited "fallback|drawable",

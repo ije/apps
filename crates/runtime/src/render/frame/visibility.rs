@@ -28,6 +28,26 @@ pub(super) fn in_view(
     && clips.all(|(clip, axes)| bounds.get(&clip).is_none_or(|&rect| overlaps(rect, axes)))
 }
 
+// The box whose view decides whether an animation of `id` can park: the box itself, or for an animation that moves
+// the box, the nearest box that clips it on both axes. Returns that box when it is out of view.
+pub(super) fn parks(
+  doc: &crate::dom::Document,
+  styles: &style::ComputedStyles,
+  bounds: &crate::dom::LayoutMirror,
+  viewport: [f32; 2],
+  id: usize,
+  moves: bool,
+) -> Option<usize> {
+  let watched = if moves {
+    clips(doc, styles, id)
+      .find(|(_, axes)| *axes == [true; 2])?
+      .0
+  } else {
+    id
+  };
+  (!in_view(bounds, viewport, watched, clips(doc, styles, watched))).then_some(watched)
+}
+
 pub(super) fn clips<'a>(
   doc: &'a crate::dom::Document,
   styles: &'a style::ComputedStyles,
@@ -592,6 +612,38 @@ mod tests {
     assert!(check(&bounds, "a") && !check(&bounds, "c"));
     bounds.insert(id("c"), [10., 600., 16., 0.]);
     assert!(check(&bounds, "c"));
+  }
+
+  #[test]
+  fn moving_boxes_park_on_the_box_that_clips_them_on_both_axes() {
+    let mut doc = crate::dom::Document::parse(
+      "<div id=track style='overflow:hidden'><i id=a></i><i id=b style='position:absolute'></i></div><p id=row style='overflow-x:hidden'><i id=c></i></p>",
+    );
+    let styles = crate::render::PageState::default().restyle(&mut doc, [800., 600.]);
+    let id = |name: &str| {
+      (0..doc.nodes.len())
+        .find(|&id| {
+          doc.nodes[id]
+            .attrs
+            .get("id")
+            .is_some_and(|value| value == name)
+        })
+        .unwrap()
+    };
+    let mut bounds = crate::dom::LayoutMirror::default();
+    for name in ["track", "a", "b", "row", "c"] {
+      bounds.insert(id(name), [10., 9000., 100., 4.]);
+    }
+    let park = |bounds: &crate::dom::LayoutMirror, name, moves| {
+      parks(&doc, &styles, bounds, [800., 600.], id(name), moves)
+    };
+    assert_eq!(park(&bounds, "a", false), Some(id("a")));
+    assert_eq!(park(&bounds, "a", true), Some(id("track")));
+    // An absolute box can leave the clip, and one clipped axis lets the box move into view on the other.
+    assert_eq!(park(&bounds, "b", true), None);
+    assert_eq!(park(&bounds, "c", true), None);
+    bounds.insert(id("track"), [10., 300., 100., 4.]);
+    assert_eq!(park(&bounds, "a", true), None);
   }
 
   #[test]

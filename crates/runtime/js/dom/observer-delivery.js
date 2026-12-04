@@ -120,8 +120,10 @@ internal.__appsLayout = () => {
 // As in the HTML rendering steps, resize observers run after the layout of a frame and before its paint. A callback
 // that changes the page lays it out again, and then only boxes deeper than the shallowest one that got an entry get
 // theirs in this frame. Intersection observers then take the last layout, and their callbacks run in a task.
+// Sizes change only with the DOM, a layout, bounds or styles, so an unchanged key skips all resize targets.
 let observedDepth = 0,
-  intersectionTask = false;
+  intersectionTask = false,
+  resizeSeen = '';
 const depthOf = node => {
   let depth = 0;
   for (let rec = node._m.up; rec; rec = rec.up) depth++;
@@ -137,107 +139,111 @@ internal.__appsObserve = first => {
   const laidAt = geometry[2],
     changedAt = version;
   for (;;) {
-    const batches = [];
+    const batches = [],
+      seen = version + ':' + geometry[2] + ':' + moves[0] + ':' + moves[1] + ':' + moves[2];
     let shallowest = Infinity,
       skipped = false;
     observing = true;
     try {
-      for (const ref of resizeObservers) {
-        const observer = ref.deref();
-        if (!observer) {
-          resizeObservers.delete(ref);
-          continue;
-        }
-        const entries = [];
-        for (const [key, previous] of observer.targets) {
-          const target = key.deref();
-          if (!target) {
-            observer.targets.delete(key);
+      if (seen !== resizeSeen) {
+        for (const ref of resizeObservers) {
+          const observer = ref.deref();
+          if (!observer) {
+            resizeObservers.delete(ref);
             continue;
           }
-          const rect = target.getBoundingClientRect(),
-            at = inputs(target);
-          if (previous?.[0] === rect.width && previous[1] === rect.height && previous[2] === at) continue;
-          let [
-              ,
-              ,
-              clientWidth,
-              clientHeight,
-              top,
-              right,
-              bottom,
-              left,
-              borderWidth,
-              borderHeight,
-              ,
-              ,
-              inline
-            ] = client(target),
-            width = Math.max(0, clientWidth - left - right),
-            height = Math.max(0, clientHeight - top - bottom);
-          // As in Chrome, an SVG element other than `<svg>` reports its bounding box, and a non-replaced inline box nothing.
-          if (target instanceof SVGElement && !(target instanceof SVGSVGElement)) {
-            const box = target.getBBox();
-            top = left = 0;
-            borderWidth = width = box.width;
-            borderHeight = height = box.height;
-          } else if (!atomicTags.test(target.localName)) {
-            if (inline) top = left = borderWidth = borderHeight = width = height = 0;
-          }
-          // An atomic inline box like `<math>` has no client box, so its content box comes from its border box.
-          else if (!clientWidth && !clientHeight && (borderWidth || borderHeight)) {
-            const s = getComputedStyle(target),
-              side = name => parseFloat(s['padding' + name]) + parseFloat(s['border' + name + 'Width']);
-            left = parseFloat(s.paddingLeft);
-            top = parseFloat(s.paddingTop);
-            width = Math.max(0, borderWidth - side('Left') - side('Right'));
-            height = Math.max(0, borderHeight - side('Top') - side('Bottom'));
-          }
-          const z = zoomOf(target);
-          if (z !== 1)
-            [top, left, borderWidth, borderHeight, width, height] = [
-              top,
-              left,
-              borderWidth,
-              borderHeight,
-              width,
-              height
-            ].map(value => value / z);
-          // Sizes are in 1/64 pixels, like Chrome's layout units, so float noise reports no change.
-          const unit = value => Math.round(value * 64) / 64;
-          [borderWidth, borderHeight, width, height] = [borderWidth, borderHeight, width, height].map(unit);
-          const value =
-            observer._boxes?.get(target) === 'border-box'
-              ? borderWidth + ':' + borderHeight
-              : width + ':' + height;
-          if (value !== previous?.[3]) {
-            const depth = depthOf(target);
-            if (depth <= observedDepth) {
-              skipped = true;
+          const entries = [];
+          for (const [key, previous] of observer.targets) {
+            const target = key.deref();
+            if (!target) {
+              observer.targets.delete(key);
               continue;
             }
-            shallowest = Math.min(shallowest, depth);
-            entries.push({
-              target,
-              contentRect: new DOMRect(left, top, width, height),
-              borderBoxSize: [{ inlineSize: borderWidth, blockSize: borderHeight }],
-              contentBoxSize: [{ inlineSize: width, blockSize: height }],
-              devicePixelContentBoxSize: [
-                {
-                  inlineSize: Math.round(width * z * devicePixelRatio),
-                  blockSize: Math.round(height * z * devicePixelRatio)
-                }
-              ]
-            });
+            const rect = target.getBoundingClientRect(),
+              at = inputs(target);
+            if (previous?.[0] === rect.width && previous[1] === rect.height && previous[2] === at) continue;
+            let [
+                ,
+                ,
+                clientWidth,
+                clientHeight,
+                top,
+                right,
+                bottom,
+                left,
+                borderWidth,
+                borderHeight,
+                ,
+                ,
+                inline
+              ] = client(target),
+              width = Math.max(0, clientWidth - left - right),
+              height = Math.max(0, clientHeight - top - bottom);
+            // As in Chrome, an SVG element other than `<svg>` reports its bounding box, and a non-replaced inline box nothing.
+            if (target instanceof SVGElement && !(target instanceof SVGSVGElement)) {
+              const box = target.getBBox();
+              top = left = 0;
+              borderWidth = width = box.width;
+              borderHeight = height = box.height;
+            } else if (!atomicTags.test(target.localName)) {
+              if (inline) top = left = borderWidth = borderHeight = width = height = 0;
+            }
+            // An atomic inline box like `<math>` has no client box, so its content box comes from its border box.
+            else if (!clientWidth && !clientHeight && (borderWidth || borderHeight)) {
+              const s = getComputedStyle(target),
+                side = name => parseFloat(s['padding' + name]) + parseFloat(s['border' + name + 'Width']);
+              left = parseFloat(s.paddingLeft);
+              top = parseFloat(s.paddingTop);
+              width = Math.max(0, borderWidth - side('Left') - side('Right'));
+              height = Math.max(0, borderHeight - side('Top') - side('Bottom'));
+            }
+            const z = zoomOf(target);
+            if (z !== 1)
+              [top, left, borderWidth, borderHeight, width, height] = [
+                top,
+                left,
+                borderWidth,
+                borderHeight,
+                width,
+                height
+              ].map(value => value / z);
+            // Sizes are in 1/64 pixels, like Chrome's layout units, so float noise reports no change.
+            const unit = value => Math.round(value * 64) / 64;
+            [borderWidth, borderHeight, width, height] = [borderWidth, borderHeight, width, height].map(unit);
+            const value =
+              observer._boxes?.get(target) === 'border-box'
+                ? borderWidth + ':' + borderHeight
+                : width + ':' + height;
+            if (value !== previous?.[3]) {
+              const depth = depthOf(target);
+              if (depth <= observedDepth) {
+                skipped = true;
+                continue;
+              }
+              shallowest = Math.min(shallowest, depth);
+              entries.push({
+                target,
+                contentRect: new DOMRect(left, top, width, height),
+                borderBoxSize: [{ inlineSize: borderWidth, blockSize: borderHeight }],
+                contentBoxSize: [{ inlineSize: width, blockSize: height }],
+                devicePixelContentBoxSize: [
+                  {
+                    inlineSize: Math.round(width * z * devicePixelRatio),
+                    blockSize: Math.round(height * z * devicePixelRatio)
+                  }
+                ]
+              });
+            }
+            observer.targets.set(key, [rect.width, rect.height, at, value]);
           }
-          observer.targets.set(key, [rect.width, rect.height, at, value]);
+          if (entries.length) batches.push([observer, entries]);
         }
-        if (entries.length) batches.push([observer, entries]);
       }
     } finally {
       observing = false;
     }
     if (!batches.length) {
+      if (!skipped) resizeSeen = seen;
       // The skipped boxes get their entries in the next frame.
       if (skipped) {
         const event = new ErrorEvent('error', {

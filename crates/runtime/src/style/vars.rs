@@ -299,13 +299,15 @@ pub(crate) fn resolve_style(
           if !crate::css::sheet::parser::invalid(shorthand, value) {
             expand(shorthand, value.trim(), &mut expanded);
           }
-          expanded
+          (expanded.into_iter())
+            .map(|(name, value)| (Prop::find(&name), name, value))
+            .collect()
         })
         .iter()
-        .find(|(name, _)| {
-          name == prop.name() || Prop::find(name).is_some_and(|name| physical(name, style) == prop)
+        .find(|(found, name, _)| {
+          name == prop.name() || found.is_some_and(|name| physical(name, style) == prop)
         })
-        .map(|(_, value)| value.clone()),
+        .map(|(_, _, value)| value.clone()),
       // Values that start with U+0001 can be shared by other properties.
       None if raw.starts_with('\u{1}') => substituted.clone(),
       None => substituted.take(),

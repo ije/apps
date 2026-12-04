@@ -116,7 +116,10 @@ impl NodePass<'_> {
           .filter(|v| (1. ..=1000.).contains(v))
           .unwrap_or(parent_weight),
       };
-      style.insert(Prop::FONT_WEIGHT, value.to_string());
+      let value = value.to_string();
+      if value != weight {
+        style.insert(Prop::FONT_WEIGHT, value);
+      }
     }
     if let Some(family) = context.and_then(|context| {
       context
@@ -256,23 +259,23 @@ impl NodePass<'_> {
         && value >= 0.
       {
         units.font.lh = if dimensional { value } else { value * em }.min(33_554_431. / ratio);
-        style.insert(
-          Prop::LINE_HEIGHT,
-          // Like Chrome, whose layout units count device pixels, a length is at most 2^25 device
-          // pixels, and a number gives at most the f32 range in device pixels.
-          if dimensional {
-            format!("{}px", value.min(33_554_432. / ratio) / zoom)
-          } else if value >= 33_554_428. {
-            units
-              .math_unclamped(text, f32::NAN, &[])
-              .map_or(value, |(number, _)| {
-                (number as f32).min(f32::MAX / ratio / em)
-              })
-              .to_string()
-          } else {
-            value.to_string()
-          },
-        );
+        // Like Chrome, whose layout units count device pixels, a length is at most 2^25 device
+        // pixels, and a number gives at most the f32 range in device pixels.
+        let used = if dimensional {
+          format!("{}px", value.min(33_554_432. / ratio) / zoom)
+        } else if value >= 33_554_428. {
+          units
+            .math_unclamped(text, f32::NAN, &[])
+            .map_or(value, |(number, _)| {
+              (number as f32).min(f32::MAX / ratio / em)
+            })
+            .to_string()
+        } else {
+          value.to_string()
+        };
+        if used != text {
+          style.insert(Prop::LINE_HEIGHT, used);
+        }
       }
     }
     // Like Chrome, border and outline widths snap to device pixels, and a width or offset under one device
@@ -322,7 +325,10 @@ impl NodePass<'_> {
       *root = units.font;
     }
     units.root = *root;
-    style.insert(Prop::FONT_SIZE, format!("{size}px"));
+    let size = format!("{size}px");
+    if style.get(Prop::FONT_SIZE) != Some(size.as_str()) {
+      style.insert(Prop::FONT_SIZE, size);
+    }
     // Like Chrome, these keywords are 1, 3 and 5 24ths of the font size.
     if let Some(index) = (style.get(Prop::WEBKIT_TEXT_STROKE_WIDTH)).and_then(|value| {
       ["thin", "medium", "thick"]

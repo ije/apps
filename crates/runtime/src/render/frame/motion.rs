@@ -1,6 +1,6 @@
 use super::super::effects::{BLURS, COMPOSITED_PROPS, TRANSFORM_PROPS, filter, pseudo_key};
 use super::super::{CompositedTransform, PageState, ViewState, effects};
-use super::visibility::{clips, in_view};
+use super::visibility::{clips, in_view, parks};
 use crate::css;
 use crate::css::properties::Prop;
 use crate::css::value::units::Lengths;
@@ -118,6 +118,7 @@ fn composite(view: Rc<ViewState>, window: &mut Window, cx: &mut App) {
   let now = std::time::Instant::now();
   let bounds = &dom.geometry.mirror;
   let shown = |id| in_view(bounds, viewport, id, clips(doc, &styles, id));
+  let parks = |id, moves| parks(doc, &styles, bounds, viewport, id, moves);
   let side = |id| {
     bounds
       .get(&id)
@@ -134,7 +135,7 @@ fn composite(view: Rc<ViewState>, window: &mut Window, cx: &mut App) {
     doc,
     &styles,
     &dom.layout.cull.visible,
-    &shown,
+    &parks,
     &side,
     now,
     false,
@@ -705,7 +706,7 @@ mod tests {
           doc,
           &styles,
           &visible,
-          &|_| true,
+          &|_, _| None,
           &|_| f32::INFINITY,
           at,
           false,

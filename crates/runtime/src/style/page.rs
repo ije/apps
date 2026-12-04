@@ -146,14 +146,27 @@ impl Styles {
     Err(Pending { key, animated })
   }
 
-  pub(crate) fn update(
+  // Chooses the scopes for the first pass of a page, so its fonts can load before it.
+  pub(crate) fn prepare(&mut self, doc: &Document, key: Key, page: &Page) {
+    let context = self.context(doc, key, HashMap::new(), page);
+    super::prepare_scopes(
+      doc,
+      key.0[0],
+      key.0[1],
+      page.text_system,
+      &mut self.sheets,
+      &mut self.cache,
+      Some(&context),
+    );
+  }
+
+  fn context(
     &mut self,
-    doc: &mut Document,
-    Pending { key, animated }: Pending,
-    page: Page,
-  ) -> Rc<ComputedStyles> {
-    let (viewport, scale, theme) = key;
-    let animating = !animated.is_empty();
+    doc: &Document,
+    (_, scale, theme): Key,
+    animated: HashMap<usize, Style>,
+    page: &Page,
+  ) -> super::StyleContext {
     if self.shadow_walk.tree != doc.nodes.tree() || self.shadow_walk.count != page.shadows.len() {
       // A node gets a revision when it is placed, so the new slot nodes are among the changed ones.
       let known = match &self.shadow_walk.known {
@@ -238,9 +251,8 @@ impl Styles {
         }),
       });
     }
-    let shadow_walk = self.shadow_walk.clone();
-    let context = super::StyleContext {
-      shadows: shadow_walk.shadows.clone(),
+    super::StyleContext {
+      shadows: self.shadow_walk.shadows.clone(),
       theme,
       scale: scale.unwrap_or(1.),
       aliases: page.font_aliases.clone(),
@@ -250,9 +262,22 @@ impl Styles {
         .iter()
         .map(|(_, sheet, user)| (sheet.clone(), *user))
         .collect(),
-      previous: self.computed.clone().or_else(|| self.previous.take()),
+      previous: None,
       top_layer: !page.top_layer.is_empty(),
-    };
+    }
+  }
+
+  pub(crate) fn update(
+    &mut self,
+    doc: &mut Document,
+    Pending { key, animated }: Pending,
+    page: Page,
+  ) -> Rc<ComputedStyles> {
+    let viewport = key.0;
+    let animating = !animated.is_empty();
+    let mut context = self.context(doc, key, animated, &page);
+    context.previous = self.computed.clone().or_else(|| self.previous.take());
+    let shadow_walk = self.shadow_walk.clone();
     let mut result = super::compute_styles(
       doc,
       viewport[0],

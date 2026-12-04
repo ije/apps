@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use visibility::{clips, in_view};
+use visibility::{clips, parks};
 
 // What the stages of one page frame read: the page, the last frame and the box tree.
 struct Cx<'a> {
@@ -173,6 +173,7 @@ impl ViewState {
     }
     self.captured.update(dom, window);
     let cached = dom.styles.computed.clone();
+    dom.load_first_fonts(&mut doc, [width, height], &state.app.assets);
     let mut styles = dom.restyle(&mut doc, [width, height]);
     if cached.is_none_or(|cached| !std::rc::Rc::ptr_eq(&cached, &styles))
       && dom.load_fonts(&doc, &state.app.assets).0
@@ -250,7 +251,7 @@ impl ViewState {
       &doc,
       &styles,
       &visible,
-      &|id| in_view(bounds, [width, height], id, clips(&doc, &styles, id)),
+      &|id, moves| parks(&doc, &styles, bounds, [width, height], id, moves),
       &side,
       now,
       dom.layout.container_pass,

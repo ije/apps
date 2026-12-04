@@ -335,16 +335,16 @@ pub(crate) struct TreeWalk {
   pub(crate) listed: Vec<usize>,
 }
 
-pub(crate) fn compute_styles(
+// The first part of a pass: the walk, the environment and the scopes of the trees.
+fn choose<'a>(
   doc: &Document,
   width: f32,
   height: f32,
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
-) -> ComputedStyles {
-  let mut out = ComputedStyles::default();
+  context: Option<&'a StyleContext>,
+) -> Chosen<'a> {
   let native_theme = context.map_or(0, |context| context.theme);
   if let Some(text) = text_system {
     font_names(
@@ -456,6 +456,66 @@ pub(crate) fn compute_styles(
     [width, height],
     native_theme,
   );
+  Chosen {
+    walk,
+    shadows,
+    previous,
+    stored,
+    fast,
+    chosen,
+    scheme,
+    theme,
+  }
+}
+
+struct Chosen<'a> {
+  walk: Rc<TreeWalk>,
+  shadows: Rc<Shadows>,
+  previous: Option<&'a ComputedStyles>,
+  stored: bool,
+  fast: bool,
+  chosen: Vec<usize>,
+  scheme: Option<Rc<str>>,
+  theme: Option<Rc<Style>>,
+}
+
+// Chooses the scopes of the page without styling it, so the `@font-face` rules of its sheets can load first.
+pub(crate) fn prepare_scopes(
+  doc: &Document,
+  width: f32,
+  height: f32,
+  text_system: Option<&renderer::TextSystem>,
+  cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
+  style_cache: &mut StyleCache,
+  context: Option<&StyleContext>,
+) {
+  if !choose(doc, width, height, text_system, cache, style_cache, context).fast {
+    style_cache.full = true;
+  }
+}
+
+pub(crate) fn compute_styles(
+  doc: &Document,
+  width: f32,
+  height: f32,
+  text_system: Option<&renderer::TextSystem>,
+  cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
+  style_cache: &mut StyleCache,
+  context: Option<&StyleContext>,
+) -> ComputedStyles {
+  let mut out = ComputedStyles::default();
+  let native_theme = context.map_or(0, |context| context.theme);
+  let scale = context.map_or(1., |context| context.scale);
+  let Chosen {
+    walk,
+    shadows,
+    previous,
+    stored,
+    mut fast,
+    chosen,
+    scheme,
+    theme,
+  } = choose(doc, width, height, text_system, cache, style_cache, context);
   let indices: FxHashMap<usize, usize> = style_cache
     .scopes
     .iter()

@@ -652,7 +652,8 @@ impl Motion {
     doc: &Document,
     styles: &ComputedStyles,
     visible: &[bool],
-    shown: &dyn Fn(usize) -> bool,
+    // The box to watch while an animation of a box waits out of view, given whether the animation moves the box.
+    parks: &dyn Fn(usize, bool) -> Option<usize>,
     // The shorter side of a box on the page, in CSS pixels.
     side: &dyn Fn(usize) -> f32,
     now: Instant,
@@ -1159,11 +1160,20 @@ impl Motion {
         };
       // Parked animations resume only because render checks parked boxes after layout, and scrolls,
       // resizes and DOM changes draw a frame.
-      let parked = !unseen && still && change < end && !shown(id);
-      if parked && self.parked.last() != Some(&id) {
-        self.parked.push(id);
+      // A moving box parks only with paint tracks, which can't change the clip that confines it.
+      let parked = (!unseen && (still || paint) && change < end)
+        .then(|| parks(id, !still))
+        .flatten();
+      if let Some(watched) = parked
+        && self.parked.last() != Some(&watched)
+      {
+        self.parked.push(watched);
       }
-      next = next.min(if unseen || parked { end } else { change });
+      next = next.min(if unseen || parked.is_some() {
+        end
+      } else {
+        change
+      });
     }
     frame.painted = match painted {
       Cow::Owned(painted) => Some(painted),
