@@ -347,6 +347,18 @@ pub(super) fn dispatch(
       _ => node.call(op, &mut args),
     };
   }
+  // Images run on the calling thread and keep their bytes binary. Only main can read file icons.
+  if op == "native.image" {
+    anyhow::ensure!(
+      matches!(role, Role::Main) || values[0]["op"] != "fileIcon",
+      "Native desktop APIs require the main process"
+    );
+    let data = crate::jsc::payload::slice(&values[1]).transpose()?;
+    let (bytes, width, height) = crate::native::image(&values[0], data.unwrap_or_default())?;
+    return Ok(serde_json::json!({
+      "data": crate::jsc::payload::write(bytes), "width": width, "height": height
+    }));
+  }
   if let Some(op) = op.strip_prefix("native.") {
     anyhow::ensure!(
       matches!(role, Role::Main)

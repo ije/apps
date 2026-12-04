@@ -497,12 +497,60 @@ static NSMenu *AppsMenu(NSArray *template) {
 }
 @end
 
+// The image operations of nativeImage, which also run on render threads. `out` gets PNG or JPEG bytes, or the
+// premultiplied BGRA pixels of `bitmap`, and `size` their width and height.
+bool apps_native_image(const char *argumentsJSON, const uint8_t *bytes, size_t length, uint8_t *(*allocate)(void *, size_t), void *out, size_t size[2]) {
+    @autoreleasepool {
+        NSDictionary *args = AppsValue(argumentsJSON);
+        NSString *kind = args[@"op"];
+        NSData *data = [kind isEqual:@"fileIcon"] ? [NSWorkspace.sharedWorkspace iconForFile:args[@"path"]].TIFFRepresentation : [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
+        size_t width = [args[@"width"] unsignedLongValue], height = [args[@"height"] unsignedLongValue];
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGImageRef image = NULL;
+        NSData *encoded = nil;
+        if ([kind isEqual:@"fromBitmap"]) {
+            CGContextRef context = data.length >= width * height * 4 ? CGBitmapContextCreate((void *)data.bytes, width, height, 8, width * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
+            if (context) { image = CGBitmapContextCreateImage(context); CGContextRelease(context); }
+        } else {
+            CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+            if (source) { image = CGImageSourceCreateImageAtIndex(source, 0, NULL); CFRelease(source); }
+        }
+        if (image && [kind isEqual:@"crop"]) {
+            CGImageRef cropped = CGImageCreateWithImageInRect(image, CGRectMake([args[@"x"] doubleValue], [args[@"y"] doubleValue], width, height));
+            CGImageRelease(image);
+            image = cropped;
+        } else if (image && ([kind isEqual:@"resize"] || [kind isEqual:@"bitmap"])) {
+            if ([kind isEqual:@"bitmap"]) { width = CGImageGetWidth(image); height = CGImageGetHeight(image); }
+            CGContextRef context = width && height ? CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
+            if (context) {
+                CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+                CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+                CGImageRelease(image);
+                image = CGBitmapContextCreateImage(context);
+                if ([kind isEqual:@"bitmap"]) encoded = [NSData dataWithBytes:CGBitmapContextGetData(context) length:width * height * 4];
+                CGContextRelease(context);
+            }
+        }
+        CGColorSpaceRelease(space);
+        if (!image) return false;
+        size[0] = CGImageGetWidth(image);
+        size[1] = CGImageGetHeight(image);
+        if (!encoded) {
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+            encoded = [kind isEqual:@"jpeg"] ? [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{ NSImageCompressionFactor: @([args[@"quality"] doubleValue] / 100) }] : [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+        CGImageRelease(image);
+        uint8_t *target = encoded ? allocate(out, encoded.length) : NULL;
+        if (target) memcpy(target, encoded.bytes, encoded.length);
+        return target;
+    }
+}
+
 char *apps_native_call(const char *operation, const char *argumentsJSON) {
     NSString *op = AppsString(operation);
     id args = AppsValue(argumentsJSON);
     id result = [NSNull null];
-    // Canvas pages encode images on their render thread.
-    if (![NSThread isMainThread] && (![op isEqualToString:@"image"] || [args[@"op"] isEqual:@"fileIcon"])) return strdup("{\"error\":\"Native desktop APIs require the main thread\"}");
+    if (![NSThread isMainThread]) return strdup("{\"error\":\"Native desktop APIs require the main thread\"}");
     if (([op hasPrefix:@"dialog."] || [op hasPrefix:@"menu."] || [op hasPrefix:@"shortcut."] || [op hasPrefix:@"tray."]) && !NSApp) return strdup("{\"error\":\"This operation requires a native app on the main thread\"}");
     if ([op isEqualToString:@"poll"]) {
         os_unfair_lock_lock(&AppsEventsLock);
@@ -731,44 +779,7 @@ char *apps_native_call(const char *operation, const char *argumentsJSON) {
         }];
         result = identifier;
     } else if ([op isEqualToString:@"notification.close"]) [[UNUserNotificationCenter currentNotificationCenter] removeDeliveredNotificationsWithIdentifiers:@[args]];
-    else if ([op isEqualToString:@"image"]) @autoreleasepool {
-        NSString *kind = args[@"op"];
-        NSData *data = [kind isEqual:@"fileIcon"] ? [NSWorkspace.sharedWorkspace iconForFile:args[@"path"]].TIFFRepresentation : [[NSData alloc] initWithBase64EncodedString:args[@"data"] options:0];
-        size_t width = [args[@"width"] unsignedLongValue], height = [args[@"height"] unsignedLongValue];
-        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        CGImageRef image = NULL;
-        if ([kind isEqual:@"fromBitmap"]) {
-            CGContextRef context = data.length >= width * height * 4 ? CGBitmapContextCreate((void *)data.bytes, width, height, 8, width * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
-            if (context) { image = CGBitmapContextCreateImage(context); CGContextRelease(context); }
-        } else {
-            CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-            if (source) { image = CGImageSourceCreateImageAtIndex(source, 0, NULL); CFRelease(source); }
-        }
-        if (image && [kind isEqual:@"crop"]) {
-            CGImageRef cropped = CGImageCreateWithImageInRect(image, CGRectMake([args[@"x"] doubleValue], [args[@"y"] doubleValue], width, height));
-            CGImageRelease(image);
-            image = cropped;
-        } else if (image && ([kind isEqual:@"resize"] || [kind isEqual:@"bitmap"])) {
-            if ([kind isEqual:@"bitmap"]) { width = CGImageGetWidth(image); height = CGImageGetHeight(image); }
-            CGContextRef context = width && height ? CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
-            if (context) {
-                CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-                CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
-                CGImageRelease(image);
-                image = CGBitmapContextCreateImage(context);
-                if ([kind isEqual:@"bitmap"]) result = @{ @"bytes": [[NSData dataWithBytes:CGBitmapContextGetData(context) length:width * height * 4] base64EncodedStringWithOptions:0] };
-                CGContextRelease(context);
-            }
-        }
-        CGColorSpaceRelease(space);
-        if (!image) return strdup("{\"error\":\"Cannot read the image\"}");
-        if (![kind isEqual:@"bitmap"]) {
-            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
-            NSData *encoded = [kind isEqual:@"jpeg"] ? [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{ NSImageCompressionFactor: @([args[@"quality"] doubleValue] / 100) }] : [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            result = @{ @"png": [encoded base64EncodedStringWithOptions:0], @"width": @(CGImageGetWidth(image)), @"height": @(CGImageGetHeight(image)) };
-        }
-        CGImageRelease(image);
-    } else if ([op isEqualToString:@"app.protocolClient"]) {
+    else if ([op isEqualToString:@"app.protocolClient"]) {
         NSURL *application = NSBundle.mainBundle.bundleURL;
         if ([args[@"action"] isEqual:@"is"]) result = @([[NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:[NSURL URLWithString:[args[@"scheme"] stringByAppendingString:@"://x"]]] isEqual:application]);
         else if ([application.pathExtension isEqual:@"app"]) { [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:application toOpenURLsWithScheme:args[@"scheme"] completionHandler:^(__unused NSError *error) {}]; result = @YES; }

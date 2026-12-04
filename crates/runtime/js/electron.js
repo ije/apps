@@ -1,39 +1,39 @@
 globalThis.__appsElectron = (call, EventEmitter, ready) => {
-  const native = (op, args = null) => call('native.' + op, args);
-
   class NativeImage {
-    #png; #width; #height; #template = false;
+    #png; #width; #height; #template = false; #bitmap = null;
     constructor(png, width, height) { this.#png = png; this.#width = width; this.#height = height; }
     isEmpty() { return !this.#width || !this.#height; }
     getSize() { return { width: this.#width, height: this.#height }; }
     getAspectRatio() { return this.#height ? this.#width / this.#height : 1; }
     getScaleFactors() { return [1]; }
     toPNG() { return Buffer.from(this.#png); }
-    toJPEG(quality = 90) { return this.isEmpty() ? Buffer.alloc(0) : Buffer.from(image({ op: 'jpeg', data: this.#png, quality }).png, 'base64'); }
-    toBitmap() { return this.isEmpty() ? Buffer.alloc(0) : Buffer.from(image({ op: 'bitmap', data: this.#png }).bytes, 'base64'); }
+    toJPEG(quality = 90) { return this.isEmpty() ? Buffer.alloc(0) : bytes(image({ op: 'jpeg', quality }, this.#png)); }
+    // The image keeps its pixels after the first read, as they don't change.
+    toBitmap() { return this.isEmpty() ? Buffer.alloc(0) : Buffer.from(this.#bitmap ??= bytes(image({ op: 'bitmap' }, this.#png))); }
     getBitmap() { return this.toBitmap(); }
     toDataURL() { return 'data:image/png;base64,' + this.toPNG().toString('base64'); }
-    resize({ width, height }) {
-      if (this.isEmpty()) return this;
+    resize({ width, height } = {}) {
+      if (this.isEmpty() || (width === undefined && height === undefined)) return this;
       const ratio = this.#width / this.#height;
       width ??= height * ratio; height ??= width / ratio;
-      return result(image({ op: 'resize', data: this.#png, width: Math.round(width), height: Math.round(height) }));
+      return result(image({ op: 'resize', width: Math.round(width), height: Math.round(height) }, this.#png));
     }
-    crop({ x, y, width, height }) { return this.isEmpty() ? this : result(image({ op: 'crop', data: this.#png, x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) })); }
+    crop({ x, y, width, height }) { return this.isEmpty() ? this : result(image({ op: 'crop', x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }, this.#png)); }
     setTemplateImage(value) { this.#template = !!value; }
     isTemplateImage() { return this.#template; }
     addRepresentation() {}
   }
-  const image = options => native('image', { ...options, data: Buffer.from(options.data).toString('base64') });
+  const image = (options, data = new Uint8Array()) => call('native.image', options, data);
+  const bytes = value => Buffer.from(value.data.buffer, value.data.byteOffset, value.data.byteLength);
   const empty = () => new NativeImage(Buffer.alloc(0), 0, 0);
-  const result = value => new NativeImage(Buffer.from(value.png, 'base64'), value.width, value.height);
-  const decode = bytes => { try { return result(image({ op: 'decode', data: bytes })); } catch { return empty(); } };
+  const result = value => new NativeImage(bytes(value), value.width, value.height);
+  const decode = data => { try { return result(image({ op: 'decode' }, data)); } catch { return empty(); } };
   const nativeImage = Object.freeze({
     createEmpty: empty,
     createFromBuffer: buffer => buffer?.length ? decode(buffer) : empty(),
     createFromPath(path) { try { return decode(__apps.fs.readFileSync(String(path))); } catch { return empty(); } },
     createFromDataURL(url) { const match = /^data:[^,]*?(;base64)?,(.*)$/s.exec(String(url)); return match ? decode(match[1] ? Buffer.from(match[2], 'base64') : Buffer.from(decodeURIComponent(match[2]))) : empty(); },
-    createFromBitmap: (buffer, { width, height }) => result(image({ op: 'fromBitmap', data: buffer, width, height })),
+    createFromBitmap: (buffer, { width, height }) => result(image({ op: 'fromBitmap', width, height }, buffer)),
     createFromNamedImage: () => empty(),
   });
 
@@ -61,7 +61,7 @@ globalThis.__appsElectron = (call, EventEmitter, ready) => {
   const fileIcon = async path => {
     try {
       path = String(path);
-      if (__platformAvailable('app.getFileIcon')) return result(native('image', { op: 'fileIcon', path, data: '' }));
+      if (__platformAvailable('app.getFileIcon')) return result(image({ op: 'fileIcon', path }));
     } catch {}
     return empty();
   };

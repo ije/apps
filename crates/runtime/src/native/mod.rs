@@ -26,6 +26,14 @@ unsafe extern "C" {
   fn apps_theme_state() -> u32;
   fn apps_date_patterns() -> *mut c_char;
   fn apps_theme_observe(wake: extern "C" fn());
+  fn apps_native_image(
+    arguments: *const c_char,
+    bytes: *const u8,
+    length: usize,
+    allocate: extern "C" fn(*mut std::ffi::c_void, usize) -> *mut u8,
+    out: *mut std::ffi::c_void,
+    size: *mut [usize; 2],
+  ) -> bool;
 }
 
 pub(crate) fn theme_state() -> u32 {
@@ -205,10 +213,6 @@ pub(crate) fn native_call(operation: &str, arguments: &Value) -> Result<Value> {
       "Expected a document path"
     ),
     "app.protocolClient" => ensure!(arguments["scheme"].is_string(), "Expected a scheme"),
-    "image" => ensure!(
-      arguments["data"].is_string() && arguments["op"].is_string(),
-      "Expected image data"
-    ),
     "app.about" => {
       if !arguments.is_null() {
         let options = arguments
@@ -409,14 +413,6 @@ pub(crate) fn native_call(operation: &str, arguments: &Value) -> Result<Value> {
   }
   #[cfg(not(target_os = "macos"))]
   {
-    if operation == "image" {
-      if arguments["op"] == "fileIcon"
-        && let (_, Some(method)) = native_operation("image.fileIcon")
-      {
-        bail!("{method}{UNSUPPORTED}");
-      }
-      return image(arguments);
-    }
     #[cfg(target_os = "linux")]
     if let Some(value) = linux::call(operation, arguments)? {
       return Ok(value);
@@ -425,21 +421,50 @@ pub(crate) fn native_call(operation: &str, arguments: &Value) -> Result<Value> {
   }
 }
 
-// The image operations of desktop.m. `fileIcon` needs the system.
+// The image operations of nativeImage: PNG or JPEG bytes and their size, or the premultiplied BGRA pixels of
+// `bitmap`. `fileIcon` needs the system.
+#[cfg(target_os = "macos")]
+pub(crate) fn image(arguments: &Value, data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+  extern "C" fn allocate(out: *mut std::ffi::c_void, length: usize) -> *mut u8 {
+    let out = unsafe { &mut *out.cast::<Vec<u8>>() };
+    out.resize(length, 0);
+    out.as_mut_ptr()
+  }
+  let arguments = CString::new(arguments.to_string())?;
+  let (mut out, mut size) = (Vec::new(), [0; 2]);
+  ensure!(
+    unsafe {
+      apps_native_image(
+        arguments.as_ptr(),
+        data.as_ptr(),
+        data.len(),
+        allocate,
+        (&raw mut out).cast(),
+        &raw mut size,
+      )
+    },
+    "Cannot read the image"
+  );
+  Ok((out, size[0] as u32, size[1] as u32))
+}
+
 #[cfg(not(target_os = "macos"))]
-fn image(arguments: &Value) -> Result<Value> {
+pub(crate) fn image(arguments: &Value, data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
   use crate::render::raster::image::{encode_png, pixels};
-  use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
   use image::{RgbImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops};
-  let data = base64.decode(arguments["data"].as_str().unwrap_or_default())?;
+  if arguments["op"] == "fileIcon"
+    && let (_, Some(method)) = native_operation("image.fileIcon")
+  {
+    bail!("{method}{UNSUPPORTED}");
+  }
   let number = |name: &str| arguments[name].as_f64().unwrap_or(0.) as u32;
   let (width, height) = (number("width"), number("height"));
   let operation = arguments["op"].as_str().unwrap_or_default();
   ensure!(width <= 16384 && height <= 16384, "Image is too large");
   // The bitmaps of `fromBitmap` and `bitmap` are premultiplied BGRA.
   let (mut bytes, width_in, height_in) = match operation {
-    "fromBitmap" => (data, width as usize, height as usize),
-    _ => pixels(&data)?,
+    "fromBitmap" => (data.to_vec(), width as usize, height as usize),
+    _ => pixels(data)?,
   };
   ensure!(
     width_in > 0 && height_in > 0 && bytes.len() >= width_in * height_in * 4,
@@ -463,11 +488,12 @@ fn image(arguments: &Value) -> Result<Value> {
   match operation {
     "decode" | "fromBitmap" => {}
     "bitmap" => {
+      let (width, height) = image.dimensions();
       let mut bytes = image.into_raw();
       for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
       }
-      return Ok(serde_json::json!({ "bytes": base64.encode(bytes) }));
+      return Ok((bytes, width, height));
     }
     "jpeg" => {
       let (width, height) = image.dimensions();
@@ -478,9 +504,7 @@ fn image(arguments: &Value) -> Result<Value> {
       let mut bytes = Vec::new();
       let quality = arguments["quality"].as_f64().unwrap_or(90.).clamp(1., 100.) as u8;
       rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut bytes, quality))?;
-      return Ok(serde_json::json!({
-          "png": base64.encode(bytes), "width": width, "height": height
-      }));
+      return Ok((bytes, width, height));
     }
     "resize" => {
       ensure!(width > 0 && height > 0, "Invalid image size");
@@ -497,7 +521,5 @@ fn image(arguments: &Value) -> Result<Value> {
   let image = tiny_skia::IntSize::from_wh(width, height)
     .and_then(|size| tiny_skia::Pixmap::from_vec(image.into_raw(), size))
     .context("Cannot read the image")?;
-  Ok(serde_json::json!({
-      "png": base64.encode(encode_png(&image)?), "width": width, "height": height
-  }))
+  Ok((encode_png(&image)?, width, height))
 }
