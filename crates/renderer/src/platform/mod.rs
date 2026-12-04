@@ -27,12 +27,14 @@ pub(crate) use threads::{
 };
 
 use crate::{Color, Event, Pixels, Point, Rect, Size, px};
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::time::Duration;
 
 /// Cancels its callback when dropped, unless detached.
 pub struct Timer {
-  cancelled: Rc<Cell<bool>>,
+  key: threads::TimerKey,
   detached: bool,
+  // Timers belong to the thread that made them.
+  _local: std::marker::PhantomData<*const ()>,
 }
 
 impl Timer {
@@ -44,22 +46,16 @@ impl Timer {
 impl Drop for Timer {
   fn drop(&mut self) {
     if !self.detached {
-      self.cancelled.set(true);
+      threads::cancel(self.key);
     }
   }
 }
 
 pub(crate) fn timer(delay: Duration, job: impl FnOnce() + 'static) -> Timer {
-  let cancelled = Rc::new(Cell::new(false));
-  let seen = cancelled.clone();
-  run_after(delay, move || {
-    if !seen.get() {
-      job();
-    }
-  });
   Timer {
-    cancelled,
+    key: run_after(delay, job),
     detached: false,
+    _local: std::marker::PhantomData,
   }
 }
 
@@ -316,6 +312,35 @@ pub const CARET_BLINK: Duration = Duration::from_millis(500);
 
 // After this long without frames, a window gives back its spare GPU resources.
 pub(crate) const QUIET: Duration = Duration::from_secs(1);
+
+/// Asks a window to release its GPU resources once a second passes without frames. One timer covers each
+/// second of frames, so frames don't touch the timers.
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct Quiet(std::cell::Cell<Option<bool>>);
+
+#[cfg(not(target_os = "macos"))]
+impl Quiet {
+  pub fn frame(&self, calls: Callbacks) {
+    if self.0.replace(Some(true)).is_none() {
+      Self::wait(calls);
+    }
+  }
+
+  /// Whether the window had no frames since the timer started, so it releases now.
+  pub fn release(&self, calls: Callbacks) -> bool {
+    if self.0.replace(Some(false)) == Some(true) {
+      Self::wait(calls);
+      return false;
+    }
+    self.0.set(None);
+    true
+  }
+
+  fn wait(calls: Callbacks) {
+    run_after(QUIET, move || events().release(calls));
+  }
+}
 
 // A panic while a lock is held leaves its data usable here.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

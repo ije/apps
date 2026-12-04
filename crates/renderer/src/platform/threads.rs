@@ -295,14 +295,23 @@ pub(crate) fn end_thread() {
   LOCAL.with(|local| local.ending.set(true));
 }
 
-pub(crate) fn run_after(delay: Duration, job: impl FnOnce() + 'static) {
+pub(crate) type TimerKey = (Instant, u64);
+
+pub(crate) fn run_after(delay: Duration, job: impl FnOnce() + 'static) -> TimerKey {
   LOCAL.with(|local| {
     let order = local.arrivals.get();
     local.arrivals.set(order.wrapping_add(1));
-    local
-      .timers
-      .borrow_mut()
-      .insert((Instant::now() + delay, order), Box::new(job));
+    let key = (Instant::now() + delay, order);
+    local.timers.borrow_mut().insert(key, Box::new(job));
+    key
+  })
+}
+
+// Removes a timer of this thread, so it doesn't wake the thread.
+pub(crate) fn cancel(key: TimerKey) {
+  let _ = LOCAL.try_with(|local| {
+    let job = local.timers.borrow_mut().remove(&key);
+    drop(job);
   });
 }
 
@@ -441,6 +450,15 @@ pub(crate) fn park_render() {
 mod tests {
   use super::*;
   use std::sync::mpsc;
+
+  #[test]
+  fn a_dropped_timer_leaves_nothing_to_wake_the_thread() {
+    let kept = super::super::timer(Duration::ZERO, || {});
+    drop(super::super::timer(Duration::ZERO, || panic!("cancelled")));
+    assert_eq!(LOCAL.with(|local| local.timers.borrow().len()), 1);
+    kept.detach();
+    assert_eq!(LOCAL.with(|local| local.timers.borrow().len()), 1);
+  }
 
   #[test]
   fn a_closed_page_discards_its_timers_and_late_callbacks() {

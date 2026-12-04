@@ -2,7 +2,7 @@ use super::super::native_sync;
 use super::d3d::{Atlas, Renderer};
 use super::{MAIN, keys, monitor_info, monitor_scale, native_post, on_main, points};
 use super::{current_cursor, extent, setting, want_frames};
-use crate::platform::{Callbacks, events};
+use crate::platform::{Callbacks, Quiet, events};
 use crate::platform::{lock, post};
 use crate::{Button, Cursor, Event, Pixels, Point, Rect, Scene, Size, WheelPhase};
 use crate::{WindowChange, WindowOptions, WindowState, point, px};
@@ -106,7 +106,7 @@ pub(crate) struct Window {
   frames: Arc<Frames>,
   drawing: RefCell<Option<Renderer>>,
   atlas: Rc<Atlas>,
-  quiet: Cell<Option<bool>>,
+  quiet: Quiet,
   initial: (Size<Pixels>, f32),
 }
 
@@ -174,7 +174,7 @@ impl Window {
       frames,
       atlas: renderer.atlas().clone(),
       drawing: RefCell::new(Some(renderer)),
-      quiet: Cell::default(),
+      quiet: Quiet::default(),
       initial,
     })
   }
@@ -306,9 +306,7 @@ impl Window {
     _: Option<(Size<Pixels>, f32)>,
     capture: bool,
   ) -> (Option<Result<([u32; 2], Vec<u8>)>>, Vec<crate::Snapshot>) {
-    if self.quiet.replace(Some(true)).is_none() {
-      self.wait();
-    }
+    self.quiet.frame(self.frames.calls);
     match self.drawing.try_borrow_mut() {
       Ok(mut drawing) => {
         let renderer = drawing.as_mut().expect("the window owns its renderer");
@@ -328,16 +326,10 @@ impl Window {
     }
   }
 
-  fn wait(&self) {
-    let calls = self.frames.calls;
-    crate::platform::run_after(crate::platform::QUIET, move || events().release(calls));
-  }
-
   pub fn release(&self, scene: &Scene) {
-    if self.quiet.replace(Some(false)) == Some(true) {
-      return self.wait();
+    if !self.quiet.release(self.frames.calls) {
+      return;
     }
-    self.quiet.set(None);
     if let Ok(mut drawing) = self.drawing.try_borrow_mut()
       && let Some(renderer) = drawing.as_mut()
     {

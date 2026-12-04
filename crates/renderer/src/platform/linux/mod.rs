@@ -4,8 +4,8 @@ mod video;
 mod wayland;
 mod x11;
 
-use super::post;
 use super::threads::{self, Task};
+use super::{Quiet, post};
 use crate::{Cursor, Event, Pixels, Point, Rect, Scene, Size, WindowChange, WindowOptions};
 use crate::{
   WindowState,
@@ -486,7 +486,7 @@ impl Platform {
       renderer: RefCell::new(Some(renderer)),
       control,
       calls,
-      quiet: Cell::default(),
+      quiet: Quiet::default(),
       initial: (size, scale),
     })
   }
@@ -499,7 +499,7 @@ pub(crate) struct Window {
   control: WindowControl,
   calls: Callbacks,
   // `None` without a timer, else whether a frame came since the timer started.
-  quiet: Cell<Option<bool>>,
+  quiet: Quiet,
 }
 
 // The control's calls work on the window too, as on macOS.
@@ -553,9 +553,7 @@ impl Window {
     _: Option<(Size<Pixels>, f32)>,
     capture: bool,
   ) -> (Capture, Vec<crate::Snapshot>) {
-    if self.quiet.replace(Some(true)).is_none() {
-      self.wait();
-    }
+    self.quiet.frame(self.calls);
     let mut snapshots = Vec::new();
     let drawable = self.control.query(|native| native.before_draw());
     let mut renderer = self.renderer.borrow_mut();
@@ -584,17 +582,10 @@ impl Window {
     (image, snapshots)
   }
 
-  fn wait(&self) {
-    let calls = self.calls;
-    threads::run_after(crate::platform::QUIET, move || events().release(calls));
-  }
-
   pub fn release(&self, scene: &Scene) {
-    // Frames came since the timer started, so the quiet second starts again.
-    if self.quiet.replace(Some(false)) == Some(true) {
-      return self.wait();
+    if !self.quiet.release(self.calls) {
+      return;
     }
-    self.quiet.set(None);
     // wgpu orders the writes to freed tiles after the frames that read them.
     self.atlas.release(scene.texels());
     if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
