@@ -681,19 +681,25 @@ mod tests {
       ))
     };
     let shared = image(1);
-    dom
-      .rasters
-      .backgrounds
-      .insert((first, 0), ("a".into(), shared.clone()));
-    dom
-      .rasters
-      .backgrounds
-      .insert((second, 0), ("a".into(), shared.clone()));
+    dom.rasters.backgrounds.insert(
+      (first, 0),
+      (
+        crate::render::raster::Inputs::new("a".into(), []),
+        shared.clone(),
+      ),
+    );
+    dom.rasters.backgrounds.insert(
+      (second, 0),
+      (
+        crate::render::raster::Inputs::new("a".into(), []),
+        shared.clone(),
+      ),
+    );
     dom.rasters.bitmaps.insert("a".into(), shared);
-    dom
-      .rasters
-      .backgrounds
-      .insert((second, 64), ("b".into(), image(2)));
+    dom.rasters.backgrounds.insert(
+      (second, 64),
+      (crate::render::raster::Inputs::new("b".into(), []), image(2)),
+    );
     // A tiled layer draws a raster of its own, and keeps its decoded source.
     let tile = image(3);
     dom.rasters.bitmaps.insert("t".into(), tile.clone());
@@ -738,7 +744,7 @@ mod tests {
       dom
         .rasters
         .masks
-        .insert((id, 0), (String::new(), Some(image)));
+        .insert((id, 0), (Default::default(), Some(image)));
     }
     let mut released = Vec::new();
     drop_hidden_images(
@@ -763,7 +769,7 @@ mod tests {
     let styles = dom.restyle(&mut doc, [800., 600.]);
     let html = (doc.nodes.iter().position(|node| node.tag == "html")).unwrap();
     let image = Arc::new(renderer::RenderImage::new(1, 1, vec![0; 4]));
-    (dom.rasters.backgrounds).insert((html, 0), (String::new(), image));
+    (dom.rasters.backgrounds).insert((html, 0), (Default::default(), image));
     let visible = vec![true; doc.nodes.len()];
     drop_hidden_images(&doc, &mut dom, &visible, &styles, |_| panic!("released"));
     assert!(dom.rasters.backgrounds.contains_key(&(html, 0)));

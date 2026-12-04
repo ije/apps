@@ -61,7 +61,41 @@ pub(crate) type SvgBoxes = (
 );
 
 // The mask of a box, 0, or of its `::before` or `::after`, 1 and 2: its inputs and its image.
-pub(crate) type Mask = (String, Option<Arc<renderer::RenderImage>>);
+pub(crate) type Mask = (Inputs, Option<Arc<renderer::RenderImage>>);
+
+// What made a raster, so a paint with the same inputs keeps it: the style values or the source, and the numbers of
+// the paint, which unused slots fill with 0.
+#[derive(Clone, Default, PartialEq, Hash)]
+pub(crate) struct Inputs {
+  pub(crate) text: Rc<str>,
+  bits: [u32; 24],
+}
+
+impl Inputs {
+  pub(crate) fn new(text: Rc<str>, numbers: impl IntoIterator<Item = f32>) -> Self {
+    let mut bits = [0; 24];
+    let mut numbers = numbers.into_iter();
+    for (slot, number) in bits.iter_mut().zip(&mut numbers) {
+      *slot = number.to_bits();
+    }
+    debug_assert!(numbers.next().is_none(), "too many raster inputs");
+    Self { text, bits }
+  }
+}
+
+// The size of a box and the units that its lengths resolve with.
+pub(crate) fn sized(
+  size: [f32; 2],
+  units: &crate::css::value::units::Lengths,
+) -> impl Iterator<Item = f32> {
+  let [font, root] =
+    [units.font, units.root].map(|font| [font.em, font.ch, font.ex, font.cap, font.ic, font.lh]);
+  (size.into_iter())
+    .chain(font)
+    .chain(root)
+    .chain(units.viewport)
+    .chain(units.container.unwrap_or([f32::NAN; 2]))
+}
 
 #[derive(Default)]
 pub struct Rasters {
@@ -71,12 +105,12 @@ pub struct Rasters {
   pub(in crate::render) svgs: rustc_hash::FxHashMap<usize, (Rc<str>, Arc<renderer::RenderImage>)>,
   pub(in crate::render) svg_cache:
     HashMap<Rc<str>, (svg::SvgGeometry, Vec<Arc<renderer::RenderImage>>)>,
-  pub(in crate::render) backgrounds: HashMap<(usize, usize), (String, Arc<renderer::RenderImage>)>,
+  pub(in crate::render) backgrounds: HashMap<(usize, usize), (Inputs, Arc<renderer::RenderImage>)>,
   pub(in crate::render) bitmaps: HashMap<String, Arc<renderer::RenderImage>>,
   // The decoded source of each background layer, kept while the layer keeps its raster, so `retire` keeps it.
   pub(in crate::render) layer_sources: HashMap<(usize, usize), Arc<renderer::RenderImage>>,
   // The ramps of gradients that new boxes can share, by their inputs.
-  pub(in crate::render) gradients: Vec<(String, Arc<renderer::RenderImage>, renderer::Gradient)>,
+  pub(in crate::render) gradients: Vec<(Inputs, Arc<renderer::RenderImage>, renderer::Gradient)>,
 }
 
 impl Rasters {
@@ -132,13 +166,13 @@ mod tests {
     let mut rasters = Rasters::default();
     rasters
       .backgrounds
-      .insert((1, 0), (String::new(), shared.clone()));
+      .insert((1, 0), (Inputs::default(), shared.clone()));
     rasters
       .backgrounds
-      .insert((1, 1), (String::new(), own.clone()));
+      .insert((1, 1), (Inputs::default(), own.clone()));
     rasters
       .backgrounds
-      .insert((2, 0), (String::new(), shared.clone()));
+      .insert((2, 0), (Inputs::default(), shared.clone()));
     drop(own);
     let mut retired = Vec::new();
     rasters.forget_all(&[1].into_iter().collect(), &mut retired);
