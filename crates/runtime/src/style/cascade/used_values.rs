@@ -123,7 +123,7 @@ impl NodePass<'_> {
     }
     if let Some(family) = context.and_then(|context| {
       context
-        .aliases
+        .aliases?
         .get(style.get(Prop::FONT_FAMILY)?.trim_matches(['\'', '"']))
     }) {
       style.insert(Prop::FONT_FAMILY, family.as_str());

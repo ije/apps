@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 pub(crate) struct NodePass<'a> {
   pub(crate) doc: &'a Document,
-  pub(crate) context: Option<&'a StyleContext>,
+  pub(crate) context: Option<&'a StyleContext<'a>>,
   pub(crate) walk: &'a TreeWalk,
   pub(crate) scopes: &'a [usize],
   pub(crate) shadows: &'a Shadows,

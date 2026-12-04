@@ -311,7 +311,7 @@ pub(crate) struct ComputedStyles {
   // The `::before` and `::after` pairs of an animation frame, from `swap_frame()` until it is called again.
   frame_pseudos: FxHashMap<usize, Rc<[Style; 2]>>,
   pub user_select: Chunked<(UserSelect, usize)>,
-  pub children: FxHashMap<usize, Vec<usize>>,
+  pub children: Rc<FxHashMap<usize, Vec<usize>>>,
   pub list_items: Rc<FxHashMap<usize, i64>>,
   pub registry: Rc<Registry>,
   pub authored: FxHashMap<usize, Rc<Style>>,

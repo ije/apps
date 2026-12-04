@@ -311,13 +311,13 @@ impl StyleCache {
 }
 
 #[derive(Default)]
-pub(crate) struct StyleContext {
+pub(crate) struct StyleContext<'a> {
   pub shadows: Rc<Shadows>,
   pub top_layer: Vec<usize>,
   pub animated: HashMap<usize, Style>,
   pub theme: u32,
   pub scale: f32,
-  pub aliases: HashMap<String, String>,
+  pub aliases: Option<&'a HashMap<String, String>>,
   pub inserted: Vec<(Rc<Stylesheet>, bool)>,
   pub previous: Option<Rc<ComputedStyles>>,
 }
@@ -350,13 +350,15 @@ fn choose<'a>(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&'a StyleContext>,
+  context: Option<&'a StyleContext<'_>>,
 ) -> Chosen<'a> {
   let native_theme = context.map_or(0, |context| context.theme);
   if let Some(text) = text_system {
     font_names(
       text,
-      context.map_or(&HashMap::new(), |context| &context.aliases),
+      context
+        .and_then(|context| context.aliases)
+        .unwrap_or(&HashMap::new()),
     );
   }
   let blank = || Collect::new(width, height, native_theme);
@@ -503,7 +505,7 @@ pub(crate) fn prepare_scopes(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
+  context: Option<&StyleContext<'_>>,
 ) {
   if !choose(doc, width, height, text_system, cache, style_cache, context).fast {
     style_cache.full = true;
@@ -517,7 +519,7 @@ pub(crate) fn compute_styles(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
+  context: Option<&StyleContext<'_>>,
 ) -> ComputedStyles {
   let mut out = ComputedStyles::default();
   let native_theme = context.map_or(0, |context| context.theme);
@@ -855,7 +857,7 @@ fn check_incremental(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
+  context: Option<&StyleContext<'_>>,
   out: &ComputedStyles,
 ) {
   style_cache.incremental += 1;
