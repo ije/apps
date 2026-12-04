@@ -1,6 +1,6 @@
 use crate::gpu::atlas::{self, PageKind, PageList, PageStore, Tile};
 use crate::gpu::frame::{Command, Mask, Pool, RenderFrame, Target};
-use crate::gpu::scene::Scene;
+use crate::gpu::scene::{Scene, shift_copies};
 use crate::gpu::{ATTRIBUTES, Blur, Composite, Globals, Instance, Plain, bytes};
 use crate::{Rect, Size};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -616,29 +616,10 @@ impl Renderer {
     let mut prelude = Prelude::new();
     if !damage.is_empty() {
       let whole = [0, 0, size[0] as i32, size[1] as i32];
-      match scene.shift {
-        Some(([x, y, width, height], by)) if width > by[0].abs() && height > by[1].abs() => {
-          let area = [
-            x + (-by[0]).max(0),
-            y + (-by[1]).max(0),
-            width - by[0].abs(),
-            height - by[1].abs(),
-          ];
-          let [x, y, width, height] = area;
-          let [right, bottom] = [whole[2], whole[3]];
-          for part in [
-            [0, 0, right, y],
-            [0, y + height, right, bottom - y - height],
-            [0, y, x, height],
-            [x + width, y, right - x - width, height],
-          ] {
-            if part[2] > 0 && part[3] > 0 {
-              prelude.push(([0, 0], part));
-            }
-          }
-          prelude.push((by, area));
-        }
-        _ => prelude.push(([0, 0], whole)),
+      let copies = (scene.shift).and_then(|shift| shift_copies(shift, [whole[2], whole[3]]));
+      match copies {
+        Some(copies) => prelude.extend(copies),
+        None => prelude.push(([0, 0], whole)),
       }
     }
     // The copies to and from the last frame need a surface that allows them.

@@ -5,7 +5,7 @@ use crate::{
   Color, Rect, Size,
   gpu::atlas::{self, PageKind, PageList, PageStore, Tile},
   gpu::frame::{Command, FrameHistory, Mask, Pool, RenderFrame, Target},
-  gpu::scene::Scene,
+  gpu::scene::{Scene, shift_copies},
   gpu::{ATTRIBUTES, Globals, Instance, bytes},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -887,15 +887,7 @@ impl Renderer {
       && let Some((last, shift)) = last
     {
       let whole = [0, 0, window[0] as i32, window[1] as i32];
-      let moved = shift.map(|([x, y, width, height], by)| {
-        let area = [
-          x + (-by[0]).max(0),
-          y + (-by[1]).max(0),
-          width - by[0].abs(),
-          height - by[1].abs(),
-        ];
-        (by, area)
-      });
+      let moved = shift.and_then(|shift| shift_copies(shift, [whole[2], whole[3]]));
       let source = match ptr::eq(last, drawable) {
         false => last,
         // The last drawable can't read itself, so its pixels move through a copy.
@@ -916,24 +908,9 @@ impl Renderer {
         true => drawable,
       };
       match moved {
-        Some((by, area)) if area[2] > 0 && area[3] > 0 => {
-          // Only the parts of the window outside the moved area copy in place.
-          let [x, y, width, height] = area;
-          let [right, bottom] = [whole[2], whole[3]];
-          for part in [
-            [0, 0, right, y],
-            [0, y + height, right, bottom - y - height],
-            [0, y, x, height],
-            [x + width, y, right - x - width, height],
-          ] {
-            if part[2] > 0 && part[3] > 0 && !ptr::eq(source, drawable) {
-              prelude.push((source, [0, 0], part));
-            }
-          }
-          prelude.push((source, by, area));
-        }
-        _ if !ptr::eq(source, drawable) => prelude.push((source, [0, 0], whole)),
-        _ => {}
+        Some(copies) => prelude.extend(copies.map(|(by, area)| (source, by, area))),
+        None if !ptr::eq(source, drawable) => prelude.push((source, [0, 0], whole)),
+        None => {}
       }
     }
     // The sRGB copy draws first, so layers keep the pixels of the window.
