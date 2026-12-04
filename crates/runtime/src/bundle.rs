@@ -755,6 +755,7 @@ pub(crate) mod map {
 
 #[cfg(test)]
 mod tests {
+  #[cfg(unix)]
   #[test]
   fn file_reads_take_only_regular_files_and_no_last_link() {
     let directory = tempfile::tempdir().unwrap();

@@ -1320,6 +1320,7 @@ fn script_links_load_bundled_sheets_and_drop_them_when_removed() {
   );
 }
 
+#[cfg(unix)]
 #[test]
 fn local_pages_link_only_regular_files_in_their_folder() {
   let directory = tempfile::tempdir().unwrap();

@@ -193,8 +193,10 @@ fn finalization_registry_callbacks_run_after_gc_and_wake_the_thread_once() {
     JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap(),
     page().0,
   ] {
-    engine.eval("globalThis.released=0;globalThis.registry=new FinalizationRegistry(()=>released++);(()=>{for(let i=0;i<10000;i++)registry.register({},i)})()", "test").unwrap();
+    // The objects stay alive until the GC below, so an earlier automatic GC can't release them.
+    engine.eval("globalThis.released=0;globalThis.registry=new FinalizationRegistry(()=>released++);globalThis.held=[];(()=>{for(let i=0;i<10000;i++){const item={};held.push(item);registry.register(item,i)}})()", "test").unwrap();
     engine.tick().unwrap();
+    engine.eval("held=null", "test").unwrap();
     wakes.store(0, std::sync::atomic::Ordering::Relaxed);
     engine.collect_garbage();
     assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
