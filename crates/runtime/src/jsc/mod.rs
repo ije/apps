@@ -953,8 +953,10 @@ pub fn library_identity(path: &Path) -> Option<[u8; 16]> {
     .take(1 << 16)
     .read_to_end(&mut head)
     .ok()?;
+  #[cfg(any(target_os = "macos", target_os = "linux"))]
   let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
-  let id = |at: usize| head.get(at..at + 16)?.try_into().ok();
+  #[cfg(any(target_os = "macos", target_os = "linux"))]
+  let id = |at: usize| -> Option<[u8; 16]> { head.get(at..at + 16)?.try_into().ok() };
   #[cfg(target_os = "macos")]
   if word(0)? == 0xfeed_facf {
     let mut at = 32;

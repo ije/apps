@@ -1711,7 +1711,8 @@ mod tests {
       surfaces,
     };
     let media = unsafe { apps_media_new((&raw const host).cast()) };
-    let data: Vec<u8> = (0..4000).flat_map(|_| 16384i16.to_le_bytes()).collect();
+    // One second fills the ring at any output rate, also 8 kHz mono without an output.
+    let data: Vec<u8> = (0..8000).flat_map(|_| 16384i16.to_le_bytes()).collect();
     let mut bytes =
       b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data"
         .to_vec();

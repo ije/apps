@@ -329,9 +329,10 @@ fn a_bundle_on_its_own_descriptor_leaves_stdin_to_the_app() {
 #[cfg(unix)]
 #[test]
 fn a_bundle_update_on_another_base_stops_the_app_for_a_restart() {
-  let code = "setTimeout(() => {}, 5000);";
+  // `--check` waits for top-level await, not for timers, so the reload thread reads the update first.
+  let code = "await new Promise(resolve => setTimeout(resolve, 10000));";
   let definition = serde_json::json!({
-      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false
+      "id":0,"code":code,"imports":[],"exports":[],"stars":[],"commonjs":false,"async":2
   });
   let bundle = apps_runtime::bundle::Bundle {
     files: bbtree::unsync::BBTreeMap::from([
