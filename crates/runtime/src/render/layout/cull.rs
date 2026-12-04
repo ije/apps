@@ -18,6 +18,7 @@ pub(crate) const TRANSFORMED: u32 = 2048;
 // A `::before` or `::after` of the node animates only its opacity, so frames patch its layer.
 pub(crate) const COMPOSITED_PSEUDO: u32 = 4096;
 pub(crate) const ANIMATED: u32 = 8192;
+// The box, or a box in it, reads boxes outside it at build without a record of the read.
 pub(crate) const READS_LAST_FRAME: u32 = 16384;
 pub(crate) const READS_HEIGHT: u32 = 32768;
 // The box has `content-visibility: hidden` or `auto`, and can skip its contents.
@@ -36,6 +37,9 @@ pub(crate) const CONFINES: u32 = 524288;
 pub(crate) const READS_BLOCK: u32 = 1048576;
 // The box, or a box in it, has percent padding or side margins, which the build resolves in pixels outside a grid area.
 pub(crate) const READS_EDGES: u32 = 2097152;
+// Like `READS_LAST_FRAME`, but the reads stay in the parent of the box, or in its table: list items, table parts,
+// `details` and `fieldset` with their `summary` and `legend`. Such a box builds again only when its context changed.
+pub(crate) const READS_AROUND: u32 = 4194304;
 
 // The revision of the box that its place holds for.
 pub(crate) fn revision(info: Info) -> u64 {
@@ -330,9 +334,31 @@ pub(crate) struct Info {
   pub(crate) flags: u32,
 }
 
+// Whether a box reads its parent or its table at build, as `READS_AROUND` says.
+pub(crate) fn reads_around(tag: &str, display: Display, role: u16) -> bool {
+  matches!(display, Display::ListItem | Display::InlineTable)
+    || display.is_table()
+    || matches!(
+      tag,
+      "fieldset"
+        | "legend"
+        | "details"
+        | "summary"
+        | "li"
+        | "table"
+        | "caption"
+        | "colgroup"
+        | "col"
+    )
+    || crate::style::table_box(role)
+    || role == crate::style::CAPTION
+}
+
 #[derive(Default)]
 pub(crate) struct Cull {
   pub(crate) info: Vec<Info>,
+  // The nodes of the last change pass that changed, with their ancestors, or `None` when any node can have changed.
+  pub(crate) touched: Option<Vec<usize>>,
   pub(crate) placed: Vec<(u64, [f32; 2], [f32; 4])>,
   pub(crate) widths: rustc_hash::FxHashMap<usize, [f32; 2]>,
   pub(crate) enabled: bool,
@@ -660,30 +686,32 @@ pub(crate) fn flags(
     ]
     .into_iter()
     .any(|name| style.get(name).is_some_and(|value| value.contains('%')));
-  let framed = !matches!(
-    display,
-    Display::Block
-      | Display::Inline
-      | Display::InlineBlock
-      | Display::Flex
-      | Display::InlineFlex
-      | Display::Grid
-      | Display::InlineGrid
-      | Display::FlowRoot
-      | Display::Contents
-      | Display::None
-  ) || [
-    Prop::FILTER,
-    Prop::WEBKIT_FILTER,
-    Prop::CLIP_PATH,
-    Prop::WEBKIT_CLIP_PATH,
-    Prop::MASK_IMAGE,
-    Prop::WEBKIT_MASK_IMAGE,
-    Prop::BACKDROP_FILTER,
-    Prop::WEBKIT_BACKDROP_FILTER,
-  ]
-  .into_iter()
-  .any(|prop| style.get(prop).is_some_and(|value| value.contains("url(")))
+  let framed = !reads_around("", display, 0)
+    && !matches!(
+      display,
+      Display::Block
+        | Display::Inline
+        | Display::InlineBlock
+        | Display::Flex
+        | Display::InlineFlex
+        | Display::Grid
+        | Display::InlineGrid
+        | Display::FlowRoot
+        | Display::Contents
+        | Display::None
+    )
+    || [
+      Prop::FILTER,
+      Prop::WEBKIT_FILTER,
+      Prop::CLIP_PATH,
+      Prop::WEBKIT_CLIP_PATH,
+      Prop::MASK_IMAGE,
+      Prop::WEBKIT_MASK_IMAGE,
+      Prop::BACKDROP_FILTER,
+      Prop::WEBKIT_BACKDROP_FILTER,
+    ]
+    .into_iter()
+    .any(|prop| style.get(prop).is_some_and(|value| value.contains("url(")))
     || crate::style::COUNTERS
       .into_iter()
       .any(|prop| style.get(prop).is_some_and(|value| value != "none"))
@@ -1129,10 +1157,14 @@ mod tests {
       ("k", false),
       ("l", false),
       ("m", false),
-      ("v", true),
+      ("v", false),
     ] {
       assert_eq!(flags(name) & READS_LAST_FRAME != 0, framed, "{name}");
     }
+    // A list item reads only its list, so it builds again only when the list changed.
+    assert!(reads_around("li", Display::ListItem, 0));
+    assert!(reads_around("div", Display::TableCell, 0));
+    assert!(!reads_around("q", Display::Inline, 0));
   }
 
   #[test]

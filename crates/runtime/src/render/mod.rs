@@ -91,6 +91,10 @@ pub(crate) struct ViewState {
   // How each absolutely positioned box was last built, to build it again in place.
   outs: RefCell<rustc_hash::FxHashMap<usize, element::kept::Patch>>,
   epoch: Cell<(u64, bool)>,
+  // The number of the last build, and of the last build after which any node could have changed.
+  pass: Cell<(u64, u64)>,
+  // The number of the last build after which each node, or a node in it, changed.
+  touched: RefCell<Vec<u64>>,
   reads: RefCell<Vec<element::kept::Read>>,
   kept_frame: RefCell<([f32; 4], Vec<usize>)>,
   mismatched: RefCell<[Mismatches; 2]>,
@@ -313,6 +317,8 @@ impl ViewState {
       patches: RefCell::default(),
       outs: RefCell::default(),
       epoch: Cell::default(),
+      pass: Cell::default(),
+      touched: RefCell::default(),
       reads: RefCell::default(),
       #[cfg(target_os = "macos")]
       canvas: Cell::default(),

@@ -253,23 +253,14 @@ pub(super) fn detect(
       Some(old) if !restyled => (old.flags, old.marks),
       _ => {
         let flags = own_flags(&node.tag, style, id);
-        // List every tag with unrecorded sibling, row, counter or quote dependencies.
-        let framed = matches!(
-          node.tag.as_str(),
-          "fieldset"
-            | "legend"
-            | "details"
-            | "summary"
-            | "dialog"
-            | "li"
-            | "table"
-            | "caption"
-            | "colgroup"
-            | "col"
-            | "q"
-            | "slot"
-        ) || style::table_box(style::role(styles, id))
-          || style::role(styles, id) == style::CAPTION;
+        // List every tag with unrecorded sibling, row, counter or quote dependencies. Those that read only
+        // their parent or their table read around them.
+        let framed = matches!(node.tag.as_str(), "dialog" | "q" | "slot");
+        let around = cull::reads_around(
+          &node.tag,
+          style.display().unwrap_or(Display::Inline),
+          style::role(styles, id),
+        );
         // Pseudo-elements with counters or quotes, heights, percent edges or viewport units.
         let generated = pseudos.map_or(0, |pair| {
           *(pseudo_marks.entry(Rc::as_ptr(pair))).or_insert_with(|| {
@@ -335,6 +326,7 @@ pub(super) fn detect(
           flags,
           (generated & (cull::READS_LAST_FRAME | cull::READS_VIEWPORT))
             | (u32::from(framed) * cull::READS_LAST_FRAME)
+            | (u32::from(around) * cull::READS_AROUND)
             | (u32::from(heighted) * cull::READS_HEIGHT)
             | (u32::from(blocked) * cull::READS_BLOCK)
             | (u32::from(turned) * cull::READS_VIEWPORT),
@@ -464,7 +456,7 @@ pub(super) fn detect(
           id,
         )
         .is_ok();
-    framed |= repainted && (flags | marks) & cull::READS_LAST_FRAME != 0;
+    framed |= repainted && (flags | marks) & (cull::READS_LAST_FRAME | cull::READS_AROUND) != 0;
     let mut relisted = false;
     if own && !repainted || old.is_some_and(|old| old.out != out || old.kids != kids) {
       relisted = old.is_none_or(|old| old.list != list);
@@ -529,6 +521,7 @@ pub(super) fn detect(
               | cull::CONFINES
               | cull::READS_VIEWPORT
               | cull::READS_LAST_FRAME
+              | cull::READS_AROUND
               | cull::READS_HEIGHT
               | cull::READS_BLOCK
               | cull::READS_EDGES)
@@ -536,6 +529,8 @@ pub(super) fn detect(
     };
   }
   dom.layout.cull.walk = walk;
+  // A partial pass marks the changed nodes with their ancestors. A full pass can change any node.
+  dom.layout.cull.touched = partial.then(|| list.clone());
   for id in list {
     marked[id] = false;
   }

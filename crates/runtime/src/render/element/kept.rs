@@ -118,6 +118,8 @@ pub(crate) struct Kept {
   pub(crate) reads: Box<[Read]>,
   pub(super) ancestors: super::Path,
   pub(super) epoch: std::cell::Cell<u64>,
+  // The last build that built or kept the box.
+  pub(super) pass: std::cell::Cell<u64>,
   // The call drops what the style doesn't read, but a build in place needs it: a stretched image takes its width
   // from the height. Then the container size.
   pub(super) containing: std::cell::Cell<[[f32; 2]; 2]>,

@@ -426,6 +426,16 @@ impl ViewState {
       dom.layout.cull.since = super::LAYOUT_REVISION.load(std::sync::atomic::Ordering::Relaxed);
     }
     let (changed, sources, framed) = if unchanged {
+      let parents = &dom.layout.cull.parents;
+      let mut touched = Vec::new();
+      for &(mut id, _) in paint.iter() {
+        touched.push(id);
+        while let Some(&parent) = parents.get(id).filter(|&&parent| parent != u32::MAX) {
+          id = parent as usize;
+          touched.push(id);
+        }
+      }
+      dom.layout.cull.touched = Some(touched);
       dom
         .layout
         .cull
@@ -456,7 +466,9 @@ impl ViewState {
             .layout_nodes
             .get(id)
             .and_then(Option::as_ref)
-            .is_some_and(|node| (node.flags | node.marks) & cull::READS_LAST_FRAME == 0)
+            .is_some_and(|node| {
+              (node.flags | node.marks) & (cull::READS_LAST_FRAME | cull::READS_AROUND) == 0
+            })
         });
     self.composited_transforms.borrow_mut().clear();
     self
@@ -568,6 +580,12 @@ impl ViewState {
     let anchored = styles.anchors.is_some() || !dom.layout.anchors.boxes.is_empty();
     let measured = RefCell::new(std::mem::take(&mut dom.layout.measurements));
     let walk = dom.styles.walk.snapshot();
+    let touched = dom
+      .layout
+      .cull
+      .touched
+      .take()
+      .filter(|_| !relaid && !flipped && !dom.layout.container_pass);
     drop(store);
     if !warnings.is_empty() {
       self.runtime.lint(warnings);
@@ -611,6 +629,7 @@ impl ViewState {
       settled: false,
       reads: &reads,
       epoch: 0,
+      pass: 0,
       #[cfg(debug_assertions)]
       prints: &RefCell::default(),
       #[cfg(debug_assertions)]
@@ -650,6 +669,20 @@ impl ViewState {
       build.resized = kept.0[..2] != frame[..2];
       build.settled =
         (settled && !self.reflowing.get() || quiet) && !build.resized && !window.redrawing();
+      let (pass, mut full) = self.pass.get();
+      build.pass = pass + 1;
+      let touched = touched.filter(|_| !build.resized && !window.redrawing());
+      let mut marks = self.touched.borrow_mut();
+      marks.resize(doc.nodes.len(), 0);
+      match touched {
+        Some(touched) => (touched.into_iter()).for_each(|id| {
+          if let Some(mark) = marks.get_mut(id) {
+            *mark = build.pass;
+          }
+        }),
+        None => full = build.pass,
+      }
+      self.pass.set((build.pass, full));
       kept.0 = frame;
     }
     #[cfg(debug_assertions)]

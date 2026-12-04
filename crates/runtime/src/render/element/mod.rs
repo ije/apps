@@ -97,6 +97,7 @@ pub(crate) struct Build<'a> {
   pub(super) settled: bool,
   pub(super) reads: &'a RefCell<Vec<Read>>,
   pub(super) epoch: u64,
+  pub(super) pass: u64,
   #[cfg(debug_assertions)]
   pub(super) prints: &'a RefCell<Vec<(renderer::NodeKey, u64)>>,
   #[cfg(debug_assertions)]
@@ -221,6 +222,25 @@ pub(crate) fn element(
     let Some(record) = kept.get(&id) else {
       break 'keep None;
     };
+    // A box that reads around it builds again when its table, or else its parent, changed since its last build. A
+    // box with such boxes in it reads only inside itself.
+    if info.flags & cull::READS_AROUND != 0 {
+      let role = crate::style::role(build.styles, id);
+      let display = build.styles.values[id]
+        .display()
+        .unwrap_or(crate::css::properties::Display::Inline);
+      let context = match cull::reads_around(&build.doc.nodes[id].tag, display, role) {
+        true => (build.ancestors.iter())
+          .find(|&at| crate::style::table_box(crate::style::role(build.styles, at)))
+          .or(build.ancestors.last())
+          .unwrap_or(id),
+        false => id,
+      };
+      let touched = build.view.touched.borrow().get(context).copied();
+      if touched.is_none_or(|touched| touched.max(build.view.pass.get().1) > record.pass.get()) {
+        break 'keep None;
+      }
+    }
     // A float is never culled, so it stays kept far from the view, and so is an item of a grid of the renderer.
     if record.culled == [false; 2]
       && !build.grid_parent
@@ -280,6 +300,7 @@ pub(crate) fn element(
       break 'keep None;
     }
     record.epoch.set(build.epoch);
+    record.pass.set(build.pass);
     record.containing.set([containing, container]);
     build.note_spacers(record.culled);
     build
@@ -411,6 +432,7 @@ pub(crate) fn element(
             reads,
             ancestors: build.ancestors.clone(),
             epoch: build.epoch.into(),
+            pass: build.pass.into(),
             containing: [containing, container].into(),
             culled: [0, 1].map(|i| build.culls.get()[i] != culls[i]),
             key,
