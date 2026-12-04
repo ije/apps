@@ -154,7 +154,7 @@ extern constinit const AOT::ModuleHost appsAOTModuleHost {
 // Match build-jsc.sh's bun_revision: Bun's IR and built-in table must match this compiler.
 extern "C" JS_EXPORT const char* JSGetAOTCompilerRevision()
 {
-    return "2e321d89067f623e648fb933daed375dc9e68bca";
+    return "6ad8f6a10cc58c42c6908b91e72b9e5a0aef5ea2";
 }
 
 extern "C" JS_EXPORT bool JSCompileAOT(const uint8_t* bytes, size_t size, const char* path, uint32_t* entries, size_t count, size_t* layout, char* error, size_t capacity)

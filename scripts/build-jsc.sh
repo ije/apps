@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-revision=32300d4d274b67f5cd3b3f109da0f0589aff742f
-bun_revision=2e321d89067f623e648fb933daed375dc9e68bca
+revision=21a350edab3cbc4a789d6515e14213a408af6868
+bun_revision=6ad8f6a10cc58c42c6908b91e72b9e5a0aef5ea2
 
 aot=0
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -136,6 +136,7 @@ options=(
   -DENABLE_TOOLS=OFF
   -DENABLE_API_TESTS=OFF
   -DENABLE_BACK_FORWARD_LIST_SWIFT=OFF
+  -DENABLE_IPC_TESTING_SWIFT=OFF
   -DENABLE_WEBGPU=OFF
   -DENABLE_WEBGPU_SWIFT=OFF
   '-DCMAKE_INSTALL_RPATH=$ORIGIN'

@@ -378,7 +378,7 @@ index f96eb07c459..023862c184b 100644
      auto typeCounts = vm.heap.objectTypeCounts();
      JSObject* objectTypeCounts = constructEmptyObject(globalObject);
 diff --git a/Source/JavaScriptCore/API/JSContextRef.cpp b/Source/JavaScriptCore/API/JSContextRef.cpp
-index b8e3b261..2bc91f4d 100644
+index b8e3b2619e2..3f9bf6f3546 100644
 --- a/Source/JavaScriptCore/API/JSContextRef.cpp
 +++ b/Source/JavaScriptCore/API/JSContextRef.cpp
 @@ -29,6 +29,8 @@
@@ -551,7 +551,7 @@ index b8e3b261..2bc91f4d 100644
 +
 +    void sendMessageToFrontend(const String& message) final
 +    {
-+        auto utf8 = message.utf8();
++        auto utf8 = makeUTF8CString(message);
 +        m_callback(m_data, reinterpret_cast<const char*>(utf8.data()), utf8.length());
 +    }
 +
@@ -610,7 +610,7 @@ index b8e3b261..2bc91f4d 100644
      JSObject* object = toJS(function);
      if (!object->isCallable()) {
 diff --git a/Source/JavaScriptCore/API/JSContextRefPrivate.h b/Source/JavaScriptCore/API/JSContextRefPrivate.h
-index c009bb5a..97722d92 100644
+index c009bb5a2e5..97722d928c4 100644
 --- a/Source/JavaScriptCore/API/JSContextRefPrivate.h
 +++ b/Source/JavaScriptCore/API/JSContextRefPrivate.h
 @@ -69,6 +69,156 @@ JS_EXPORT JSStringRef JSContextCreateBacktrace(JSContextRef ctx, unsigned maxSta
@@ -1034,7 +1034,7 @@ index fb7313c3685..a801e0a3598 100644
 +    delete static_cast<TakenContents*>(contents);
 +}
 diff --git a/Source/JavaScriptCore/API/JSValueRef.cpp b/Source/JavaScriptCore/API/JSValueRef.cpp
-index cad1902955b..8cf9d0efda3 100644
+index fdd0348f58b..7975f953d11 100644
 --- a/Source/JavaScriptCore/API/JSValueRef.cpp
 +++ b/Source/JavaScriptCore/API/JSValueRef.cpp
 @@ -25,6 +25,7 @@
@@ -1053,7 +1053,7 @@ index cad1902955b..8cf9d0efda3 100644
  #include <wtf/text/WTFString.h>
  
  #if PLATFORM(MAC)
-@@ -817,4 +819,81 @@ void JSValueUnprotect(JSContextRef ctx, JSValueRef value)
+@@ -816,4 +818,81 @@ void JSValueUnprotect(JSContextRef ctx, JSValueRef value)
  
      JSValue jsValue = toJSForGC(globalObject, value);
      gcUnprotect(jsValue);
@@ -1138,10 +1138,10 @@ index cad1902955b..8cf9d0efda3 100644
 +    return simdutf::convert_utf16le_to_utf8(static_cast<const char16_t*>(characters), length, output);
 +}
 diff --git a/Source/JavaScriptCore/CMakeLists.txt b/Source/JavaScriptCore/CMakeLists.txt
-index 7b18917e1c5..06f78246ce0 100644
+index cd84122fa37..6b54c5cf028 100644
 --- a/Source/JavaScriptCore/CMakeLists.txt
 +++ b/Source/JavaScriptCore/CMakeLists.txt
-@@ -2119,6 +2119,15 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
+@@ -2157,6 +2157,15 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
      parser/ModuleAnalyzer.h
  )
  include(aot/AOT.cmake)
@@ -1157,7 +1157,7 @@ index 7b18917e1c5..06f78246ce0 100644
  
  if(USE_INSPECTOR_SOCKET_SERVER)
      list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
-@@ -2356,7 +2365,7 @@ endif ()
+@@ -2402,7 +2411,7 @@ endif ()
  # CombinedDomains.json will be generated in both projects.
  # However, for static JSC builds, we cannot have this dependency as it creates
  # a cycle - instead, we ensure headers are copied by adding them to the default target.
@@ -1180,7 +1180,7 @@ index b493f6763b4..d1990400485 100644
  endif ()
  
 diff --git a/Source/JavaScriptCore/aot/image/AOTFaultTable.cpp b/Source/JavaScriptCore/aot/image/AOTFaultTable.cpp
-index 144c5f77..df0426e0 100644
+index 144c5f77de0..df0426e05c3 100644
 --- a/Source/JavaScriptCore/aot/image/AOTFaultTable.cpp
 +++ b/Source/JavaScriptCore/aot/image/AOTFaultTable.cpp
 @@ -51,7 +51,7 @@
@@ -1228,10 +1228,10 @@ index 9d629a7b3ac..2a363fc2965 100644
          uint64_t location = locations[text];
          result.quoted.append({ static_cast<uint32_t>(location >> 32), static_cast<uint32_t>(location), quoted.start, quoted.end });
 diff --git a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
-index f949a45aaec..36257d785fe 100644
+index fe0795999e1..9818dfdc5b3 100644
 --- a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
 +++ b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
-@@ -27,7 +27,7 @@
+@@ -29,7 +29,7 @@
  #include <signal.h>
  #include <sys/mman.h>
  #if OS(DARWIN)
@@ -1240,7 +1240,8 @@ index f949a45aaec..36257d785fe 100644
  #include <mach-o/loader.h>
  #include <mach/mach.h>
  #include <mach/mach_vm.h>
-@@ -307,9 +307,17 @@ const LoadedObject& loadedExecutable()
+@@ -373,12 +373,20 @@ const LoadedObject& loadedExecutable()
+ 
  static std::optional<SegmentOfExecutable> findSegmentOfExecutable(const uint8_t* address)
  {
 -    const LoadedObject& executable = loadedExecutable();
@@ -1262,7 +1263,9 @@ index f949a45aaec..36257d785fe 100644
 +    uint64_t offsetInSegment = reinterpret_cast<uintptr_t>(address) - (executable->loadBias + segment->p_vaddr);
 +    return SegmentOfExecutable { segment->p_filesz - offsetInSegment, !!(segment->p_flags & PF_W), !!(segment->p_flags & PF_X), static_cast<int64_t>(segment->p_offset + offsetInSegment), !executable->loadBias };
  }
-@@ -320,7 +355,10 @@ static constexpr bool dataHasSegmentsOfItsOwn = false;
+ 
+ #elif OS(DARWIN)
+@@ -387,7 +395,10 @@ static constexpr bool dataHasSegmentsOfItsOwn = false;
  
  static std::optional<SegmentOfExecutable> findSegmentOfExecutable(const uint8_t* address)
  {
@@ -1274,8 +1277,7 @@ index f949a45aaec..36257d785fe 100644
      if (!executable || executable->magic != MH_MAGIC_64)
          return std::nullopt;
      auto findSegment = [&](auto&& isWanted) -> const segment_command_64* {
-@@ -394,5 +402,39 @@ static int openExecutableAt(std::span<const uint8_t> bytes, int64_t offsetInFile)
-         return pread(descriptor, header.data(), header.size(), offsetInFile) == static_cast<ssize_t>(header.size()) && !memcmp(header.data(), bytes.data(), header.size());
+@@ -462,6 +473,40 @@ static int openExecutableAt(std::span<const uint8_t> bytes, int64_t offsetInFile
      });
  }
  
@@ -1314,7 +1316,10 @@ index f949a45aaec..36257d785fe 100644
 +#endif
 +
  int openExecutableContaining(const Image& image)
-@@ -639,5 +674,10 @@ Wire::ImageVerdict useImage(std::span<const uint8_t> bytes, std::optional<ImageFile> file, const std::array<uint8_t, 16>& identity)
+ {
+     const std::optional<Image::PlaceInExecutable>& place = image.placeInExecutable();
+@@ -705,7 +750,12 @@ Wire::ImageVerdict useImage(std::span<const uint8_t> bytes, std::optional<ImageF
+     std::optional<Image::PositionInFile> positionInFile;
  #if OS(LINUX) || OS(FREEBSD)
      if (std::optional<SegmentOfExecutable> segment = file ? std::nullopt : findSegmentOfExecutable(bytes.data())) {
 -        if (int descriptor = openExecutableAt(bytes, segment->offsetInFile); descriptor >= 0)
@@ -1326,8 +1331,9 @@ index f949a45aaec..36257d785fe 100644
 +        if (descriptor >= 0)
              positionInFile = Image::PositionInFile { descriptor, segment->offsetInFile };
      }
+     auto closeExecutable = makeScopeExit([&] {
 diff --git a/Source/JavaScriptCore/aot/runtime/AOTBuiltinCells.cpp b/Source/JavaScriptCore/aot/runtime/AOTBuiltinCells.cpp
-index 6b72f859352..b74c3bb6f46 100644
+index 3849bbe5a2d..577f0cc3f4c 100644
 --- a/Source/JavaScriptCore/aot/runtime/AOTBuiltinCells.cpp
 +++ b/Source/JavaScriptCore/aot/runtime/AOTBuiltinCells.cpp
 @@ -370,10 +370,7 @@ static JSFunction* makeFunctionOfMissingHost(JSGlobalObject* realm, const Builti
@@ -1343,7 +1349,7 @@ index 6b72f859352..b74c3bb6f46 100644
      VM& vm = realm->vm();
      return JSFunction::create(vm, realm, 0, table.identifierOf(vm, table.at(key.builtin()).name).string(), exitForFunctionOfMissingHost, ImplementationVisibility::Public);
 diff --git a/Source/JavaScriptCore/aot/runtime/AOTModuleInstances.cpp b/Source/JavaScriptCore/aot/runtime/AOTModuleInstances.cpp
-index 7d306887dd3..3fe5d456b47 100644
+index fbe30e9a98b..a961b1cd9d2 100644
 --- a/Source/JavaScriptCore/aot/runtime/AOTModuleInstances.cpp
 +++ b/Source/JavaScriptCore/aot/runtime/AOTModuleInstances.cpp
 @@ -874,7 +874,7 @@ auto Modules::findMockForField(ModuleID module, unsigned index, Environment* ins
@@ -1365,10 +1371,10 @@ index 7d306887dd3..3fe5d456b47 100644
          }
          std::optional<unsigned> next = m_table.findExport(link->targetModule(), identifier(reexported->importName).impl());
 diff --git a/Source/JavaScriptCore/aot/runtime/AOTModules.cpp b/Source/JavaScriptCore/aot/runtime/AOTModules.cpp
-index cbe9b16ac97..64458b95811 100644
+index bd9b7fcfab4..348f89b0cb1 100644
 --- a/Source/JavaScriptCore/aot/runtime/AOTModules.cpp
 +++ b/Source/JavaScriptCore/aot/runtime/AOTModules.cpp
-@@ -10873,7 +10873,7 @@ auto ModuleRecord::resolveOwnExport(JSGlobalObject* globalObject, const Identifi
+@@ -11674,7 +11674,7 @@ auto ModuleRecord::resolveOwnExport(JSGlobalObject* globalObject, const Identifi
          return absent;
      auto follow = [&](AbstractModuleRecord* record, const Identifier& name) {
          auto* compiled = dynamicDowncast<ModuleRecord>(record);
@@ -1448,48 +1454,48 @@ index 8efc3dcab2f..7fdee2ca1bc 100644
  
  void AgentRegistry::append(UniqueRef<InspectorAgentBase>&& agent)
 diff --git a/Source/JavaScriptCore/runtime/AtomicsObject.cpp b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
-index 5e4c4713..9bbc5824 100644
+index 5e4c47137fb..9bbc5824c6c 100644
 --- a/Source/JavaScriptCore/runtime/AtomicsObject.cpp
 +++ b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
 @@ -25,6 +25,7 @@
-
+ 
  #include "config.h"
  #include "AtomicsObject.h"
 +#include "DeferredWorkTimer.h"
-
+ 
  #include "FrameTracers.h"
  #include "JSCInlines.h"
 @@ -92,7 +93,7 @@ void AtomicsObject::finishCreation(VM& vm, JSGlobalObject* globalObject)
-
+ 
      JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("pause"_s, atomicsFuncPause, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, AtomicsPauseIntrinsic);
-
+ 
 -    if (vm.vmType == VM::VMType::Default)
 +    if (vm.vmType == VM::VMType::Default || vm.deferredWorkTimer->allowsAPIWait)
          JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("waitAsync"_s, atomicsFuncWaitAsync, static_cast<unsigned>(PropertyAttribute::DontEnum), 4, ImplementationVisibility::Public, AtomicsWaitAsyncIntrinsic);
      JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
  }
 diff --git a/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp b/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
-index 1aded742..81d657af 100644
+index e2f84129858..00093bd5427 100644
 --- a/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
 +++ b/Source/JavaScriptCore/runtime/DeferredWorkTimer.cpp
 @@ -25,6 +25,7 @@
-
+ 
  #include "config.h"
  #include "DeferredWorkTimer.h"
 +#include "WaiterListManager.h"
-
+ 
  #include "GlobalObjectMethodTable.h"
- #include "JSGlobalObject.h"
-@@ -87,6 +88,8 @@ DeferredWorkTimer::DeferredWorkTimer(VM& vm)
+ #include "HeapInlines.h"
+@@ -95,6 +96,8 @@ DeferredWorkTimer::DeferredWorkTimer(VM& vm)
  {
  }
-
+ 
 +DeferredWorkTimer::~DeferredWorkTimer() = default;
 +
  void DeferredWorkTimer::doWork(VM& vm)
  {
      ASSERT(vm.currentThreadIsHoldingAPILock());
-@@ -98,6 +101,12 @@ void DeferredWorkTimer::doWork(VM& vm)
+@@ -106,6 +109,12 @@ void DeferredWorkTimer::doWork(VM& vm)
      SUPPRESS_UNCOUNTED_LAMBDA_CAPTURE auto stopRunLoopIfNecessary = makeScopeExit([&] {
          locker.assertIsHolding(m_taskLock);
          if (vm.hasPendingTerminationException()) {
@@ -1502,7 +1508,7 @@ index 1aded742..81d657af 100644
              vm.setExecutionForbidden();
              if (m_shouldStopRunLoopWhenAllTicketsFinish)
                  RunLoop::currentSingleton().stop();
-@@ -245,10 +254,24 @@ bool DeferredWorkTimer::scheduleWorkSoonIfActive(const WeakTicket& weakTicket, T
+@@ -253,10 +262,24 @@ bool DeferredWorkTimer::scheduleWorkSoonIfActive(const WeakTicket& weakTicket, T
      Locker locker { m_taskLock };
      m_tasks.append(std::make_tuple(ticket.releaseNonNull(), WTF::move(task)));
      if (!isScheduled() && !m_currentlyRunningTask)
@@ -1528,7 +1534,7 @@ index 1aded742..81d657af 100644
  // Since Ticket is ThreadSafeWeakPtr now, we should optimize the DeferredWorkTimer's
  // workflow, e.g. directly clear the Ticket from cancelPendingWork.
  // https://bugs.webkit.org/show_bug.cgi?id=276538
-@@ -288,7 +311,7 @@ void DeferredWorkTimer::cancelPendingWorkSafe(JSGlobalObject* globalObject)
+@@ -296,7 +319,7 @@ void DeferredWorkTimer::cancelPendingWorkSafe(JSGlobalObject* globalObject)
              cancelPendingWork(ticket.get());
      }
      if (!isScheduled() && !m_currentlyRunningTask)
@@ -1537,7 +1543,7 @@ index 1aded742..81d657af 100644
  }
  
  void DeferredWorkTimer::cancelPendingWork(VM& vm)
-@@ -330,7 +353,7 @@ void DeferredWorkTimer::cancelPendingWork(VM& vm)
+@@ -338,7 +361,7 @@ void DeferredWorkTimer::cancelPendingWork(VM& vm)
      // we also need to remove the corresponding pending task. Since doWork handles all cases
      // for removal, we should let it handle that for consistency.
      if (needToFire && !isScheduled() && !m_currentlyRunningTask)
@@ -1546,7 +1552,7 @@ index 1aded742..81d657af 100644
  }
  
  void DeferredWorkTimer::didResumeScriptExecutionOwner()
-@@ -338,7 +361,7 @@ void DeferredWorkTimer::didResumeScriptExecutionOwner()
+@@ -346,7 +369,7 @@ void DeferredWorkTimer::didResumeScriptExecutionOwner()
      ASSERT(!m_currentlyRunningTask);
      Locker locker { m_taskLock };
      if (!isScheduled() && m_tasks.size())
@@ -1556,19 +1562,19 @@ index 1aded742..81d657af 100644
  
  bool DeferredWorkTimer::hasAnyPendingWork() const
 diff --git a/Source/JavaScriptCore/runtime/DeferredWorkTimer.h b/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
-index 7a808c5a..fdfb1708 100644
+index c7f1c2f6612..3075e34b8b6 100644
 --- a/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
 +++ b/Source/JavaScriptCore/runtime/DeferredWorkTimer.h
-@@ -42,6 +42,8 @@ class JSCell;
+@@ -43,6 +43,8 @@ class JSCell;
  class JSObject;
  class JSGlobalObject;
-
+ 
 +class APIWaitQueue;
 +
  class DeferredWorkTimer final : public JSRunLoopTimer {
  public:
      using Base = JSRunLoopTimer;
-@@ -116,15 +118,32 @@ public:
+@@ -117,15 +119,32 @@ public:
      WTF::Function<void(Ref<Ticket>&&, WorkType)> onAddPendingWork;
      WTF::Function<void(Ref<Ticket>&&, Task&&)> onScheduleWorkSoon;
      WTF::Function<void(Ticket&)> onCancelPendingWork;
@@ -1593,16 +1599,16 @@ index 7a808c5a..fdfb1708 100644
      bool m_shouldStopRunLoopWhenAllTicketsFinish { false };
      bool m_currentlyRunningTask { false };
      Deque<std::tuple<Ref<Ticket>, Task>> m_tasks WTF_GUARDED_BY_LOCK(m_taskLock);
-     UncheckedKeyHashSet<Ref<Ticket>> m_pendingTickets;
+     HashSet<Ref<Ticket>> m_pendingTickets;
 +
 +public:
 +    bool allowsAPIWait { false };
 +    std::unique_ptr<APIWaitQueue> apiWaitQueue;
  };
-
+ 
  // target() reads m_dependencies, which cancelAndClear() can free concurrently.
 diff --git a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
-index 110236ea101..bba5c6670c2 100644
+index da1a7e24aad..ea224aba7be 100644
 --- a/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
 +++ b/Source/JavaScriptCore/runtime/JSFinalizationRegistry.cpp
 @@ -29,6 +29,7 @@
@@ -1636,12 +1642,12 @@ index 110236ea101..bba5c6670c2 100644
  }
  
 diff --git a/Source/JavaScriptCore/runtime/JSGlobalObject.h b/Source/JavaScriptCore/runtime/JSGlobalObject.h
-index 72b4bf59581..9ec4f8bf939 100644
+index ed6fddd32c1..aa576958104 100644
 --- a/Source/JavaScriptCore/runtime/JSGlobalObject.h
 +++ b/Source/JavaScriptCore/runtime/JSGlobalObject.h
-@@ -546,6 +546,9 @@ public:
-     // FIXME: <http://webkit.org/b/246237> Local inspection should be controlled by `inspectable` API.
+@@ -547,6 +547,9 @@ public:
      std::unique_ptr<Inspector::JSGlobalObjectInspectorController> m_inspectorController;
+     // Not const as upstream has it: Bun replaces the debuggable that init() makes with one of a class of its own (Bun__ensureDebugger()).
      RefPtr<JSGlobalObjectDebuggable> m_inspectorDebuggable;
 +#elif APPS_JSC_AOT_RUNTIME
 +    // The compiler builds with Inspector; keep subsequent field offsets identical.
@@ -1685,7 +1691,7 @@ index 0fa9323dc1a..a37ba6cf1c3 100644
  
  JSLock::JSLock(VM* vm)
 diff --git a/Source/JavaScriptCore/runtime/JSLock.h b/Source/JavaScriptCore/runtime/JSLock.h
-index d17aae8df6f..75ea228a426 100644
+index c5784bc4199..74e00d16157 100644
 --- a/Source/JavaScriptCore/runtime/JSLock.h
 +++ b/Source/JavaScriptCore/runtime/JSLock.h
 @@ -68,6 +68,7 @@ public:
@@ -1697,10 +1703,10 @@ index d17aae8df6f..75ea228a426 100644
  
  class JSLock : public ThreadSafeRefCounted<JSLock> {
 diff --git a/Source/JavaScriptCore/runtime/JSMicrotask.cpp b/Source/JavaScriptCore/runtime/JSMicrotask.cpp
-index 443ee3906eb..2ff4aef51a1 100644
+index caeb1f5d3b4..add4e7364a4 100644
 --- a/Source/JavaScriptCore/runtime/JSMicrotask.cpp
 +++ b/Source/JavaScriptCore/runtime/JSMicrotask.cpp
-@@ -700,6 +700,14 @@ static void asyncGeneratorDrainQueue(JSGlobalObject* globalObject, JSAsyncGenera
+@@ -712,6 +712,14 @@ static void asyncGeneratorDrainQueue(JSGlobalObject* globalObject, JSAsyncGenera
      generator->setState(static_cast<int32_t>(JSAsyncGenerator::AsyncGeneratorState::Completed));
  }
  
@@ -1716,10 +1722,10 @@ index 443ee3906eb..2ff4aef51a1 100644
  {
      if (Bun__reportUnhandledError)
 diff --git a/Source/JavaScriptCore/runtime/Options.cpp b/Source/JavaScriptCore/runtime/Options.cpp
-index 3827dcbbb3b..f7a1f3deff8 100644
+index dd0150130cb..27c4d9eed40 100644
 --- a/Source/JavaScriptCore/runtime/Options.cpp
 +++ b/Source/JavaScriptCore/runtime/Options.cpp
-@@ -812,7 +812,9 @@ double Options::sizeClassProgressionWithAOT()
+@@ -809,7 +809,9 @@ double Options::sizeClassProgressionWithAOT()
  
  static void applyCompiledCodeDefaults()
  {
@@ -1730,7 +1736,7 @@ index 3827dcbbb3b..f7a1f3deff8 100644
      if (Options::aotImagePath())
          Options::useAOT() = true;
  #else
-@@ -1156,7 +1158,7 @@ void Options::initializeWithOptionsCustomization(NOESCAPE const ScopedLambda<voi
+@@ -1155,7 +1157,7 @@ void Options::initializeWithOptionsCustomization(NOESCAPE const ScopedLambda<voi
  
  #if !PLATFORM(COCOA)
  #define OVERRIDE_OPTION_WITH_HEURISTICS(type_, name_, defaultValue_, availability_, description_) \
@@ -1740,7 +1746,7 @@ index 3827dcbbb3b..f7a1f3deff8 100644
  #undef OVERRIDE_OPTION_WITH_HEURISTICS
  
 diff --git a/Source/JavaScriptCore/runtime/Options.h b/Source/JavaScriptCore/runtime/Options.h
-index dd204021e1f..edfcff925e0 100644
+index 89f48d2adf2..cd906cb4243 100644
 --- a/Source/JavaScriptCore/runtime/Options.h
 +++ b/Source/JavaScriptCore/runtime/Options.h
 @@ -137,6 +137,29 @@ public:
@@ -1790,10 +1796,10 @@ index dd204021e1f..edfcff925e0 100644
  #else
      static constexpr bool runsCompiledImage() { return false; }
 diff --git a/Source/JavaScriptCore/runtime/TypedArrayController.h b/Source/JavaScriptCore/runtime/TypedArrayController.h
-index 8d0361de015..5cbfd80d166 100644
+index 758356b6e6e..ead8cdddc38 100644
 --- a/Source/JavaScriptCore/runtime/TypedArrayController.h
 +++ b/Source/JavaScriptCore/runtime/TypedArrayController.h
-@@ -41,14 +41,14 @@ class JSGlobalObject;
+@@ -41,15 +41,15 @@ class JSGlobalObject;
  
  class JS_EXPORT TypedArrayController : public RefCounted<TypedArrayController> {
  public:
@@ -1804,9 +1810,11 @@ index 8d0361de015..5cbfd80d166 100644
 -    JS_EXPORT virtual JSArrayBuffer* toJS(JSGlobalObject*, JSGlobalObject*, ArrayBuffer&) = 0;
 -    JS_EXPORT virtual void registerWrapper(JSGlobalObject*, ArrayBuffer&, JSArrayBuffer&) = 0;
 -    JS_EXPORT virtual bool isAtomicsWaitAllowedOnCurrentThread() = 0;
+-    JS_EXPORT virtual bool isWrapperCachedInArrayBuffer() const { return false; }
 +    virtual JSArrayBuffer* toJS(JSGlobalObject*, JSGlobalObject*, ArrayBuffer&) = 0;
 +    virtual void registerWrapper(JSGlobalObject*, ArrayBuffer&, JSArrayBuffer&) = 0;
 +    virtual bool isAtomicsWaitAllowedOnCurrentThread() = 0;
++    virtual bool isWrapperCachedInArrayBuffer() const { return false; }
  
 -    JS_EXPORT virtual bool isWebCoreTypedArrayController() const { return false; }
 +    virtual bool isWebCoreTypedArrayController() const { return false; }
@@ -1814,36 +1822,36 @@ index 8d0361de015..5cbfd80d166 100644
  
  } // namespace JSC
 diff --git a/Source/JavaScriptCore/runtime/VM.cpp b/Source/JavaScriptCore/runtime/VM.cpp
-index 82c42074..a9ccc185 100644
+index 066a435ac25..45029998497 100644
 --- a/Source/JavaScriptCore/runtime/VM.cpp
 +++ b/Source/JavaScriptCore/runtime/VM.cpp
-@@ -743,8 +743,9 @@ VM::~VM()
-
+@@ -746,8 +746,9 @@ VM::~VM()
+ 
      Locker destructionLocker { s_destructionLock.read() };
-
+ 
 -    if (vmType == VMType::Default)
 +    if (vmType == VMType::Default || deferredWorkTimer->apiWaitQueue)
          WaiterListManager::singleton().unregister(this);
 +    deferredWorkTimer->apiWaitQueue = nullptr;
-
+ 
      Gigacage::removePrimitiveDisableCallback(primitiveGigacageDisabledCallback, this);
      deferredWorkTimer->stopRunningTasks();
 diff --git a/Source/JavaScriptCore/runtime/WaiterListManager.cpp b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
-index a7317203..3491aba3 100644
+index a731720341b..3491aba32b4 100644
 --- a/Source/JavaScriptCore/runtime/WaiterListManager.cpp
 +++ b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
 @@ -46,6 +46,7 @@ namespace WaiterListsManagerInternal {
  static constexpr bool verbose = false;
  }
-
+ 
 +WTF_MAKE_TZONE_ALLOCATED_IMPL(APIWaitQueue);
  WTF_MAKE_TZONE_ALLOCATED_IMPL(Waiter);
  WTF_MAKE_TZONE_ALLOCATED_IMPL(WaiterList);
-
+ 
 @@ -65,6 +66,29 @@ Waiter::Waiter(JSPromise* promise)
-
+ 
  Waiter::~Waiter() = default;
-
+ 
 +double APIWaitQueue::delay()
 +{
 +    Locker locker { m_lock };
@@ -1873,7 +1881,7 @@ index a7317203..3491aba3 100644
 @@ -206,7 +230,22 @@ JSValue WaiterListManager::waitAsyncImpl(JSGlobalObject* globalObject, VM& vm, V
              Ref<Waiter> waiter = adoptRef(*new Waiter(promise));
              list->addLast(listLocker, waiter);
-
+ 
 -            if (timeout != Seconds::infinity()) {
 +            if (vm.deferredWorkTimer->allowsAPIWait) {
 +                auto& queue = vm.deferredWorkTimer->apiWaitQueue;
@@ -1895,12 +1903,12 @@ index a7317203..3491aba3 100644
                      timeoutAsyncWaiter(ptr, WTF::move(waiter));
                  });
 diff --git a/Source/JavaScriptCore/runtime/WaiterListManager.h b/Source/JavaScriptCore/runtime/WaiterListManager.h
-index 8926ad03..abcce0f7 100644
+index 62e34cf0887..406c37fea44 100644
 --- a/Source/JavaScriptCore/runtime/WaiterListManager.h
 +++ b/Source/JavaScriptCore/runtime/WaiterListManager.h
 @@ -25,6 +25,7 @@
  #pragma once
-
+ 
  #include "DeferredWorkTimer.h"
 +#include <map>
  #include "JSPromise.h"
@@ -1908,7 +1916,7 @@ index 8926ad03..abcce0f7 100644
  #include <wtf/HashMap.h>
 @@ -38,6 +39,21 @@ enum class AtomicsWaitType : uint8_t { Sync, Async };
  enum class AtomicsWaitValidation : uint8_t { Pass, Fail };
-
+ 
  class WaiterList;
 +class Waiter;
 +
@@ -1925,17 +1933,17 @@ index 8926ad03..abcce0f7 100644
 +    Lock m_lock;
 +    Timers m_timers WTF_GUARDED_BY_LOCK(m_lock);
 +};
-
+ 
  class Waiter final : public WTF::BasicRawSentinelNode<Waiter>, public ThreadSafeRefCounted<Waiter> {
      WTF_MAKE_TZONE_ALLOCATED(Waiter);
 @@ -95,12 +111,19 @@ public:
-
+ 
      bool hasTimer(const AbstractLocker&)
      {
 -        return !!m_timer;
 +        return m_apiTimer.has_value() || !!m_timer;
      }
-
+ 
      void clearTimer(const AbstractLocker&)
      {
          ASSERT(m_isAsync);
@@ -1964,7 +1972,7 @@ index 8926ad03..abcce0f7 100644
  public:
 +    friend class APIWaitQueue;
      static WaiterListManager& singleton();
-
+ 
      enum class WaitSyncResult : int32_t {
 diff --git a/Source/cmake/OptionsJSCOnly.cmake b/Source/cmake/OptionsJSCOnly.cmake
 index 236626fbf25..4ef33ef89f3 100644
