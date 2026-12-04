@@ -65,7 +65,7 @@ impl<K: Hash + Eq, V: Clone> Process<K, V> {
   }
 }
 
-type Faces = Option<Vec<(Shared, String)>>;
+type Faces = Option<Vec<(Shared, String, SharedAxes)>>;
 
 static SYSTEM_FACES: Process<(String, Vec<(String, u32)>), Faces> = Process::new();
 /// Keyed by font pointer. The faces stay alive in `SYSTEM_FACES`.
@@ -73,7 +73,9 @@ static AXES: Process<usize, Option<f32>> = Process::new();
 /// Axis tags and value bits.
 type Coords = Vec<(u32, u32)>;
 /// Tags with minimum, default and maximum.
-type Axes = Rc<[(u32, [f32; 3])]>;
+type Axes = Arc<[(u32, [f32; 3])]>;
+/// Reading axes costs about a millisecond for a system face, so threads and variation instances share them.
+type SharedAxes = Arc<OnceLock<Axes>>;
 
 static INSTANCES: Process<(usize, Coords), (Shared, String)> = Process::new();
 
@@ -101,7 +103,7 @@ struct Face {
   oblique: bool,
   units: OnceCell<Units>,
   matching: OnceCell<(f32, FontStyle, f32)>,
-  axes: OnceCell<Axes>,
+  axes: SharedAxes,
 }
 
 /// In font units, computed as font-kit did, so layout keeps its numbers.
@@ -132,7 +134,7 @@ impl Face {
       local,
       units: OnceCell::new(),
       matching: OnceCell::new(),
-      axes: OnceCell::new(),
+      axes: SharedAxes::default(),
     }
   }
 
@@ -763,28 +765,32 @@ impl Book {
         unsafe { CTFont::with_font_descriptor(&added.descriptor, 16., ptr::null()) }
       })
       .collect();
-    let (faces, local) = if added.is_empty() {
+    let (faces, local, shared) = if added.is_empty() {
       let faces = SYSTEM_FACES.get((family.to_owned(), features.to_vec()), || {
         Some(
           usable(installed(family)?.into_iter(), features)
-            .map(|(font, name)| (Shared(font), name))
+            .map(|(font, name)| (Shared(font), name, SharedAxes::default()))
             .collect(),
         )
       })?;
-      (
-        faces
-          .into_iter()
-          .map(|(font, name)| (font.0, name))
-          .collect::<Vec<_>>(),
-        false,
-      )
+      let axes = faces.iter().map(|(.., axes)| Some(axes.clone())).collect();
+      let faces = faces.into_iter().map(|(font, name, _)| (font.0, name));
+      (faces.collect::<Vec<_>>(), false, axes)
     } else {
-      (usable(added.into_iter(), features).collect(), true)
+      let faces: Vec<_> = usable(added.into_iter(), features).collect();
+      (faces, true, Vec::new())
     };
     Some(
       faces
         .into_iter()
-        .map(|(font, name)| self.register(font, name, local))
+        .zip(shared.into_iter().chain(std::iter::repeat(None)))
+        .map(|((font, name), axes)| {
+          let id = self.register(font, name, local);
+          if let Some(axes) = axes {
+            self.faces[id as usize].axes = axes;
+          }
+          id
+        })
         .collect(),
     )
   }
@@ -819,9 +825,14 @@ impl Book {
       drop(all);
       INSTANCES.get((pointer, key.clone()), make)
     };
+    let axes = self.face(id).axes.clone();
     let instance = match self.names.get(&name) {
       Some(&known) => known,
-      None => self.register(font.0, name, local),
+      None => {
+        let instance = self.register(font.0, name, local);
+        self.faces[instance as usize].axes = axes;
+        instance
+      }
     };
     self.instances.insert((id, key), instance);
     instance
@@ -972,6 +983,22 @@ mod tests {
       .iter()
       .any(|kept| CFRetained::as_ptr(&kept.font) == CFRetained::as_ptr(face));
     assert!(shared, "the second text system uses the process's faces");
+    drop(faces);
+    // Variation instances and other text systems read the axes of a face once.
+    let axes = |text: &TextSystem, weight: f32| {
+      let id = text
+        .font(&Font {
+          weight,
+          ..Font::new(".SystemUIFont")
+        })
+        .unwrap();
+      text.0.borrow().face(id).axes.clone()
+    };
+    for weight in [400., 600.] {
+      let read = axes(&first, weight);
+      assert!(read.get().is_some_and(|axes| !axes.is_empty()));
+      assert!(Arc::ptr_eq(&axes(&second, weight), &read));
+    }
   }
 
   #[test]
