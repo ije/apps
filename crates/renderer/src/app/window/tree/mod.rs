@@ -2557,15 +2557,12 @@ impl LayoutTree<'_> {
     let output = if quiet {
       let [x, y] = self.origin;
       self.floats.clear();
-      match self.cache_get(node, &inputs) {
-        Some(output)
-          if (self.slots[index].cold.as_ref()).is_some_and(|cold| cold.spill.is_some()) =>
-        {
-          let spill = self.slots[index]
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.spill.as_ref());
-          let (floats, ceiling, reach, shaped) = spill.unwrap();
+      let kept = self.cache_get(node, &inputs);
+      match (
+        kept,
+        (self.slots[index].cold.as_ref()).and_then(|cold| cold.spill.as_ref()),
+      ) {
+        (Some(output), Some((floats, ceiling, reach, shaped))) => {
           self.shaped_floats |= *shaped;
           self.floats.extend(floats.iter().map(|f| f.shifted(x, y)));
           (self.ceiling, self.reach) = (self.ceiling.max(ceiling + y), self.reach.max(reach + y));

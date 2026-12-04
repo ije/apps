@@ -376,11 +376,12 @@ impl Tree {
   }
 
   fn prepaint_box(&mut self, index: u32, style: &Style, covered: bool, window: &mut Window) {
-    if style.inline_atoms {
+    if style.inline_atoms
+      && let Some(hooks) = self.slots[index as usize].hooks.clone()
+    {
       let scale = window.scale_factor();
       let slot = &self.slots[index as usize];
       let parent = slot.layout.size;
-      let hooks = slot.hooks.clone().unwrap();
       let mut moved = false;
       for at in 0..slot.children.len() {
         let child = usize::from(self.slots[index as usize].children[at]);
