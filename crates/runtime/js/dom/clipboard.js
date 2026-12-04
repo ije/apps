@@ -238,7 +238,7 @@ internal.__appsDrag = (kind, x, y, names) => {
   }
   dragAccepted = dragEvent('dragover', dragTarget, x, y).defaultPrevented;
 };
-internal.__appsDrop = (files, x, y) => {
+internal.__appsDrop = (files, buffers, x, y) => {
   const target = hitAt(x, y) ?? document.body,
     previous = dragTarget,
     accepted = dragAccepted;
@@ -249,8 +249,8 @@ internal.__appsDrop = (files, x, y) => {
     return;
   }
   const data = new DataTransfer();
-  for (const value of files) {
-    const file = new File([new Uint8Array(value.bytes)], value.name, {
+  for (const [index, value] of files.entries()) {
+    const file = new File([buffers[index]], value.name, {
       lastModified: value.lastModified,
       type: value.directory ? '' : fileType(value.name)
     });
