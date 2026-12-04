@@ -2,8 +2,12 @@ use super::{FontId, Fonts, GlyphId, GlyphRaster, Raster};
 use crate::{Color, Pixels, Point, Rect, Size};
 use anyhow::Result;
 
+// Bounds the bytes of one raster, which can't fit in an atlas or a canvas layer anyway.
+const MAX_PIXELS: i64 = 1 << 24;
+
 impl Fonts {
-  /// Offset from the pen in device pixels, size, and alpha bytes, or RGBA for emoji.
+  /// Offset from the pen in device pixels, size, and alpha bytes, or RGBA for emoji. `None` for a glyph
+  /// with more than `MAX_PIXELS` pixels, like one with a huge stroke.
   #[allow(clippy::too_many_arguments)]
   pub fn glyph_pixels(
     &self,
@@ -51,6 +55,9 @@ impl Fonts {
     };
     if bounds.is_empty() {
       return Ok(None);
+    }
+    if i64::from(bounds.size.width) * i64::from(bounds.size.height) > MAX_PIXELS {
+      anyhow::bail!("the glyph raster is too large");
     }
     let (size, bytes) = self.backend.rasterize(&raster, bounds)?;
     let shown = if stretch > 1. {
@@ -134,6 +141,13 @@ mod tests {
     ] {
       assert!((shown - full).abs() <= 3 * stretch, "{shown:?} vs {full:?}");
     }
+    // A stroke wider than any canvas gives no raster, not a huge buffer. Only macOS strokes glyphs.
+    #[cfg(target_os = "macos")]
+    assert!(
+      text
+        .glyph_pixels(font, glyph, px(16.), 2., 0, false, 1e5)
+        .is_none()
+    );
     let small = GlyphRaster {
       size: px(16.),
       ..raster

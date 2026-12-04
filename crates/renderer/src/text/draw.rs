@@ -194,28 +194,25 @@ impl TextLine {
       };
       let (mut row, mut last_x) = (first, px(0.));
       let mut pen = point(rows.left(px(0.), 0), origin.y + line_height * first);
-      let mut first_x = origin.x;
       for (at, glyph) in line.glyphs[from..to].iter().enumerate() {
         let at = at + from;
         ink.update(glyph, canvas.text_system());
         let half = ink.size.width.half();
         pen.x += glyph.x - last_x;
-        if at == 0 {
-          first_x = pen.x;
-        }
         if rows.breaks.get(row) == Some(&(at as u32)) {
+          row += 1;
+          let left = rows.left(glyph.x, row);
           for (start, style) in kept.iter_mut().flatten() {
             if pen.x == start.x {
               start.x -= half;
             }
             draw(canvas, *start, pen.x - start.x, style);
-            *start = point(origin.x, start.y + line_height);
+            *start = point(left, start.y + line_height);
           }
           if glyph.index as usize >= cursor.end {
             kept = [None; 2];
           }
-          row += 1;
-          pen = point(rows.left(glyph.x, row), pen.y + line_height);
+          pen = point(left, pen.y + line_height);
         }
         last_x = glyph.x;
         let mut ended = [None; 2];
@@ -269,10 +266,8 @@ impl TextLine {
         }
       }
       let half = ink.size.width.half();
-      let mut end = first_x + line.width;
-      if let Some(&at) = rows.breaks.last() {
-        end -= line.glyphs[at as usize].x;
-      }
+      // The right edge of the last row.
+      let end = pen.x + line.width - last_x;
       for (mut start, style) in kept.into_iter().flatten() {
         if end == start.x {
           start.x -= half;
@@ -313,19 +308,20 @@ impl TextLine {
       let half = ink.size.width.half();
       pen.x += glyph.x - last_x;
       if rows.breaks.get(row) == Some(&(at as u32)) {
+        row += 1;
+        let left = rows.left(glyph.x, row);
         if let Some((start, color)) = &mut background {
           if pen.x == start.x {
             start.x -= half;
           }
           quad(canvas, *start, pen.x - start.x, *color);
           if (glyph.index as usize) < cursor.end {
-            *start = point(origin.x, start.y + line_height);
+            *start = point(left, start.y + line_height);
           } else {
             background = None;
           }
         }
-        row += 1;
-        pen = point(rows.left(glyph.x, row), pen.y + line_height);
+        pen = point(left, pen.y + line_height);
       }
       last_x = glyph.x;
       let ended = match cursor.step(glyph.index as usize) {
@@ -350,15 +346,121 @@ impl TextLine {
         quad(canvas, start, width, color);
       }
     }
-    let mut end = origin.x + line.width;
-    if let Some(&at) = rows.breaks.last() {
-      end -= line.glyphs[at as usize].x;
-    }
+    let end = pen.x + line.width - last_x;
     if let Some((mut start, color)) = background {
       if end == start.x {
         start.x -= ink.size.width.half();
       }
       quad(canvas, start, end - start.x, color);
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{Font, TextRun, Wrapping};
+
+  struct Record {
+    text: TextSystem,
+    lines: Vec<(Pixels, Pixels, Pixels)>,
+    rects: Vec<Rect<Pixels>>,
+  }
+
+  impl TextCanvas for Record {
+    fn text_system(&self) -> &TextSystem {
+      &self.text
+    }
+    fn content_mask(&self) -> Clip<Pixels> {
+      Rect::new(point(px(-1e4), px(-1e4)), Size::new(px(2e4), px(2e4))).into()
+    }
+    fn cull(&mut self) {}
+    fn draw_rect(&mut self, bounds: Rect<Pixels>, _: Color) {
+      self.rects.push(bounds);
+    }
+    fn draw_line(
+      &mut self,
+      at: Point<Pixels>,
+      width: Pixels,
+      _: Pixels,
+      _: Color,
+      _: DecorationStyle,
+    ) {
+      self.lines.push((at.x, at.y, width));
+    }
+    fn draw_glyph(
+      &mut self,
+      _: Point<Pixels>,
+      _: FontId,
+      _: GlyphId,
+      _: Pixels,
+      _: Color,
+      _: bool,
+      _: Pixels,
+    ) {
+    }
+  }
+
+  // Each row of centered text has its underline and background under its own glyphs.
+  #[test]
+  fn wrapped_decorations_follow_aligned_rows() {
+    let text = TextSystem::new();
+    let source = "aaaaaaaaaa bb";
+    let decoration = Decoration {
+      thickness: px(1.),
+      color: None,
+      style: DecorationStyle::Solid,
+      offset: None,
+      under: false,
+      skip_ink: false,
+    };
+    let run = TextRun {
+      len: source.len(),
+      font: Font::new("Helvetica"),
+      underline: Some(decoration),
+      background_color: Some(Color::BLACK),
+      ..TextRun::default()
+    };
+    let width = px(200.);
+    let wrap = Wrapping {
+      width: Some(text.shape_line("aaaaaaaaaa ", px(16.), &run).line.width + px(1.)),
+      ..Wrapping::default()
+    };
+    let line = text.shape_text(source, px(16.), &[run], &wrap).remove(0);
+    assert_eq!(line.rows(), 2);
+    let mut canvas = Record {
+      text,
+      lines: Vec::new(),
+      rects: Vec::new(),
+    };
+    line.paint_background(
+      Point::default(),
+      px(20.),
+      TextAlign::Center,
+      Some(width),
+      &mut canvas,
+    );
+    line.paint(
+      Point::default(),
+      px(20.),
+      TextAlign::Center,
+      Some(width),
+      &mut canvas,
+    );
+    let at = line.line.glyphs[line.breaks[0] as usize].x;
+    let rows = [(px(0.), at), (at, line.line.width)];
+    for (row, (start, end)) in rows.into_iter().enumerate() {
+      let left = (width - (end - start)) / 2.;
+      let (x, _, length) = canvas.lines[row];
+      let rect = canvas.rects[row];
+      assert!(
+        (x - left).abs() < px(0.01) && (length - (end - start)).abs() < px(0.01),
+        "{row}"
+      );
+      assert!(
+        (rect.origin.x - left).abs() < px(0.01)
+          && (rect.size.width - (end - start)).abs() < px(0.01)
+      );
     }
   }
 }
