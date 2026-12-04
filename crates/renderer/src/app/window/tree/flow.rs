@@ -267,13 +267,10 @@ impl LayoutTree<'_> {
         .iter()
         .map(|item| item.hypothetical + (item.margin.left + item.margin.right))
         .sum::<f32>();
-    // As in Taffy, in its order of sums.
     let (growing, shrinking) = (used < inner.0, used > inner.0);
     if shrinking {
-      for at in 0..items.len() {
-        if items[at].floor.is_none() {
-          items[at].floor = Some(automatic(self, &items[at]));
-        }
+      for item in items.iter_mut().filter(|item| item.floor.is_none()) {
+        item.floor = Some(automatic(self, item));
       }
     }
     if growing || shrinking {
