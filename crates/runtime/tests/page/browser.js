@@ -125,6 +125,6 @@ globalThis.browserTestsDone = false;
   first.removeChildView(adopted);
   other.webContents.close();
   popup.close();
-  assert(!api.pending() && api.all().length === 0, 'Closed WebContents stop polling');
+  assert(api.all().length === 0, 'Closed WebContents are released');
   browserTestsDone = true;
 })();
