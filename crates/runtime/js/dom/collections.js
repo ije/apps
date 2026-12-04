@@ -112,7 +112,7 @@ class Live {
       list[0]._m === rec ? 0 : list[last]._m === rec ? last : list.findIndex(node => node._m === rec);
     if (at >= 0) {
       if (at === last) list.length = last;
-      else list.splice(at, 1);
+      else cut(list, at);
       this.names = null;
     }
   }

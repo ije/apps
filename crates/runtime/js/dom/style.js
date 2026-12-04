@@ -19,11 +19,29 @@ let cssProperties = null;
 const properties = () => (cssProperties ??= new Set(call('dom.properties')));
 let cssAliases = null;
 const cssProperty = name => properties().has(name) || name === 'float';
-const declared = new Map();
+// Caches keep the entries of their last two generations, so a full cache does not drop the values in use.
+const cache = () => {
+  let now = new Map(),
+    old = new Map();
+  return {
+    get(key) {
+      let value = now.get(key);
+      if (value === undefined && (value = old.get(key)) !== undefined) this.set(key, value);
+      return value;
+    },
+    set(key, value) {
+      if (now.size > 1023) {
+        old = now;
+        now = new Map();
+      }
+      now.set(key, value);
+    }
+  };
+};
+const declared = cache();
 const declare = text => {
   let list = declared.get(text);
   if (!list) {
-    if (declared.size > 1023) declared.clear();
     const flat = /\S/.test(text) ? host('dom.declare', text) : [];
     list = [];
     for (let i = 0; i < flat.length; i += 3) {
@@ -37,10 +55,45 @@ const declare = text => {
     list = [...list.filter(entry => !entry[2]), ...list.filter(entry => entry[2])];
     declared.set(text, list);
   }
-  return list.map(entry => entry.slice());
+  // Callers share the entries and never change them.
+  return list.slice();
+};
+// A longhand value is valid when a value of the same shape was: the same text, with numbers of the same sign, unit
+// and kind (0, 1, below 1, whole, fraction). Big unitless numbers keep their digits, as some properties have a limit.
+// So scripts that write a new number in each frame don't parse each value.
+const shapes = cache();
+const shapeOf = value =>
+  value.replace(/(^|[\s(,/])([+-]?)(\d*\.?\d+(?:e[+-]?\d+)?)([a-z%]*)/gi, (_, before, sign, digits, unit) => {
+    const n = +digits;
+    return (
+      before +
+      sign +
+      (n === 0
+        ? '\0z'
+        : n === 1
+          ? '\0o'
+          : n < 1
+            ? '\0p'
+            : n >= 1000 && !unit
+              ? digits
+              : Number.isInteger(n)
+                ? '\0i'
+                : '\0f') +
+      unit
+    );
+  });
+const declareOne = (name, value, priority) => {
+  const key = name + ':' + shapeOf(value) + '!' + priority;
+  if (shapes.get(key)) return [[name, value, priority]];
+  const list = declare(name + ':' + value + (priority ? ' !important' : ''));
+  shapes.set(
+    key,
+    list.length === 1 && list[0][0] === name && list[0][1] === value && list[0][2] === priority
+  );
+  return list;
 };
 // Values keep the text as written and get Chrome's form only when read, so writes stay cheap.
-const specifiedText = new Map();
+const specifiedText = cache();
 const specified = (name, value) => {
   if (
     name.startsWith('--') ||
@@ -49,10 +102,7 @@ const specified = (name, value) => {
     return value;
   const key = name + ':' + value;
   let text = specifiedText.get(key);
-  if (text === undefined) {
-    if (specifiedText.size > 1023) specifiedText.clear();
-    specifiedText.set(key, (text = host('dom.specified', name, value)));
-  }
+  if (text === undefined) specifiedText.set(key, (text = host('dom.specified', name, value)));
   return text;
 };
 const specifiedList = list => list.map(([name, value, priority]) => [name, specified(name, value), priority]);
@@ -392,7 +442,7 @@ class CSSStyleDeclaration {
     const added =
       owner.raw || name.startsWith('--')
         ? [[name, value, priority]]
-        : declare(name + ':' + value + (priority ? ' !important' : ''));
+        : declareOne(name, value, priority);
     if (!added.length) return;
     // As in Chrome, a set name keeps its place, unless a later name of its logical group maps the other way.
     const whole = added.find(entry => entry[0] === 'mask' || entry[0] === 'offset')?.[0];

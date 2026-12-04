@@ -69,6 +69,7 @@ class Record {
     this.host = null;
     this.ref = null;
     this.watched = false;
+    this.transient = null;
   }
 }
 const records = [],
