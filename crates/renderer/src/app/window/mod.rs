@@ -313,27 +313,74 @@ struct Placed {
 
 impl Placed {
   fn contains(&self, at: Point<Pixels>) -> bool {
-    let local = match &self.transform {
-      None => Some(at),
-      Some(transform) if transform.area.intersect(transform.view).contains(at) => {
-        // Points behind the viewer miss.
-        let m = transform.from_window.get();
-        (m[2] * at.x.0 + m[5] * at.y.0 + m[8] > 0.)
-          .then(|| project(&m, at))
-          .flatten()
-      }
-      Some(_) => None,
-    };
-    local.is_some_and(|local| {
-      self
-        .region
-        .bounds
-        .intersect(self.clip.bounds)
-        .intersect(self.view)
-        .contains(local)
-        && (self.clip.radii.is_zero() || self.clip.radii.contains(self.clip.rounded, local))
-        && (self.corners.is_zero() || self.corners.contains(self.region.bounds, local))
-    })
+    let transform = (self.transform.as_ref()).map(|transform| {
+      (
+        transform.area.intersect(transform.view),
+        transform.from_window.get(),
+      )
+    });
+    hits(
+      at,
+      self.region.bounds,
+      &self.clip,
+      self.view,
+      &self.corners,
+      transform,
+    )
+  }
+}
+
+// Whether a hit region takes a window point: in its box, clip and viewports, through its transform, which takes
+// points in an area and maps them with a matrix.
+fn hits(
+  at: Point<Pixels>,
+  bounds: Rect,
+  clip: &Clip<Pixels>,
+  view: Rect,
+  corners: &Radii,
+  transform: Option<(Rect, Plane)>,
+) -> bool {
+  let local = match transform {
+    None => Some(at),
+    // Points behind the viewer miss.
+    Some((area, m)) if area.contains(at) => (m[2] * at.x.0 + m[5] * at.y.0 + m[8] > 0.)
+      .then(|| project(&m, at))
+      .flatten(),
+    Some(_) => None,
+  };
+  local.is_some_and(|local| {
+    bounds
+      .intersect(clip.bounds)
+      .intersect(view)
+      .contains(local)
+      && (clip.radii.is_zero() || clip.radii.contains(clip.rounded, local))
+      && (corners.is_zero() || corners.contains(bounds, local))
+  })
+}
+
+/// A hit region that the window thread of Windows tests without the page: a drag area, or a region above one.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct DragShape {
+  pub(crate) drag: bool,
+  bounds: Rect,
+  clip: Clip<Pixels>,
+  view: Rect,
+  corners: Radii,
+  transform: Option<(Rect, Plane)>,
+}
+
+#[cfg(windows)]
+impl DragShape {
+  pub(crate) fn contains(&self, at: Point<Pixels>) -> bool {
+    hits(
+      at,
+      self.bounds,
+      &self.clip,
+      self.view,
+      &self.corners,
+      self.transform,
+    )
   }
 }
 
@@ -586,6 +633,9 @@ pub struct Window {
   // `pending` is being built; `live` is on screen and takes the input.
   pending: Input,
   live: Input,
+  // The drag areas that the platform window has, with the zoom.
+  #[cfg(windows)]
+  drag_shapes: (f32, Vec<DragShape>),
   // The regions of an earlier prepaint that `pending` held, which a skip in the next prepaint copies.
   spare: (Option<u32>, Vec<Placed>),
   paints: u32,
@@ -698,6 +748,8 @@ impl Window {
       scene: Scene::default(),
       pending: Input::default(),
       live: Input::default(),
+      #[cfg(windows)]
+      drag_shapes: (1., Vec::new()),
       spare: (None, Vec::new()),
       paints: 0,
       volatile: 0,
@@ -1359,6 +1411,8 @@ impl Window {
       break;
     }
     mem::swap(&mut self.live, &mut self.pending);
+    #[cfg(windows)]
+    self.publish_drag_areas();
     if self.live.pass.is_none() {
       self.scene.forget();
     }
@@ -1520,11 +1574,47 @@ impl Window {
     }
   }
 
+  // Windows asks for the drag areas on main for each pointer move, so the window gives it their shapes and the
+  // shapes of the regions above them, at their place in the window.
   #[cfg(windows)]
-  pub(crate) fn in_drag_area(&self, at: Point<Pixels>) -> bool {
-    (self.live.regions.iter().rev())
-      .find(|placed| placed.contains(at))
-      .is_some_and(|top| self.live.drag_areas.contains(&top.region.key))
+  fn publish_drag_areas(&mut self) {
+    let live = &self.live;
+    let mut shapes = Vec::new();
+    let mut reach: Option<Rect> = None;
+    for placed in live.regions.iter().filter(|_| !live.drag_areas.is_empty()) {
+      let drag = live.drag_areas.contains(&placed.region.key);
+      let transform = (placed.transform.as_ref()).map(|transform| {
+        (
+          transform.area.intersect(transform.view),
+          transform.from_window.get(),
+        )
+      });
+      let area = match transform {
+        Some((area, _)) => area,
+        None => (placed.region.bounds)
+          .intersect(placed.clip.bounds)
+          .intersect(placed.view),
+      };
+      if area.is_empty() || !drag && reach.is_none_or(|reach| !reach.intersects(area)) {
+        continue;
+      }
+      if drag {
+        reach = Some(reach.map_or(area, |reach| reach.union(area)));
+      }
+      shapes.push(DragShape {
+        drag,
+        bounds: placed.region.bounds,
+        clip: placed.clip,
+        view: placed.view,
+        corners: placed.corners,
+        transform,
+      });
+    }
+    let zoom = self.zoom();
+    if (zoom, &shapes) != (self.drag_shapes.0, &self.drag_shapes.1) {
+      self.platform.set_drag_areas(zoom, shapes.clone());
+      self.drag_shapes = (zoom, shapes);
+    }
   }
 
   fn track_wheel(&mut self, delta: Point<f32>, lines: bool, phase: WheelPhase) {

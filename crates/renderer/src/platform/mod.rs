@@ -150,8 +150,6 @@ pub(crate) trait WindowEvents: Sync {
   /// The GPU device is gone, so all windows draw again.
   #[cfg(windows)]
   fn device_lost(&self);
-  #[cfg(windows)]
-  fn in_drag_area(&self, at: Callbacks, point: Point<Pixels>) -> bool;
   fn accepts_text_input(&self, at: Callbacks) -> bool;
   fn selection(&self, at: Callbacks) -> Option<crate::Utf16Selection>;
   fn composition(&self, at: Callbacks) -> Option<std::ops::Range<usize>>;

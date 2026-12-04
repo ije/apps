@@ -396,14 +396,6 @@ impl WindowEvents for Events {
     })
   }
 
-  #[cfg(windows)]
-  fn in_drag_area(&self, at: Callbacks, point: Point<Pixels>) -> bool {
-    with(at, move |window, _| {
-      window.in_drag_area(point / window.zoom())
-    })
-    .unwrap_or(false)
-  }
-
   fn accepts_text_input(&self, at: Callbacks) -> bool {
     with(at, |window, app| {
       window.with_view(app, |_, _, _| ()).is_some()

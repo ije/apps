@@ -2,6 +2,7 @@ use super::super::native_sync;
 use super::d3d::{Atlas, Renderer};
 use super::{MAIN, keys, monitor_info, monitor_scale, native_post, on_main, points};
 use super::{current_cursor, extent, setting, want_frames};
+use crate::app::window::DragShape;
 use crate::platform::{Callbacks, Quiet, events};
 use crate::platform::{lock, post};
 use crate::{Button, Cursor, Event, Pixels, Point, Rect, Scene, Size, WheelPhase};
@@ -73,6 +74,8 @@ pub(super) struct Frames {
   active: AtomicBool,
   pixels: Mutex<[u32; 2]>,
   background: Mutex<Option<crate::Color>>,
+  // The zoom of the page, and its drag areas with the regions above them, top last.
+  drag: Mutex<(f32, Vec<DragShape>)>,
 }
 
 impl Frames {
@@ -220,6 +223,7 @@ impl Window {
         active: AtomicBool::new(false),
         pixels: Mutex::new([client.right as u32, client.bottom as u32]),
         background: Mutex::default(),
+        drag: Mutex::new((1., Vec::new())),
       });
       let shared = Rc::new(Shared {
         hwnd,
@@ -339,6 +343,10 @@ impl Window {
 
   pub fn is_active(&self) -> bool {
     self.frames.active.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn set_drag_areas(&self, zoom: f32, shapes: Vec<DragShape>) {
+    *lock(&self.frames.drag) = (zoom, shapes);
   }
 
   pub fn state(&self) -> WindowState {
@@ -1178,8 +1186,14 @@ impl Shared {
             return None;
           }
           let at = self.screen_point(lparam);
-          let drag = (self.movable.get() && events().in_drag_area(callbacks, self.points(at)))
-            .then_some(HTCAPTION as isize);
+          let in_drag = || {
+            let (zoom, shapes) = &*lock(&self.frames.drag);
+            let at = self.points(at) / *zoom;
+            (shapes.iter().rev())
+              .find(|shape| shape.contains(at))
+              .is_some_and(|top| top.drag)
+          };
+          let drag = (self.movable.get() && in_drag()).then_some(HTCAPTION as isize);
           if !self.chromeless {
             return drag;
           }
