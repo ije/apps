@@ -1641,6 +1641,12 @@ mod tests {
     );
     assert_eq!(pixel(&canvas, 15, 5), [255, 0, 0, 255]);
     assert_eq!([pixel(&canvas, 5, 5)[3], pixel(&canvas, 35, 5)[3]], [0, 0]);
+    // A shape outside the clip still casts its shadow into it.
+    let mut canvas = Canvas::new(40, 10).unwrap();
+    #[rustfmt::skip]
+    draw(&mut canvas, &[11., 17., 0., 0., 20., 10., 20., 0., 43., 3., 0., -15., 0., 21., 20., 0., 10., 10.], red);
+    assert_eq!(pixel(&canvas, 10, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&canvas, 25, 5)[3], 0);
     // A blurred shape spreads to both sides of its edge, and copy mode clears the rest of the canvas.
     let mut canvas = Canvas::new(40, 10).unwrap();
     draw(
