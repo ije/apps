@@ -134,44 +134,51 @@ impl LayoutTree<'_> {
       inputs.available_space.height = taffy::AvailableSpace::MaxContent;
     }
     let start = self.hung.len();
-    let mut output = self.baseline_lines(node, inputs, start);
     let index = usize::from(node);
-    let style = self.slots[index].taffy();
-    if inputs.known_dimensions.width.is_none()
-      && matches!(
-        style.flex_direction,
-        FlexDirection::Row | FlexDirection::RowReverse
-      )
+    let row = matches!(
+      self.slots[index].taffy().flex_direction,
+      FlexDirection::Row | FlexDirection::RowReverse
+    );
+    // A row without a width that overflows its room shrinks to its room, but not below its min-content width. Its
+    // size comes first, so it lays out once, at the width it takes.
+    let mut sized = None;
+    if row
+      && inputs.known_dimensions.width.is_none()
       && let taffy::AvailableSpace::Definite(available) = inputs.available_space.width
-      && output.size.width > available
     {
-      let min = self.baseline_lines(
-        node,
-        LayoutInput {
-          run_mode: RunMode::ComputeSize,
-          available_space: taffy::Size {
-            width: taffy::AvailableSpace::MinContent,
-            ..inputs.available_space
-          },
-          ..inputs
-        },
-        start,
-      );
-      let width = available.max(min.size.width);
-      if width < output.size.width {
-        output = self.baseline_lines(
+      let probe = LayoutInput {
+        run_mode: RunMode::ComputeSize,
+        ..inputs
+      };
+      let size = match inputs.run_mode {
+        RunMode::ComputeSize => None,
+        _ => self.cache_get(node, &probe),
+      }
+      .unwrap_or_else(|| self.baseline_lines(node, probe, start));
+      if size.size.width > available {
+        let min = self.baseline_lines(
           node,
           LayoutInput {
-            known_dimensions: taffy::Size {
-              width: Some(width),
-              ..inputs.known_dimensions
+            available_space: taffy::Size {
+              width: taffy::AvailableSpace::MinContent,
+              ..inputs.available_space
             },
-            ..inputs
+            ..probe
           },
           start,
         );
+        let width = available.max(min.size.width);
+        if width < size.size.width {
+          inputs.known_dimensions.width = Some(width);
+        }
       }
+      sized = (inputs.run_mode == RunMode::ComputeSize && inputs.known_dimensions.width.is_none())
+        .then_some(size);
     }
+    let mut output = match sized {
+      Some(output) => output,
+      None => self.baseline_lines(node, inputs, start),
+    };
     if inputs.run_mode == RunMode::PerformLayout
       && matches!(
         self.slots[index].taffy().flex_direction,
