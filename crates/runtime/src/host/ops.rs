@@ -997,7 +997,10 @@ impl Host {
           &mut page.doc,
           *store.viewports.get(&id).unwrap_or(&[800., 600.]),
         );
-        let loaded = state.load_fonts(&page.doc, &self.app.assets);
+        let loaded = (
+          state.load_fonts(&page.doc, &self.app.assets),
+          state.font_faces(),
+        );
         page.dirty |= std::mem::take(&mut state.dirty);
         return Ok(json!(loaded));
       }

@@ -1,7 +1,10 @@
 use crate::css::{sheet::parser::FONT_FORMATS, sheet::parser::FONT_TECHS};
 use std::collections::HashMap;
 
-pub(crate) fn sources(src: &str) -> Vec<(&'static str, String)> {
+// The `local()` and `url()` sources of an `@font-face`.
+pub(crate) type Sources = Vec<(&'static str, String)>;
+
+pub(crate) fn sources(src: &str) -> Sources {
   crate::css::value::tokens::components(src, ',')
     .into_iter()
     .filter_map(|part| {
@@ -63,7 +66,7 @@ pub(crate) fn ranges(text: &str) -> Vec<[u32; 2]> {
         })
       };
       let (low, high) = (hex(low, 0)?, hex(high, 15)?);
-      (low <= high).then_some([low, high.min(0x10ffff)])
+      (low <= high && low <= 0x10ffff).then_some([low, high.min(0x10ffff)])
     })
     .collect()
 }
@@ -102,6 +105,15 @@ pub(crate) fn rules(
   }
 }
 
+// The `@font-face` rules of the last load: the sheets they come from, their sources and statuses, and the document
+// revision whose text chose the ranged faces.
+#[derive(Default)]
+pub(crate) struct Faces {
+  pub(crate) sheets: Vec<std::rc::Rc<crate::css::sheet::Stylesheet>>,
+  pub(crate) list: Vec<(Sources, crate::css::sheet::FontFace, &'static str)>,
+  pub(crate) revision: u64,
+}
+
 #[derive(Default)]
 pub struct Fonts {
   pub(crate) aliases: HashMap<String, String>,
@@ -111,6 +123,7 @@ pub struct Fonts {
   pub(crate) loads: u32,
   // The families that got faces since the last frame.
   pub(crate) families: Vec<String>,
+  pub(crate) faces: Faces,
   pub(crate) text: (u64, Vec<u64>),
   pub(crate) system: Option<std::rc::Rc<renderer::TextSystem>>,
 }
@@ -118,6 +131,14 @@ pub struct Fonts {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn ranges_past_the_last_code_point_are_invalid() {
+    assert_eq!(
+      ranges("U+110000, U+10FFFF-1FFFFF, U+4??, U+0-10FFFF"),
+      [[0x10ffff, 0x10ffff], [0x400, 0x4ff], [0, 0x10ffff]]
+    );
+  }
 
   #[test]
   fn sources_skip_unsupported_formats_and_techs() {

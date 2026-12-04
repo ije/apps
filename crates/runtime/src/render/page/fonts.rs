@@ -1,31 +1,62 @@
 use super::PageState;
+use crate::css::sheet::FontFace;
 use crate::dom::Document;
 use crate::render::fonts::{Face, ranges, rules, sources};
 use crate::style;
 use anyhow::{Context, Result, ensure};
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 // The `@font-face` rules and font calls of a page.
 impl PageState {
-  pub(crate) fn load_fonts(
-    &mut self,
-    doc: &Document,
-    assets: &HashMap<String, PathBuf>,
-  ) -> (bool, Vec<Face>) {
+  // Loads the faces that the page uses. Returns whether a face was added.
+  pub(crate) fn load_fonts(&mut self, doc: &Document, assets: &HashMap<String, PathBuf>) -> bool {
     if self.fonts.system.is_none() {
-      return (false, Vec::new());
+      return false;
     }
+    let revision = doc.nodes.latest();
+    let mut cache = std::mem::take(&mut self.fonts.faces);
+    // The sheets in the order of `font_faces()`, each once.
+    let sheets = (self.styles.cache.scopes.iter()).flat_map(|scope| &scope.sheets);
+    let (mut kept, mut same) = (0, true);
+    for sheet in sheets.clone() {
+      if cache.sheets[..kept]
+        .iter()
+        .any(|old| Rc::ptr_eq(old, sheet))
+      {
+        continue;
+      }
+      if !cache
+        .sheets
+        .get(kept)
+        .is_some_and(|old| Rc::ptr_eq(old, sheet))
+      {
+        same = false;
+        break;
+      }
+      kept += 1;
+    }
+    // The same rules with the same text load the same faces.
+    if same && kept == cache.sheets.len() && cache.revision == revision {
+      self.fonts.faces = cache;
+      return false;
+    }
+    if !same || kept != cache.sheets.len() {
+      cache.sheets.clear();
+      for sheet in sheets {
+        if !cache.sheets.iter().any(|old| Rc::ptr_eq(old, sheet)) {
+          cache.sheets.push(sheet.clone());
+        }
+      }
+      cache.list = (self.styles.cache.font_faces().into_iter())
+        .map(|face| (sources(&face.src), face, "unloaded"))
+        .collect();
+    }
+    cache.revision = revision;
     let loads = self.fonts.loads;
-    let faces: Vec<_> = self
-      .styles
-      .cache
-      .font_faces()
-      .into_iter()
-      .map(|face| (sources(&face.src), face))
-      .collect();
+    let faces = &mut cache.list;
     let pending: Vec<_> = faces
       .iter()
-      .map(|(sources, face)| {
+      .map(|(sources, face, _)| {
         let pending = sources
           .iter()
           .filter(|(kind, _)| *kind == "url")
@@ -34,11 +65,8 @@ impl PageState {
         face.range.as_deref().filter(|_| pending == Some(None))
       })
       .collect();
-    let revision = doc.nodes.latest();
     let scanned = pending.iter().any(Option::is_some) && self.fonts.text.0 != revision;
-    if pending.iter().all(Option::is_none) {
-      self.fonts.text = Default::default();
-    } else if scanned {
+    if scanned {
       let (last, chars) = &mut self.fonts.text;
       if chars.is_empty() {
         (*last, *chars) = (0, vec![0; 0x110000 / 64]);
@@ -83,16 +111,16 @@ impl PageState {
       })
       .collect();
     order.sort_by_key(|&(used, _)| std::cmp::Reverse(used));
-    let mut statuses = vec!["unloaded"; faces.len()];
+    faces.iter_mut().for_each(|face| face.2 = "unloaded");
     for (_, index) in order.into_iter().filter(|&(used, _)| used > 0) {
-      let (sources, face) = &faces[index];
+      let (sources, face, status) = &mut faces[index];
       let family = &face.family;
       let rules = rules(
         face.range.as_deref(),
         [&face.weight, &face.style, &face.stretch].map(|value| value.as_deref()),
       );
-      statuses[index] = 'status: {
-        for (kind, value) in sources {
+      *status = 'status: {
+        for (kind, value) in sources.iter() {
           if *kind == "local" {
             if self.local_font(family, value) {
               break 'status "loaded";
@@ -103,7 +131,7 @@ impl PageState {
             Some(name) => {
               if let Some(name) = &name {
                 let placed = self.fonts.placed.get(index);
-                if placed.is_none_or(|placed| placed.as_ref() != Some(face)) {
+                if placed.is_none_or(|placed| placed.as_ref() != Some(&*face)) {
                   self.add_face(family, name, rules.clone(), index);
                   if self.fonts.placed.len() <= index {
                     self.fonts.placed.resize(index + 1, None);
@@ -146,15 +174,29 @@ impl PageState {
         "error"
       };
     }
-    let faces = faces
-      .into_iter()
-      .zip(statuses)
-      .map(|((_, face), status)| {
-        let descriptors = [face.weight, face.style, face.stretch];
-        (face.family, face.src, face.range, status, descriptors)
+    // The text is read only to choose ranged faces that are still to load.
+    if !faces.iter().any(|(.., status)| *status == "unloaded") {
+      self.fonts.text = Default::default();
+    }
+    self.fonts.faces = cache;
+    self.fonts.loads != loads
+  }
+
+  // The `@font-face` rules of the last load, with their statuses.
+  pub(crate) fn font_faces(&self) -> Vec<Face> {
+    (self.fonts.faces.list.iter())
+      .map(|(_, face, status)| {
+        let descriptors = [
+          face.weight.clone(),
+          face.style.clone(),
+          face.stretch.clone(),
+        ];
+        let FontFace {
+          family, src, range, ..
+        } = face.clone();
+        (family, src, range, *status, descriptors)
       })
-      .collect();
-    (self.fonts.loads != loads, faces)
+      .collect()
   }
 
   // Loads the faces of a page before its first style pass. A face that loads after a pass styles the page again.
@@ -344,7 +386,7 @@ mod tests {
     state.base = url::Url::parse("apps:///index.html").ok();
     let load = |doc: &mut Document, state: &mut PageState| {
       state.restyle(doc, [800., 600.]);
-      state.load_fonts(doc, &assets)
+      (state.load_fonts(doc, &assets), state.font_faces())
     };
     let (added, faces) = load(&mut doc, &mut state);
     assert!(added);
@@ -383,7 +425,10 @@ mod tests {
     )]));
     // The later installed families stay for the glyphs that the first lacks.
     assert!(font.family.starts_with("Brand\n"), "{}", font.family);
+    // The same sheets and text keep the parsed faces.
+    let parsed = state.fonts.faces.list.as_ptr();
     assert!(!load(&mut doc, &mut state).0);
+    assert_eq!(state.fonts.faces.list.as_ptr(), parsed);
     assert_eq!(state.fonts.text.1.len(), 0x110000 / 64);
     let text = doc
       .nodes
@@ -475,8 +520,8 @@ mod tests {
       .unwrap();
     state.styles.invalidate();
     state.restyle(&mut doc, [800., 600.]);
-    let (added, faces) = state.load_fonts(&doc, &assets);
-    assert!(added);
+    assert!(state.load_fonts(&doc, &assets));
+    let faces = state.font_faces();
     assert_eq!(
       faces
         .iter()

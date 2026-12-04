@@ -176,7 +176,7 @@ impl ViewState {
     dom.load_first_fonts(&mut doc, [width, height], &state.app.assets);
     let mut styles = dom.restyle(&mut doc, [width, height]);
     if cached.is_none_or(|cached| !std::rc::Rc::ptr_eq(&cached, &styles))
-      && dom.load_fonts(&doc, &state.app.assets).0
+      && dom.load_fonts(&doc, &state.app.assets)
     {
       styles = dom.restyle(&mut doc, [width, height]);
     }
