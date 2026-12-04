@@ -126,6 +126,8 @@ fn load() -> Result<Library> {
 pub struct Gpu {
   raw: Option<(NonNull<c_void>, &'static Library)>,
   images: HashMap<usize, Arc<renderer::RenderImage>>,
+  // The image before the last of each canvas. Once the window drops it, the next frame reads into its buffer.
+  old: HashMap<usize, Arc<renderer::RenderImage>>,
 }
 
 impl Gpu {
@@ -135,6 +137,7 @@ impl Gpu {
       && let Ok([node]) = serde_json::from_slice::<[usize; 1]>(args)
     {
       self.images.remove(&node);
+      self.old.remove(&node);
     }
     let (raw, library) = match self.raw {
       Some(raw) => raw,
@@ -178,7 +181,16 @@ impl Gpu {
     let Some((raw, library)) = self.raw else {
       return Ok(None);
     };
-    let (mut size, mut output) = ([0; 2], Output::default());
+    let spare = (self.old.remove(&node))
+      .and_then(Arc::into_inner)
+      .map(renderer::RenderImage::into_bytes);
+    let (mut size, mut output) = (
+      [0; 2],
+      Output {
+        bytes: spare.unwrap_or_default(),
+        length: 0,
+      },
+    );
     let status = unsafe {
       (library.image)(
         raw.as_ptr(),
@@ -191,6 +203,7 @@ impl Gpu {
     match status {
       0 => {
         self.images.remove(&node);
+        self.old.remove(&node);
         Ok(None)
       }
       1 => Ok(self.images.get(&node).cloned()),
@@ -201,7 +214,9 @@ impl Gpu {
           "Invalid canvas pixels"
         );
         let image = Arc::new(renderer::RenderImage::new(size[0], size[1], pixels));
-        self.images.insert(node, image.clone());
+        if let Some(old) = self.images.insert(node, image.clone()) {
+          self.old.insert(node, old);
+        }
         Ok(Some(image))
       }
       _ => bail!("{}", String::from_utf8_lossy(&output.finish())),
