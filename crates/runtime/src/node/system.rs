@@ -950,7 +950,7 @@ pub(crate) fn call(op: &str, args: &Value) -> Result<Value> {
       bail!("ENOTIMP")
     }
     "os.info" => {
-      let mut info = json!({"machine":match std::env::consts::ARCH { "aarch64" if cfg!(windows) => "arm64", arch => arch },"release":"","version":"","model":"","speed":0,"totalmem":0,"ppid":null,"user":{"uid":-1,"gid":-1,"username":std::env::var("USERNAME").unwrap_or_default(),"homedir":std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),"shell":null}});
+      let mut info = json!({"machine":match std::env::consts::ARCH { "aarch64" if cfg!(windows) => "arm64", arch => arch },"release":"","version":"","model":"","speed":0,"totalmem":0,"ppid":null,"user":{"uid":-1,"gid":-1,"username":std::env::var("USERNAME").unwrap_or_default(),"homedir":crate::bundle::home_folder().to_string_lossy(),"shell":null}});
       #[cfg(unix)]
       unsafe {
         use std::ffi::CStr;

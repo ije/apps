@@ -345,12 +345,14 @@ impl AppInfo {
   }
 }
 
-// The files a page may name: its bundled assets, and local files only for a page that is a local file itself. A
-// file URL with a host is a network share, which is never read.
+pub(crate) fn home_folder() -> PathBuf {
+  std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+    .unwrap_or_default()
+    .into()
+}
+
 pub fn cache_folder() -> PathBuf {
-  let home = PathBuf::from(
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
-  );
+  let home = home_folder();
   if cfg!(target_os = "macos") {
     home.join("Library/Caches")
   } else if cfg!(windows) {
@@ -360,6 +362,8 @@ pub fn cache_folder() -> PathBuf {
   }
 }
 
+// The files a page may name: its bundled assets, and local files only for a page that is a local file itself. A
+// file URL with a host is a network share, which is never read.
 pub(crate) fn local_path(
   assets: &HashMap<String, std::path::PathBuf>,
   base: &url::Url,
