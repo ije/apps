@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::rc::Rc;
 use std::sync::Arc;
 use tiny_skia as skia;
@@ -6,7 +6,7 @@ use tiny_skia as skia;
 pub mod path;
 pub mod text;
 
-use super::{RASTER_MAX, render_image};
+use super::{RASTER_MAX, render_changed};
 use path::{ARGS, concat, fill_area, matrix, quad, replay, stroke_space, trace};
 use text::{ink, line};
 
@@ -123,6 +123,7 @@ fn strip<'a>(
   Some(std::borrow::Cow::Owned(mask))
 }
 
+// The shadow of a layer, and its place in the layer.
 fn shadow(
   layer: &skia::Pixmap,
   (color, blur, [dx, dy]): (skia::Color, f32, [f32; 2]),
@@ -168,10 +169,69 @@ fn shadow(
   ))
 }
 
+const ALL: [i32; 4] = [0, 0, i32::MAX, i32::MAX];
+
+fn touch(changed: &mut Option<[i32; 4]>, [left, top, right, bottom]: [i32; 4]) {
+  *changed = Some(match *changed {
+    Some([l, t, r, b]) => [l.min(left), t.min(top), r.max(right), b.max(bottom)],
+    None => [left, top, right, bottom],
+  });
+}
+
+// The device pixels that a layer for a drawing with `bounds` must hold: where the drawing or its blur shows on the
+// canvas, and where it casts a shadow into the canvas. A covering mode changes the whole canvas.
+fn layer_area(
+  bounds: Option<skia::Rect>,
+  state: &State,
+  [width, height]: [u32; 2],
+  covering: bool,
+) -> Option<skia::IntRect> {
+  let [w, h] = [width as f32, height as f32];
+  let pad = (state.blur.min(256.) * 3.).ceil();
+  let (_, blur, [dx, dy]) = state.shadow;
+  let cast = pad + (blur.min(256.) * 1.5).ceil();
+  let areas = [
+    Some([-pad, -pad, w + pad, h + pad]),
+    state
+      .shadowed()
+      .then_some([-cast - dx, -cast - dy, w + cast - dx, h + cast - dy]),
+  ];
+  let seen = areas.map(|area| {
+    let [l, t, r, b] = area?;
+    let area = skia::Rect::from_ltrb(l, t, r, b)?;
+    match bounds {
+      Some(bounds) => bounds.outset(pad, pad)?.intersect(&area),
+      None => Some(area),
+    }
+  });
+  let whole = skia::Rect::from_ltrb(-pad, -pad, w + pad, h + pad)?;
+  let joined = [covering.then_some(whole), seen[0], seen[1]]
+    .into_iter()
+    .flatten()
+    .reduce(|a, b| {
+      skia::Rect::from_ltrb(
+        a.left().min(b.left()),
+        a.top().min(b.top()),
+        a.right().max(b.right()),
+        a.bottom().max(b.bottom()),
+      )
+      .unwrap_or(a)
+    })?;
+  // A far shadow offset can join areas far apart, so such a layer keeps only the canvas part.
+  let joined = match joined.width() * joined.height() > 4. * whole.width() * whole.height() {
+    true if covering => whole,
+    true => seen[0]?,
+    false => joined,
+  };
+  joined.round_out()
+}
+
 pub struct Canvas {
   pub pixels: skia::Pixmap,
   pub image: Arc<renderer::RenderImage>,
   pub present: bool,
+  // The area that changed since `image`: left, top, right and bottom.
+  changed: Option<[i32; 4]>,
   state: State,
   stack: Vec<State>,
   path: skia::PathBuilder,
@@ -265,6 +325,7 @@ impl Canvas {
       pixels,
       image,
       present: true,
+      changed: Some(ALL),
       state: State {
         transform: [1., 0., 0., 1., 0., 0.],
         fill: Brush::Shader(skia::Shader::SolidColor(skia::Color::BLACK)),
@@ -305,61 +366,57 @@ impl Canvas {
       &std::collections::HashMap<String, String>,
     )>,
   ) -> Result<Option<Arc<renderer::RenderImage>>> {
-    // Shadows and modes that change pixels outside the shape draw the shape into a layer that covers the
-    // canvas. A new canvas-sized buffer costs page faults, so one batch reuses its layer through `spare`.
-    let (mut covered, mut spare): (Option<skia::Pixmap>, Option<skia::Pixmap>) = (None, None);
-    let finish = |pixels: &mut skia::Pixmap, saved: skia::Pixmap, state: &State| {
-      let mut layer = std::mem::replace(pixels, saved);
+    // Shadows, filters and modes that change pixels outside the shape draw the shape into a layer at `origin`, which
+    // holds only the part of the shape that can show. One batch reuses the buffer of its layers.
+    let (mut layer, mut spare): (Option<(skia::Pixmap, [i32; 2])>, Vec<u8>) = (None, Vec::new());
+    let identity = skia::Transform::identity();
+    let finish = |pixels: &mut skia::Pixmap,
+                  changed: &mut Option<[i32; 4]>,
+                  (mut layer, [x, y]): (skia::Pixmap, [i32; 2]),
+                  state: &State| {
       if state.blur > 0. {
         super::resvg::blur(&mut layer, state.blur.min(256.));
       }
-      if let Some((shadow, x, y)) = shadow(&layer, state.shadow).filter(|_| state.shadowed()) {
-        pixels.draw_pixmap(
-          x,
-          y,
-          shadow.as_ref(),
-          &skia::PixmapPaint {
-            blend_mode: state.blend,
-            ..Default::default()
-          },
-          skia::Transform::identity(),
-          state.clip.as_deref(),
+      let paint = skia::PixmapPaint {
+        blend_mode: state.blend,
+        ..Default::default()
+      };
+      if state.shadowed()
+        && let Some((shadow, dx, dy)) = shadow(&layer, state.shadow)
+      {
+        let [x, y] = [x + dx, y + dy];
+        let clip = state.clip.as_deref();
+        pixels.draw_pixmap(x, y, shadow.as_ref(), &paint, identity, clip);
+        touch(
+          changed,
+          [x, y, x + shadow.width() as i32, y + shadow.height() as i32],
         );
       }
-      pixels.draw_pixmap(
-        0,
-        0,
-        layer.as_ref(),
-        &skia::PixmapPaint {
-          blend_mode: state.blend,
-          ..Default::default()
-        },
-        skia::Transform::identity(),
-        state.clip.as_deref(),
+      let clip = state.clip.as_deref();
+      pixels.draw_pixmap(x, y, layer.as_ref(), &paint, identity, clip);
+      touch(
+        changed,
+        [x, y, x + layer.width() as i32, y + layer.height() as i32],
       );
-      layer
+      layer.take()
     };
     let mut string = |units: f64| {
       let (part, rest) = strings.split_at(crate::dom::text::utf16_index(strings, units as usize));
       strings = rest;
       part
     };
-    // A call that draws nothing must not clear the canvas, so a covering mode puts the canvas back.
+    // A call that draws nothing must not change the canvas, also in a covering mode.
     macro_rules! skip {
-      ($pixels:expr) => {{
-        if let Some(saved) = covered.take() {
-          spare = Some(std::mem::replace(&mut $pixels, saved));
-        }
-        continue;
-      }};
+      () => {
+        continue
+      };
     }
-    let identity = skia::Transform::identity();
     let mut sources = rustc_hash::FxHashMap::default();
     let [width, height] = [self.pixels.width(), self.pixels.height()];
     let mut rest = ops;
     while let [code, tail @ ..] = rest {
-      if let Some(saved) = covered.take() {
-        spare = Some(finish(&mut self.pixels, saved, &self.state));
+      if let Some(drawn) = layer.take() {
+        spare = finish(&mut self.pixels, &mut self.changed, drawn, &self.state);
       }
       let count = *ARGS
         .get(*code as usize)
@@ -368,6 +425,8 @@ impl Canvas {
       let (a, tail) = tail.split_at(count);
       rest = tail;
       let (code, a, shape) = if *code == 42. {
+        // A `Path2D` fills, strokes or clips. Its one argument is the fill rule.
+        ensure!(matches!(a[1], 18. | 19. | 20.), "Invalid canvas operation");
         let t = self.state.transform;
         let shape = self
           .paths
@@ -382,31 +441,58 @@ impl Canvas {
       } else {
         (*code, a, None)
       };
-      let blend = if matches!(code as u8, 18 | 19 | 21 | 22 | 24 | 25 | 27)
-        && (self.state.shadowed()
-          || self.state.blur > 0.
-          || matches!(
-            self.state.blend,
-            skia::BlendMode::SourceIn
-              | skia::BlendMode::SourceOut
-              | skia::BlendMode::DestinationIn
-              | skia::BlendMode::DestinationAtop
-              | skia::BlendMode::Source
-          )) {
-        let layer = match spare.take() {
-          Some(mut layer) => {
-            layer.fill(skia::Color::TRANSPARENT);
-            layer
-          }
-          None => skia::Pixmap::new(width, height).context("Cannot allocate canvas layer")?,
-        };
-        covered = Some(std::mem::replace(&mut self.pixels, layer));
-        skia::BlendMode::SourceOver
-      } else {
-        self.state.blend
-      };
       let state = &mut self.state;
+      let covering = matches!(
+        state.blend,
+        skia::BlendMode::SourceIn
+          | skia::BlendMode::SourceOut
+          | skia::BlendMode::DestinationIn
+          | skia::BlendMode::DestinationAtop
+          | skia::BlendMode::Source
+      );
+      let layered = matches!(code as u8, 18 | 19 | 21 | 22 | 24 | 25 | 27)
+        && (state.shadowed() || state.blur > 0. || covering);
+      let blend = match layered {
+        true => skia::BlendMode::SourceOver,
+        false => state.blend,
+      };
+      // Where a drawing with these device bounds goes: the pixels, the translation into them and the clip.
+      macro_rules! target {
+        ($bounds:expr) => {{
+          let bounds: Option<skia::Rect> = $bounds;
+          if layered {
+            let Some(area) = layer_area(bounds, state, [width, height], covering) else {
+              skip!()
+            };
+            let mut data = std::mem::take(&mut spare);
+            data.clear();
+            data.resize(area.width() as usize * area.height() as usize * 4, 0);
+            let pixels =
+              skia::Pixmap::from_vec(data, area.size()).context("Cannot allocate canvas layer")?;
+            let [x, y] = [area.x(), area.y()];
+            let pixels = &mut layer.insert((pixels, [x, y])).0;
+            (pixels, [1., 0., 0., 1., -f64::from(x), -f64::from(y)], None)
+          } else {
+            let area = bounds.and_then(|bounds| bounds.round_out());
+            touch(
+              &mut self.changed,
+              area.map_or(ALL, |area| {
+                [area.left(), area.top(), area.right(), area.bottom()]
+              }),
+            );
+            (
+              &mut self.pixels,
+              [1., 0., 0., 1., 0., 0.],
+              state.clip.as_deref(),
+            )
+          }
+        }};
+      }
       let t = state.transform;
+      let rule = |value: f64| match value == 1. {
+        true => skia::FillRule::EvenOdd,
+        false => skia::FillRule::Winding,
+      };
       match code as u8 {
         0 => self.stack.push(state.clone()),
         1 => {
@@ -479,8 +565,15 @@ impl Canvas {
             _ => 0,
           }
         }
-        9 => state.alpha = a[0] as f32,
-        10 => state.width = a[0] as f32,
+        // Page scripts reach these codes directly, so each value is checked as its setter checks it.
+        9 if (0. ..=1.).contains(&a[0]) => state.alpha = a[0] as f32,
+        10 if a[0] > 0. && a[0].is_finite() => state.width = a[0] as f32,
+        34 if a[0] > 0. && a[0].is_finite() => state.miter = a[0] as f32,
+        36 if a[0].is_finite() => state.dash_offset = a[0] as f32,
+        38 if a[0].is_finite() => state.spacing[0] = a[0] as f32,
+        39 if a[0].is_finite() => state.spacing[1] = a[0] as f32,
+        44 if a[0].is_finite() => state.blur = (a[0] as f32).max(0.),
+        9 | 10 | 34 | 36 | 38 | 39 | 44 => {}
         11 => self.path.clear(),
         12..=17 | 28..=31 => trace(&mut self.path, t, code as u8, a),
         20 => {
@@ -492,46 +585,46 @@ impl Canvas {
               mask
             }
           };
-          let rule = if a[0] == 1. {
-            skia::FillRule::EvenOdd
-          } else {
-            skia::FillRule::Winding
-          };
           match shape.unwrap_or_else(|| self.path.clone().finish()) {
-            Some(path) => mask.intersect_path(&path, rule, true, identity),
+            Some(path) => mask.intersect_path(&path, rule(a[0]), true, identity),
             None => mask.data_mut().fill(0),
           }
           state.clip = Some(Rc::new(mask));
         }
-        18 | 21 | 23 => {
-          let mask = if code == 23. {
-            state.clip.as_deref().map(std::borrow::Cow::Borrowed)
-          } else {
-            strip(&state.fill, state.clip.as_deref(), t, [width, height])
+        18 => {
+          let Some(path) = shape.unwrap_or_else(|| self.path.clone().finish()) else {
+            skip!()
           };
-          let mask = mask.as_deref();
+          let (pixels, off, clip) = target!(Some(path.bounds()));
+          let paint = paint(&state.fill, state.smoothing, state.alpha, blend, matrix(t));
+          let mask = strip(
+            &state.fill,
+            clip,
+            concat(off, t),
+            [pixels.width(), pixels.height()],
+          );
+          pixels.fill_path(&path, &paint, rule(a[0]), matrix(off), mask.as_deref());
+        }
+        21 | 23 => {
+          let area = [a[0], a[1], a[2], a[3]];
+          let Some(bounds) = quad(t, area) else { skip!() };
+          let (pixels, off, clip) = target!(Some(bounds.bounds()));
+          let t = concat(off, t);
           // tiny-skia's `Clear` ignores the clip mask.
-          let paint = if code == 23. {
-            skia::Paint {
-              blend_mode: skia::BlendMode::DestinationOut,
-              ..Default::default()
-            }
-          } else {
-            paint(&state.fill, state.smoothing, state.alpha, blend, matrix(t))
+          let (paint, mask) = match code == 23. {
+            true => (
+              skia::Paint {
+                blend_mode: skia::BlendMode::DestinationOut,
+                ..Default::default()
+              },
+              clip.map(std::borrow::Cow::Borrowed),
+            ),
+            false => (
+              paint(&state.fill, state.smoothing, state.alpha, blend, matrix(t)),
+              strip(&state.fill, clip, t, [pixels.width(), pixels.height()]),
+            ),
           };
-          if code != 18. {
-            fill_area(&mut self.pixels, t, [a[0], a[1], a[2], a[3]], &paint, mask);
-          } else {
-            let Some(path) = shape.unwrap_or_else(|| self.path.clone().finish()) else {
-              skip!(self.pixels)
-            };
-            let rule = if a[0] == 1. {
-              skia::FillRule::EvenOdd
-            } else {
-              skia::FillRule::Winding
-            };
-            self.pixels.fill_path(&path, &paint, rule, identity, mask);
-          }
+          fill_area(pixels, t, area, &paint, mask.as_deref());
         }
         19 | 22 => {
           let path = if code == 19. {
@@ -540,12 +633,31 @@ impl Canvas {
             quad(t, [a[0], a[1], a[2], a[3]])
           };
           let Some((linear, shift)) = stroke_space(t) else {
-            skip!(self.pixels)
+            skip!()
           };
-          let Some(path) = path.and_then(|path| path.transform(linear.invert()?)) else {
-            skip!(self.pixels)
+          let Some((path, bounds)) = path.and_then(|path| {
+            // The stroke reaches half its width times the miter or the corner of a square cap, at the largest scale.
+            let [ta, tb, tc, td, ..] = t;
+            let corner = match state.join {
+              skia::LineJoin::Miter => state.miter.max(std::f32::consts::SQRT_2),
+              _ => std::f32::consts::SQRT_2,
+            };
+            let reach = state.width * corner / 2.
+              * (ta * ta + tb * tb + tc * tc + td * td).sqrt() as f32
+              + 1.;
+            let bounds = path.bounds().outset(reach, reach);
+            Some((path.transform(linear.invert()?)?, bounds))
+          }) else {
+            skip!()
           };
-          self.pixels.stroke_path(
+          let (pixels, off, clip) = target!(bounds);
+          let mask = strip(
+            &state.stroke,
+            clip,
+            concat(off, t),
+            [pixels.width(), pixels.height()],
+          );
+          pixels.stroke_path(
             &path,
             &paint(&state.stroke, state.smoothing, state.alpha, blend, shift),
             &skia::Stroke {
@@ -555,21 +667,21 @@ impl Canvas {
               line_join: state.join,
               dash: skia::StrokeDash::new(state.dash.clone(), state.dash_offset),
             },
-            linear,
-            strip(&state.stroke, state.clip.as_deref(), t, [width, height]).as_deref(),
+            linear.post_concat(matrix(off)),
+            mask.as_deref(),
           );
         }
         24 | 27 => {
           let value = string(a[0]);
           let Some((system, aliases)) = fonts.filter(|_| a[1].is_finite() && a[2].is_finite())
           else {
-            skip!(self.pixels)
+            skip!()
           };
           let (line, [ascent, descent, em_ascent, em_descent]) =
             line(system, aliases, &state.font, value, state.spacing);
           // As in Chrome, empty text draws nothing, while text outside the canvas still composites.
           if line.glyphs.is_empty() {
-            skip!(self.pixels)
+            skip!()
           }
           let advance = f32::from(line.width);
           let squeeze = if f64::from(advance) > a[3] + 1e-3 {
@@ -592,12 +704,16 @@ impl Canvas {
             );
           let scale = (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
           if !t.is_finite() || !scale.is_finite() || scale <= 1e-3 {
-            skip!(self.pixels)
+            skip!()
           }
           // Cap glyph rasterization at 1024 pixels per em, then scale, to bound allocations.
           let mut raster = scale.min(1024. / f32::from(line.font_size));
           let upright = raster == scale && t.kx == 0. && t.ky == 0. && t.sx > 0. && t.sx == t.sy;
-          let canvas = skia::Rect::from_xywh(0., 0., width as f32, height as f32);
+          // The part of the canvas, or of the area that casts a shadow into it, where glyphs can show.
+          let canvas = match layered {
+            true => layer_area(None, state, [width, height], covering).map(|area| area.to_rect()),
+            false => skia::Rect::from_xywh(0., 0., width as f32, height as f32),
+          };
           // Reduce layer resolution until visible ink fits within twice the canvas dimensions and
           // 2^24 pixels.
           if !upright
@@ -627,7 +743,7 @@ impl Canvas {
             (0., 0., t.pre_scale(1. / raster, 1. / raster))
           };
           let Some(visible) = to_canvas.invert().and_then(|t| canvas?.transform(t)) else {
-            skip!(self.pixels)
+            skip!()
           };
           if self.glyph_bytes > 4 << 20 {
             self.glyphs.clear();
@@ -689,16 +805,19 @@ impl Canvas {
             bottom.min((visible.bottom().ceil() as i64).saturating_add(1)),
           ];
           if right <= left || bottom <= top {
+            if covering {
+              target!(None);
+            }
             continue;
           }
-          let Some(mut layer) = ((right - left).saturating_mul(bottom - top) <= 1 << 25)
+          let Some(mut glyphs) = ((right - left).saturating_mul(bottom - top) <= 1 << 25)
             .then(|| skia::Pixmap::new((right - left) as u32, (bottom - top) as u32))
             .flatten()
           else {
-            skip!(self.pixels)
+            skip!()
           };
-          let stride = layer.width() as usize;
-          let out = layer.pixels_mut();
+          let stride = glyphs.width() as usize;
+          let out = glyphs.pixels_mut();
           let source = if code == 24. {
             &state.fill
           } else {
@@ -756,47 +875,46 @@ impl Canvas {
             }
           }
           let to_canvas = to_canvas.pre_translate(left as f32, top as f32);
-          if let Some(to_layer) =
-            skia::Rect::from_xywh(0., 0., layer.width() as f32, layer.height() as f32)
-              .filter(|_| !matches!(source, Brush::Shader(skia::Shader::SolidColor(_))))
-              .zip(to_canvas.invert())
+          let rect = skia::Rect::from_xywh(0., 0., glyphs.width() as f32, glyphs.height() as f32);
+          if let Some((rect, to_glyphs)) = rect
+            .filter(|_| !matches!(source, Brush::Shader(skia::Shader::SolidColor(_))))
+            .zip(to_canvas.invert())
           {
-            let (rect, to_layer) = to_layer;
-            layer.fill_rect(
+            glyphs.fill_rect(
               rect,
               &paint(
                 source,
                 state.smoothing,
                 1.,
                 skia::BlendMode::SourceIn,
-                matrix(state.transform).post_concat(to_layer),
+                matrix(state.transform).post_concat(to_glyphs),
               ),
               identity,
               None,
             );
           }
-          let paint = skia::PixmapPaint {
-            opacity: state.alpha,
-            blend_mode: blend,
-            quality: if upright {
-              skia::FilterQuality::Nearest
-            } else {
-              skia::FilterQuality::Bilinear
+          let (pixels, off, clip) = target!(rect.and_then(|rect| rect.transform(to_canvas)));
+          let mask = strip(
+            source,
+            clip,
+            concat(off, state.transform),
+            [pixels.width(), pixels.height()],
+          );
+          pixels.draw_pixmap(
+            0,
+            0,
+            glyphs.as_ref(),
+            &skia::PixmapPaint {
+              opacity: state.alpha,
+              blend_mode: blend,
+              quality: if upright {
+                skia::FilterQuality::Nearest
+              } else {
+                skia::FilterQuality::Bilinear
+              },
             },
-          };
-          self.pixels.draw_pixmap(
-            0,
-            0,
-            layer.as_ref(),
-            &paint,
-            to_canvas,
-            strip(
-              source,
-              state.clip.as_deref(),
-              state.transform,
-              [width, height],
-            )
-            .as_deref(),
+            to_canvas.post_concat(matrix(off)),
+            mask.as_deref(),
           );
         }
         25 if a.iter().all(|v| v.is_finite()) && a[5] != 0. && a[6] != 0. => {
@@ -808,15 +926,19 @@ impl Canvas {
           // A negative node draws the canvas onto itself, so it is copied for each call.
           let own;
           let source = if a[0] < 0. {
-            own = covered.as_ref().unwrap_or(&self.pixels).clone();
+            own = self.pixels.clone();
             &own
           } else {
             let key = (a[0] as usize, size);
             let Some(fetched) = sources.entry(key).or_insert_with(|| image(key)) else {
-              skip!(self.pixels)
+              skip!()
             };
             &**fetched
           };
+          let area = [dx, dy, dw, dh];
+          let Some(bounds) = quad(t, area) else { skip!() };
+          let (pixels, off, clip) = target!(Some(bounds.bounds()));
+          let t = concat(off, t);
           let shader = matrix(concat(
             t,
             [
@@ -843,15 +965,9 @@ impl Canvas {
             blend_mode: blend,
             ..Default::default()
           };
-          fill_area(
-            &mut self.pixels,
-            t,
-            [dx, dy, dw, dh],
-            &paint,
-            state.clip.as_deref(),
-          );
+          fill_area(pixels, t, area, &paint, clip);
         }
-        25 => skip!(self.pixels),
+        25 => skip!(),
         32 => {
           state.cap = match string(a[0]) {
             "round" => skia::LineCap::Round,
@@ -866,14 +982,12 @@ impl Canvas {
             _ => skia::LineJoin::Miter,
           }
         }
-        34 => state.miter = a[0] as f32,
         35 => {
           state.dash = string(a[0])
             .split(',')
             .filter_map(|v| v.parse().ok())
             .collect()
         }
-        36 => state.dash_offset = a[0] as f32,
         37 => {
           use skia::BlendMode::*;
           state.blend = match string(a[0]) {
@@ -905,17 +1019,16 @@ impl Canvas {
             _ => SourceOver,
           }
         }
-        38 => state.spacing[0] = a[0] as f32,
-        44 => state.blur = (a[0] as f32).max(0.),
-        39 => state.spacing[1] = a[0] as f32,
         40 => state.smoothing = a[0] != 0.,
         43 => {
           if let Some((rgb, alpha)) = crate::css::value::color::color(string(a[0])) {
             let [_, r, g, b] = rgb.to_be_bytes();
             state.shadow.0 = skia::Color::from_rgba8(r, g, b, alpha);
           }
-          state.shadow.1 = a[1] as f32;
-          state.shadow.2 = [a[2] as f32, a[3] as f32];
+          if a[1..].iter().all(|v| v.is_finite()) {
+            state.shadow.1 = (a[1] as f32).max(0.);
+            state.shadow.2 = [a[2] as f32, a[3] as f32];
+          }
         }
         41 => {
           if a[2] != 0. {
@@ -931,13 +1044,18 @@ impl Canvas {
             .paths
             .insert(a[0] as u64, (ops.collect(), [f64::NAN; 6], None));
         }
-        _ => {
+        26 => {
           let bytes = data.get(a[0] as usize).context("Expected image data")?;
           let (x, y) = (i64::from(a[1] as i32), i64::from(a[2] as i32));
           let (w, h) = (a[3] as usize, a[4] as usize);
           ensure!(
             w > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(bytes.len()),
             "Invalid image data length"
+          );
+          touch(
+            &mut self.changed,
+            [x, y, x + w as i64, y + h as i64]
+              .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
           );
           let pixels = self.pixels.pixels_mut();
           for (row, line) in bytes.chunks_exact(w * 4).enumerate() {
@@ -954,19 +1072,31 @@ impl Canvas {
             }
           }
         }
+        _ => bail!("Invalid canvas operation"),
       }
     }
-    if let Some(saved) = covered.take() {
-      finish(&mut self.pixels, saved, &self.state);
+    if let Some(drawn) = layer.take() {
+      finish(&mut self.pixels, &mut self.changed, drawn, &self.state);
     }
-    drop(spare);
-    // The page holds the last image only while it paints, so the new one mostly gets its buffer. The caller
-    // releases the tile of the last image.
+    // The page holds the last image only while it paints, so the new one mostly gets its buffer, which holds the
+    // pixels of the last image, so only the changed area is copied. The caller releases the tile of the last image.
     Ok(self.present.then(|| {
       let spare = Arc::get_mut(&mut self.image).map(renderer::RenderImage::take_bytes);
-      let image = render_image(&self.pixels, spare.unwrap_or_default());
+      let [w, h] = [width, height].map(|side| side as i32);
+      let changed = self.changed.take().map_or([0; 4], |[l, t, r, b]| {
+        [l.clamp(0, w), t.clamp(0, h), r.clamp(0, w), b.clamp(0, h)].map(|v| v as u32)
+      });
+      let image = render_changed(&self.pixels, spare.unwrap_or_default(), changed);
       std::mem::replace(&mut self.image, image)
     }))
+  }
+
+  /// Moves the drawing into a new canvas, and leaves this one blank.
+  pub fn take(&mut self) -> Result<Self> {
+    let mut taken = Self::new(self.pixels.width(), self.pixels.height())?;
+    std::mem::swap(&mut self.pixels, &mut taken.pixels);
+    self.changed = Some(ALL);
+    Ok(taken)
   }
 
   pub fn hit(&self, x: f32, y: f32, even_odd: bool, stroke: bool, path: Option<u64>) -> bool {
@@ -1479,5 +1609,77 @@ mod tests {
       [pixel(&canvas, 0, 0), pixel(&canvas, 9, 9)],
       [[255, 0, 0, 255]; 2]
     );
+  }
+
+  #[test]
+  fn page_ops_with_bad_arguments_fail_without_a_panic() {
+    let mut canvas = Canvas::new(8, 8).unwrap();
+    assert!(
+      canvas
+        .draw(&[42., 0., 21., 0.], "", &[], &|_| None, None)
+        .is_err()
+    );
+    for value in [f64::NAN, f64::INFINITY, -1., 0., 1., 1e300] {
+      for (code, &count) in ARGS.iter().enumerate() {
+        let mut ops = vec![code as f64];
+        ops.extend(std::iter::repeat_n(value, count));
+        let _ = canvas.draw(&ops, "", &[], &|_| None, None);
+        let _ = canvas.draw(&[42., value, code as f64, value], "", &[], &|_| None, None);
+      }
+    }
+  }
+
+  #[test]
+  fn shadows_and_blurs_draw_from_layers_of_the_shape() {
+    // A red shadow of a shape outside the canvas still falls into it, as in Chrome.
+    let red = "red";
+    let mut canvas = Canvas::new(40, 10).unwrap();
+    draw(
+      &mut canvas,
+      &[43., 3., 0., 40., 0., 21., -30., 0., 20., 10.],
+      red,
+    );
+    assert_eq!(pixel(&canvas, 15, 5), [255, 0, 0, 255]);
+    assert_eq!([pixel(&canvas, 5, 5)[3], pixel(&canvas, 35, 5)[3]], [0, 0]);
+    // A blurred shape spreads to both sides of its edge, and copy mode clears the rest of the canvas.
+    let mut canvas = Canvas::new(40, 10).unwrap();
+    draw(
+      &mut canvas,
+      &[21., 0., 0., 5., 10., 44., 2., 21., 20., 0., 20., 10.],
+      "",
+    );
+    assert!((1..255).contains(&pixel(&canvas, 19, 5)[3]));
+    assert_eq!(pixel(&canvas, 2, 5)[3], 255);
+    draw(
+      &mut canvas,
+      &[37., 4., 44., 0., 21., 30., 0., 10., 10.],
+      "copy",
+    );
+    assert_eq!(
+      [pixel(&canvas, 2, 5)[3], pixel(&canvas, 35, 5)[3]],
+      [0, 255]
+    );
+  }
+
+  #[test]
+  fn images_copy_only_the_changed_area_and_match_the_canvas() {
+    let mut canvas = Canvas::new(20, 20).unwrap();
+    let ops = |color: &str, at: f64| [4., color.len() as f64, 21., at, at, 4., 4.];
+    for (color, at) in [("red", 0.), ("blue", 8.), ("lime", 14.)] {
+      drop(
+        canvas
+          .draw(&ops(color, at), color, &[], &|_| None, None)
+          .unwrap(),
+      );
+      assert_eq!(
+        canvas.image.bytes(),
+        super::super::render_image(&canvas.pixels, Vec::new()).bytes()
+      );
+    }
+    let mut taken = canvas.take().unwrap();
+    drop(canvas.draw(&[], "", &[], &|_| None, None).unwrap());
+    assert!(canvas.image.bytes().iter().all(|&byte| byte == 0));
+    drop(taken.draw(&[], "", &[], &|_| None, None).unwrap());
+    assert_eq!(&taken.image.bytes()[..4], &[0, 0, 255, 255]);
   }
 }

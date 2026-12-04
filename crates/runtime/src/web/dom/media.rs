@@ -265,12 +265,7 @@ pub(super) fn canvas_take(
   let to = args[1].as_u64().context("Expected node id")? as usize;
   ensure!(to < doc.nodes.len(), "Invalid node id");
   let mut taken = match state.media.canvases.get_mut(&id) {
-    Some(canvas) => {
-      let mut taken =
-        crate::render::raster::canvas::Canvas::new(canvas.pixels.width(), canvas.pixels.height())?;
-      std::mem::swap(&mut canvas.pixels, &mut taken.pixels);
-      taken
-    }
+    Some(canvas) => canvas.take()?,
     None => {
       let mut taken = new_canvas(&doc.nodes[id])?;
       if let Some(pixels) = state.media.source_pixels(id, None) {

@@ -9,17 +9,34 @@ use tiny_skia as skia;
 pub const RASTER_MAX: u32 = 4096;
 // A new buffer costs page faults, about 0.5 ms at 1080p, so `spare` is used when it has the right size.
 pub(crate) fn render_image(pixels: &skia::Pixmap, spare: Vec<u8>) -> Arc<renderer::RenderImage> {
-  let mut bytes = match spare.len() == pixels.data().len() {
-    true => spare,
-    false => vec![0; pixels.data().len()],
+  render_changed(pixels, spare, [0, 0, pixels.width(), pixels.height()])
+}
+
+// Like `render_image`, where `spare` holds the pixels of the last image, so only `changed` (left, top, right and
+// bottom) is copied into it.
+pub(crate) fn render_changed(
+  pixels: &skia::Pixmap,
+  spare: Vec<u8>,
+  changed: [u32; 4],
+) -> Arc<renderer::RenderImage> {
+  let width = pixels.width() as usize;
+  let (mut bytes, [left, top, right, bottom]) = match spare.len() == pixels.data().len() {
+    true => (spare, changed.map(|side| side as usize)),
+    false => (
+      vec![0; pixels.data().len()],
+      [0, 0, width, pixels.height() as usize],
+    ),
   };
-  for (out, &[r, g, b, a]) in bytes
-    .as_chunks_mut::<4>()
-    .0
-    .iter_mut()
-    .zip(pixels.data().as_chunks::<4>().0)
-  {
-    *out = [b, g, r, a];
+  for y in (top..bottom).filter(|_| left < right) {
+    let row = (y * width + left) * 4..(y * width + right) * 4;
+    for (out, &[r, g, b, a]) in bytes[row.clone()]
+      .as_chunks_mut::<4>()
+      .0
+      .iter_mut()
+      .zip(pixels.data()[row].as_chunks::<4>().0)
+    {
+      *out = [b, g, r, a];
+    }
   }
   Arc::new(renderer::RenderImage::new_premultiplied(
     pixels.width(),
