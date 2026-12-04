@@ -494,3 +494,4 @@ globalThis.createImageBitmap = async (source, ...rest) => {
   if (decoded) call('dom.canvas', decoded._id, null);
   return bitmapOf(canvas._node);
 };
+internal.__appsHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);

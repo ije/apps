@@ -202,6 +202,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     parentPort.close = () => call('web.worker.close');
     globalThis.postMessage = parentPort.postMessage;
     globalThis.close = parentPort.close;
+    internal.__appsHandlers(globalThis, ['message', 'messageerror']);
     internal.__appsWorkerReceive = (text, _, buffers) => { const data = decode(parse(text), () => buffers); parentPort._emit('message', data); dispatchEvent(new MessageEvent('message', { data })); };
   }
   // As in browsers, a page worker stays alive after an error that it does not handle, and its `Worker` gets it.
@@ -284,13 +285,11 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
   const links = new Map();
   if (sharedScope) {
     const ports = new Map();
-    let onconnect = null;
     Object.assign(globalThis, { name: info.name, close: () => call('web.worker.close') });
-    Object.defineProperty(globalThis, 'onconnect', { configurable: true, enumerable: true, get: () => onconnect, set: value => { onconnect = typeof value === 'function' ? value : null; } });
+    internal.__appsHandlers(globalThis, ['connect']);
     internal.__appsWorkerConnect = id => {
       const port = new RemotePort('web.worker.post', id), event = new MessageEvent('connect', { data: '', ports: [port], source: port });
       ports.set(id, port); dispatchEvent(event);
-      try { onconnect?.call(globalThis, event); } catch (error) { fail(error); }
     };
     internal.__appsWorkerDisconnect = id => { ports.get(id)?.close(); ports.delete(id); };
     internal.__appsWorkerReceive = (text, id, buffers) => { const data = decode(parse(text), () => buffers); ports.get(id)?._receive(data); };
@@ -347,6 +346,7 @@ globalThis.__appsWorkers = (call, nativeAccess, task, fail, blobBytes, take, jsE
     ref() { this._referenced = true; return this; }
     unref() { this._referenced = false; return this; }
   }
+  for (const [Type, names] of [[Endpoint, ['message', 'messageerror', 'error']], [MessagePort, ['messageerror']], [SharedWorker, ['error']], [BroadcastChannel, ['message', 'messageerror']]]) internal.__appsHandlers(Type.prototype, names);
   Object.assign(globalThis, { Worker, MessageChannel, MessagePort, BroadcastChannel });
   return {
     poll(woken) {

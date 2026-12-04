@@ -208,6 +208,7 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
       }); return request;
     }
   }
+  for (const [Type, names] of [[IDBRequest, ['success', 'error']], [IDBOpenDBRequest, ['blocked', 'upgradeneeded']], [IDBTransaction, ['abort', 'complete', 'error']], [IDBDatabase, ['abort', 'close', 'error', 'versionchange']]]) internal.__appsHandlers(Type.prototype, names);
   Object.assign(globalThis, { Storage, IDBFactory, IDBDatabase, IDBTransaction, IDBRequest, IDBOpenDBRequest, IDBObjectStore, IDBCursor, IDBCursorWithValue: IDBCursor, IDBKeyRange, indexedDB: new IDBFactory() });
   let current = new URL('apps://app/'), entries = [{ url: current.href, state: null }], position = 0;
   const fragment = href => href.includes('#') ? href.slice(href.indexOf('#')) : null;
@@ -270,6 +271,8 @@ globalThis.__appsBrowserEnvironment = (call, task) => {
     traverseTo(key) { const index = entries.findIndex(entry => entry.key === key); if (index >= 0) history.go(index - position); return this.#result(); }
     updateCurrentEntry({ state }) { entries[position].state = clone(state); entryChanged(); }
   }
+  internal.__appsHandlers(Navigation.prototype, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']);
+  internal.__appsHandlers(NavigationHistoryEntry.prototype, ['dispose']);
   const navigation = new Navigation();
   function entryChanged() { navigation.dispatchEvent(new Event('currententrychange')); }
   Object.assign(globalThis, { Location, History, Navigation, NavigationHistoryEntry, location: new Location(), history: new History(), navigation });

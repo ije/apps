@@ -88,28 +88,83 @@ globalThis.__appsWeb = (call, codec, node) => {
           catch (error) { (globalThis.reportError ?? console.error)(error); }
           state.passive = false;
         }
-        // Run only own on* properties. Accessor handlers already have listeners, so a second call duplicates
-        // their events.
-        try { const handler = Object.hasOwn(this, 'on' + event.type) ? this['on' + event.type] : null; if (!state.immediate && typeof handler === 'function') handler.call(this, event); }
-        catch (error) { (globalThis.reportError ?? console.error)(error); }
       } finally { Object.assign(state, { currentTarget: null, eventPhase: 0, dispatching: false, stopped: false, immediate: false, passive: false }); }
       return !event.defaultPrevented;
     }
   }
   eventTargets.set(globalThis, new Map());
   for (const name of ['addEventListener', 'removeEventListener', 'dispatchEvent']) globalThis[name] = EventTarget.prototype[name].bind(globalThis);
+  // An event handler property adds its listener when it is first set, so it runs in the order of all listeners.
+  // Like Chrome, a bare `onerror` in a script reads the handler of the window, so `this` can be undefined.
+  const handlers = new WeakMap();
+  const defineHandlers = (target, names) => {
+    for (const name of names) Object.defineProperty(target, 'on' + name, {
+      configurable: true, enumerable: true,
+      get() { return handlers.get(this ?? globalThis)?.[name]?.value ?? null; },
+      set(value) {
+        const target = this ?? globalThis;
+        let own = handlers.get(target);
+        if (!own) handlers.set(target, (own = { __proto__: null }));
+        value = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
+        const entry = own[name];
+        if (entry && value) { entry.value = value; return; }
+        if (entry) { target.removeEventListener(name, entry.listener); delete own[name]; }
+        if (!value) return;
+        const created = own[name] = { value, listener(event) {
+          const fn = created.value;
+          if (typeof fn !== 'function') return;
+          if (name === 'error' && this === globalThis && event instanceof ErrorEvent) { if (fn.call(this, event.message, event.filename, event.lineno, event.colno, event.error) === true) event.preventDefault(); }
+          else if (fn.call(this, event) === false) event.preventDefault();
+        } };
+        target.addEventListener(name, created.listener);
+      },
+    });
+  };
+  internal.__appsHandlers = defineHandlers;
+  defineHandlers(globalThis, ['error', 'unhandledrejection', 'rejectionhandled']);
+  // A dependent signal (`AbortSignal.any()`, `Request`) follows its sources weakly, so a long-lived source does not
+  // keep it. Its sources hold it strongly only while it has `abort` listeners, as the standard says.
   const signals = new WeakMap();
   const abort = (signal, reason) => {
     const state = signals.get(signal);
     if (state.aborted) return;
     state.aborted = true; state.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
+    const dependents = [];
+    for (const ref of state.dependents ?? []) {
+      const dependent = ref.deref(), own = dependent && signals.get(dependent);
+      if (own && !own.aborted) { own.aborted = true; own.reason = state.reason; own.sources = null; dependents.push(dependent); }
+    }
+    state.dependents = state.held = null;
     signal.dispatchEvent(new Event('abort'));
+    for (const dependent of dependents) dependent.dispatchEvent(new Event('abort'));
+  };
+  const hold = signal => {
+    const state = signals.get(signal);
+    if (!state.sources) return;
+    const held = !!eventTargets.get(signal).get('abort')?.length;
+    for (const source of state.sources) { const own = signals.get(source); if (held) (own.held ??= new Set()).add(signal); else own.held?.delete(signal); }
+  };
+  const dependent = inputs => {
+    const signal = new AbortSignal(signals), state = signals.get(signal);
+    for (const input of inputs) if (input.aborted) { state.aborted = true; state.reason = input.reason; return signal; }
+    const ref = new WeakRef(signal);
+    state.sources = new Set();
+    for (const input of inputs) for (const source of signals.get(input).sources ?? [input]) {
+      if (state.sources.has(source)) continue;
+      state.sources.add(source);
+      const own = signals.get(source), list = own.dependents ??= new Set();
+      list.add(ref);
+      if (list.size > (own.limit ??= 64)) { for (const item of list) if (!item.deref()) list.delete(item); own.limit = Math.max(64, list.size * 2); }
+    }
+    return signal;
   };
   class AbortSignal extends EventTarget {
-    constructor(token) { super(); if (token !== signals) throw new TypeError('Illegal constructor'); signals.set(this, { aborted: false, reason: undefined }); this.onabort = null; }
+    constructor(token) { super(); if (token !== signals) throw new TypeError('Illegal constructor'); signals.set(this, { aborted: false, reason: undefined }); }
     get aborted() { return signals.get(this).aborted; }
     get reason() { return signals.get(this).reason; }
     throwIfAborted() { if (this.aborted) throw this.reason; }
+    addEventListener(type, callback, options) { super.addEventListener(type, callback, options); if (String(type) === 'abort') hold(this); }
+    removeEventListener(type, callback, options) { super.removeEventListener(type, callback, options); if (String(type) === 'abort') hold(this); }
     static abort(reason) { const signal = new AbortSignal(signals); abort(signal, reason); return signal; }
     static timeout(delay) {
       delay = Number(delay);
@@ -119,18 +174,12 @@ globalThis.__appsWeb = (call, codec, node) => {
       return signal;
     }
     static any(inputs) {
-      const list = [...inputs], signal = new AbortSignal(signals), listeners = [];
+      const list = [...inputs];
       for (const input of list) if (!(input instanceof AbortSignal)) throw new TypeError('Expected AbortSignal');
-      for (const input of list) {
-        if (input.aborted) { abort(signal, input.reason); break; }
-        const listener = () => abort(signal, input.reason);
-        input.addEventListener('abort', listener, { once: true }); listeners.push([input, listener]);
-      }
-      const cleanup = () => { for (const [input, listener] of listeners) input.removeEventListener('abort', listener); };
-      if (signal.aborted) cleanup(); else signal.addEventListener('abort', cleanup, { once: true });
-      return signal;
+      return dependent(list);
     }
   }
+  defineHandlers(AbortSignal.prototype, ['abort']);
   class AbortController {
     #signal = new AbortSignal(signals);
     get signal() { return this.#signal; }
@@ -492,9 +541,6 @@ globalThis.__appsWeb = (call, codec, node) => {
       if (!['follow', 'error', 'manual'].includes(redirect)) throw new TypeError('Invalid redirect mode');
       const signal = init.signal === undefined ? source?.signal : init.signal;
       if (signal != null && !(signal instanceof AbortSignal)) throw new TypeError('Invalid abort signal');
-      const controller = new AbortController();
-      if (signal?.aborted) controller.abort(signal.reason);
-      else signal?.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
       let body = init.body ?? null;
       if (body === null && source?.body) {
         if (source.body.locked || source.bodyUsed) throw new TypeError('Body is already used');
@@ -506,7 +552,7 @@ globalThis.__appsWeb = (call, codec, node) => {
       if (!['cors', 'same-origin', 'no-cors', 'navigate'].includes(mode)) throw new TypeError('Invalid request mode');
       if (!['omit', 'same-origin', 'include'].includes(credentials)) throw new TypeError('Invalid credentials mode');
       if (init.duplex !== undefined && init.duplex !== 'half') throw new TypeError('Invalid duplex mode');
-      requests.set(this, { url: url.href, method, headers, redirect, signal: controller.signal, mode, credentials, duplex: 'half' });
+      requests.set(this, { url: url.href, method, headers, redirect, signal: dependent(signal ? [signal] : []), mode, credentials, duplex: 'half' });
       bodies.set(this, extractBody(body, headers));
     }
     clone() {
@@ -601,7 +647,7 @@ globalThis.__appsWeb = (call, codec, node) => {
     constructor(url, options) {
       super();
       let address; try { address = new URL(url, globalThis.location?.href); } catch { throw new DOMException('Invalid EventSource URL', 'SyntaxError'); }
-      this.#url = address.href; this.#origin = address.origin; this.#credentials = !!options?.withCredentials; this.onopen = this.onmessage = this.onerror = null;
+      this.#url = address.href; this.#origin = address.origin; this.#credentials = !!options?.withCredentials;
       this.#connect();
     }
     get url() { return this.#url; }
@@ -813,14 +859,12 @@ globalThis.__appsWeb = (call, codec, node) => {
     constructor(type, init = {}) { super(type, init); this.lengthComputable = !!init.lengthComputable; this.loaded = Number(init.loaded) || 0; this.total = Number(init.total) || 0; }
   }
   const fireXhr = (target, type, init = {}) => { const event = type === 'readystatechange' ? new Event(type) : new ProgressEvent(type, init); target.dispatchEvent(event); };
-  class XMLHttpRequestEventTarget extends EventTarget {
-    onloadstart = null; onprogress = null; onabort = null; onerror = null; onload = null; ontimeout = null; onloadend = null;
-  }
+  class XMLHttpRequestEventTarget extends EventTarget {}
   class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
     static UNSENT = 0; static OPENED = 1; static HEADERS_RECEIVED = 2; static LOADING = 3; static DONE = 4;
     UNSENT = 0; OPENED = 1; HEADERS_RECEIVED = 2; LOADING = 3; DONE = 4;
-    onreadystatechange = null; upload = new XMLHttpRequestUpload(); readyState = 0; status = 0; statusText = ''; responseURL = ''; responseType = ''; timeout = 0; withCredentials = false;
+    upload = new XMLHttpRequestUpload(); readyState = 0; status = 0; statusText = ''; responseURL = ''; responseType = ''; timeout = 0; withCredentials = false;
     #method; #url; #headers; #mime = null; #request = null;
     #state(value) { this.readyState = value; fireXhr(this, 'readystatechange'); }
     #drop() { const request = this.#request; clearTimeout(request?.timer); this.#request = null; this.status = 0; this.statusText = ''; this.responseURL = ''; return request; }
@@ -894,7 +938,6 @@ globalThis.__appsWeb = (call, codec, node) => {
     static EMPTY = 0; static LOADING = 1; static DONE = 2;
     EMPTY = 0; LOADING = 1; DONE = 2;
     readyState = 0; result = null; error = null;
-    onloadstart = null; onprogress = null; onload = null; onabort = null; onerror = null; onloadend = null;
     #run = 0;
     #fire(type, blob) { const event = new ProgressEvent(type, { lengthComputable: true, loaded: this.result === null ? 0 : blob.size, total: blob.size }); this.dispatchEvent(event); }
     #read(blob, convert) {
@@ -922,6 +965,8 @@ globalThis.__appsWeb = (call, codec, node) => {
     readAsDataURL(blob) { this.#read(blob, buffer => `data:${blob.type || 'application/octet-stream'};base64,${new Uint8Array(buffer).toBase64()}`); }
     abort() { if (this.readyState !== 1) { return; } this.#run++; this.readyState = 2; this.result = null; const blob = new Blob(); this.#fire('abort', blob); this.#fire('loadend', blob); }
   }
+  const progress = ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend'];
+  for (const [Type, names] of [[WebSocket, ['open', 'message', 'error', 'close']], [EventSource, ['open', 'message', 'error']], [XMLHttpRequestEventTarget, progress], [XMLHttpRequest, ['readystatechange']], [FileReader, progress]]) defineHandlers(Type.prototype, names);
   Object.assign(globalThis, { FileReader, ProgressEvent, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, DOMException, Event, CustomEvent, ErrorEvent, EventTarget, AbortSignal, AbortController, TextEncoder, TextDecoder, TextEncoderStream,
     TextDecoderStream, URL, URLSearchParams, crypto, Headers, Request, Response, Blob, File, FormData, fetch, WebSocket, MessageEvent, CloseEvent });
   // Like Node.js and Electron, the main process has no global `EventSource`, only the one of `undici`.

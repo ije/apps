@@ -915,44 +915,7 @@ globalThis.Option = function Option(text = '', value, defaultSelected = false, s
   option.selected = selected;
   return option;
 };
-const handlers = new WeakMap();
-const handler = (target, name) =>
-  Object.defineProperty(target, 'on' + name, {
-    configurable: true,
-    enumerable: true,
-    // Like Chrome, a bare `onerror` in a script reads the handler of the window.
-    get() {
-      return handlers.get(this ?? globalThis)?.[name]?.value ?? null;
-    },
-    set(value) {
-      const target = this ?? globalThis;
-      let own = handlers.get(target);
-      if (!own) handlers.set(target, (own = { __proto__: null }));
-      value = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
-      const entry = own[name];
-      if (entry && value) {
-        entry.value = value;
-        return;
-      }
-      if (entry) {
-        target.removeEventListener(name, entry.listener);
-        delete own[name];
-      }
-      if (!value) return;
-      const created = (own[name] = {
-        value,
-        listener(event) {
-          const fn = created.value;
-          if (typeof fn !== 'function') return;
-          if (name === 'error' && this === globalThis && event instanceof ErrorEvent) {
-            if (fn.call(this, event.message, event.filename, event.lineno, event.colno, event.error) === true)
-              event.preventDefault();
-          } else if (fn.call(this, event) === false) event.preventDefault();
-        }
-      });
-      target.addEventListener(name, created.listener);
-    }
-  });
+const handler = (target, name) => internal.__appsHandlers(target, [name]);
 const globalHandlers =
   'abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contentvisibilityautostatechange contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend scrollsnapchange scrollsnapchanging securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel animationstart animationiteration animationend animationcancel transitionrun transitionstart transitionend transitioncancel gotpointercapture lostpointercapture pointerdown pointermove pointerrawupdate pointerup pointercancel pointerover pointerout pointerenter pointerleave'.split(
     ' '
