@@ -93,6 +93,8 @@ pub(crate) struct StyleCache {
   pub(crate) styled: Option<Styled>,
   pub(crate) unshared: bool,
   pub(crate) named: bool,
+  // The last pass had animated values.
+  pub(crate) animating: bool,
   #[cfg(debug_assertions)]
   pub(crate) incremental: u64,
 }
@@ -269,9 +271,6 @@ impl StyleCache {
       });
       self.matches.forget_selectors();
     }
-    self.sheets.retain(|_, (used, ..)| *used == pass);
-    self.media.retain(|_, (used, ..)| *used == pass);
-    self.tables.retain(|_, table| table.pass == pass);
     if self
       .walk
       .as_ref()
@@ -279,28 +278,34 @@ impl StyleCache {
     {
       self.walk = None;
     }
-    // A filtered list is also the source of its own entry, so dropping one entry can free another.
-    loop {
-      let count = self.inheritable.len();
-      self
-        .inheritable
-        .retain(|_, (from, _)| Rc::strong_count(from) > 1);
-      if self.inheritable.len() == count {
-        break;
-      }
-    }
     self.derived.clear();
-    self
-      .heritage
-      .retain(|_, (style, _)| Rc::strong_count(style) > 1);
-    self.inherited.retain(|style| Rc::strong_count(style) > 1);
-    self.cssom.retain(|_, edited| edited.used >= pass);
-    // Incremental passes don't visit clean nodes, so values that nodes still hold stay.
-    if self.values.len() > 4096 {
-      self.values.retain(|_, values| {
-        values.retain(|value| value.used.get() == pass || Rc::strong_count(value) > 1);
-        !values.is_empty()
-      });
+    // Animation frames style the same page again, so the sweeps wait for the next pass without animated values.
+    if !self.animating {
+      self.sheets.retain(|_, (used, ..)| *used == pass);
+      self.media.retain(|_, (used, ..)| *used == pass);
+      self.tables.retain(|_, table| table.pass == pass);
+      // A filtered list is also the source of its own entry, so dropping one entry can free another.
+      loop {
+        let count = self.inheritable.len();
+        self
+          .inheritable
+          .retain(|_, (from, _)| Rc::strong_count(from) > 1);
+        if self.inheritable.len() == count {
+          break;
+        }
+      }
+      self
+        .heritage
+        .retain(|_, (style, _)| Rc::strong_count(style) > 1);
+      self.inherited.retain(|style| Rc::strong_count(style) > 1);
+      self.cssom.retain(|_, edited| edited.used >= pass);
+      // Incremental passes don't visit clean nodes, so values that nodes still hold stay.
+      if self.values.len() > 4096 {
+        self.values.retain(|_, values| {
+          values.retain(|value| value.used.get() == pass || Rc::strong_count(value) > 1);
+          !values.is_empty()
+        });
+      }
     }
     self.states = self
       .scopes
@@ -534,6 +539,7 @@ pub(crate) fn compute_styles(
     scheme,
     theme,
   } = choose(doc, width, height, text_system, cache, style_cache, context);
+  style_cache.animating = context.is_some_and(|context| !context.animated.is_empty());
   let indices: FxHashMap<usize, usize> = style_cache
     .scopes
     .iter()
