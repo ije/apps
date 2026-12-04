@@ -650,12 +650,14 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
   }
 }
 
-// Strings in a list end with a NUL byte.
+// Strings in a list end with a NUL byte. Empty strings stay, as they can be arguments.
 unsafe fn list<'a>(ptr: *const u8, len: usize) -> Vec<&'a str> {
-  unsafe { bytes(ptr, len) }
+  let Some(bytes) = unsafe { bytes(ptr, len) }.strip_suffix(&[0]) else {
+    return Vec::new();
+  };
+  bytes
     .split(|byte| *byte == 0)
-    .filter(|text| !text.is_empty())
-    .filter_map(|text| std::str::from_utf8(text).ok())
+    .map(|text| std::str::from_utf8(text).unwrap_or_default())
     .collect()
 }
 
