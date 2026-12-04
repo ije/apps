@@ -456,6 +456,10 @@ impl Slot {
     self.regions = None;
     self.base_regions = None;
     self.own_regions = None;
+    (self.touched, self.own_touched, self.base_touched) = Default::default();
+    (self.chunk, self.escaping, self.foreign, self.cut, self.cuts) = (NONE, NONE, NONE, 0, false);
+    (self.inner, self.reach, self.viewport) = Default::default();
+    (self.measured, self.unlaid) = (taffy::Size::ZERO, false);
   }
 
   fn taffy(&self) -> &taffy::Style {
