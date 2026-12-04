@@ -50,6 +50,19 @@ pub(super) struct GridState {
   heights: [Vec<f32>; 2],
 }
 
+impl GridState {
+  // Takes the new slots of the items after `Tree::compact`, since a kept layout doesn't write them again.
+  pub(super) fn remap(&mut self, moved: &[u32]) {
+    let node = |at: &mut u32| *at = moved.get(*at as usize).copied().unwrap_or(NONE);
+    self.key.iter_mut().for_each(|(at, _)| node(at));
+    self.notes.iter_mut().for_each(|(at, _)| node(at));
+    let areas = &mut Rc::make_mut(&mut self.tracks).areas;
+    areas.iter_mut().for_each(|(at, _)| node(at));
+    areas.retain(|&(at, _)| at != NONE);
+    areas.sort_unstable_by_key(|&(at, _)| at);
+  }
+}
+
 // The rows of a table that a leaf stands for.
 fn stand_in(slots: &[Slot], node: usize) -> Option<&crate::TableRun> {
   let slot = &slots[node];

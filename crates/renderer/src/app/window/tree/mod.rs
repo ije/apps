@@ -1376,6 +1376,15 @@ impl Tree {
       if slot.parent != NONE {
         slot.parent = moved[slot.parent as usize];
       }
+      if let Some(cold) = &mut slot.cold {
+        cold
+          .listing
+          .iter_mut()
+          .for_each(|at| *at = moved[*at as usize]);
+        if let Some(grid) = &mut cold.grid {
+          grid.remap(&moved);
+        }
+      }
     }
     for index in self.keys.values_mut() {
       *index = moved[*index as usize];

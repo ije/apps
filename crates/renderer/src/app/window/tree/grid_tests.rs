@@ -2149,3 +2149,42 @@ fn block_spacers_in_a_column_flex_box_that_does_not_stretch_them_answer_their_he
   lay_out(&mut tree, node().id(2usize).w(px(400.)).child(column), 400.);
   assert_eq!(tree.contents(3usize)[4..6], [400., 50.]);
 }
+
+#[test]
+fn compaction_keeps_the_areas_of_a_kept_grid() {
+  // Boxes before the grid leave, so the grid and its items move to other slots without a new layout.
+  let style = columns(vec![fixed(30.), fixed(50.)], vec![fixed(20.)]);
+  let page = |kept: bool| {
+    let boxes = (100usize..2200)
+      .filter(|_| !kept)
+      .map(|id| node().id(id).into());
+    let grid: Child = match kept {
+      true => Child::Kept(1usize.into()),
+      false => grid(style.clone())
+        .children([node().id(2usize), node().id(3usize)])
+        .into(),
+    };
+    node()
+      .id(0usize)
+      .children(boxes.chain([grid]).collect::<Vec<Child>>())
+      .into()
+  };
+  let mut tree = Tree::default();
+  let viewport = crate::size(px(400.), px(600.));
+  tree.begin(1., 0);
+  let root = tree.commit_root(page(false), viewport, 1.).unwrap();
+  let space = taffy::Size {
+    width: taffy::AvailableSpace::Definite(400.),
+    height: taffy::AvailableSpace::Definite(600.),
+  };
+  taffy::compute_root_layout(&mut layout_tree(&mut tree, 400.), root, space);
+  let areas = |tree: &Tree| [2usize, 3].map(|id| tree.area(tree.index(id.into()).unwrap()));
+  let before = areas(&tree);
+  let index = tree.index(3usize.into()).unwrap();
+  tree.begin(1., 0);
+  tree.commit_root(page(true), viewport, 1.).unwrap();
+  tree.bury();
+  assert_ne!(tree.index(3usize.into()).unwrap(), index);
+  assert_eq!(areas(&tree), before);
+  assert_eq!(before, [Some([30., 20.]), Some([50., 20.])]);
+}
