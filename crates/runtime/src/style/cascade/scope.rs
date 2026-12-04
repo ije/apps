@@ -48,6 +48,7 @@ pub(crate) struct StyleScope {
   pub(crate) blocks: Vec<Rc<MediaBlock>>,
   pub(crate) medias: Vec<Option<MediaStack>>,
   pub(crate) keyframes: HashMap<String, Vec<(f32, Declarations)>>,
+  pub(crate) tries: HashMap<String, Declarations>,
   pub(crate) properties: Registry,
   pub(crate) states: u32,
   pub(crate) nodes: Vec<Option<MatchedRules>>,
@@ -339,9 +340,10 @@ pub(crate) struct Collect<'a> {
   pub(crate) blocks: Vec<Rc<MediaBlock>>,
   pub(crate) layers: Vec<(String, Vec<u32>)>,
   pub(crate) keyframes: HashMap<String, Vec<(f32, Declarations)>>,
+  pub(crate) tries: HashMap<String, Declarations>,
   pub(crate) properties: Registry,
-  // The layer of each `@property` (true) and `@keyframes` (false) rule that wins its name.
-  pub(crate) layered: HashMap<(bool, String), Option<usize>>,
+  // The layer of each `@keyframes` (0), `@property` (1) and `@position-try` (2) rule that wins its name.
+  pub(crate) layered: HashMap<(u8, String), Option<usize>>,
 }
 
 impl Collect<'_> {
@@ -356,6 +358,7 @@ impl Collect<'_> {
       blocks: Vec::new(),
       layers: Vec::new(),
       keyframes: HashMap::new(),
+      tries: HashMap::new(),
       properties: Registry::default(),
       layered: HashMap::new(),
     }
@@ -433,11 +436,12 @@ impl<'a> Collect<'a> {
             .copied()
             .chain([u32::MAX])
         };
-        let name = match item {
-          Rule::PositionTry(..) => format!("\0{name}"),
-          _ => name.clone(),
+        let kind = match item {
+          Rule::Keyframes(..) => 0,
+          Rule::Property(..) => 1,
+          _ => 2,
         };
-        let key = (matches!(item, Rule::Property(..)), name.clone());
+        let key = (kind, name.clone());
         if self
           .layered
           .get(&key)
@@ -453,11 +457,10 @@ impl<'a> Collect<'a> {
             }
           }
           Rule::Keyframes(_, frames) => {
-            self.keyframes.insert(name, frames.clone());
+            self.keyframes.insert(name.clone(), frames.clone());
           }
-          // They take their place among the keyframes, under names that no keyframes have.
           Rule::PositionTry(_, values) => {
-            self.keyframes.insert(name, vec![(0., values.clone())]);
+            self.tries.insert(name.clone(), values.clone());
           }
           _ => {}
         }
@@ -879,6 +882,7 @@ impl StyleCache {
             let local = cached.rematch(start, doc, &mut self.matches, None);
             let Collect {
               mut keyframes,
+              tries,
               properties,
               blocks,
               ..
@@ -960,8 +964,10 @@ impl StyleCache {
                 }
               }
             }
-            if cached.keyframes != keyframes {
+            if cached.tries != tries {
               self.rules += 1;
+            }
+            if cached.keyframes != keyframes {
               let animated = |value: &CachedStyle| {
                 value.style.contains(Prop::ANIMATION) || value.style.contains(Prop::ANIMATION_NAME)
               };
@@ -993,12 +999,14 @@ impl StyleCache {
               .cloned()
               .collect();
             cached.keyframes = keyframes;
+            cached.tries = tries;
             cached.properties = properties;
             index
           } else {
             collected.rules.clear();
             collected.layers.clear();
             collected.keyframes.clear();
+            collected.tries.clear();
             collected.properties.clear();
             collected.layered.clear();
             collected.blocks.clear();
@@ -1044,6 +1052,7 @@ impl StyleCache {
         let Collect {
           rules,
           keyframes,
+          tries,
           properties,
           layers,
           blocks,
@@ -1058,6 +1067,7 @@ impl StyleCache {
           layers,
           blocks,
           keyframes,
+          tries,
           properties,
           ..Default::default()
         };

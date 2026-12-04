@@ -820,7 +820,7 @@ impl StyleCache {
     let scopes = &self.styled.as_ref()?.scopes;
     let scope = scopes.iter().find(|scope| scope.0 == root)?.1;
     let scope = self.scopes.iter().find(|found| found.id == scope)?;
-    let (_, values) = scope.keyframes.get(&format!("\0{name}"))?.first()?;
+    let values = scope.tries.get(name)?;
     let mut cascade = bbtree::unsync::BBTreeMap::new();
     for (prop, value, important, position) in values.resolved(false) {
       let rank = rank::CascadeRank {

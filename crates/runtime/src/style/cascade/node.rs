@@ -1583,7 +1583,7 @@ impl NodePass<'_> {
                 .into_iter()
                 .map(|mut effect| {
                   effect.pseudo = slot as u8 + 1;
-                  effect.name = format!("{}\0{}", ["::before", "::after"][slot], effect.name);
+                  effect.name.insert_str(0, ["::before\0", "::after\0"][slot]);
                   effect
                 }),
             );
