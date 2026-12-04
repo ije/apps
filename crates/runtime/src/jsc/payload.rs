@@ -277,6 +277,13 @@ pub(crate) fn input<'a>(
   ctx: Ptr,
   values: Ptr,
 ) -> Result<(Vec<Bytes>, Roots<'a>)> {
+  let roots = roots(api, ctx, values)?;
+  Ok((roots.views()?, roots))
+}
+
+// The items of an array of buffers, protected. Their getters run here, so call this before any bytes are borrowed:
+// a getter can detach or resize a buffer.
+pub(crate) fn roots(api: &JavaScriptCore, ctx: Ptr, values: Ptr) -> Result<Roots<'_>> {
   ensure!(
     unsafe { (api.value_type)(ctx, values) } == 5,
     "Invalid binary arguments"
@@ -295,8 +302,6 @@ pub(crate) fn input<'a>(
       && count.fract() == 0.,
     "Invalid binary arguments"
   );
-  // Protect all items before borrowing bytes: getters can trigger GC. Host operations must not run
-  // JavaScript while bytes are borrowed.
   let mut roots = Roots {
     api,
     ctx,
@@ -309,16 +314,23 @@ pub(crate) fn input<'a>(
     unsafe { (api.protect)(ctx, value) };
     roots.values.push(value);
   }
-  let mut buffers = Vec::with_capacity(roots.values.len());
-  let mut total = 0usize;
-  for &value in &roots.values {
-    let bytes = view(api, ctx, value)?;
-    total += bytes.len();
-    ensure!(total <= 1 << 31, "Binary arguments are too large");
-    // These borrow the arguments of the running call, so callers that keep them must copy them first.
-    buffers.push(Bytes::from_static(bytes));
+  Ok(roots)
+}
+
+impl Roots<'_> {
+  // Borrows the bytes of the items. No JavaScript runs, so they stay valid until JavaScript runs again.
+  pub(crate) fn views(&self) -> Result<Vec<Bytes>> {
+    let mut buffers = Vec::with_capacity(self.values.len());
+    let mut total = 0usize;
+    for &value in &self.values {
+      let bytes = view(self.api, self.ctx, value)?;
+      total += bytes.len();
+      ensure!(total <= 1 << 31, "Binary arguments are too large");
+      // These borrow the arguments of the running call, so callers that keep them must copy them first.
+      buffers.push(Bytes::from_static(bytes));
+    }
+    Ok(buffers)
   }
-  Ok((buffers, roots))
 }
 
 pub(crate) unsafe extern "C" fn release(_pointer: Ptr, owner: Ptr) {

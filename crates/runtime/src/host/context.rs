@@ -864,6 +864,19 @@ mod tests {
   }
 
   #[test]
+  fn host_calls_borrow_bytes_after_the_getters_of_buffer_lists_ran() {
+    let main = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+    main
+      .engine
+      .install(true, &[("testNative", crate::host::ops::call)]);
+    // The getter detaches the data that an earlier argument names.
+    let script = "const data = new Uint8Array(8).fill(1), list = [];\
+      Object.defineProperty(list, 0, { get() { data.buffer.transfer(); return new Uint8Array(1); } });\
+      testNative('web.crypto.aes', 'ctr', new Uint8Array(16), new Uint8Array(16), data, list, 0, 128, null).length";
+    assert_eq!(main.eval(script, "test").unwrap(), "0");
+  }
+
+  #[test]
   fn mapped_scripts_run_in_place_and_keep_their_mapping() {
     let map = |source: &[u8]| {
       let mut map = memmap2::MmapMut::map_anon(source.len()).unwrap();
