@@ -326,79 +326,88 @@ pub(crate) fn resolve_style(
     }
   }
   let dark = dark(style, theme);
+  let colored = |prop: Prop| {
+    let name = prop.name();
+    name.ends_with("color")
+      || name.starts_with("-terminal-")
+      || matches!(prop, Prop::FILL | Prop::STROKE)
+  };
+  let mixed = |value: &str| {
+    value.starts_with("color-mix(")
+      || value.contains("(from ")
+      || value.starts_with("contrast-color(")
+  };
+  // Color functions of other properties resolve after `color`, so this pass only notes them.
+  let mut mixes = false;
   style.retain(|prop, slot| {
-    if prop.is_custom() || !slot.contains("light-dark(") {
-      return true;
-    }
-    // Mark removed ranges, then copy once. Repeated in-place replacements are quadratic.
-    let bytes = slot.as_bytes();
-    let mut dropped = vec![0i32; bytes.len() + 1];
-    let mut open: Vec<(usize, Option<usize>, u32)> = Vec::new();
-    let (mut quote, mut index) = (0u8, 0);
-    while index < bytes.len() {
-      match bytes[index] {
-        b'\\' => index += 1,
-        byte if quote != 0 => quote = if byte == quote { 0 } else { quote },
-        byte @ (b'"' | b'\'') => quote = byte,
-        b'(' => open.push((index, None, 0)),
-        b',' => {
-          if let Some((_, comma, commas)) = open.last_mut() {
-            comma.get_or_insert(index);
-            *commas += 1;
-          }
-        }
-        b')' => {
-          if let Some((start, Some(comma), 1)) = open.pop()
-            && slot[..start].ends_with("light-dark")
-          {
-            let parts = [start + 1..comma, comma + 1..index];
-            if parts
-              .iter()
-              .all(|part| !slot[part.clone()].trim().is_empty())
-            {
-              let kept = parts[usize::from(dark)].clone();
-              let text = &slot[kept.clone()];
-              dropped[start - 10] += 1;
-              dropped[kept.start + text.len() - text.trim_start().len()] -= 1;
-              dropped[kept.start + text.trim_end().len()] += 1;
-              dropped[index + 1] -= 1;
+    if slot.contains("light-dark(") {
+      // Mark removed ranges, then copy once. Repeated in-place replacements are quadratic.
+      let bytes = slot.as_bytes();
+      let mut dropped = vec![0i32; bytes.len() + 1];
+      let mut open: Vec<(usize, Option<usize>, u32)> = Vec::new();
+      let (mut quote, mut index) = (0u8, 0);
+      while index < bytes.len() {
+        match bytes[index] {
+          b'\\' => index += 1,
+          byte if quote != 0 => quote = if byte == quote { 0 } else { quote },
+          byte @ (b'"' | b'\'') => quote = byte,
+          b'(' => open.push((index, None, 0)),
+          b',' => {
+            if let Some((_, comma, commas)) = open.last_mut() {
+              comma.get_or_insert(index);
+              *commas += 1;
             }
           }
+          b')' => {
+            if let Some((start, Some(comma), 1)) = open.pop()
+              && slot[..start].ends_with("light-dark")
+            {
+              let parts = [start + 1..comma, comma + 1..index];
+              if parts
+                .iter()
+                .all(|part| !slot[part.clone()].trim().is_empty())
+              {
+                let kept = parts[usize::from(dark)].clone();
+                let text = &slot[kept.clone()];
+                dropped[start - 10] += 1;
+                dropped[kept.start + text.len() - text.trim_start().len()] -= 1;
+                dropped[kept.start + text.trim_end().len()] += 1;
+                dropped[index + 1] -= 1;
+              }
+            }
+          }
+          _ => {}
         }
-        _ => {}
+        index += 1;
       }
-      index += 1;
+      let mut value = String::with_capacity(slot.len());
+      let (mut depth, mut from) = (0, 0);
+      for (index, &change) in dropped
+        .iter()
+        .enumerate()
+        .filter(|(_, change)| **change != 0)
+      {
+        if depth == 0 {
+          value.push_str(&slot[from..index]);
+        }
+        depth += change;
+        if depth == 0 {
+          from = index;
+        }
+      }
+      value.push_str(&slot[from..]);
+      *slot = value.into();
     }
-    let mut value = String::with_capacity(slot.len());
-    let (mut depth, mut from) = (0, 0);
-    for (index, &change) in dropped
-      .iter()
-      .enumerate()
-      .filter(|(_, change)| **change != 0)
-    {
-      if depth == 0 {
-        value.push_str(&slot[from..index]);
-      }
-      depth += change;
-      if depth == 0 {
-        from = index;
-      }
-    }
-    value.push_str(&slot[from..]);
-    *slot = value.into();
-    true
-  });
-  style.retain(|prop, value| {
-    if (prop.name().ends_with("color")
-      || prop.name().starts_with("-terminal-")
-      || matches!(prop, Prop::FILL | Prop::STROKE))
-      && value
+    if colored(prop) {
+      if slot
         .as_bytes()
         .first()
         .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'-')
-      && let Some(system) = system_color(value, dark)
-    {
-      *value = system.into();
+        && let Some(system) = system_color(slot, dark)
+      {
+        *slot = system.into();
+      }
+      mixes |= prop != Prop::COLOR && mixed(slot);
     }
     true
   });
@@ -409,10 +418,7 @@ pub(crate) fn resolve_style(
     );
   }
   let convert = |value: &str, current: &str| {
-    if !value.starts_with("color-mix(")
-      && !value.contains("(from ")
-      && !value.starts_with("contrast-color(")
-    {
+    if !mixed(value) {
       return None;
     }
     serialize_color(&value.to_ascii_lowercase().replace("currentcolor", current))
@@ -426,6 +432,9 @@ pub(crate) fn resolve_style(
   {
     style.insert(Prop::COLOR, value);
   }
+  if !mixes {
+    return;
+  }
   let current = style
     .get(Prop::COLOR)
     .filter(|value| !value.eq_ignore_ascii_case("currentcolor"))
@@ -433,10 +442,7 @@ pub(crate) fn resolve_style(
     .to_owned();
   style.retain(|prop, value| {
     if prop != Prop::COLOR
-      && !prop.is_custom()
-      && (prop.name().ends_with("color")
-        || prop.name().starts_with("-terminal-")
-        || matches!(prop, Prop::FILL | Prop::STROKE))
+      && colored(prop)
       && let Some(converted) = convert(value, &current)
     {
       *value = converted.into();
