@@ -48,7 +48,6 @@ pub(crate) struct Styles {
 pub(crate) struct ShadowWalk {
   pub(crate) tree: u64,
   pub(crate) count: usize,
-  pub(crate) slots: FxHashMap<usize, Vec<usize>>,
   pub(crate) shadows: Rc<Shadows>,
   // The flat children of hosts and slots that have assigned nodes.
   pub(crate) children: Rc<FxHashMap<usize, Vec<usize>>>,
@@ -243,17 +242,12 @@ impl Styles {
       };
       let children = (page.shadows.iter())
         .map(|(&host, &root)| (host, doc.nodes[root].children.clone()))
-        .chain(
-          (slots.iter())
-            .filter(|(_, nodes)| !nodes.is_empty())
-            .map(|(&slot, nodes)| (slot, nodes.clone())),
-        )
+        .chain(slots.into_iter().filter(|(_, nodes)| !nodes.is_empty()))
         .collect();
       self.shadow_walk = Rc::new(super::ShadowWalk {
         tree: doc.nodes.tree(),
         children: Rc::new(children),
         count: page.shadows.len(),
-        slots,
         known,
         shadows: Rc::new(super::Shadows {
           roots: page.shadows.clone(),
