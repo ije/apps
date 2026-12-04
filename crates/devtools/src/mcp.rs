@@ -287,19 +287,29 @@ fn respond(
   Ok(())
 }
 
-// A connection that must end its reads by a deadline.
-struct Head(TcpStream, Option<Instant>);
+// A connection that must end its reads by a deadline and within a count of bytes.
+struct Head(TcpStream, Option<(Instant, usize)>);
 
 impl Read for Head {
   fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-    if let Some(deadline) = self.1 {
-      let left = deadline.saturating_duration_since(Instant::now());
-      if left.is_zero() {
-        return Err(std::io::ErrorKind::TimedOut.into());
-      }
-      self.0.set_read_timeout(Some(left))?;
+    let Some((deadline, bytes)) = &mut self.1 else {
+      return self.0.read(buffer);
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+      return Err(std::io::ErrorKind::TimedOut.into());
     }
-    self.0.read(buffer)
+    if *bytes == 0 {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Request head is too large",
+      ));
+    }
+    self.0.set_read_timeout(Some(left))?;
+    let len = buffer.len().min(*bytes);
+    let read = self.0.read(&mut buffer[..len])?;
+    *bytes -= read;
+    Ok(read)
   }
 }
 
@@ -308,10 +318,10 @@ fn serve(mut stream: TcpStream, id: u64, known: &mut bool) -> Result<()> {
   stream.set_nodelay(true)?;
   stream.set_write_timeout(Some(Duration::from_secs(60)))?;
   let token = TOKEN.get().map_or("", String::as_str);
-  // Without the token, the whole request head must come within 3 seconds of the accept.
+  // Without the token, the whole request head must come within 3 seconds of the accept, and in 64 KB.
   let mut reader = BufReader::new(Head(
     stream.try_clone()?,
-    Some(Instant::now() + Duration::from_secs(3)),
+    Some((Instant::now() + Duration::from_secs(3), 64 << 10)),
   ));
   let local = |host: &str| {
     let host = host
@@ -913,7 +923,8 @@ pub unsafe extern "C" fn apps_devtools_mcp_logs(logs: *const u8, len: usize) {
         Value::Object(role) => role
           .iter()
           .map(|(role, id)| format!("{role} {id}"))
-          .collect(),
+          .collect::<Vec<_>>()
+          .join(", "),
         _ => String::new(),
       };
       let level = log["params"]["type"].as_str().unwrap_or("log");
@@ -1459,10 +1470,6 @@ fn input(args: &Value, app: *mut c_void, reply: &Reply) -> Result<Option<Value>>
 }
 
 fn console(args: &Value) -> Result<Value> {
-  ensure!(
-    args.get("keep").is_none(),
-    "`keep` is gone: pass `since` with the last number you read"
-  );
   let mut logs = lock(&LOGS);
   let (list, last, read) = &mut *logs;
   let since = args["since"].as_u64().unwrap_or(*read);
@@ -1639,11 +1646,13 @@ mod tests {
       (1_000_001..2_000_000).contains(&number) && line.ends_with("[log] main: after"),
       "{answer}"
     );
-    let (_, answer) = ask(
-      port,
-      "POST /secret/console HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"keep\":true}",
-    );
-    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    // A head over 64 KB ends the connection before its deadline.
+    let mut big = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let started = Instant::now();
+    let _ = big.write_all(&[b'a'; 128 << 10]);
+    big.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert!(!matches!(big.read(&mut [0; 16]), Ok(read) if read > 0));
+    assert!(started.elapsed() < Duration::from_secs(2));
 
     // A request without the token gets 403 and the connection closes, even with keep-alive.
     for _ in 0..20 {
