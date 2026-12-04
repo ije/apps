@@ -344,7 +344,6 @@ class AudioBuffer {
   }
 }
 class AudioScheduledSourceNode extends AudioNode {
-  onended = null;
   start(when = 0) {
     if (this._start !== undefined)
       throw new DOMException('The source has already started', 'InvalidStateError');
@@ -586,7 +585,6 @@ class AudioContext extends EventTarget {
   sampleRate = 48000;
   baseLatency = 0.01;
   outputLatency = 0.02;
-  onstatechange = null;
   _start = performance.now();
   _pending = [];
   constructor(options) {
@@ -753,7 +751,6 @@ class AudioContext extends EventTarget {
   }
 }
 class OfflineAudioContext extends AudioContext {
-  oncomplete = null;
   constructor(channels, length, sampleRate) {
     const options =
       typeof channels === 'object' ? channels : { numberOfChannels: channels, length, sampleRate };
@@ -792,3 +789,6 @@ class OfflineAudioContext extends AudioContext {
     return Promise.resolve(buffer);
   }
 }
+internal.__appsHandlers(AudioScheduledSourceNode.prototype, ['ended']);
+internal.__appsHandlers(AudioContext.prototype, ['statechange']);
+internal.__appsHandlers(OfflineAudioContext.prototype, ['complete']);

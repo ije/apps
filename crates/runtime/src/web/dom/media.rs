@@ -194,14 +194,8 @@ pub(super) fn canvas_url(
     #[cfg(target_os = "macos")]
     Some("image/jpeg") => {
       let quality = args[3].as_f64().filter(|q| (0. ..=1.).contains(q));
-      let jpeg = crate::native::native_call(
-        "image",
-        &json!({"op": "jpeg", "data": base64.encode(&png), "quality": quality.unwrap_or(0.92) * 100.}),
-      )?;
-      (
-        base64.decode(jpeg["png"].as_str().unwrap_or_default())?,
-        "image/jpeg",
-      )
+      let options = json!({"op": "jpeg", "quality": quality.unwrap_or(0.92) * 100.});
+      (crate::native::image(&options, &png)?.0, "image/jpeg")
     }
     _ => (png, "image/png"),
   };

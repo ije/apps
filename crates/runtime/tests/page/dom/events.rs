@@ -1422,3 +1422,118 @@ fn native_input_reaches_pages_with_hidden_hooks() {
     "0,pointerdown:true,mousedown:true,focus:true,pointerup:true,mouseup:true,click:true,input:true:ab"
   );
 }
+
+#[test]
+fn listeners_handlers_load_paths_and_transient_mutation_observers() {
+  let (_host, engine) =
+    css_page("<html><body><main id='root'><p id='child'></p></main></body></html>");
+  engine
+    .eval(
+      r#"
+        const root = document.getElementById('root'), child = document.getElementById('child');
+        let thrown = null;
+        try { root.addEventListener('x', 'text'); } catch (error) { thrown = error.name; }
+        if (thrown !== 'TypeError') throw Error('A string listener was accepted');
+        const reached = [];
+        addEventListener('load', () => reached.push('window'), true);
+        addEventListener('click', () => reached.push('click'), true);
+        child.dispatchEvent(new Event('load'));
+        child.dispatchEvent(new Event('click'));
+        if (reached.join() !== 'click') throw Error('A load event reached the window: ' + reached);
+        const order = [];
+        root.onclick = () => order.push('handler');
+        root.addEventListener('click', () => order.push('listener'));
+        root.onclick = () => order.push('second');
+        root.click();
+        if (order.join() !== 'second,listener') throw Error('Handler order: ' + order);
+        globalThis.delivered = [];
+        const first = new MutationObserver(records => delivered.push('first:' + records.map(record => record.type)));
+        const second = new MutationObserver(records => delivered.push('second:' + records.map(record => record.type)));
+        second.observe(root, { subtree: true, attributes: true, childList: true });
+        first.observe(root, { subtree: true, attributes: true });
+        child.remove();
+        child.title = 'removed';
+        child.append(document.createElement('b'));
+        globalThis.child = child;
+      "#,
+      "test",
+    )
+    .unwrap();
+  engine
+    .eval(
+      r#"
+        if (delivered.join(' ') !== 'first:attributes second:childList,attributes,childList') throw Error('Transient records: ' + delivered.join(' '));
+        delivered.length = 0;
+        child.title = 'later';
+      "#,
+      "test",
+    )
+    .unwrap();
+  engine
+    .eval(
+      "if (delivered.length) throw Error('A transient observer outlived its delivery');",
+      "test",
+    )
+    .unwrap();
+}
+
+#[test]
+fn child_removal_keeps_live_lists_true_from_both_ends() {
+  let (_host, engine) = css_page("<html><body><main id='root'></main></body></html>");
+  engine
+    .eval(
+      r#"
+        const root = document.getElementById('root'), nodes = root.childNodes, elements = root.children;
+        for (let i = 0; i < 300; i++) root.append(i % 3 ? document.createElement('i') : document.createTextNode('t'));
+        const check = () => {
+          if (nodes.length !== root.childNodes.length || elements.length !== [...nodes].filter(node => node.nodeType === 1).length) throw Error('Live list length');
+          for (let i = 0; i < nodes.length; i++) if (nodes[i] !== (i ? nodes[i - 1].nextSibling : root.firstChild)) throw Error('Live list order');
+        };
+        for (let i = 0; i < 100; i++) root.removeChild(root.firstChild);
+        check();
+        for (let i = 0; i < 100; i++) root.lastChild.remove();
+        check();
+        while (root.firstChild) root.firstChild.remove();
+        if (nodes.length || elements.length) throw Error('Lists not empty');
+      "#,
+      "test",
+    )
+    .unwrap();
+}
+
+#[test]
+fn inline_style_writes_check_each_value_shape() {
+  let (_host, engine) = css_page("<html><body><main id='root'></main></body></html>");
+  engine
+    .eval(
+      r#"
+        const style = document.getElementById('root').style;
+        // The parser of the style attribute checks each value on its own, as the oracle of the fast path.
+        const parsed = (name, value) => { const probe = document.createElement('i'); probe.setAttribute('style', name + ':' + value); return probe.style.getPropertyValue(name); };
+        const checks = [
+          ['width', ['10px', '20px', '-5px', '30.5px', '0', '7']],
+          ['column-count', ['2', '0', '3', '1.5', '-2']],
+          ['z-index', ['2', '1.5', '-3', '0']],
+          ['font-weight', ['500', '1001', '1000', '700', '0.5', '1.5']],
+          ['transition-timing-function', ['cubic-bezier(0.5, 0, 0.5, 1)', 'cubic-bezier(1.5, 0, 0.5, 1)', 'cubic-bezier(0.25, 2, 0.5, 1)', 'steps(1, jump-none)', 'steps(2, jump-none)']],
+          ['transform', ['translate(1px, 2px)', 'translate(1500px, 2.5px)', 'translate(1px, nope)', 'rotate(-0.5turn)']],
+          ['opacity', ['0.5', '1', '0.25', '-1']],
+          ['background-color', ['#123456', '#12345', '#1234567', 'rgb(1 2 3)']]
+        ];
+        for (const [name, values] of checks) {
+          let expected = '';
+          style.removeProperty(name);
+          for (const value of values) {
+            expected = parsed(name, value) || expected;
+            style.setProperty(name, value);
+            if (style.getPropertyValue(name) !== expected) throw Error(`${name}: ${value} gave ${style.getPropertyValue(name)}, not ${expected}`);
+          }
+        }
+        style.setProperty('margin-left', '4px', 'important');
+        style.setProperty('margin-left', '6px', 'important');
+        if (style.getPropertyValue('margin-left') !== '6px' || style.getPropertyPriority('margin-left') !== 'important') throw Error('Important write');
+      "#,
+      "test",
+    )
+    .unwrap();
+}

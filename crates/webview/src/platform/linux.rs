@@ -282,3 +282,126 @@ impl raw_window_handle::HasWindowHandle for Window {
     Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(RawWindowHandle::Xlib(handle)) })
   }
 }
+
+// GTK runs only while the runtime polls its views. After each turn, a thread waits on the descriptors and the timeout
+// of GLib's main context, and wakes the runtime when GTK has work, so an idle view costs no CPU.
+pub(crate) fn pump() {
+  use glib::ffi;
+  unsafe {
+    let context = ffi::g_main_context_default();
+    if ffi::g_main_context_acquire(context) == 0 {
+      return crate::wake();
+    }
+    let mut fds: Vec<ffi::GPollFD> = Vec::new();
+    let mut idle = false;
+    for _ in 0..64 {
+      let mut priority = 0;
+      ffi::g_main_context_prepare(context, &mut priority);
+      let mut timeout = 0;
+      loop {
+        let count = ffi::g_main_context_query(
+          context,
+          priority,
+          &mut timeout,
+          fds.as_mut_ptr(),
+          fds.capacity() as i32,
+        ) as usize;
+        if count <= fds.capacity() {
+          fds.set_len(count);
+          break;
+        }
+        fds.reserve(count);
+      }
+      ffi::g_poll(fds.as_mut_ptr(), fds.len() as u32, 0);
+      if ffi::g_main_context_check(context, priority, fds.as_mut_ptr(), fds.len() as i32) != 0 {
+        ffi::g_main_context_dispatch(context);
+        continue;
+      }
+      idle = timeout != 0;
+      for fd in &mut fds {
+        fd.revents = 0;
+      }
+      if idle {
+        watch(fds, timeout);
+      }
+      break;
+    }
+    ffi::g_main_context_release(context);
+    if !idle {
+      crate::wake();
+    }
+  }
+}
+
+struct Watch {
+  fds: Vec<glib::ffi::GPollFD>,
+  timeout: i32,
+  turn: u64,
+}
+
+struct Watcher {
+  watch: Mutex<Watch>,
+  changed: std::sync::Condvar,
+  cancel: std::os::unix::net::UnixStream,
+}
+
+fn watch(fds: Vec<glib::ffi::GPollFD>, timeout: i32) {
+  use std::io::Write as _;
+  static WATCHER: std::sync::OnceLock<Watcher> = std::sync::OnceLock::new();
+  let watcher = WATCHER.get_or_init(|| {
+    let (cancel, cancelled) =
+      std::os::unix::net::UnixStream::pair().expect("cannot make the GLib watch socket");
+    cancelled
+      .set_nonblocking(true)
+      .expect("cannot make the GLib watch socket");
+    std::thread::Builder::new()
+      .name("apps-glib-watch".into())
+      .spawn(move || run(WATCHER.wait(), cancelled))
+      .expect("cannot start the GLib watch thread");
+    Watcher {
+      watch: Mutex::new(Watch {
+        fds: Vec::new(),
+        timeout: -1,
+        turn: 0,
+      }),
+      changed: std::sync::Condvar::new(),
+      cancel,
+    }
+  });
+  let mut current = watcher.watch.lock().unwrap();
+  *current = Watch {
+    fds,
+    timeout,
+    turn: current.turn + 1,
+  };
+  drop(current);
+  watcher.changed.notify_one();
+  let _ = (&watcher.cancel).write(&[0]);
+}
+
+fn run(watcher: &Watcher, cancelled: std::os::unix::net::UnixStream) {
+  use std::io::Read as _;
+  use std::os::fd::AsRawFd as _;
+  let mut seen = 0;
+  loop {
+    let mut current = watcher.watch.lock().unwrap();
+    while current.turn == seen {
+      current = watcher.changed.wait(current).unwrap();
+    }
+    seen = current.turn;
+    let mut fds = current.fds.clone();
+    let timeout = current.timeout;
+    drop(current);
+    while (&cancelled).read(&mut [0; 64]).is_ok_and(|count| count > 0) {}
+    fds.push(glib::ffi::GPollFD {
+      fd: cancelled.as_raw_fd(),
+      events: glib::ffi::G_IO_IN as u16,
+      revents: 0,
+    });
+    unsafe { glib::ffi::g_poll(fds.as_mut_ptr(), fds.len() as u32, timeout) };
+    // A newer turn replaces this one, and GTK has no work for the old descriptors.
+    if watcher.watch.lock().unwrap().turn == seen {
+      crate::wake();
+    }
+  }
+}

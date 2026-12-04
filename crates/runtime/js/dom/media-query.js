@@ -12,7 +12,6 @@ class MediaQueryList extends EventTarget {
     super();
     this._media = String(media);
     this._matches = this.matches;
-    this.onchange = null;
     mediaQueries.add(new WeakRef(this));
   }
   get media() {
@@ -33,3 +32,4 @@ Object.assign(globalThis, {
   MediaQueryListEvent,
   matchMedia: query => new MediaQueryList(query)
 });
+internal.__appsHandlers(MediaQueryList.prototype, ['change']);

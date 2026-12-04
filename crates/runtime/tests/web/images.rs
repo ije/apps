@@ -248,6 +248,7 @@ fn native_images_decode_and_encode() {
                 image.toPNG().length > 0, copy.getSize(), [...copy.toBitmap()], [...part.toBitmap()],
                 copy.resize({ width: 4 }).getSize(), [...copy.toJPEG(80).subarray(0, 2)],
                 nativeImage.createFromBuffer(Buffer.from('no image')).isEmpty(),
+                copy.resize({}) === copy, (() => { copy.toBitmap()[0] = 9; return copy.toBitmap()[0]; })(),
             ]);
         })()"#,
         "images",
@@ -257,7 +258,7 @@ fn native_images_decode_and_encode() {
     json!([
         true, {"width": 2, "height": 2},
         [0, 0, 255, 255, 0, 64, 0, 128, 255, 0, 0, 255, 0, 0, 0, 0], [255, 0, 0, 255],
-        {"width": 4, "height": 4}, [255, 216], true,
+        {"width": 4, "height": 4}, [255, 216], true, true, 0,
     ])
     .to_string()
   );

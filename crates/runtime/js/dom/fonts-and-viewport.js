@@ -376,3 +376,5 @@ Object.defineProperty(CSSStyleRule.prototype, 'styleMap', {
 Element.prototype.computedStyleMap = function computedStyleMap() {
   return cached(computedMaps, this, () => typed().computed(this));
 };
+internal.__appsHandlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
+internal.__appsHandlers(VisualViewport.prototype, ['resize', 'scroll', 'scrollend']);

@@ -1,7 +1,9 @@
+let observerOrder = 0;
 class MutationObserver {
   constructor(callback) {
     if (typeof callback !== 'function') throw new TypeError('Expected a callback');
     this.callback = callback;
+    this._order = ++observerOrder;
     this.targets = new Map();
     this.records = [];
     this._ref = null;
@@ -38,6 +40,10 @@ class MutationObserver {
   }
   disconnect() {
     unwatchAll(this, observers);
+    for (const rec of transients) {
+      const at = rec.transient?.indexOf(this) ?? -1;
+      if (at >= 0) rec.transient.splice(at, 2);
+    }
     this.records = [];
   }
   takeRecords() {

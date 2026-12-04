@@ -296,7 +296,7 @@
   internal.__appsDelay = () => {
     if (ticks.length || immediates.size || bridge.poll.queued()) return 0;
     const at = earliest(), delay = at === Infinity ? -1 : Math.max(0, at - clock());
-    return moduleErrors.length ? (delay < 0 ? 4 : Math.min(4, delay)) : browsers?.pending() ? (delay < 0 ? 16 : Math.min(16, delay)) : delay;
+    return moduleErrors.length ? (delay < 0 ? 4 : Math.min(4, delay)) : delay;
   };
   internal.__appsAlive = () => {
     return refs > 0 || ticks.length > 0 || immediates.size > 0 || pollWeb.pending() || !!servers?.pending() || internal.__appsPending();

@@ -102,63 +102,77 @@ const unwatchAll = (observer, set) => {
 };
 // Asks only the observers of the target and of its ancestors, so observers of other trees cost a change nothing.
 // `found` holds each observer that takes the record, followed by whether it takes the old value.
+// As in the standard, a removed node keeps the subtree observers of its old ancestors until the next delivery.
+const transients = [];
 const change = record => {
   if (!observers.size || quiet) return;
   const type = record.type,
     attributes = type === 'attributes',
-    own = record.target._m;
+    own = record.target._m,
+    removed = record.removedNodes?.length ? record.removedNodes : null;
   let found = null;
+  const take = (observer, options, rec) => {
+    if (removed && options?.subtree)
+      for (const node of removed) {
+        const list = node._m.transient;
+        if (!list) transients.push(node._m);
+        if (!list?.includes(observer)) (node._m.transient ??= []).push(observer, options);
+      }
+    if (
+      !options?.[type] ||
+      (rec !== own && !options.subtree) ||
+      (attributes && options.attributeFilter && !options.attributeFilter.includes(record.attributeName))
+    )
+      return;
+    const old = !!(attributes
+        ? options.attributeOldValue
+        : type === 'characterData' && options.characterDataOldValue),
+      at = found ? found.indexOf(observer) : -1;
+    if (at < 0) (found ??= []).push(observer, old);
+    else if (old) found[at + 1] = true;
+  };
   for (let rec = own; rec; rec = rec.up) {
-    const set = rec.watched && rec.ref.deref()?._observers;
-    if (set)
-      for (const observer of set) {
-        const options = observer.targets.get(rec.ref);
-        if (
-          !options?.[type] ||
-          (rec !== own && !options.subtree) ||
-          (attributes && options.attributeFilter && !options.attributeFilter.includes(record.attributeName))
-        )
-          continue;
-        const old = !!(attributes
-            ? options.attributeOldValue
-            : type === 'characterData' && options.characterDataOldValue),
-          at = found ? found.indexOf(observer) : -1;
-        if (at < 0) (found ??= []).push(observer, old);
-        else if (old) found[at + 1] = true;
-      }
+    const set = rec.watched && rec.ref.deref()?._observers,
+      list = rec.transient;
+    if (set) for (const observer of set) take(observer, observer.targets.get(rec.ref), rec);
+    if (list) for (let i = 0; i < list.length; i += 2) take(list[i], list[i + 1], rec);
   }
-  if (!found) return;
-  for (let i = 0; i < found.length; i += 2)
-    found[i].records.push({
-      addedNodes: [],
-      removedNodes: [],
-      previousSibling: null,
-      nextSibling: null,
-      attributeName: null,
-      attributeNamespace: null,
-      ...record,
-      oldValue: found[i + 1] ? (record.oldValue ?? null) : null
-    });
-  if (!mutationQueued) {
-    mutationQueued = true;
-    queueMicrotask(() => {
-      mutationQueued = false;
-      for (const ref of observers) {
-        const observer = ref.deref();
-        if (!observer) {
-          observers.delete(ref);
-          continue;
+  if (found)
+    for (let i = 0; i < found.length; i += 2)
+      found[i].records.push({
+        addedNodes: [],
+        removedNodes: [],
+        previousSibling: null,
+        nextSibling: null,
+        attributeName: null,
+        attributeNamespace: null,
+        ...record,
+        oldValue: found[i + 1] ? (record.oldValue ?? null) : null
+      });
+  if ((!found && !transients.length) || mutationQueued) return;
+  mutationQueued = true;
+  queueMicrotask(() => {
+    mutationQueued = false;
+    for (const rec of transients) rec.transient = null;
+    transients.length = 0;
+    // Observers run in the order of their creation.
+    const ready = [];
+    for (const ref of observers) {
+      const observer = ref.deref();
+      if (!observer) observers.delete(ref);
+      else if (observer.records.length) ready.push(observer);
+    }
+    ready.sort((a, b) => a._order - b._order);
+    for (const observer of ready) {
+      const records = observer.takeRecords();
+      if (records.length)
+        try {
+          observer.callback(records, observer);
+        } catch (error) {
+          report(error);
         }
-        const records = observer.takeRecords();
-        if (records.length)
-          try {
-            observer.callback(records, observer);
-          } catch (error) {
-            report(error);
-          }
-      }
-    });
-  }
+    }
+  });
 };
 let reporting = false;
 // An exception in an `error` listener must not report itself again.
@@ -238,7 +252,8 @@ const dispatch = (target, event, ancestors = path(target)) => {
     const root = target.getRootNode();
     if (root instanceof ShadowRoot) ancestors.length = ancestors.indexOf(root) + 1;
   }
-  if (ancestors.at(-1) === document) ancestors.push(window);
+  // As in the standard, `load` events of the document tree don't reach the window.
+  if (ancestors.at(-1) === document && event.type !== 'load') ancestors.push(window);
   let seen = target;
   const targets = shadow
     ? ancestors.map(node => {

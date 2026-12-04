@@ -319,12 +319,7 @@ impl Browser {
 
   pub fn poll(&self) -> Vec<Value> {
     #[cfg(target_os = "linux")]
-    for _ in 0..64 {
-      if !gtk::events_pending() {
-        break;
-      }
-      gtk::main_iteration_do(false);
-    }
+    linux::pump();
     self.events.0.lock().unwrap().drain(..).collect()
   }
 }

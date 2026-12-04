@@ -343,7 +343,7 @@ globalThis.__appsBrowser = (call, EventEmitter, isReady = () => true, created = 
     get defaultSession() { return this.fromPartition('persist:default'); },
   });
   // Linux webviews need GTK pumping from poll; other platforms wake the loop on events.
-  return { Contents, View, WebContentsView, session, safe, poll, pending: () => contents.size > 0 && process.platform === 'linux', reserve: () => call('browser.reserve'), all: () => { const hidden = new Set(partitions.values()); return [...contents.values()].filter(item => !hidden.has(item)); },
+  return { Contents, View, WebContentsView, session, safe, poll, reserve: () => call('browser.reserve'), all: () => { const hidden = new Set(partitions.values()); return [...contents.values()].filter(item => !hidden.has(item)); },
     contentView(window, options) {
       const view = new View(), state = layouts.get(view);
       state.root = state.window = window;

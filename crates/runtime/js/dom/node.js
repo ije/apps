@@ -261,7 +261,7 @@ class Node {
       if (kid.up) {
         const from = kid.up.ref?.deref(),
           at = index(kid);
-        kid.up.kids.splice(at, 1);
+        cut(kid.up.kids, at);
         if (from && (from._nodes || from._elements || from._lists)) listRemove(from, kid, at);
       }
       kid.up = rec;
@@ -332,7 +332,7 @@ class Node {
     if (this._shadow) signal(this, child);
     rangesRemove(this, child, i);
     op(3, this._id, child._id);
-    this._m.kids.splice(i, 1);
+    cut(this._m.kids, i);
     kid.up = null;
     if (this._nodes || this._elements || this._lists) listRemove(this, kid, i);
     unhold(child);
@@ -617,7 +617,11 @@ class Node {
     }
   }
   addEventListener(name, fn, options = false) {
-    if (!fn || options?.signal?.aborted) return;
+    if (fn == null) return;
+    if (typeof fn !== 'function' && typeof fn !== 'object') throw new TypeError('Invalid event listener');
+    const abortSignal = options?.signal;
+    if (abortSignal !== undefined && !(abortSignal instanceof AbortSignal)) throw new TypeError('Invalid abort signal');
+    if (abortSignal?.aborted) return;
     name = String(name);
     const capture = typeof options === 'boolean' ? options : !!options?.capture;
     let listeners = events.get(this);
@@ -645,7 +649,7 @@ class Node {
             this === document.documentElement ||
             this === document.body))
       ),
-      signal: options?.signal,
+      signal: abortSignal,
       abort: null
     };
     list.push(item);
