@@ -76,6 +76,8 @@ pub(crate) struct ViewState {
   unlaid: RefCell<Vec<(usize, layout::TextLayout)>>,
   plans: RefCell<element::plan::Plans>,
   repaint: RefCell<rustc_hash::FxHashSet<usize>>,
+  // The composed children lists of the last frame, kept for their memory.
+  composed: RefCell<rustc_hash::FxHashMap<usize, Vec<usize>>>,
   built: RefCell<rustc_hash::FxHashSet<usize>>,
   // The boxes that spacers stand for.
   culled: RefCell<rustc_hash::FxHashSet<usize>>,
@@ -300,6 +302,7 @@ impl ViewState {
       unlaid: RefCell::default(),
       plans: RefCell::default(),
       repaint: RefCell::default(),
+      composed: RefCell::default(),
       built: RefCell::default(),
       culled: RefCell::default(),
       animated: RefCell::default(),

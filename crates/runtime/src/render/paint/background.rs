@@ -1,3 +1,4 @@
+use super::super::raster::{Inputs, sized};
 use super::Effected;
 use crate::css;
 use crate::css::properties::{Overflow, Prop};
@@ -9,7 +10,7 @@ use std::{
   sync::{Arc, Mutex, PoisonError},
 };
 
-type Backgrounds = HashMap<(usize, usize), (String, Arc<renderer::RenderImage>)>;
+type Backgrounds = HashMap<(usize, usize), (Inputs, Arc<renderer::RenderImage>)>;
 type Bitmaps = HashMap<String, Arc<renderer::RenderImage>>;
 
 pub(crate) type Decoding = Arc<Mutex<Option<renderer::RenderImage>>>;
@@ -333,6 +334,7 @@ pub(crate) fn css_background(
       let resolution = *resolution;
       if let Some(path) = path.clone() {
         let file = path.to_string_lossy().into_owned();
+        let name: Rc<str> = file.as_str().into();
         let view = view.clone();
         let natural = std::cell::Cell::new(Natural::Unknown);
         // The tiles of the last size, which most frames draw again.
@@ -342,7 +344,7 @@ pub(crate) fn css_background(
           [f32; 2],
           [[f32; 2]; 2],
           [u32; 2],
-          String,
+          Inputs,
         );
         let laid = std::cell::RefCell::new(None::<([u32; 5], Tiles)>);
         layers.push(layer(paint(canvas, move |bounds, _, window| {
@@ -414,11 +416,7 @@ pub(crate) fn css_background(
             let [nx, ny] = [group(0, tile_width), group(1, tile_height)];
             let cell = [tile_width * nx, tile_height * ny]
               .map(|extent| (extent * scale).ceil().clamp(1., limit) as u32);
-            let source = if nx * ny > 1. {
-              format!("{file} {nx} {ny}")
-            } else {
-              file.clone()
-            };
+            let source = Inputs::new(name.clone(), [nx, ny]);
             (
               [tile_width, tile_height],
               [x + area[0], y + area[1]],
@@ -442,7 +440,7 @@ pub(crate) fn css_background(
               .is_some_and(|bitmap| Arc::ptr_eq(bitmap, image))
           };
           let stale =
-            |backgrounds: &Backgrounds, bitmaps: &Bitmaps, source: &str, cell: [u32; 2]| {
+            |backgrounds: &Backgrounds, bitmaps: &Bitmaps, source: &Inputs, cell: [u32; 2]| {
               backgrounds.get(&key).is_none_or(|(old, image)| {
                 old != source
                   || !fixed(bitmaps, image)
@@ -492,10 +490,14 @@ pub(crate) fn css_background(
             // Boxes with the same tiles share one grouped bitmap.
             let group = (nx * ny > 1.).then(|| {
               use std::hash::{Hash, Hasher};
-              let name = format!("{source} {cell:?} {tile_width} {tile_height} {scale}");
+              let [cx, cy] = cell.map(|side| side as f32);
+              let inputs = Inputs::new(
+                name.clone(),
+                [nx, ny, cx, cy, tile_width, tile_height, scale],
+              );
               let mut hasher = std::hash::DefaultHasher::new();
-              name.hash(&mut hasher);
-              ((usize::MAX, hasher.finish() as usize), name)
+              inputs.hash(&mut hasher);
+              ((usize::MAX, hasher.finish() as usize), inputs)
             });
             let held = group
               .as_ref()
@@ -681,8 +683,9 @@ pub(crate) fn css_background(
       continue;
     };
     let view = view.clone();
+    let text: Rc<str> = [&*kind, &body, &size, &position, &repeat].join("\0").into();
     // The gradient of the last inputs, and its ramp in `rasters.backgrounds`.
-    let made = std::cell::RefCell::new(None::<(String, Option<renderer::Gradient>)>);
+    let made = std::cell::RefCell::new(None::<(Inputs, Option<renderer::Gradient>)>);
     layers.push(layer(paint(canvas, move |bounds, _, window| {
       let (bounds, clip) = areas(bounds, window);
       let area = if fixed { [0.; 4] } else { area };
@@ -693,18 +696,10 @@ pub(crate) fn css_background(
       }
       let scale = window.scale_factor();
       let within = [area[0], area[1], width + area[2], height + area[3]];
-      let mut inputs = String::with_capacity(
-        kind.len() + body.len() + size.len() + position.len() + repeat.len() + 200,
+      let inputs = Inputs::new(
+        text.clone(),
+        sized([width, height], &units).chain(within).chain([scale]),
       );
-      for part in [&kind, &body, &size, &position, &repeat] {
-        inputs.push_str(part);
-        inputs.push('\0');
-      }
-      super::super::effects::gradient::push_bits(&mut inputs, [width, height], &units);
-      for value in within.iter().chain([&scale]) {
-        inputs.push_str(&value.to_bits().to_string());
-        inputs.push('\0');
-      }
       let view = &*view;
       let mut store = view.store.borrow_mut();
       let dom = store.state(view.id);
@@ -900,6 +895,10 @@ pub(crate) fn border_image(
     }
   };
   let file = path.to_string_lossy().into_owned();
+  let text: Rc<str> = match &gradient {
+    Some((kind, body)) => format!("{kind}\0{body}").into(),
+    None => file.as_str().into(),
+  };
   // The four sides of a longhand, in CSS order.
   let sides = |prop, initial: &str| -> [String; 4] {
     let parts: Vec<&str> = css::value::tokens::components(style.get(prop).unwrap_or(initial), ' ')
@@ -1089,18 +1088,14 @@ pub(crate) fn border_image(
         }
         lines
       });
-      let mut inputs = match &gradient {
-        Some((kind, body)) => {
-          let mut inputs = format!("{kind}\0{body}\0");
-          super::super::effects::gradient::push_bits(&mut inputs, [w, h], &units);
-          inputs
-        }
-        None => format!(
-          "{file}\0{:?}",
-          parts.map(|part| part.map(|part| [cell(&part, 0), cell(&part, 1)]))
-        ),
+      // A missing part has cells of 0, as a part has at least 1.
+      let cells = parts.iter().flat_map(|part| {
+        [0, 1].map(|axis| part.as_ref().map_or(0., |part| cell(part, axis) as f32))
+      });
+      let inputs = match &gradient {
+        Some(_) => Inputs::new(text.clone(), sized([w, h], &units).chain([scale])),
+        None => Inputs::new(text.clone(), cells.chain([scale])),
       };
-      inputs.push_str(&scale.to_bits().to_string());
       if dom
         .rasters
         .backgrounds

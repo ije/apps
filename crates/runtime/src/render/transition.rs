@@ -128,7 +128,7 @@ pub(crate) fn call(
     "suppress" => {
       state.transition = Some(Rc::new(Capture::Hold));
     }
-    _ => {
+    "end" => {
       for &(node, ..) in state
         .transition
         .take()
@@ -142,6 +142,7 @@ pub(crate) fn call(
         .snapshots
         .retain(|&key, _| key as u64 & (OLD | NEW) == 0);
     }
+    _ => bail!("Unknown view transition command: {command}"),
   }
   state.dirty = true;
   Ok(Value::Null)
@@ -255,5 +256,20 @@ impl Hooks for Root {
     if !self.0.captured.paint(None, cx.bounds, cx.window, inner) {
       inner(cx.window);
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn unknown_commands_keep_the_transition() {
+    let (mut doc, mut state) = (Document::default(), PageState::default());
+    state.transition = Some(Rc::new(Capture::Hold));
+    assert!(call(&json!(["ended"]), &mut doc, &mut state, [800., 600.]).is_err());
+    assert!(state.transition.is_some());
+    assert!(call(&json!(["end"]), &mut doc, &mut state, [800., 600.]).is_ok());
+    assert!(state.transition.is_none());
   }
 }

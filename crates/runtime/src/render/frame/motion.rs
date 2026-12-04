@@ -674,14 +674,20 @@ mod tests {
     };
     let decoded = image(4);
     dom.rasters.svgs.insert(img, ("a.svg".into(), image(200)));
-    dom
-      .rasters
-      .masks
-      .insert((span, 0), ("m.svg".into(), Some(image(8))));
-    dom
-      .rasters
-      .backgrounds
-      .insert((span, 0), ("b.png".into(), decoded.clone()));
+    dom.rasters.masks.insert(
+      (span, 0),
+      (
+        crate::render::raster::Inputs::new("m.svg".into(), []),
+        Some(image(8)),
+      ),
+    );
+    dom.rasters.backgrounds.insert(
+      (span, 0),
+      (
+        crate::render::raster::Inputs::new("b.png".into(), []),
+        decoded.clone(),
+      ),
+    );
     dom.rasters.bitmaps.insert("b.png".into(), decoded);
     let ids = |dom: &crate::render::PageState| {
       [

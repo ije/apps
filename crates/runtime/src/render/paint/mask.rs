@@ -1,4 +1,5 @@
 use super::super::effects::clip;
+use super::super::raster::{Inputs, sized};
 use super::background;
 use crate::css;
 use crate::css::properties::Prop;
@@ -46,29 +47,18 @@ pub(crate) fn mask(
             }
         }
         let shapes = shapes.map(|shape| shape.0);
-        let mut inputs = String::new();
-        for part in MASK
-            .map(|prop| style.get(prop).unwrap_or(""))
-            .into_iter()
+        let mut text = String::new();
+        // The boxes of layers read the style.
+        let boxed = [Prop::MASK_ORIGIN, Prop::MASK_CLIP].iter().any(|&prop| style.contains(prop))
+            || clip::RADII.iter().any(|&prop| style.contains(prop));
+        for part in (MASK.iter().chain(BOXES.iter().filter(|_| boxed)))
+            .map(|&prop| style.get(prop).unwrap_or(""))
             .chain(shapes.as_deref())
         {
-            inputs.push_str(part);
-            inputs.push('\0');
+            text.push_str(part);
+            text.push('\0');
         }
-        super::super::effects::gradient::push_bits(&mut inputs, size, &units);
-        for side in area {
-            inputs.push_str(&side.to_bits().to_string());
-            inputs.push(' ');
-        }
-        // The boxes of layers read the style.
-        if [Prop::MASK_ORIGIN, Prop::MASK_CLIP].iter().any(|&prop| style.contains(prop))
-            || clip::RADII.iter().any(|&prop| style.contains(prop))
-        {
-            for prop in BOXES {
-                inputs.push_str(style.get(prop).unwrap_or(""));
-                inputs.push(' ');
-            }
-        }
+        let mut inputs = Inputs::new(text.into(), sized(size, &units).chain(area));
         let [left, top, width, height] = area;
         let bounds = Rect::new(
             bounds.origin + renderer::point(renderer::px(left), renderer::px(top)),
@@ -134,7 +124,7 @@ pub(crate) fn mask(
                     }));
                 }
                 if kinds.iter().any(Option::is_none) {
-                    inputs.push_str("\0decoding");
+                    inputs.text = format!("{}\0decoding", inputs.text).into();
                 }
                 let source = match (&shapes, layers) {
                     (Some(shape), Some(layers)) => format!(

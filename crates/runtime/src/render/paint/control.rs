@@ -129,10 +129,13 @@ pub(crate) fn layer(id: usize, look: Look, view: Rc<super::super::ViewState>) ->
         let limit = super::super::raster::RASTER_MAX as f32;
         let [rw, rh] = [width, height].map(|side| (side * scale).ceil().clamp(1., limit) as u32);
         if backgrounds.get(&key).is_none_or(|(old, image)| {
-          old != &source
+          *old.text != *source
             || [image.size().width, image.size().height].map(|side| side as u32) != [rw, rh]
         }) && let Ok(image) = super::super::raster::svg::svg(&source, rw, rh)
-          && let Some((_, old)) = backgrounds.insert(key, (source, image))
+          && let Some((_, old)) = backgrounds.insert(
+            key,
+            (super::super::raster::Inputs::new(source.into(), []), image),
+          )
           && std::sync::Arc::strong_count(&old) == 1
         {
           window.release_image(old);
