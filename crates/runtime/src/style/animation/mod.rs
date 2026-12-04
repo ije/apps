@@ -34,6 +34,21 @@ fn scrolled(
   })
 }
 
+// The loop of an animation without its name and delay, which `period` gives so that its text is made only when
+// read.
+pub(crate) struct Shape<'a>(&'a Animation);
+
+impl std::fmt::Display for Shape<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let shape = Animation {
+      name: String::new(),
+      delay: 0.,
+      ..self.0.clone()
+    };
+    write!(f, "{shape:?}")
+  }
+}
+
 #[derive(Default)]
 pub(crate) struct Motion {
   previous: Vec<Rc<Style>>,
@@ -196,13 +211,13 @@ impl Motion {
   }
 
   /// The loop of the one animation of a node, or of its `::before` (`slot` 1) or `::after` (`slot` 2).
-  pub fn period(
-    &self,
+  pub fn period<'a>(
+    &'a self,
     id: usize,
     slot: u8,
-    styles: &ComputedStyles,
+    styles: &'a ComputedStyles,
     now: Instant,
-  ) -> Option<(f64, f64, f64, Option<String>)> {
+  ) -> Option<(f64, f64, f64, Option<Shape<'a>>)> {
     if slot == 0
       && self
         .transitions
@@ -238,17 +253,7 @@ impl Motion {
       running = Some((period, phase, (stop - local) / period, effect));
     }
     running.map(|(period, phase, left, effect)| {
-      let shape = (effects == 1).then(|| {
-        format!(
-          "{:?}",
-          Animation {
-            name: String::new(),
-            delay: 0.,
-            ..effect.clone()
-          }
-        )
-      });
-      (period, phase, left, shape)
+      (period, phase, left, (effects == 1).then_some(Shape(effect)))
     })
   }
 

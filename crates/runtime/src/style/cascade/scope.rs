@@ -48,6 +48,7 @@ pub(crate) struct StyleScope {
   pub(crate) blocks: Vec<Rc<MediaBlock>>,
   pub(crate) medias: Vec<Option<MediaStack>>,
   pub(crate) keyframes: HashMap<String, Vec<(f32, Declarations)>>,
+  pub(crate) tries: HashMap<String, Declarations>,
   pub(crate) properties: Registry,
   pub(crate) states: u32,
   pub(crate) nodes: Vec<Option<MatchedRules>>,
@@ -214,16 +215,18 @@ impl StyleScope {
       .collect();
     self.push(rules, Some(update.keys), matches);
     self.blocks.extend(blocks.iter().cloned());
-    Some(self.rematch(start, doc, matches))
+    Some(self.rematch(start, doc, matches, Some((update.compiled, update.holders))))
   }
 
   // Forget the matched rules of the nodes that the rules from `start` can match, and mark them dirty. False
-  // means that the rules can also reach other nodes, so only a full pass finds them all.
+  // means that the rules can also reach other nodes, so only a full pass finds them all. When all the rules are
+  // keyed by classes that a Tailwind update compiled first, only the nodes that hold them can match.
   pub(crate) fn rematch(
     &mut self,
     start: usize,
     doc: &Document,
     matches: &mut crate::dom::SelectorCache,
+    compiled: Option<(&rustc_hash::FxHashSet<Box<str>>, &[usize])>,
   ) -> bool {
     let added = self.pseudos.iter().filter(|pseudo| pseudo.2 >= start);
     let passed = added
@@ -241,15 +244,20 @@ impl StyleScope {
       }
     }
     let [ids, classes, tags, attributes, values] = &names;
+    let holders = compiled
+      .filter(|(compiled, _)| {
+        names
+          .iter()
+          .enumerate()
+          .all(|(kind, names)| names.is_empty() || kind == 1)
+          && classes.iter().all(|class| compiled.contains(*class))
+      })
+      .map(|(_, holders)| holders);
     let mut pair = String::new();
-    for (id, node) in doc.nodes.iter().enumerate() {
-      let class = |name: &String| {
-        name
-          .split_ascii_whitespace()
-          .any(|class| classes.contains(class))
-      };
-      let lower = crate::css::selector::lowercase;
-      if (tags.contains(&*lower(&node.tag))
+    let lower = crate::css::selector::lowercase;
+    let mut reached = |id: usize| {
+      let node = &doc.nodes[id];
+      tags.contains(&*lower(&node.tag))
         || !attributes.is_empty()
           && node
             .attrs
@@ -263,12 +271,20 @@ impl StyleScope {
             pair.push_str(value);
             values.contains(pair.as_str())
           })
-        || !classes.is_empty() && node.attrs.get("class").is_some_and(class)
-        || !ids.is_empty()
-          && node
-            .attrs
-            .get("id")
-            .is_some_and(|id| ids.contains(id.as_str())))
+        || !classes.is_empty()
+          && (node.attrs.get("class")).is_some_and(|names| {
+            names
+              .split_ascii_whitespace()
+              .any(|class| classes.contains(class))
+          })
+        || !ids.is_empty() && (node.attrs.get("id")).is_some_and(|id| ids.contains(id.as_str()))
+    };
+    let all: Box<dyn Iterator<Item = usize>> = match holders {
+      Some(holders) => Box::new(holders.iter().copied()),
+      None => Box::new(0..doc.nodes.len()),
+    };
+    for id in all {
+      if reached(id)
         && let Some(matched) = self.nodes.get_mut(id)
       {
         *matched = None;
@@ -324,9 +340,10 @@ pub(crate) struct Collect<'a> {
   pub(crate) blocks: Vec<Rc<MediaBlock>>,
   pub(crate) layers: Vec<(String, Vec<u32>)>,
   pub(crate) keyframes: HashMap<String, Vec<(f32, Declarations)>>,
+  pub(crate) tries: HashMap<String, Declarations>,
   pub(crate) properties: Registry,
-  // The layer of each `@property` (true) and `@keyframes` (false) rule that wins its name.
-  pub(crate) layered: HashMap<(bool, String), Option<usize>>,
+  // The layer of each `@keyframes` (0), `@property` (1) and `@position-try` (2) rule that wins its name.
+  pub(crate) layered: HashMap<(u8, String), Option<usize>>,
 }
 
 impl Collect<'_> {
@@ -341,6 +358,7 @@ impl Collect<'_> {
       blocks: Vec::new(),
       layers: Vec::new(),
       keyframes: HashMap::new(),
+      tries: HashMap::new(),
       properties: Registry::default(),
       layered: HashMap::new(),
     }
@@ -418,11 +436,12 @@ impl<'a> Collect<'a> {
             .copied()
             .chain([u32::MAX])
         };
-        let name = match item {
-          Rule::PositionTry(..) => format!("\0{name}"),
-          _ => name.clone(),
+        let kind = match item {
+          Rule::Keyframes(..) => 0,
+          Rule::Property(..) => 1,
+          _ => 2,
         };
-        let key = (matches!(item, Rule::Property(..)), name.clone());
+        let key = (kind, name.clone());
         if self
           .layered
           .get(&key)
@@ -438,11 +457,10 @@ impl<'a> Collect<'a> {
             }
           }
           Rule::Keyframes(_, frames) => {
-            self.keyframes.insert(name, frames.clone());
+            self.keyframes.insert(name.clone(), frames.clone());
           }
-          // They take their place among the keyframes, under names that no keyframes have.
           Rule::PositionTry(_, values) => {
-            self.keyframes.insert(name, vec![(0., values.clone())]);
+            self.tries.insert(name.clone(), values.clone());
           }
           _ => {}
         }
@@ -861,9 +879,10 @@ impl StyleCache {
               cached.keys[order] = key;
             }
             cached.push(pending, None, &mut self.matches);
-            let local = cached.rematch(start, doc, &mut self.matches);
+            let local = cached.rematch(start, doc, &mut self.matches, None);
             let Collect {
               mut keyframes,
+              tries,
               properties,
               blocks,
               ..
@@ -945,8 +964,10 @@ impl StyleCache {
                 }
               }
             }
-            if cached.keyframes != keyframes {
+            if cached.tries != tries {
               self.rules += 1;
+            }
+            if cached.keyframes != keyframes {
               let animated = |value: &CachedStyle| {
                 value.style.contains(Prop::ANIMATION) || value.style.contains(Prop::ANIMATION_NAME)
               };
@@ -978,12 +999,14 @@ impl StyleCache {
               .cloned()
               .collect();
             cached.keyframes = keyframes;
+            cached.tries = tries;
             cached.properties = properties;
             index
           } else {
             collected.rules.clear();
             collected.layers.clear();
             collected.keyframes.clear();
+            collected.tries.clear();
             collected.properties.clear();
             collected.layered.clear();
             collected.blocks.clear();
@@ -1029,6 +1052,7 @@ impl StyleCache {
         let Collect {
           rules,
           keyframes,
+          tries,
           properties,
           layers,
           blocks,
@@ -1043,6 +1067,7 @@ impl StyleCache {
           layers,
           blocks,
           keyframes,
+          tries,
           properties,
           ..Default::default()
         };
@@ -1089,31 +1114,41 @@ impl StyleCache {
     if *sizes == self.containers {
       return false;
     }
+    let changed: Vec<usize> = (sizes.iter())
+      .filter(|&(id, size)| self.containers.get(id) != Some(size))
+      .map(|(&id, _)| id)
+      .chain(
+        self
+          .containers
+          .keys()
+          .filter(|id| !sizes.contains_key(id))
+          .copied(),
+      )
+      .collect();
     // Styles with container units are not shared, so only the nodes in a resized container need a new style.
-    let mut flipped: rustc_hash::FxHashSet<usize> = self
-      .sized
-      .iter()
-      .copied()
-      .filter(|id| sizes.get(id) != self.containers.get(id))
+    let mut flipped: rustc_hash::FxHashSet<usize> = (changed.iter().copied())
+      .filter(|id| self.sized.contains(id))
       .collect();
     self.units.extend(&flipped);
-    for (&(scope, order, index, container), &(inline, matched, lengths)) in &self.queries {
-      let query = self
-        .scopes
+    for &container in &changed {
+      let Some(queries) = self.queries.get(&container) else {
+        continue;
+      };
+      let size = sizes.get(&container);
+      let flips = queries
         .iter()
-        .find(|cached| cached.id == scope)
-        .and_then(|scope| scope.containers.get(order)?.as_ref()?.get(index));
-      if query.is_none_or(|(_, _, query)| {
-        sizes.get(&container).is_some_and(|size| {
-          query.matches(
-            size[0],
-            if inline { f32::NAN } else { size[1] },
-            false,
-            0,
-            lengths,
-          ) == Some(true)
-        }) != matched
-      }) {
+        .any(|(&(scope, order, index), &(inline, matched, lengths))| {
+          let query = (self.scopes.iter())
+            .find(|cached| cached.id == scope)
+            .and_then(|scope| scope.containers.get(order)?.as_ref()?.get(index));
+          query.is_none_or(|(_, _, query)| {
+            size.is_some_and(|size| {
+              let height = if inline { f32::NAN } else { size[1] };
+              query.matches(size[0], height, false, 0, lengths) == Some(true)
+            }) != matched
+          })
+        });
+      if flips {
         flipped.insert(container);
       }
     }
@@ -1121,9 +1156,9 @@ impl StyleCache {
     if flipped.is_empty() {
       return false;
     }
-    self
-      .queries
-      .retain(|&(_, _, _, container), _| !flipped.contains(&container));
+    for container in &flipped {
+      self.queries.remove(container);
+    }
     let mut pending: Vec<_> = flipped.iter().map(|&id| (id, true)).collect();
     while let Some((id, root)) = pending.pop() {
       // A flipped container inside another one is walked once, as its own root.

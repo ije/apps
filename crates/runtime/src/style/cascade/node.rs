@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 pub(crate) struct NodePass<'a> {
   pub(crate) doc: &'a Document,
-  pub(crate) context: Option<&'a StyleContext>,
+  pub(crate) context: Option<&'a StyleContext<'a>>,
   pub(crate) walk: &'a TreeWalk,
   pub(crate) scopes: &'a [usize],
   pub(crate) shadows: &'a Shadows,
@@ -151,10 +151,12 @@ impl NodePass<'_> {
       };
     }
     let mut counters = false;
-    let html: Vec<usize> = walk.special[0]
+    // The document element sets the root font size, whatever its tag.
+    let html: Vec<usize> = doc.nodes[0]
+      .children
       .iter()
       .copied()
-      .filter(|&id| doc.nodes[id].tag == "html")
+      .filter(|&id| !doc.nodes[id].tag.starts_with('#'))
       .collect();
     // Named `style()` queries put the values of containers into the chain, so all chains change with them.
     let named_queries = style_cache.scopes.iter().any(|scope| scope.named);
@@ -1012,7 +1014,7 @@ impl NodePass<'_> {
             ..cached.lengths
           },
         );
-        if id == 0 || node.tag == "html" {
+        if id == 0 || html.contains(&id) {
           root = cached.lengths.font;
         }
         if let Some(values) = &cached.extras {
@@ -1581,7 +1583,7 @@ impl NodePass<'_> {
                 .into_iter()
                 .map(|mut effect| {
                   effect.pseudo = slot as u8 + 1;
-                  effect.name = format!("{}\0{}", ["::before", "::after"][slot], effect.name);
+                  effect.name.insert_str(0, ["::before\0", "::after\0"][slot]);
                   effect
                 }),
             );

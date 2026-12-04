@@ -48,8 +48,9 @@ pub(crate) struct Styles {
 pub(crate) struct ShadowWalk {
   pub(crate) tree: u64,
   pub(crate) count: usize,
-  pub(crate) slots: FxHashMap<usize, Vec<usize>>,
   pub(crate) shadows: Rc<Shadows>,
+  // The flat children of hosts and slots that have assigned nodes.
+  pub(crate) children: Rc<FxHashMap<usize, Vec<usize>>>,
   // The slot nodes of the arena, while the page has shadow roots.
   pub(crate) known: Option<Vec<usize>>,
 }
@@ -160,13 +161,13 @@ impl Styles {
     );
   }
 
-  fn context(
+  fn context<'p>(
     &mut self,
     doc: &Document,
     (_, scale, theme): Key,
     animated: HashMap<usize, Style>,
-    page: &Page,
-  ) -> super::StyleContext {
+    page: &Page<'p>,
+  ) -> super::StyleContext<'p> {
     if self.shadow_walk.tree != doc.nodes.tree() || self.shadow_walk.count != page.shadows.len() {
       // A node gets a revision when it is placed, so the new slot nodes are among the changed ones.
       let known = match &self.shadow_walk.known {
@@ -239,10 +240,14 @@ impl Styles {
             .collect(),
         )
       };
+      let children = (page.shadows.iter())
+        .map(|(&host, &root)| (host, doc.nodes[root].children.clone()))
+        .chain(slots.into_iter().filter(|(_, nodes)| !nodes.is_empty()))
+        .collect();
       self.shadow_walk = Rc::new(super::ShadowWalk {
         tree: doc.nodes.tree(),
+        children: Rc::new(children),
         count: page.shadows.len(),
-        slots,
         known,
         shadows: Rc::new(super::Shadows {
           roots: page.shadows.clone(),
@@ -255,7 +260,7 @@ impl Styles {
       shadows: self.shadow_walk.shadows.clone(),
       theme,
       scale: scale.unwrap_or(1.),
-      aliases: page.font_aliases.clone(),
+      aliases: Some(page.font_aliases),
       animated,
       inserted: self
         .inserted
@@ -263,7 +268,7 @@ impl Styles {
         .map(|(_, sheet, user)| (sheet.clone(), *user))
         .collect(),
       previous: None,
-      top_layer: !page.top_layer.is_empty(),
+      top_layer: page.top_layer.to_vec(),
     }
   }
 
@@ -289,16 +294,7 @@ impl Styles {
     );
     self.cache.finish();
     self.sheets.retain(|text, _| Rc::strong_count(text) > 1);
-    for (&host, &root) in page.shadows {
-      result
-        .children
-        .insert(host, doc.nodes[root].children.clone());
-    }
-    for (&slot, assigned) in &shadow_walk.slots {
-      if !assigned.is_empty() {
-        result.children.insert(slot, assigned.clone());
-      }
-    }
+    result.children = shadow_walk.children.clone();
     let serial = self.walk.serial;
     let mut relisted = false;
     if self
@@ -539,7 +535,7 @@ impl Styles {
               flattened.push(child);
             }
           }
-          result.children.insert(id, flattened);
+          Rc::make_mut(&mut result.children).insert(id, flattened);
         }
       }
     }

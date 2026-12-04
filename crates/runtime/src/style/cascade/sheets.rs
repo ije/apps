@@ -78,8 +78,16 @@ pub(crate) struct Cssom {
   pub(crate) bundled: bool,
   pub(crate) disabled: bool,
   pub(crate) sheet: Rc<Stylesheet>,
+  pub(crate) stamp: Option<u64>,
 }
 pub(crate) type Sheet = (u64, Option<u64>, Rc<str>, Rc<Stylesheet>);
+
+// The latest revision of a `<style>` and its text, or `None` when a child has children.
+fn stamp(doc: &Document, id: usize) -> Option<u64> {
+  (doc.nodes[id].children.iter()).try_fold(doc.nodes.revision(id), |stamp, &child| {
+    (doc.nodes[child].children.is_empty()).then(|| stamp.max(doc.nodes.revision(child)))
+  })
+}
 
 impl StyleCache {
   pub(crate) fn sheet(
@@ -110,25 +118,19 @@ impl StyleCache {
       }
       rest.is_empty()
     };
+    let stamp = stamp(doc, id);
     if let Some(edited) = self.cssom.get_mut(&id).filter(|edited| {
-      edited.bundled == bundled.is_some() && (bundled.is_some() || same(&edited.text))
+      edited.bundled == bundled.is_some()
+        && (bundled.is_some() || stamp.is_some() && edited.stamp == stamp || same(&edited.text))
     }) {
       edited.used = pass;
+      edited.stamp = stamp;
       return (!edited.disabled).then(|| edited.sheet.clone());
     }
     self.cssom.remove(&id);
     if let Some(sheet) = bundled {
       return Some(sheet.clone());
     }
-    let stamp = node
-      .children
-      .iter()
-      .try_fold(doc.nodes.revision(id), |stamp, &child| {
-        doc.nodes[child]
-          .children
-          .is_empty()
-          .then(|| stamp.max(doc.nodes.revision(child)))
-      });
     if let Some((used, old, text, sheet)) = self.sheets.get_mut(&id)
       && (stamp.is_some() && *old == stamp || same(text))
     {
@@ -245,6 +247,7 @@ impl StyleCache {
         bundled,
         disabled,
         sheet,
+        stamp: stamp(doc, id),
       },
     );
     result

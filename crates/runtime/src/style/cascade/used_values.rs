@@ -123,7 +123,7 @@ impl NodePass<'_> {
     }
     if let Some(family) = context.and_then(|context| {
       context
-        .aliases
+        .aliases?
         .get(style.get(Prop::FONT_FAMILY)?.trim_matches(['\'', '"']))
     }) {
       style.insert(Prop::FONT_FAMILY, family.as_str());
@@ -248,10 +248,11 @@ impl NodePass<'_> {
       };
     }
     let ratio = ((native_theme >> 16) as f32).max(100.) / 100.;
+    let document_element = node.parent == Some(0) && !node.tag.starts_with('#');
     if let Some(text) = style.get(Prop::LINE_HEIGHT) {
       let mut line_units = units;
       line_units.font.lh = parent.lh * zoom;
-      if node.tag == "html" {
+      if document_element {
         line_units.root = units.font;
         line_units.root.lh = parent.lh * zoom;
       }
@@ -321,7 +322,7 @@ impl NodePass<'_> {
         style.insert(prop, format!("{}px", number(f64::from(snapped / zoom))));
       }
     }
-    if id == 0 || node.tag == "html" {
+    if id == 0 || document_element {
       *root = units.font;
     }
     units.root = *root;

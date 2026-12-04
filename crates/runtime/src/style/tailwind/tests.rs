@@ -442,6 +442,32 @@ fn new_classes_join_the_scope_in_tailwind_order() {
 }
 
 #[test]
+fn new_classes_restyle_their_holders_and_the_nodes_their_rules_reach() {
+  let mut doc = Document::parse(
+    "<html><style>@import 'tailwindcss';</style><body><p class='px-2'>a</p><b>b<i>c</i></b></body></html>",
+  );
+  let mut cache = StyleCache::default();
+  let mut sheets = HashMap::new();
+  let mut pass = |doc: &Document| {
+    let styles = compute_styles(doc, 800., 600., None, &mut sheets, &mut cache, None);
+    cache.finish();
+    styles
+  };
+  pass(&doc);
+  let [p, b, i] = ["p", "b", "i"].map(|tag| id(&doc, tag));
+  let top = |styles: &super::super::ComputedStyles, node: usize| {
+    (styles.values[node].get(Prop::PADDING_TOP)).map(|value| length(value, 0., 16., 800., 600.))
+  };
+  doc.nodes[p].attrs.set("class", "px-2 pt-4");
+  let styles = pass(&doc);
+  assert_eq!(top(&styles, p), Some(16.));
+  // The rule of `[&_i]:pt-2` is keyed by the tag of its subject, which doesn't hold the class.
+  doc.nodes[b].attrs.set("class", "[&_i]:pt-2");
+  let styles = pass(&doc);
+  assert_eq!((top(&styles, b), top(&styles, i)), (Some(0.), Some(8.)));
+}
+
+#[test]
 fn utilities_and_variants_sort_like_tailwind() {
   let mut compiler = super::Compiler::default();
   let mut sheets = vec![Rc::new(super::Stylesheet::parse(

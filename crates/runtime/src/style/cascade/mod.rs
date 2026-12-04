@@ -93,6 +93,8 @@ pub(crate) struct StyleCache {
   pub(crate) styled: Option<Styled>,
   pub(crate) unshared: bool,
   pub(crate) named: bool,
+  // The last pass had animated values.
+  pub(crate) animating: bool,
   #[cfg(debug_assertions)]
   pub(crate) incremental: u64,
 }
@@ -228,6 +230,8 @@ impl StyleCache {
       }
       self.matches.forget(id);
       self.sized.remove(&id);
+      self.queries.remove(&id);
+      self.containers.remove(&id);
     }
   }
 
@@ -241,6 +245,8 @@ impl StyleCache {
     }
     self.matches.trim(len);
     self.sized.retain(|&id| id < len);
+    self.queries.retain(|&id, _| id < len);
+    self.containers.retain(|&id, _| id < len);
   }
 
   pub(crate) fn uncache(&mut self) {
@@ -259,12 +265,12 @@ impl StyleCache {
     if self.scopes.len() < count {
       let live: rustc_hash::FxHashSet<_> = self.scopes.iter().map(|scope| scope.id).collect();
       self.values.retain(|key, _| live.contains(&key.scope));
-      self.queries.retain(|key, _| live.contains(&key.0));
+      self.queries.retain(|_, queries| {
+        queries.retain(|key, _| live.contains(&key.0));
+        !queries.is_empty()
+      });
       self.matches.forget_selectors();
     }
-    self.sheets.retain(|_, (used, ..)| *used == pass);
-    self.media.retain(|_, (used, ..)| *used == pass);
-    self.tables.retain(|_, table| table.pass == pass);
     if self
       .walk
       .as_ref()
@@ -272,28 +278,34 @@ impl StyleCache {
     {
       self.walk = None;
     }
-    // A filtered list is also the source of its own entry, so dropping one entry can free another.
-    loop {
-      let count = self.inheritable.len();
-      self
-        .inheritable
-        .retain(|_, (from, _)| Rc::strong_count(from) > 1);
-      if self.inheritable.len() == count {
-        break;
-      }
-    }
     self.derived.clear();
-    self
-      .heritage
-      .retain(|_, (style, _)| Rc::strong_count(style) > 1);
-    self.inherited.retain(|style| Rc::strong_count(style) > 1);
-    self.cssom.retain(|_, edited| edited.used >= pass);
-    // Incremental passes don't visit clean nodes, so values that nodes still hold stay.
-    if self.values.len() > 4096 {
-      self.values.retain(|_, values| {
-        values.retain(|value| value.used.get() == pass || Rc::strong_count(value) > 1);
-        !values.is_empty()
-      });
+    // Animation frames style the same page again, so the sweeps wait for the next pass without animated values.
+    if !self.animating {
+      self.sheets.retain(|_, (used, ..)| *used == pass);
+      self.media.retain(|_, (used, ..)| *used == pass);
+      self.tables.retain(|_, table| table.pass == pass);
+      // A filtered list is also the source of its own entry, so dropping one entry can free another.
+      loop {
+        let count = self.inheritable.len();
+        self
+          .inheritable
+          .retain(|_, (from, _)| Rc::strong_count(from) > 1);
+        if self.inheritable.len() == count {
+          break;
+        }
+      }
+      self
+        .heritage
+        .retain(|_, (style, _)| Rc::strong_count(style) > 1);
+      self.inherited.retain(|style| Rc::strong_count(style) > 1);
+      self.cssom.retain(|_, edited| edited.used >= pass);
+      // Incremental passes don't visit clean nodes, so values that nodes still hold stay.
+      if self.values.len() > 4096 {
+        self.values.retain(|_, values| {
+          values.retain(|value| value.used.get() == pass || Rc::strong_count(value) > 1);
+          !values.is_empty()
+        });
+      }
     }
     self.states = self
       .scopes
@@ -304,13 +316,13 @@ impl StyleCache {
 }
 
 #[derive(Default)]
-pub(crate) struct StyleContext {
+pub(crate) struct StyleContext<'a> {
   pub shadows: Rc<Shadows>,
-  pub top_layer: bool,
+  pub top_layer: Vec<usize>,
   pub animated: HashMap<usize, Style>,
   pub theme: u32,
   pub scale: f32,
-  pub aliases: HashMap<String, String>,
+  pub aliases: Option<&'a HashMap<String, String>>,
   pub inserted: Vec<(Rc<Stylesheet>, bool)>,
   pub previous: Option<Rc<ComputedStyles>>,
 }
@@ -343,13 +355,15 @@ fn choose<'a>(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&'a StyleContext>,
+  context: Option<&'a StyleContext<'_>>,
 ) -> Chosen<'a> {
   let native_theme = context.map_or(0, |context| context.theme);
   if let Some(text) = text_system {
     font_names(
       text,
-      context.map_or(&HashMap::new(), |context| &context.aliases),
+      context
+        .and_then(|context| context.aliases)
+        .unwrap_or(&HashMap::new()),
     );
   }
   let blank = || Collect::new(width, height, native_theme);
@@ -364,11 +378,17 @@ fn choose<'a>(
       previous.values.len() <= doc.nodes.len() && previous.lengths.list_len() <= 4096
     });
   let mut fast = previous.is_some() && !style_cache.full;
-  // This scan relies on the page setting `top_layer` whenever a node is fullscreen.
-  let fullscreen = context.is_none_or(|context| context.top_layer)
-    && order
-      .iter()
-      .any(|&(id, _)| doc.nodes[id as usize].state & crate::dom::FULLSCREEN != 0);
+  let full = |id: usize| {
+    doc
+      .nodes
+      .get(id)
+      .is_some_and(|node| node.state & crate::dom::FULLSCREEN != 0)
+  };
+  // A fullscreen node is always in the top layer of the page.
+  let fullscreen = match context {
+    Some(context) => (context.top_layer.iter()).any(|&id| full(id) && walk.walk.contains(id)),
+    None => order.iter().any(|&(id, _)| full(id as usize)),
+  };
   let inserted = context.map_or(&[][..], |context| &context.inserted[..]);
   let scale = context.map_or(1., |context| context.scale);
   let metrics = text_system.map(|_| scale);
@@ -444,7 +464,10 @@ fn choose<'a>(
       style_cache.matches.forget_selectors();
     }
     let live: rustc_hash::FxHashSet<_> = style_cache.scopes.iter().map(|scope| scope.id).collect();
-    style_cache.queries.retain(|key, _| live.contains(&key.0));
+    style_cache.queries.retain(|_, queries| {
+      queries.retain(|key, _| live.contains(&key.0));
+      !queries.is_empty()
+    });
   }
   let (chosen, scheme, theme) = style_cache.choose_scopes(
     doc,
@@ -487,7 +510,7 @@ pub(crate) fn prepare_scopes(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
+  context: Option<&StyleContext<'_>>,
 ) {
   if !choose(doc, width, height, text_system, cache, style_cache, context).fast {
     style_cache.full = true;
@@ -501,7 +524,7 @@ pub(crate) fn compute_styles(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
+  context: Option<&StyleContext<'_>>,
 ) -> ComputedStyles {
   let mut out = ComputedStyles::default();
   let native_theme = context.map_or(0, |context| context.theme);
@@ -516,6 +539,7 @@ pub(crate) fn compute_styles(
     scheme,
     theme,
   } = choose(doc, width, height, text_system, cache, style_cache, context);
+  style_cache.animating = context.is_some_and(|context| !context.animated.is_empty());
   let indices: FxHashMap<usize, usize> = style_cache
     .scopes
     .iter()
@@ -796,7 +820,7 @@ impl StyleCache {
     let scopes = &self.styled.as_ref()?.scopes;
     let scope = scopes.iter().find(|scope| scope.0 == root)?.1;
     let scope = self.scopes.iter().find(|found| found.id == scope)?;
-    let (_, values) = scope.keyframes.get(&format!("\0{name}"))?.first()?;
+    let values = scope.tries.get(name)?;
     let mut cascade = bbtree::unsync::BBTreeMap::new();
     for (prop, value, important, position) in values.resolved(false) {
       let rank = rank::CascadeRank {
@@ -839,7 +863,7 @@ fn check_incremental(
   text_system: Option<&renderer::TextSystem>,
   cache: &mut HashMap<Rc<str>, Rc<Stylesheet>>,
   style_cache: &mut StyleCache,
-  context: Option<&StyleContext>,
+  context: Option<&StyleContext<'_>>,
   out: &ComputedStyles,
 ) {
   style_cache.incremental += 1;
