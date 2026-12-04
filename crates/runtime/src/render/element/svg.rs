@@ -263,9 +263,6 @@ pub(super) fn svg_layer(
       && let Some(entry) = state.rasters.svg_boxes.get_mut(&id)
     {
       if entry.0 != *source {
-        // Drop stale svg_trees entries here: repeated draws can skip paint and leave old sources
-        // cached.
-        state.rasters.svg_trees.remove(&id);
         let (size, content, boxes, painted) = match state.rasters.svg_cache.get(source) {
           Some((geometry, _)) => geometry.clone(),
           None => {
@@ -275,7 +272,7 @@ pub(super) fn svg_layer(
               .map(super::super::raster::svg::svg_boxes)
               .unwrap_or_default();
             if let Some(tree) = tree {
-              state.rasters.svg_trees.insert(id, tree);
+              state.rasters.svg_trees.insert(id, (source.clone(), tree));
               // Bound the cache here: this is the only place that adds sources.
               if state.rasters.svg_cache.len() >= 256 {
                 for image in state
@@ -481,29 +478,30 @@ pub(super) fn svg_layer(
       if let Some(entry) = state.rasters.svg_boxes.get_mut(&id) {
         entry.6 = area;
       }
-      let image = match (
-        &shared,
-        state.rasters.svg_trees.remove(&id).filter(|_| inline),
-      ) {
-        (Some(image), _) => Ok(image.clone()),
-        (_, Some(tree)) if !moved => {
-          super::super::raster::svg::render_svg(&tree, raster[0], raster[1], None)
-        }
-        (_, tree) if moved => tree
-          .map_or_else(|| super::super::raster::svg::svg_tree(&source), Ok)
-          .and_then(|tree| {
+      let image = match &shared {
+        Some(image) => Ok(image.clone()),
+        None => {
+          // The parsed tree stays while the raster does, so a new size or area draws without a parse.
+          let trees = &mut state.rasters.svg_trees;
+          match trees.get(&id).is_none_or(|(old, _)| *old != source) {
+            true => super::super::raster::svg::svg_tree(&source).map(|tree| {
+              trees.insert(id, (source.clone(), tree));
+            }),
+            false => Ok(()),
+          }
+          .and_then(|()| {
             let [kx, ky] = [raster[0] as f32 / area[2], raster[1] as f32 / area[3]];
             super::super::raster::svg::render_svg(
-              &tree,
+              &trees[&id].1,
               raster[0],
               raster[1],
-              Some((
+              moved.then_some((
                 [width * kx, height * ky],
                 [1., 0., 0., 1., -area[0] * kx, -area[1] * ky],
               )),
             )
-          }),
-        _ => super::super::raster::svg::svg(&source, raster[0], raster[1]),
+          })
+        }
       };
       match image {
         Ok(image) => {

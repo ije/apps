@@ -83,7 +83,8 @@ pub(crate) type Mask = (String, Option<Arc<renderer::RenderImage>>);
 #[derive(Default)]
 pub struct Rasters {
   pub(in crate::render) svg_boxes: rustc_hash::FxHashMap<usize, SvgBoxes>,
-  pub(in crate::render) svg_trees: rustc_hash::FxHashMap<usize, usvg::Tree>,
+  // The parsed source of each SVG raster, kept with it.
+  pub(in crate::render) svg_trees: rustc_hash::FxHashMap<usize, (Rc<str>, usvg::Tree)>,
   pub(in crate::render) masks: rustc_hash::FxHashMap<(usize, u8), Mask>,
   pub(in crate::render) svgs: rustc_hash::FxHashMap<usize, (Rc<str>, Arc<renderer::RenderImage>)>,
   pub(in crate::render) svg_cache:
