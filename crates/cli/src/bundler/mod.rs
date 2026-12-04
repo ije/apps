@@ -985,6 +985,7 @@ pub fn compile_with_maps(
       resolve_file(
         &manifest.as_ref().unwrap().parent().unwrap().join(value),
         entry_fields(false, false),
+        None,
       )
       .context("Cannot resolve package.json preload")
     })

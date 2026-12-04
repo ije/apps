@@ -1,4 +1,4 @@
-use super::{Builder, Realm};
+use super::{Builder, Realm, Shared};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -314,7 +314,7 @@ impl Builder {
     if specifier.starts_with('.') || Path::new(specifier).is_absolute() {
       let path = base.join(specifier);
       let package = in_packages(&path);
-      let path = self.mapped(resolve_file(&path, fields)?, require)?;
+      let path = self.mapped(resolve_file(&path, fields, Some(&self.shared))?, require)?;
       let root = path.parent().filter(|_| package).map(Path::to_owned);
       self.package_roots.extend(root.clone());
       self.shared.remember(resolution, (path.clone(), root, None));
@@ -341,7 +341,7 @@ impl Builder {
       && let Some(path) = targets.as_array().into_iter().flatten().find_map(|target| {
         let target = target.as_str()?;
         let target = star.map_or_else(|| target.to_owned(), |star| target.replace('*', star));
-        resolve_file(&config.base.join(target), fields).ok()
+        resolve_file(&config.base.join(target), fields, Some(&self.shared)).ok()
       })
     {
       self.shared.remember(resolution, (path.clone(), None, None));
@@ -376,8 +376,7 @@ impl Builder {
               let scope = base
                 .ancestors()
                 .find(|p| p.join("package.json").is_file())?;
-              let manifest: Value =
-                serde_json::from_str(&fs::read_to_string(scope.join("package.json")).ok()?).ok()?;
+              let manifest = self.shared.manifest(&scope.join("package.json")).ok()?;
               (manifest["name"] == package.as_str()).then(|| scope.to_owned())
             })
             .with_context(|| format!("Cannot resolve {specifier} from {}", base.display()))?
@@ -432,12 +431,17 @@ impl Builder {
           metadata
             .get(*field)
             .and_then(Value::as_str)
-            .filter(|entry| resolve_file(&directory.join(entry), fields).is_ok())
+            .filter(|entry| {
+              resolve_file(&directory.join(entry), fields, Some(&self.shared)).is_ok()
+            })
         })
         .unwrap_or("index.js")
         .to_owned()
     };
-    let target = self.mapped(resolve_file(&directory.join(entry), fields)?, require)?;
+    let target = self.mapped(
+      resolve_file(&directory.join(entry), fields, Some(&self.shared))?,
+      require,
+    )?;
     // Only package exports must stay inside their folder. App imports can reach symlinked packages.
     ensure!(
       imports || target.starts_with(&directory),
@@ -466,13 +470,20 @@ impl Builder {
       .ancestors()
       .find(|root| root.join("package.json").is_file())
     {
+      // The map of a package resolves its keys once, for all its folders.
+      Some(root) if root != folder => self.browser(root)?,
       Some(root) => {
         let manifest = self.shared.manifest(&root.join("package.json"))?;
         manifest["browser"].as_object().map(|map| {
           let map = map
             .iter()
             .map(|(key, value)| {
-              let file = resolve_file(&root.join(key), entry_fields(true, false)).ok();
+              let file = resolve_file(
+                &root.join(key),
+                entry_fields(true, false),
+                Some(&self.shared),
+              )
+              .ok();
               (key.clone(), file, value.clone())
             })
             .collect();
@@ -499,7 +510,11 @@ impl Builder {
   ) -> Result<(PathBuf, Option<String>)> {
     match value {
       Value::String(value) if value.starts_with('.') => Ok((
-        resolve_file(&root.join(value), entry_fields(true, require))?,
+        resolve_file(
+          &root.join(value),
+          entry_fields(true, require),
+          Some(&self.shared),
+        )?,
         None,
       )),
       Value::String(value) => {
@@ -601,7 +616,12 @@ pub(super) fn entry_fields(renderer: bool, require: bool) -> &'static [&'static 
   }
 }
 
-pub(super) fn resolve_file(path: &Path, fields: &[&str]) -> Result<PathBuf> {
+// With `shared`, the build reads the package.json of a folder once and watches it.
+pub(super) fn resolve_file(
+  path: &Path,
+  fields: &[&str],
+  shared: Option<&Shared>,
+) -> Result<PathBuf> {
   if path.is_file() {
     return Ok(path.canonicalize()?);
   }
@@ -629,13 +649,19 @@ pub(super) fn resolve_file(path: &Path, fields: &[&str]) -> Result<PathBuf> {
     }
   }
   if path.is_dir() {
-    if let Ok(source) = fs::read_to_string(path.join("package.json"))
-      && let Ok(metadata) = serde_json::from_str::<Value>(&source)
-      && let Some(entry) = fields
-        .iter()
-        .find_map(|key| metadata.get(*key).and_then(Value::as_str))
+    let manifest = path.join("package.json");
+    if let Some(metadata) = match shared {
+      Some(shared) if manifest.is_file() => shared.manifest(&manifest).ok(),
+      Some(_) => None,
+      None => fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|source| serde_json::from_str(&source).ok())
+        .map(Rc::new),
+    } && let Some(entry) = fields
+      .iter()
+      .find_map(|key| metadata.get(*key).and_then(Value::as_str))
       && !matches!(entry.trim_end_matches('/'), "" | ".")
-      && let Ok(target) = resolve_file(&path.join(entry), fields)
+      && let Ok(target) = resolve_file(&path.join(entry), fields, shared)
     {
       return Ok(target);
     }

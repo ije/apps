@@ -1100,3 +1100,25 @@ fn broken_tsconfigs_only_warn() {
     "{error:#}"
   );
 }
+
+#[test]
+fn folder_manifests_are_watched() {
+  let dir = tempfile::tempdir().unwrap();
+  let lib = dir.path().join("lib");
+  fs::create_dir_all(&lib).unwrap();
+  fs::write(lib.join("package.json"), r#"{"main":"./main.js"}"#).unwrap();
+  fs::write(lib.join("main.js"), "export default 1").unwrap();
+  let entry = dir.path().join("app.ts");
+  fs::write(
+    &entry,
+    "import value from './lib'; globalThis.value = value;",
+  )
+  .unwrap();
+  let files: Rc<RefCell<BTreeSet<PathBuf>>> = Rc::default();
+  compile(&entry, Realm::Main, None, Rc::clone(&files), false, None).unwrap();
+  assert!(
+    files.borrow().contains(&lib.join("package.json")),
+    "{:?}",
+    files.borrow()
+  );
+}
