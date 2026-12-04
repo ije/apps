@@ -116,7 +116,21 @@ fn opacity_patches_redraw_only_their_region_like_a_full_frame() {
     scene.push(quad([40., 30., 50., 10.], [0.1, 0.1, 0.1, 0.7]));
     renderer.draw(&scene, false);
     scene.drawn();
-    for opacity in [0.3, 0.55] {
+    // A caret that moves keeps the damage regions: its layer is above the window pixels.
+    for (opacity, caret) in [(0.3, false), (0.55, true)] {
+      if caret {
+        let bounds = Rect {
+          origin: point(4., 6.),
+          size: size(2., 16.),
+        };
+        let black = Color {
+          r: 0.,
+          g: 0.,
+          b: 0.,
+          a: 1.,
+        };
+        renderer.set_caret(Some((bounds, black, std::time::Instant::now())));
+      }
       scene.patch(7, opacity, None, [None; 2]);
       renderer.draw(&scene, false);
       scene.drawn();

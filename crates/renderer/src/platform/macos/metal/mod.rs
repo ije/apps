@@ -166,6 +166,8 @@ pub(crate) struct Renderer {
   waits: u8,
   caret: Option<(Retained<CALayer>, Rect<f32>, Color, std::time::Instant)>,
   restacked: bool,
+  // The caret layer changed, so the next frame presents in its transaction. The window pixels stay valid.
+  caret_moved: bool,
   snapshots: Vec<crate::Snapshot>,
   // Copies of the snapshot layers of the last frame that read them, for the next one with the same sizes.
   shot_copies: Vec<Texture>,
@@ -431,6 +433,7 @@ impl Renderer {
       waits: 0,
       caret: None,
       restacked: false,
+      caret_moved: false,
       snapshots: Vec::new(),
       shot_copies: Vec::new(),
       last: None,
@@ -609,9 +612,10 @@ impl Renderer {
     }
     let damage = damage.unwrap_or_default();
     let last = last.filter(|_| !damage.is_empty());
-    // Present the frame in the same transaction that adds or removes promoted sublayers.
+    // Present the frame in the same transaction that adds or removes promoted sublayers or moves the caret.
     let resizing = self.in_transaction;
-    let transact = resizing || mem::take(&mut self.restacked) || native_transaction;
+    let restacked = mem::take(&mut self.restacked) | mem::take(&mut self.caret_moved);
+    let transact = resizing || restacked || native_transaction;
     self.layer.setPresentsWithTransaction(transact);
     let asked = Instant::now();
     let next = self.layer.nextDrawable();

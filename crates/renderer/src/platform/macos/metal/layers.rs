@@ -132,7 +132,7 @@ impl Renderer {
       return;
     }
     CATransaction::setDisableActions(true);
-    self.restacked = true;
+    self.caret_moved = true;
     if let Some((layer, ..)) = self.caret.take() {
       layer.removeFromSuperlayer();
     }
