@@ -17,7 +17,7 @@ use gpu::{Capture, Drawn, Renderer};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::{cell::Cell, cell::RefCell, collections::BTreeMap, collections::VecDeque};
 use std::{rc::Rc, time::Duration, time::Instant};
@@ -110,13 +110,30 @@ pub(super) fn send(calls: Callbacks, event: Event) {
 }
 
 fn deliver(calls: Callbacks, event: Event) {
+  to_page(calls, move || {
+    events().input(calls, event);
+  });
+}
+
+// Input that waits on main to go to a page.
+static ON_MAIN: AtomicUsize = AtomicUsize::new(0);
+
+// Input goes straight to the page, so a busy main script doesn't hold it back. While keys wait on main for its
+// key filter, other input follows them there, so the page gets all input in order.
+pub(super) fn to_page(calls: Callbacks, job: impl FnOnce() + Send + 'static) {
+  let send = move || post(calls.thread, Box::new(job));
+  match ON_MAIN.load(Ordering::Acquire) {
+    0 => send(),
+    _ => via_main(send),
+  }
+}
+
+/// Runs input on main on its way to the page: keys, for the key filter, and the input that comes after them.
+pub(super) fn via_main(job: impl FnOnce() + Send + 'static) {
+  ON_MAIN.fetch_add(1, Ordering::AcqRel);
   native_post(Box::new(move || {
-    post(
-      calls.thread,
-      Box::new(move || {
-        events().input(calls, event);
-      }),
-    )
+    job();
+    ON_MAIN.fetch_sub(1, Ordering::AcqRel);
   }));
 }
 

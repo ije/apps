@@ -45,9 +45,7 @@ pub(super) enum Ime {
 impl Ime {
   pub fn apply(self, callbacks: Callbacks) {
     if super::on_display() {
-      super::native_post(Box::new(move || {
-        crate::platform::post(callbacks.thread, Box::new(move || self.apply(callbacks)))
-      }));
+      super::to_page(callbacks, move || self.apply(callbacks));
       return;
     }
     match self {
@@ -81,7 +79,7 @@ pub(super) fn press(
     ime: !changes.is_empty(),
   };
   super::send_motion();
-  super::native_post(Box::new(move || {
+  super::via_main(move || {
     let composing = || events().composition(callbacks).is_some();
     let filtered = crate::native::key(callbacks.id, &event, &composing);
     crate::platform::post(
@@ -96,7 +94,7 @@ pub(super) fn press(
         }
       }),
     );
-  }));
+  });
 }
 
 pub(super) fn release(callbacks: Callbacks, key: Key, modifiers: Modifiers) {
@@ -106,7 +104,7 @@ pub(super) fn release(callbacks: Callbacks, key: Key, modifiers: Modifiers) {
     ime: false,
   };
   super::send_motion();
-  super::native_post(Box::new(move || {
+  super::via_main(move || {
     let composing = || events().composition(callbacks).is_some();
     if !crate::native::key(callbacks.id, &event, &composing) {
       crate::platform::post(
@@ -116,7 +114,7 @@ pub(super) fn release(callbacks: Callbacks, key: Key, modifiers: Modifiers) {
         }),
       );
     }
-  }));
+  });
 }
 
 pub(super) fn xkb_context() -> Result<xkb::Context> {
