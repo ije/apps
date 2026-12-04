@@ -45,6 +45,8 @@ pub struct Geometry {
   // Scrolls that moved since the mirror did, and whether they alone left it stale.
   pub(crate) unshifted: Vec<usize>,
   pub(crate) only_scrolled: bool,
+  // The count of scroll moves of this thread when `sync_scroll` last ran.
+  pub(crate) scroll_synced: u64,
   pub(crate) shiftable: rustc_hash::FxHashMap<usize, (u64, u64, bool)>,
   pub(crate) layout_epoch: u64,
   pub(crate) drawn: rustc_hash::FxHashMap<usize, Drawn>,
@@ -238,6 +240,7 @@ impl Geometry {
   }
 
   pub(crate) fn sync_scroll(&mut self) {
+    self.scroll_synced = renderer::scroll_moves();
     for (&id, handle) in &self.scroll {
       let offset = scroll_offset(handle, handle.offset());
       let max = handle.overflow();

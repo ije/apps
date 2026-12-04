@@ -84,7 +84,7 @@ pub(super) unsafe extern "C" fn call(
   } else {
     unsafe { std::slice::from_raw_parts(args, count) }
   };
-  let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Ptr> {
+  let result = (|| -> Result<Ptr> {
     let generic = values
       .first()
       .is_some_and(|&value| api.kind(ctx, value) == 3);
@@ -136,13 +136,14 @@ pub(super) unsafe extern "C" fn call(
       }
     };
     if generic {
+      // The text first: reading a value that is not a string runs JavaScript.
+      let json = api.json(ctx, *values.get(2).context("Expected JSON arguments")?);
       let (buffers, _roots) = values
         .get(3)
         .map(|&buffers| payload::input(&api, ctx, buffers))
         .transpose()?
         .unzip();
       let buffers = buffers.unwrap_or_default();
-      let json = api.json(ctx, *values.get(2).context("Expected JSON arguments")?);
       if let (Role::Renderer(id), Some(op)) = (binding.role, op.strip_prefix("gpu.")) {
         return run(buffers, &mut || gpu(&binding, ctx, id, op, json.as_bytes()));
       }
@@ -208,7 +209,9 @@ pub(super) unsafe extern "C" fn call(
       if values.get(2).is_some_and(|&value| api.to_bool(ctx, value)) {
         crate::web::dom::geometry::layout_flags(&mut page.doc, state, viewport);
       }
-      state.geometry.sync_scroll();
+      if state.geometry.scroll_synced != renderer::scroll_moves() {
+        state.geometry.sync_scroll();
+      }
       if !values.get(1).is_some_and(|&value| api.to_bool(ctx, value)) {
         return Ok(api.make_null(ctx));
       }
@@ -236,26 +239,34 @@ pub(super) unsafe extern "C" fn call(
         .read_into(&arg(1), out, arg(5).as_u64())?;
       return Ok(api.make_number(ctx, count as f64));
     }
-    let (mut buffers, mut roots) = (Vec::new(), Vec::new());
+    // Arrays of buffers run getters, which can detach a buffer, so they are read before any bytes are borrowed.
+    let arrays = values[1..]
+      .iter()
+      .map(|&value| {
+        (api.kind(ctx, value) == 5
+          && !api.is_callable(ctx, value)
+          && api.view(ctx, value).is_none())
+        .then(|| payload::roots(&api, ctx, value))
+        .transpose()
+      })
+      .collect::<Result<Vec<_>>>()?;
+    let mut buffers = Vec::new();
     let mut args = Vec::with_capacity(values.len() - 1);
-    for &value in &values[1..] {
+    for (&value, array) in values[1..].iter().zip(&arrays) {
       args.push(match api.kind(ctx, value) {
         2 => Value::Bool(api.to_bool(ctx, value)),
         3 => number_value(api.to_f64(ctx, value)),
         4 => Value::String(api.text(ctx, value)),
         5 if api.is_callable(ctx, value) => Value::Null,
         // These bytes are not static: they borrow the arguments, which live only until the call returns.
-        5 => match payload::view(&api, ctx, value) {
-          Ok(bytes) => {
-            buffers.push(bytes::Bytes::from_static(bytes));
+        5 => match array {
+          None => {
+            buffers.push(bytes::Bytes::from_static(payload::view(&api, ctx, value)?));
             serde_json::json!({"$appsBytes": buffers.len() - 1})
           }
-          // An array of buffers.
-          Err(_) => {
-            let (items, root) = payload::input(&api, ctx, value)?;
-            roots.push(root);
+          Some(array) => {
             let first = buffers.len();
-            buffers.extend(items);
+            buffers.extend(array.views()?);
             Value::Array(
               (first..buffers.len())
                 .map(|index| serde_json::json!({"$appsBytes": index}))
@@ -275,18 +286,15 @@ pub(super) unsafe extern "C" fn call(
       report_nodes(&binding, ctx, id);
     }
     result
-  }));
-  let (message, code) = match result {
-    Ok(Ok(value)) => return value,
-    Ok(Err(error)) => (
-      error.to_string(),
-      error
-        .downcast_ref::<std::io::Error>()
-        .map(crate::node::code),
-    ),
-    Err(_) => ("Host call failed".into(), None),
+  })();
+  let error = match result {
+    Ok(value) => return value,
+    Err(error) => error,
   };
-  api.throw_error(ctx, exception, &message, code);
+  let code = error
+    .downcast_ref::<std::io::Error>()
+    .map(crate::node::code);
+  api.throw_error(ctx, exception, &error.to_string(), code);
   api.make_undefined(ctx)
 }
 
@@ -323,7 +331,10 @@ pub(super) fn dispatch(
       }
       if op == "create" {
         let mut values = values.clone();
-        values[0]["inspectable"] = false.into();
+        values[0]
+          .as_object_mut()
+          .context("Expected view options")?
+          .insert("inspectable".into(), false.into());
         let host = &mut *host;
         return host
           .browsers
@@ -446,7 +457,7 @@ pub(super) fn dispatch(
       (host.link.clone(), host.app.rust_main)
     };
     let mut message = args.take();
-    message[0] = role.to_string().into();
+    *message.get_mut(0).context("Expected a bridge message")? = role.to_string().into();
     if let Some(link) = link {
       use crate::host::link::{ToMain, ToPage};
       use payload::Payload;
@@ -704,9 +715,7 @@ impl Host {
     if let Some(path) = self.paths.get(name) {
       return Ok(path.clone());
     }
-    let home = PathBuf::from(
-      std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
-    );
+    let home = crate::bundle::home_folder();
     Ok(match name {
       "home" => home,
       "temp" => std::env::temp_dir(),
@@ -1042,7 +1051,10 @@ impl Host {
               }
               None
             } else if url.scheme() == "apps" {
-              let text = self.app.scripts.get(&format!("sheet-{}", &url.path()[1..]));
+              let text = url
+                .path()
+                .strip_prefix('/')
+                .and_then(|path| self.app.scripts.get(&format!("sheet-{path}")));
               text.map(|text| parse(&String::from_utf8_lossy(text)))
             } else {
               // A local page links only the files in its own folder.
@@ -1271,7 +1283,7 @@ impl Host {
           .map(|(name, value)| (lossy(name), lossy(value)))
           .collect();
         Ok(
-          json!({"node":node,"rustMain":self.app.rust_main,"platform":if cfg!(target_os="macos"){"darwin"}else if cfg!(windows){"win32"}else{"linux"},"arch":if cfg!(target_arch="aarch64"){"arm64"}else if cfg!(target_arch="x86_64"){"x64"}else{std::env::consts::ARCH},"execPath":std::env::current_exe().ok(),"locale":locale,"appPath":self.app.path,"version":crate::VERSION,"javascriptcore":if std::env::var_os("APPS_JSC_LIBRARY").is_some(){"custom"}else{"bun"},"isPackaged":self.app.packaged,"appName":self.app.name.as_deref().unwrap_or("apps"),"appVersion":self.app.version.as_deref().unwrap_or("0.0.0"),"pid":std::process::id(),"argv":argv,"env":env,"homedir":std::env::var(if cfg!(windows){"USERPROFILE"}else{"HOME"}).unwrap_or_default(),"tmpdir":std::env::temp_dir(),"hostname":crate::node::hostname(),"parallelism":std::thread::available_parallelism().map_or(1,usize::from)}),
+          json!({"node":node,"rustMain":self.app.rust_main,"platform":if cfg!(target_os="macos"){"darwin"}else if cfg!(windows){"win32"}else{"linux"},"arch":if cfg!(target_arch="aarch64"){"arm64"}else if cfg!(target_arch="x86_64"){"x64"}else{std::env::consts::ARCH},"execPath":std::env::current_exe().ok(),"locale":locale,"appPath":self.app.path,"version":crate::VERSION,"javascriptcore":if std::env::var_os("APPS_JSC_LIBRARY").is_some(){"custom"}else{"bun"},"isPackaged":self.app.packaged,"appName":self.app.name.as_deref().unwrap_or("apps"),"appVersion":self.app.version.as_deref().unwrap_or("0.0.0"),"pid":std::process::id(),"argv":argv,"env":env,"homedir":crate::bundle::home_folder().to_string_lossy(),"tmpdir":std::env::temp_dir(),"hostname":crate::node::hostname(),"parallelism":std::thread::available_parallelism().map_or(1,usize::from)}),
         )
       }
       // getcwd takes about 9 µs on macOS, so like Node the process keeps the path until `chdir`.

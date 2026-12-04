@@ -182,25 +182,22 @@ unsafe extern "C" fn ffi_call(
     return ptr::null_mut();
   };
   let (api, role, ffi) = (&binding.api, binding.role, &binding.ffi);
-  let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-    || -> Result<crate::node::ffi::Output> {
-      anyhow::ensure!(count > 0, "Missing FFI request");
-      let values = unsafe { std::slice::from_raw_parts(args, count) };
-      if api.kind(ctx, values[0]) == 3 {
-        let id = api.to_f64(ctx, values[0]) as u64;
-        return ffi
-          .invoke(api, ctx, role, id, &values[1..])
-          .map(crate::node::ffi::Output::Object);
-      }
-      let request = serde_json::from_str(&api.text(ctx, values[0]))?;
-      ffi.call(api, ctx, role, &request, &values[1..])
-    },
-  ));
+  let result = (|| -> Result<crate::node::ffi::Output> {
+    anyhow::ensure!(count > 0 && !args.is_null(), "Missing FFI request");
+    let values = unsafe { std::slice::from_raw_parts(args, count) };
+    if api.kind(ctx, values[0]) == 3 {
+      let id = api.to_f64(ctx, values[0]) as u64;
+      return ffi
+        .invoke(api, ctx, role, id, &values[1..])
+        .map(crate::node::ffi::Output::Object);
+    }
+    let request = serde_json::from_str(&api.text(ctx, values[0]))?;
+    ffi.call(api, ctx, role, &request, &values[1..])
+  })();
   let value = match result {
-    Ok(Ok(crate::node::ffi::Output::Object(value))) => return value,
-    Ok(Ok(crate::node::ffi::Output::Json(value))) => serde_json::json!({"value":value}),
-    Ok(Err(error)) => serde_json::json!({"error":error.to_string()}),
-    Err(_) => serde_json::json!({"error":"FFI call failed"}),
+    Ok(crate::node::ffi::Output::Object(value)) => return value,
+    Ok(crate::node::ffi::Output::Json(value)) => serde_json::json!({"value":value}),
+    Err(error) => serde_json::json!({"error":error.to_string()}),
   };
   if !exception.is_null() {
     unsafe { *exception = ptr::null_mut() };
@@ -489,8 +486,48 @@ impl JsContext {
     self.evaluate(source, url, self.engine.has_scope())
   }
 
-  pub fn addons_pending(&self) -> bool {
-    self.napi.as_ref().is_some_and(|napi| napi.pending())
+  // The loop of a context without frames: it runs due tasks, then gives `wait` the time to the next timer or shrink,
+  // and `handle` what `wait` got, until `handle` returns false. With `ends`, it also returns once no work is left,
+  // with the exit code of `__appsFinish` when `finish`, else 0.
+  pub(crate) fn run_idle<M>(
+    &self,
+    ends: bool,
+    finish: bool,
+    mut wait: impl FnMut(Option<std::time::Duration>) -> M,
+    mut handle: impl FnMut(M) -> Result<bool>,
+  ) -> Result<i32> {
+    let api = self.engine.api();
+    loop {
+      let mut delay = self.tick()?;
+      if ends && delay != 0 && !self.napi.as_ref().is_some_and(|napi| napi.pending()) {
+        if !api.run_deferred() && self.call("__appsAlive", &[])? != "true" {
+          if !finish {
+            return Ok(0);
+          }
+          let code = self.call("__appsFinish", &[])?;
+          if code != "-1" {
+            return Ok(code.parse().unwrap_or(0));
+          }
+          continue;
+        }
+        // The deferred work above can queue timers.
+        delay = self
+          .call("__appsDelay", &[])?
+          .parse::<f64>()
+          .map_or(-1, |next| next.ceil() as i64);
+      }
+      jsc::idle(true);
+      let got = wait(api.wait(delay));
+      if api.shrink_due() {
+        api.shrink();
+        #[cfg(target_os = "macos")]
+        crate::malloc::flush();
+      }
+      jsc::idle(false);
+      if !handle(got)? {
+        return Ok(0);
+      }
+    }
   }
 
   // Calls a function of the internal object with JSON arguments. Unlike a script of new text, it compiles nothing.
@@ -807,6 +844,36 @@ mod tests {
       main.eval(script, "test").unwrap(),
       "3|function f() { return 1 }|2|20320"
     );
+  }
+
+  #[test]
+  fn the_vm_keeps_each_chunk_once_and_frees_it_with_itself() {
+    let chunk = bytes::Bytes::from(b"globalThis.runs = (globalThis.runs ?? 0) + 1".to_vec());
+    let host = Rc::new(RefCell::new(Host::default()));
+    let scripts = std::collections::HashMap::from([("script-1.js".to_owned(), chunk.clone())]);
+    host
+      .borrow_mut()
+      .update_app(|app| app.scripts = std::sync::Arc::new(scripts));
+    let api = JavaScriptCore::load().unwrap();
+    let main = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+    let script = "__appsChunk('script-1.js'); __appsChunk('script-1.js'); runs";
+    assert_eq!(main.eval(script, "test").unwrap(), "2");
+    assert_eq!(api.chunks.borrow().len(), 1);
+    drop((main, api, host));
+    assert!(chunk.is_unique());
+  }
+
+  #[test]
+  fn host_calls_borrow_bytes_after_the_getters_of_buffer_lists_ran() {
+    let main = JsContext::new(JavaScriptCore::load().unwrap(), Rc::default(), Role::Main).unwrap();
+    main
+      .engine
+      .install(true, &[("testNative", crate::host::ops::call)]);
+    // The getter detaches the data that an earlier argument names.
+    let script = "const data = new Uint8Array(8).fill(1), list = [];\
+      Object.defineProperty(list, 0, { get() { data.buffer.transfer(); return new Uint8Array(1); } });\
+      testNative('web.crypto.aes', 'ctr', new Uint8Array(16), new Uint8Array(16), data, list, 0, 128, null).length";
+    assert_eq!(main.eval(script, "test").unwrap(), "0");
   }
 
   #[test]
@@ -1195,6 +1262,13 @@ mod tests {
       .eval("link.href = '/themes/dark.css'; ''", "test")
       .unwrap();
     assert_eq!(page.eval(width, "test").unwrap(), "30px");
+    // URLs of the app scheme without a path load no sheet.
+    for href in ["apps:", "apps:?a", "apps://host"] {
+      page
+        .eval(&format!("link.href = '{href}'; ''"), "test")
+        .unwrap();
+      assert_eq!(page.eval(width, "test").unwrap(), "40px", "{href}");
+    }
   }
 
   #[test]

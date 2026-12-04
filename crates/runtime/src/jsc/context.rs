@@ -279,7 +279,7 @@ impl JavaScriptCore {
     }
   }
 
-  // Runs a script chunk of the bundle. The bytes of an ASCII chunk stay alive, because JSC reads them in place.
+  // Runs a script chunk of the bundle. The VM keeps the bytes of an ASCII chunk, because JSC reads them in place.
   pub(crate) fn run_chunk(
     &self,
     ctx: Ptr,
@@ -299,8 +299,17 @@ impl JavaScriptCore {
     // JSEvaluateScript copies source and uses UTF-16 for NUL or non-ASCII input.
     let result = if source.is_ascii() {
       let bytecode = bundled(&source).unwrap_or_default();
-      let source = std::mem::ManuallyDrop::new(source);
-      unsafe { self.evaluate_latin1(ctx, &source[..], ptr::null_mut(), url, bytecode, exception) }
+      let result = unsafe {
+        self.evaluate_latin1(ctx, &source[..], ptr::null_mut(), url, bytecode, exception)
+      };
+      let mut chunks = self.chunks.borrow_mut();
+      if !chunks
+        .iter()
+        .any(|chunk| chunk.as_ptr() == source.as_ptr() && chunk.len() == source.len())
+      {
+        chunks.push(source);
+      }
+      result
     } else {
       let script = self.string(&String::from_utf8_lossy(&source));
       let result = unsafe { (self.evaluate)(ctx, script, ptr::null_mut(), url, 1, exception) };

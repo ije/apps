@@ -70,7 +70,11 @@ const metric = (node, k) => {
 // it or a transform moved, so while the page has no other change it comes from the mirror.
 const scrollOf = (node, k) => {
   if (!observing && !geometry[0] && !changes()) {
-    host('dom.layout', false);
+    if (scrollsRead !== geometry[2]) {
+      host('dom.layout', false);
+      if (scrollsRead === -1) microtask(() => (scrollsRead = -1));
+      scrollsRead = geometry[2];
+    }
     const id = rootElement(node) ? 0 : node._id,
       i = 4 + id * 8;
     if (i < limit && !(marks[id] & 16)) return marks[id] & 2 ? geometry[i + k] : 0;

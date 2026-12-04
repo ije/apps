@@ -26,46 +26,25 @@ pub fn run(mut bundle: Bundle, argv: Vec<String>) -> Result<i32> {
     argv: Some(argv),
     ..Host::new(crate::bundle::AppInfo::new(&mut bundle, &package, false)?)
   }));
-  let api = JavaScriptCore::load()?;
-  let engine = JsContext::new(api.clone(), host, Role::Main)?;
+  let engine = JsContext::new(JavaScriptCore::load()?, host, Role::Main)?;
   engine.eval(
     "globalThis.require = globalThis.__apps.module.createRequire();",
     "apps:node",
   )?;
   engine.eval_page(std::str::from_utf8(&source)?, "apps:node")?;
   while engine.eval_page(crate::host::context::NEXT, "apps:node")? == "true" {}
-  let code = loop {
-    let mut delay = engine.tick()?;
-    if delay != 0 && !engine.addons_pending() {
-      if !api.run_deferred() && engine.call("__appsAlive", &[])? != "true" {
-        let code = engine.call("__appsFinish", &[])?;
-        if code != "-1" {
-          break code.parse().unwrap_or(0);
-        }
-        continue;
+  let code = engine.run_idle(
+    true,
+    true,
+    |wait| {
+      match wait {
+        Some(wait) => drop(wakes.recv_timeout(wait)),
+        None => drop(wakes.recv()),
       }
-      // The deferred work above can queue timers.
-      delay = engine
-        .call("__appsDelay", &[])?
-        .parse::<f64>()
-        .map_or(-1, |next| next.ceil() as i64);
-    }
-    crate::jsc::idle(true);
-    let wait = api.wait(delay);
-    let _ = match wait {
-      Some(wait) => wakes.recv_timeout(wait),
-      None => wakes
-        .recv()
-        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-    };
-    if api.shrink_due() {
-      api.shrink();
-      #[cfg(target_os = "macos")]
-      crate::malloc::flush();
-    }
-    while wakes.try_recv().is_ok() {}
-    crate::jsc::idle(false);
-  };
+      while wakes.try_recv().is_ok() {}
+    },
+    |()| Ok(true),
+  )?;
   std::mem::forget(engine);
   Ok(code)
 }
