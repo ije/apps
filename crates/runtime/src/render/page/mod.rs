@@ -59,7 +59,7 @@ impl PageState {
   // Moves the mirror for the user scrolls since the last prepaint. See `Geometry::shift_scrolls`.
   pub(crate) fn shift_scrolls(&mut self) -> bool {
     let computed = self.styles.computed.as_ref();
-    let top_layer = self.interaction.top_layer.is_empty();
+    let no_top_layer = self.interaction.top_layer.is_empty();
     let walk = &self.styles.walk;
     self.geometry.shift_scrolls(
       walk,
@@ -87,7 +87,7 @@ impl PageState {
         };
         let contains = super::effects::establishes(&computed.values[id]).absolute;
         Some(
-          top_layer
+          no_top_layer
             && std::iter::successors(Some(id as u32), |&node| {
               walk
                 .parent(node as usize)
