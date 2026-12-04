@@ -132,7 +132,7 @@ pub(super) fn svg_box(
       height.unwrap_or(150. * units.font.zoom),
     ],
   }
-  .map(|value| value.clamp(1., 4096.));
+  .map(|value: f32| value.max(0.));
   // The content is in CSS pixels, and the raster scales it to the zoomed box.
   let [inner_width, inner_height] = [width, height].map(|side| side / units.font.zoom);
   let [width, height] = [width + frame[0], height + frame[1]];
