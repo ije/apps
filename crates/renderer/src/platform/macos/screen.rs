@@ -44,7 +44,7 @@ struct Display {
 
 static DISPLAY: Mutex<Option<Display>> = Mutex::new(None);
 
-// The work area of the primary screen as of the launch or the last window that opened.
+// The work area of the primary screen, measured at launch, when a window opens and when the displays change.
 pub(crate) fn work_area() -> Option<Rect> {
   lock(&DISPLAY).map(|display| display.work_area)
 }
