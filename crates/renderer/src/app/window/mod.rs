@@ -7,7 +7,7 @@ use crate::{
     snap_width,
   },
   gpu::atlas::TileKey,
-  gpu::scene::{self, BackdropState, EffectState, Scene},
+  gpu::scene::{self, BackdropState, EffectState, OPEN, Scene},
   platform, point, px, size,
   text::{DecorationStyle, FontId, GlyphId, GlyphRaster, SUBPIXEL_STEPS, TextSystem},
 };
@@ -2199,11 +2199,13 @@ impl raw_window_handle::HasWindowHandle for Window {
   }
 }
 
-// Masks at least this wide are open.
-const OPEN: f32 = 1e6;
-
 fn unbounded_mask() -> Clip<Pixels> {
-  Clip::from(crate::rect(px(-1e6), px(-1e6), px(2e6), px(2e6)))
+  Clip::from(crate::rect(
+    px(-OPEN),
+    px(-OPEN),
+    px(2. * OPEN),
+    px(2. * OPEN),
+  ))
 }
 
 #[cfg(test)]
