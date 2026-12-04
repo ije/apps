@@ -1184,61 +1184,45 @@ impl Tree {
       ),
       _ => (true, true),
     };
-    let free = slot
-      .children
-      .iter()
-      .fold([wide, tall], |[wide, tall], &child| {
-        let child = self.slots[index_of(child) as usize].free;
-        [wide && child[0], tall && child[1]]
-      });
-    let below = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.reuse.placed.is_none() || child.reuse.below
-    });
-    let lively = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.volatile || child.lively
-    });
-    let floats = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.style.flow & Flow::FLOAT != 0
-        || child.flow_state & HAS_FLOATS != 0 && child.style.flow & Flow::BLOCK != 0
-    });
-    let adjoining = slot.style.collapse & crate::Collapse::BLOCK != 0
-      && slot.children.iter().any(|&kid| {
-        let kid = &self.slots[usize::from(kid)];
-        let style = kid.taffy();
-        style.position != taffy::Position::Absolute
-          && style.display != taffy::Display::None
-          && kid.style.flow & Flow::FLOAT == 0
-          && (kid.style.collapse & crate::Collapse::STAND_IN != 0
-            || kid.flow_state & ADJOINING != 0
-              && kid.style.collapse & (crate::Collapse::START | crate::Collapse::END) != 0
-            || [style.margin.top, style.margin.bottom]
-              .into_iter()
-              .any(|margin| !margin.is_auto() && margin != taffy::LengthPercentageAuto::length(0.)))
-      });
+    let block = slot.style.collapse & crate::Collapse::BLOCK != 0;
     let empty_inline = slot.style.collapse & crate::Collapse::EMPTY_LINE != 0;
-    let may_be_empty = empty_inline && slot.style.inline != crate::Inline::Lines
-      || (empty_inline
-        || slot.style.collapse & (crate::Collapse::START | crate::Collapse::END)
-          == (crate::Collapse::START | crate::Collapse::END))
+    let both = crate::Collapse::START | crate::Collapse::END;
+    let mut may_be_empty = empty_inline && slot.style.inline != crate::Inline::Lines
+      || (empty_inline || slot.style.collapse & both == both)
         && slot.measure.is_none()
         && [
           slot.taffy().size.height.into_raw(),
           slot.taffy().min_size.height.into_raw(),
         ]
         .into_iter()
-        .all(|len| len.tag() != taffy::CompactLength::LENGTH_TAG || len.value() == 0.)
-        && slot.children.iter().all(|&kid| {
-          let kid = &self.slots[usize::from(kid)];
-          kid.style.mark.is_some()
-            || kid.style.position == Position::Absolute
-            || kid.style.display == Display::None
-            || kid.style.flow & Flow::FLOAT != 0
-            || kid.flow_state & MAY_BE_EMPTY != 0
-            || kid.style.collapse & crate::Collapse::STAND_IN != 0
-        });
+        .all(|len| len.tag() != taffy::CompactLength::LENGTH_TAG || len.value() == 0.);
+    let (mut free, mut below, mut lively, mut floats, mut adjoining) =
+      ([wide, tall], false, false, false, false);
+    for &kid in &slot.children {
+      let kid = &self.slots[usize::from(kid)];
+      let style = kid.taffy();
+      let floated = kid.style.flow & Flow::FLOAT != 0;
+      let stand_in = kid.style.collapse & crate::Collapse::STAND_IN != 0;
+      free = [free[0] && kid.free[0], free[1] && kid.free[1]];
+      below |= kid.reuse.placed.is_none() || kid.reuse.below;
+      lively |= kid.volatile || kid.lively;
+      floats |= floated || kid.flow_state & HAS_FLOATS != 0 && kid.style.flow & Flow::BLOCK != 0;
+      adjoining |= block
+        && style.position != taffy::Position::Absolute
+        && style.display != taffy::Display::None
+        && !floated
+        && (stand_in
+          || kid.flow_state & ADJOINING != 0 && kid.style.collapse & both != 0
+          || [style.margin.top, style.margin.bottom]
+            .into_iter()
+            .any(|margin| !margin.is_auto() && margin != taffy::LengthPercentageAuto::length(0.)));
+      may_be_empty &= kid.style.mark.is_some()
+        || kid.style.position == Position::Absolute
+        || kid.style.display == Display::None
+        || floated
+        || kid.flow_state & MAY_BE_EMPTY != 0
+        || stand_in;
+    }
     let slot = &mut self.slots[index as usize];
     (slot.free, slot.reuse.below, slot.lively) = (free, below, lively);
     let state = (slot.flow_state & THROUGH)

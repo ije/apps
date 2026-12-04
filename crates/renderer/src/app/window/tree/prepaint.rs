@@ -536,14 +536,12 @@ impl Tree {
         }
       }
     });
-    let below = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.reuse.below
-    });
-    let lively = self.slots[index as usize].children.iter().any(|&child| {
-      let child = &self.slots[index_of(child) as usize];
-      child.volatile || child.lively
-    });
+    let (mut below, mut lively) = (false, false);
+    for &child in &self.slots[index as usize].children {
+      let child = &self.slots[usize::from(child)];
+      below |= child.reuse.below;
+      lively |= child.volatile || child.lively;
+    }
     let slot = &mut self.slots[index as usize];
     (slot.reuse.below, slot.lively) = (below, lively);
   }
