@@ -961,6 +961,35 @@ fn kept_boxes_follow_their_containing_blocks_scrollers_and_transforms() {
 
 #[test]
 #[ignore = "requires the macOS window server"]
+fn absolute_boxes_in_kept_boxes_stay_with_their_block_outside_the_scroller() {
+  // As in Chrome, the box takes its place from the block around the scroller, so a scroll doesn't move it.
+  run_hidden(
+    r#"
+        await load('page.html');
+        const read = () => run(`[(r => [r.left, r.top].map(Math.round).join())(document.getElementById('a').getBoundingClientRect()), document.elementFromPoint(305, 105).id].join()`);
+        const start = await read();
+        if (start !== '300,100,a') fail('start: ' + start);
+        for (let top = 10; top <= 120; top += 10) {
+            // A change beside the box around it prepaints their parent while that box skips.
+            await run(`document.getElementById('q').style.color = 'rgb(${top}, 0, 0)'`);
+            for (let i = 0; i < 3; i++) await win.webContents.capturePage();
+            await run(`document.getElementById('s').scrollTop = ${top}`);
+            for (let i = 0; i < 3; i++) await win.webContents.capturePage();
+            const now = await read();
+            if (now !== start) fail('scrolled to ' + top + ': ' + now);
+        }
+        "#,
+    &[(
+      "page.html",
+      "<body style='margin:0'><div style='position:relative;width:400px;height:300px'>\
+             <div id=s style='width:200px;height:200px;overflow:auto'><div id=p style='height:1000px'><p id=q>beside</p><div id=b><p>text</p>\
+             <i id=a style='position:absolute;left:300px;top:100px;width:20px;height:20px;background:red'></i></div></div></div></div></body>",
+    )],
+  );
+}
+
+#[test]
+#[ignore = "requires the macOS window server"]
 fn scroll_timelines_follow_the_offset_in_the_same_frame() {
   run_hidden(
     r#"

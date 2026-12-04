@@ -137,7 +137,7 @@ struct Slot {
   // The count of scroll viewports around the containing block of an out-of-flow box, whose clips it escapes.
   cut: u32,
   // The outermost containing block around the box that an out-of-flow box in it reads, as `escape` counts them.
-  escaping: Option<u32>,
+  escaping: u32,
   // The window regions of the last prepaint of the box, which a calm box copies when `skips`, and the boxes
   // in `touched` of that pass.
   regions: Option<(u32, [u32; 2])>,
@@ -167,8 +167,9 @@ struct Slot {
   lively: bool,
   // Scroll viewports between its stacking context and its containing block cut the mask of the box.
   cuts: bool,
-  // The containing blocks of the out-of-flow boxes in it are in it too, so its paint takes no clip from outside.
-  contained: bool,
+  // Like `escaping`, for the out-of-flow boxes in it that paint in their parents, or `NONE`. Without it, its paint
+  // takes no clip from outside.
+  foreign: u32,
   kind: Kind,
   // The direction of the text around a mark in a line, when it is mixed.
   turned: Option<bool>,
@@ -385,8 +386,8 @@ impl Slot {
       base_touched: [0; 2],
       own_regions: None,
       own_touched: [0; 2],
-      contained: false,
-      escaping: None,
+      foreign: NONE,
+      escaping: NONE,
       inner: Point::default(),
       cut: 0,
       unscroll: Point::default(),
