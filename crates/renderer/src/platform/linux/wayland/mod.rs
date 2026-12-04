@@ -1,16 +1,17 @@
 mod window;
 
 use super::input::{self, Clicks, Composer, Ime, NOTCH_LINES};
-use super::{Display, Native as _, Opened, display_after as run_after, soon, watch};
+use super::{Display, Native as _, Opened, Read, display_after as run_after, soon, watch};
 use crate::{Button, Cursor, Event, Key, Modifiers, Pixels, Point, Rect, WindowOptions};
 use crate::{
-  platform::{Callbacks, events},
+  platform::{Callbacks, events, lock},
   point, px, size,
 };
 use anyhow::{Context as _, Result};
 use rustc_hash::FxHashMap;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
+use std::sync::{Arc, Mutex};
 use std::{cell::RefCell, rc::Rc, rc::Weak, time::Duration};
 use wayland_backend::client::{ObjectId, ReadEventsGuard, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -225,7 +226,8 @@ struct Live {
   offers: Vec<Offer>,
   selection: Option<WlDataOffer>,
   copied: Vec<(String, Vec<u8>)>,
-  pasted: Option<String>,
+  // The text of a selection, which a read off the display thread keeps.
+  pasted: Arc<Mutex<Option<(ObjectId, String)>>>,
   drag: Drag,
   startup: Option<String>,
 }
@@ -292,14 +294,18 @@ fn later(calls: Option<Callbacks>, event: Event) {
 }
 
 impl Client {
-  fn receive(&self, offer: &WlDataOffer, kind: &str) -> Option<Vec<u8>> {
-    let (pipe, writer) = std::io::pipe().ok()?;
+  fn receive(&self, offer: &WlDataOffer, kind: &str) -> Read<Option<Vec<u8>>> {
+    let Ok((pipe, writer)) = std::io::pipe() else {
+      return Box::new(|| None);
+    };
     offer.receive(kind.to_owned(), writer.as_fd());
     drop(writer);
     let _ = self.conn.flush();
-    input::read_pipe(pipe)
-      .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
-      .ok()
+    Box::new(move || {
+      input::read_pipe(pipe)
+        .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
+        .ok()
+    })
   }
 
   pub fn connect(needs_decorations: bool) -> Result<Rc<Self>> {
@@ -396,7 +402,7 @@ impl Client {
       offers: Vec::new(),
       selection: None,
       copied: Vec::new(),
-      pasted: None,
+      pasted: Arc::default(),
       drag: Drag::default(),
       startup,
     };
@@ -1160,7 +1166,7 @@ impl Client {
         action: false,
       }),
       Dev::Selection { id } => {
-        live.pasted = None;
+        *lock(&live.pasted) = None;
         // The compositor tells of a new selection later than a copy, so the copy counts as ours until then.
         if !id
           .as_ref()
@@ -1361,30 +1367,42 @@ impl Display for Client {
     self.dispatch()
   }
 
-  fn read_clipboard(&self) -> Option<String> {
+  fn read_clipboard(&self) -> Read<Option<String>> {
     let live = self.live.borrow();
     let Some(types) = live.offered(&self.own_type) else {
       let text = live.copied.iter().find(|(kind, _)| kind == "text/plain");
-      return text.map(|(_, data)| String::from_utf8_lossy(data).into_owned());
+      let text = text.map(|(_, data)| String::from_utf8_lossy(data).into_owned());
+      return Box::new(move || text);
     };
-    if let Some(pasted) = &live.pasted {
-      return Some(pasted.clone());
+    let Some(offer) = live.selection.clone() else {
+      return Box::new(|| None);
+    };
+    let pasted = lock(&live.pasted).clone();
+    if let Some((_, text)) = pasted.filter(|(id, _)| *id == offer.id()) {
+      return Box::new(move || Some(text));
     }
-    let offer = live.selection.clone()?;
-    let kind = TEXT_TYPES
+    let Some(kind) = TEXT_TYPES
       .iter()
-      .find(|kind| types.iter().any(|offered| offered == *kind))?;
+      .find(|kind| types.iter().any(|offered| offered == *kind))
+    else {
+      return Box::new(|| None);
+    };
+    let keep = live.pasted.clone();
     drop(live);
-    let text = String::from_utf8(self.receive(&offer, kind)?).ok()?;
-    let text = text.replace("\r\n", "\n");
-    self.live.borrow_mut().pasted = Some(text.clone());
-    Some(text)
+    let read = self.receive(&offer, kind);
+    let id = offer.id();
+    Box::new(move || {
+      let text = String::from_utf8(read()?).ok()?.replace("\r\n", "\n");
+      *lock(&keep) = Some((id, text.clone()));
+      Some(text)
+    })
   }
 
-  fn clipboard_types(&self) -> Vec<String> {
+  fn clipboard_types(&self) -> Read<Vec<String>> {
     let live = self.live.borrow();
     let Some(types) = live.offered(&self.own_type) else {
-      return live.copied.iter().map(|(kind, _)| kind.clone()).collect();
+      let kinds = live.copied.iter().map(|(kind, _)| kind.clone()).collect();
+      return Box::new(move || kinds);
     };
     let mut kinds: Vec<String> = Vec::new();
     for kind in types {
@@ -1396,25 +1414,30 @@ impl Display for Client {
         kinds.push(kind.to_owned());
       }
     }
-    kinds
+    Box::new(move || kinds)
   }
 
-  fn read_clipboard_data(&self, kind: &str) -> Option<Vec<u8>> {
+  fn read_clipboard_data(&self, kind: &str) -> Read<Option<Vec<u8>>> {
     let live = self.live.borrow();
     let Some(types) = live.offered(&self.own_type) else {
       let item = live.copied.iter().find(|(own, _)| own == kind);
-      return item.map(|(_, data)| data.clone());
+      let data = item.map(|(_, data)| data.clone());
+      return Box::new(move || data);
     };
     if kind == "text/plain" {
       drop(live);
-      return self.read_clipboard().map(String::into_bytes);
+      let read = self.read_clipboard();
+      return Box::new(move || read().map(String::into_bytes));
     }
-    let offer = live.selection.clone()?;
-    if !types.iter().any(|offered| offered == kind) {
-      return None;
-    }
+    let offer = live
+      .selection
+      .clone()
+      .filter(|_| types.iter().any(|offered| offered == kind));
     drop(live);
-    self.receive(&offer, kind)
+    match offer {
+      Some(offer) => self.receive(&offer, kind),
+      None => Box::new(|| None),
+    }
   }
 
   fn write_clipboard(&self, items: Vec<(String, Vec<u8>)>) {

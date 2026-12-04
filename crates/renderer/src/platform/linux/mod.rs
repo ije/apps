@@ -52,15 +52,17 @@ thread_local! {
 pub mod clipboard {
   use super::{display_call, with_display};
 
+  // The display thread only starts a read. The caller waits for the owner of the clipboard.
   pub fn text() -> Option<String> {
-    display_call(|| with_display(|display| display.read_clipboard())).flatten()
+    display_call(|| with_display(|display| display.read_clipboard()))?()
   }
   pub fn types() -> Vec<String> {
-    display_call(|| with_display(|display| display.clipboard_types())).unwrap_or_default()
+    display_call(|| with_display(|display| display.clipboard_types()))
+      .map_or_else(Vec::new, |read| read())
   }
   pub fn read(kind: &str) -> Option<Vec<u8>> {
     let kind = kind.to_owned();
-    display_call(move || with_display(|display| display.read_clipboard_data(&kind))).flatten()
+    display_call(move || with_display(|display| display.read_clipboard_data(&kind)))?()
   }
   pub fn write(items: Vec<(String, Vec<u8>)>) {
     display_call(move || with_display(|display| display.write_clipboard(items)));
@@ -181,10 +183,10 @@ trait Display {
   /// False when the connection broke.
   fn prepare(&self) -> bool;
   fn finish(&self, readable: bool) -> bool;
-  fn read_clipboard(&self) -> Option<String>;
+  fn read_clipboard(&self) -> Read<Option<String>>;
   /// The MIME types on the clipboard, with all text types as `text/plain`.
-  fn clipboard_types(&self) -> Vec<String>;
-  fn read_clipboard_data(&self, kind: &str) -> Option<Vec<u8>>;
+  fn clipboard_types(&self) -> Read<Vec<String>>;
+  fn read_clipboard_data(&self, kind: &str) -> Read<Option<Vec<u8>>>;
   /// Each item is a MIME type and its data. `text/plain` is also offered under the other text types.
   fn write_clipboard(&self, items: Vec<(String, Vec<u8>)>);
   fn set_cursor(&self, cursor: Cursor);
@@ -193,6 +195,9 @@ trait Display {
 }
 
 type Opened = (Rc<dyn Native>, Handles);
+
+/// A clipboard read that runs off the display thread, since the owner of the clipboard can take seconds to answer.
+type Read<T> = Box<dyn FnOnce() -> T + Send>;
 
 struct Handles(RawDisplayHandle, RawWindowHandle);
 // SAFETY: the display thread keeps the connection and window alive until the render thread drops its renderer.

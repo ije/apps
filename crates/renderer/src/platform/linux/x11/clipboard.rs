@@ -1,7 +1,9 @@
+use super::super::Read;
 use crate::platform::lock;
 use anyhow::{Context as _, Result, bail};
+use std::os::fd::AsRawFd as _;
 use std::sync::{Arc, Mutex, mpsc};
-use std::{cell::RefCell, thread::JoinHandle, time::Duration, time::Instant};
+use std::{thread::JoinHandle, time::Duration, time::Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt as _, EventMask};
@@ -77,12 +79,13 @@ struct Owner {
   names: Names,
   items: Mutex<Option<Items>>,
   handover: Mutex<Handover>,
+  // The connection of reads, which run on the threads that ask for the clipboard.
+  reader: Mutex<Option<Port>>,
 }
 
 pub(super) struct Selection {
   owner: Arc<Owner>,
   server: Option<JoinHandle<()>>,
-  reader: RefCell<Option<Port>>,
 }
 
 impl Selection {
@@ -95,6 +98,7 @@ impl Selection {
       names,
       items,
       handover,
+      reader: Mutex::new(None),
     });
     let serving = owner.clone();
     let server = std::thread::spawn(move || {
@@ -105,7 +109,6 @@ impl Selection {
     Ok(Self {
       owner,
       server: Some(server),
-      reader: RefCell::new(None),
     })
   }
 
@@ -115,29 +118,67 @@ impl Selection {
     }
   }
 
-  pub fn types(&self) -> Vec<String> {
-    self
-      .kinds()
-      .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
-      .unwrap_or_default()
+  pub fn types(&self) -> Read<Vec<String>> {
+    let owner = self.owner.clone();
+    Box::new(move || {
+      owner
+        .kinds()
+        .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
+        .unwrap_or_default()
+    })
   }
 
+  pub fn data(&self, kind: &str) -> Read<Option<Vec<u8>>> {
+    let (owner, kind) = (self.owner.clone(), kind.to_owned());
+    Box::new(move || {
+      owner
+        .data(&kind)
+        .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
+        .ok()
+    })
+  }
+
+  pub fn paste(&self) -> Read<Option<String>> {
+    let owner = self.owner.clone();
+    Box::new(move || {
+      owner
+        .text()
+        .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
+        .ok()
+    })
+  }
+}
+
+impl Drop for Selection {
+  fn drop(&mut self) {
+    let handed = self.owner.hand_over();
+    let _ = handed.inspect_err(|error| eprintln!("apps: clipboard manager: {error:#}"));
+    let port = &self.owner.port;
+    let _ = port.conn.destroy_window(port.window);
+    let _ = port.conn.flush();
+    if let Some(server) = self.server.take() {
+      let _ = server.join();
+    }
+  }
+}
+
+impl Owner {
   fn kinds(&self) -> Result<Vec<String>> {
-    let names = &self.owner.names;
+    let names = &self.names;
     let text = names.text();
-    let atoms: Vec<Atom> = match self.owner.owns()? {
-      true => lock(&self.owner.items)
+    let atoms: Vec<Atom> = match self.owns()? {
+      true => lock(&self.items)
         .iter()
         .flatten()
         .map(|(atom, _)| *atom)
         .collect(),
       false => {
-        let (data, _) = self.fetch(names.Targets)?;
+        let (data, _) = self.read(|port| self.fetch(port, names.Targets))?;
         let words = data.as_chunks::<4>().0.iter();
         words.map(|word| u32::from_ne_bytes(*word)).collect()
       }
     };
-    let conn = &self.owner.port.conn;
+    let conn = &self.port.conn;
     let cookies: Vec<_> = atoms
       .iter()
       .filter(|atom| !text.contains(atom))
@@ -156,85 +197,76 @@ impl Selection {
     Ok(kinds)
   }
 
-  pub fn data(&self, kind: &str) -> Option<Vec<u8>> {
+  fn data(&self, kind: &str) -> Result<Vec<u8>> {
     if kind == "text/plain" {
-      return self.paste().map(String::into_bytes);
+      return Ok(self.text()?.into_bytes());
     }
-    let read = || -> Result<Vec<u8>> {
-      let atom = self.owner.port.conn.intern_atom(false, kind.as_bytes())?;
-      let atom = atom.reply()?.atom;
-      if self.owner.owns()? {
-        let items = lock(&self.owner.items);
-        let item = items.iter().flatten().find(|(own, _)| *own == atom);
-        return Ok(item.context("the clipboard has no such type")?.1.to_vec());
-      }
-      Ok(self.fetch(atom)?.0)
-    };
-    read()
-      .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
-      .ok()
+    let atom = self.port.conn.intern_atom(false, kind.as_bytes())?;
+    let atom = atom.reply()?.atom;
+    if self.owns()? {
+      let items = lock(&self.items);
+      let item = items.iter().flatten().find(|(own, _)| *own == atom);
+      return Ok(item.context("the clipboard has no such type")?.1.to_vec());
+    }
+    Ok(self.read(|port| self.fetch(port, atom))?.0)
   }
 
-  pub fn paste(&self) -> Option<String> {
-    self
-      .text()
-      .inspect_err(|error| eprintln!("apps: clipboard: {error:#}"))
-      .ok()
+  // Reads with the reader connection, opened once, so a failed connection is not tried again for each target.
+  fn read<R>(&self, read: impl FnOnce(&Port) -> Result<R>) -> Result<R> {
+    let mut reader = lock(&self.reader);
+    let port = match &mut *reader {
+      Some(port) => port,
+      empty => empty.insert(Port::open()?),
+    };
+    read(port)
   }
 
   fn text(&self) -> Result<String> {
-    let names = &self.owner.names;
-    if self.owner.owns()? {
-      let items = lock(&self.owner.items);
+    let names = &self.names;
+    if self.owns()? {
+      let items = lock(&self.items);
       let text = items.iter().flatten().find(|(atom, _)| *atom == names.Utf8);
       return Ok(String::from_utf8(
         text.context("the clipboard holds no text")?.1.to_vec(),
       )?);
     }
-    // Opens the reader once, so a failed connection is not tried again for each target.
-    if self.reader.borrow().is_none() {
-      *self.reader.borrow_mut() = Some(Port::open()?);
-    }
-    let kinds = names.text();
-    let listed = self
-      .fetch(names.Targets)
-      .ok()
-      .filter(|(_, kind)| *kind == names.AtomList);
-    let offered: Option<Vec<Atom>> = listed.map(|(data, _)| {
-      data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_ne_bytes(*word))
-        .collect()
-    });
-    let shared = |kind: &Atom| {
-      offered
-        .as_ref()
-        .is_none_or(|offered| offered.contains(kind))
-    };
-    // With a target list, only the best target is asked for.
-    let tries = if offered.is_some() { 1 } else { kinds.len() };
-    for kind in kinds.into_iter().filter(shared).take(tries) {
-      let Ok((data, got)) = self.fetch(kind) else {
-        continue;
+    self.read(|port| {
+      let kinds = names.text();
+      let listed = self
+        .fetch(port, names.Targets)
+        .ok()
+        .filter(|(_, kind)| *kind == names.AtomList);
+      let offered: Option<Vec<Atom>> = listed.map(|(data, _)| {
+        data
+          .as_chunks::<4>()
+          .0
+          .iter()
+          .map(|word| u32::from_ne_bytes(*word))
+          .collect()
+      });
+      let shared = |kind: &Atom| {
+        offered
+          .as_ref()
+          .is_none_or(|offered| offered.contains(kind))
       };
-      match got {
-        _ if got == names.Latin1 => return Ok(data.into_iter().map(char::from).collect()),
-        _ if kinds.contains(&got) => return Ok(String::from_utf8(data)?),
-        _ => {}
+      // With a target list, only the best target is asked for.
+      let tries = if offered.is_some() { 1 } else { kinds.len() };
+      for kind in kinds.into_iter().filter(shared).take(tries) {
+        let Ok((data, got)) = self.fetch(port, kind) else {
+          continue;
+        };
+        match got {
+          _ if got == names.Latin1 => return Ok(data.into_iter().map(char::from).collect()),
+          _ if kinds.contains(&got) => return Ok(String::from_utf8(data)?),
+          _ => {}
+        }
       }
-    }
-    bail!("the clipboard holds no text")
+      bail!("the clipboard holds no text")
+    })
   }
 
-  fn fetch(&self, target: Atom) -> Result<(Vec<u8>, Atom)> {
-    let names = &self.owner.names;
-    let mut reader = self.reader.borrow_mut();
-    let port = match &mut *reader {
-      Some(port) => port,
-      empty => empty.insert(Port::open()?),
-    };
+  fn fetch(&self, port: &Port, target: Atom) -> Result<(Vec<u8>, Atom)> {
+    let names = &self.names;
     let (conn, window) = (&port.conn, port.window);
     // A fresh property shows which change answers this request.
     conn.delete_property(window, names.Landing)?;
@@ -249,9 +281,21 @@ impl Selection {
     let mut parts: Option<Vec<u8>> = None;
     let mut deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
-      // The owner answers on its own time, so this looks for events every millisecond.
       let Some(event) = conn.poll_for_event()? else {
-        std::thread::sleep(Duration::from_micros(1000));
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut wait = libc::pollfd {
+          fd: conn.stream().as_raw_fd(),
+          events: libc::POLLIN,
+          revents: 0,
+        };
+        // SAFETY: one valid pollfd. An interrupted wait only checks the events again.
+        unsafe {
+          libc::poll(
+            &mut wait,
+            1,
+            left.as_millis().min(i32::MAX as u128) as i32 + 1,
+          )
+        };
         continue;
       };
       match event {
@@ -308,22 +352,7 @@ impl Selection {
     }
     bail!("the clipboard did not answer in time")
   }
-}
 
-impl Drop for Selection {
-  fn drop(&mut self) {
-    let handed = self.owner.hand_over();
-    let _ = handed.inspect_err(|error| eprintln!("apps: clipboard manager: {error:#}"));
-    let port = &self.owner.port;
-    let _ = port.conn.destroy_window(port.window);
-    let _ = port.conn.flush();
-    if let Some(server) = self.server.take() {
-      let _ = server.join();
-    }
-  }
-}
-
-impl Owner {
   fn copy(&self, items: Vec<(String, Vec<u8>)>) -> Result<()> {
     let (conn, names) = (&self.port.conn, &self.names);
     let mut owned: Items = Vec::new();

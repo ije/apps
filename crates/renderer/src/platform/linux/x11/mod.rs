@@ -2,7 +2,7 @@ mod clipboard;
 mod window;
 
 use super::input::{self, Clicks, Composer, Ime, NOTCH_LINES};
-use super::{Display, Opened};
+use super::{Display, Opened, Read};
 use crate::{Button, Cursor, Event, Modifiers, Pixels, Point, Rect, WindowOptions};
 use crate::{platform::Callbacks, point, px, size};
 use anyhow::{Context as _, Result, ensure};
@@ -1213,15 +1213,15 @@ impl Display for Client {
     self.drain() && self.xcb.flush().is_ok()
   }
 
-  fn read_clipboard(&self) -> Option<String> {
+  fn read_clipboard(&self) -> Read<Option<String>> {
     self.clipboard.paste()
   }
 
-  fn clipboard_types(&self) -> Vec<String> {
+  fn clipboard_types(&self) -> Read<Vec<String>> {
     self.clipboard.types()
   }
 
-  fn read_clipboard_data(&self, kind: &str) -> Option<Vec<u8>> {
+  fn read_clipboard_data(&self, kind: &str) -> Read<Option<Vec<u8>>> {
     self.clipboard.data(kind)
   }
 
