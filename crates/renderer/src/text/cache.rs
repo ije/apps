@@ -1,10 +1,13 @@
-use super::{FontId, Line, SOFT_HYPHEN, Wrapping, breaks::breaks};
+use super::{
+  Embedding, FontId, Hyphen, Hyphenation, Line, SOFT_HYPHEN, TextRun, Wrapping,
+  breaks::breaks_beside,
+};
 use crate::{Pixels, px};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  hash::BuildHasher,
+  hash::{BuildHasher, Hash, Hasher},
   mem,
   rc::Rc,
 };
@@ -35,20 +38,42 @@ struct State {
 }
 
 struct Entry {
-  text: Rc<str>,
   font_size: Pixels,
   spans: Box<[Span]>,
   atom_scale: Pixels,
-  levels: Option<Box<[u8]>>,
+  shaping: Box<[Shaping]>,
   wrap: Option<Wrapping>,
-  line: Rc<Line>,
-  breaks: Rc<[u32]>,
+  found: Found,
   base: Option<u64>,
   used: Cell<u64>,
   bytes: usize,
 }
 
-type Found = (Rc<str>, Rc<Line>, Rc<[u32]>);
+/// What shaping reads of a run besides its span: its direction, embeddings and hyphenation.
+#[derive(PartialEq)]
+struct Shaping {
+  len: usize,
+  rtl: bool,
+  plaintext: bool,
+  embedding: Option<Rc<Embedding>>,
+  hyphenation: Option<Rc<Hyphenation>>,
+  tab_size: f32,
+}
+
+fn plain(run: &TextRun) -> bool {
+  !run.rtl && !run.plaintext && run.embedding.is_none() && run.hyphenation.is_none()
+}
+
+#[derive(Clone)]
+pub(super) struct Found {
+  pub text: Rc<str>,
+  /// The shaped line, which the breaks are for.
+  pub line: Rc<Line>,
+  /// The line with its tabs at their stops, which paints.
+  pub shown: Rc<Line>,
+  pub breaks: Rc<[u32]>,
+  pub hyphens: Option<Rc<[Hyphen]>>,
+}
 
 impl Cache {
   pub(super) fn clear(&self) {
@@ -75,48 +100,94 @@ impl Cache {
     state.ends.push_back(state.tick);
   }
 
+  /// The shaped line of `text` and its hyphens, with its breaks for `wrap`. `pieces` are the runs of `spans`.
   pub(super) fn get(
     &self,
     system: &super::TextSystem,
     text: &str,
     font_size: Pixels,
     spans: &[Span],
-    levels: Option<&[u8]>,
+    pieces: &[(usize, &TextRun)],
     wrap: Option<&Wrapping>,
   ) -> Found {
-    let fonts = &system.fonts;
+    let base = self.hash(system, text, font_size, spans, pieces);
+    self.find(system, base, text, font_size, spans, pieces, wrap)
+  }
+
+  fn hash(
+    &self,
+    system: &super::TextSystem,
+    text: &str,
+    font_size: Pixels,
+    spans: &[Span],
+    pieces: &[(usize, &TextRun)],
+  ) -> (u64, Pixels, bool) {
     let atom_scale = if spans.iter().any(|span| span.size == px(0.)) && text.contains('\u{fffc}') {
       px(system.scale.get().max(1.))
     } else {
       px(0.)
     };
-    let key = |wrap: Option<&Wrapping>| {
-      let hash = FxBuildHasher.hash_one((text, font_size, spans, levels, wrap));
-      if atom_scale == px(0.) {
-        hash
-      } else {
-        FxBuildHasher.hash_one((hash, atom_scale))
+    let shaped = text.contains('\t') || !pieces.iter().all(|(_, run)| plain(run));
+    let mut hasher = FxBuildHasher.build_hasher();
+    (text, font_size, spans, atom_scale.0.to_bits()).hash(&mut hasher);
+    if shaped {
+      for (len, run) in pieces {
+        let marks = run.embedding.as_ref().map(|embedding| &embedding.marks);
+        let tab_size = run.tab_size.to_bits();
+        (
+          len,
+          run.rtl,
+          run.plaintext,
+          marks,
+          &run.hyphenation,
+          tab_size,
+        )
+          .hash(&mut hasher);
       }
-    };
-    let hash = key(wrap);
+    }
+    (hasher.finish(), atom_scale, shaped)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn find(
+    &self,
+    system: &super::TextSystem,
+    (base, atom_scale, shaped): (u64, Pixels, bool),
+    text: &str,
+    font_size: Pixels,
+    spans: &[Span],
+    pieces: &[(usize, &TextRun)],
+    wrap: Option<&Wrapping>,
+  ) -> Found {
+    let fonts = &system.fonts;
+    let hash = wrap.map_or(base, |wrap| FxBuildHasher.hash_one((base, wrap)));
     {
       let state = &mut *self.0.borrow_mut();
       state.tick += 1;
       if let Some(entry) = state.entries.get(&hash)
-        && *entry.text == *text
+        && *entry.found.text == *text
         && entry.atom_scale == atom_scale
         && entry.font_size == font_size
         && *entry.spans == *spans
-        && entry.levels.as_deref() == levels
         && entry.wrap.as_ref() == wrap
+        && entry.shaping.len() == if shaped { pieces.len() } else { 0 }
+        && (entry.shaping.iter().zip(pieces)).all(|(kept, &(len, run))| {
+          kept.len == len
+            && kept.rtl == run.rtl
+            && kept.plaintext == run.plaintext
+            && kept.embedding == run.embedding
+            && kept.hyphenation == run.hyphenation
+            && kept.tab_size == run.tab_size
+        })
       {
         state.touch(entry);
-        return (entry.text.clone(), entry.line.clone(), entry.breaks.clone());
+        return entry.found.clone();
       }
     }
-    let (text, line, breaks) = match wrap {
+    let found = match wrap {
       Some(wrap) => {
-        let (text, line, _) = self.get(system, text, font_size, spans, levels, None);
+        let key = (base, atom_scale, shaped);
+        let found = self.find(system, key, text, font_size, spans, pieces, None);
         let mut end = 0;
         let nowrap: Vec<_> = spans
           .iter()
@@ -126,11 +197,17 @@ impl Cache {
             span.nowrap.then_some(start..end)
           })
           .collect();
-        let breaks: Rc<[u32]> = breaks(&line, &text, wrap, &nowrap).into();
-        (text, line, breaks)
+        let hyphens = found.hyphens.as_deref().unwrap_or_default();
+        let breaks = breaks_beside(&found.line, &found.text, wrap, &nowrap, hyphens, None);
+        Found {
+          breaks: breaks.into(),
+          ..found
+        }
       }
       None => {
-        let mut line = match levels {
+        let hyphens = system.hyphens(text, pieces, font_size);
+        let levels = super::bidi::levels(text, pieces);
+        let mut line = match levels.as_deref() {
           Some(levels) => super::bidi::shape(fonts, text, font_size, spans, levels),
           None => fonts.shape(text, font_size, spans),
         };
@@ -195,34 +272,61 @@ impl Cache {
           line.width += shift;
         }
         line.sort_check();
-        (Rc::<str>::from(text), Rc::new(line), Rc::default())
+        let line = Rc::new(line);
+        Found {
+          text: text.into(),
+          shown: match text.contains('\t') {
+            true => system.tab_stops(&line, text, pieces, font_size),
+            false => line.clone(),
+          },
+          line,
+          breaks: Rc::default(),
+          hyphens,
+        }
       }
     };
-    let base = wrap.map(|_| key(None));
+    let base = wrap.map(|_| base);
+    let lines = |line: &Line| {
+      mem::size_of_val(&line.glyphs[..]) + line.levels.len() + mem::size_of_val(&line.rights[..])
+    };
     let shared = match base {
       Some(_) => 0,
       None => {
-        text.len()
-          + mem::size_of_val(&line.glyphs[..])
-          + line.levels.len()
-          + mem::size_of_val(&line.rights[..])
+        found.text.len()
+          + lines(&found.line)
+          + match Rc::ptr_eq(&found.line, &found.shown) {
+            true => 0,
+            false => lines(&found.shown),
+          }
+          + found.hyphens.as_deref().map_or(0, mem::size_of_val)
       }
+    };
+    let shaping: Box<[Shaping]> = match shaped {
+      true => (pieces.iter())
+        .map(|&(len, run)| Shaping {
+          len,
+          rtl: run.rtl,
+          plaintext: run.plaintext,
+          embedding: run.embedding.clone(),
+          hyphenation: run.hyphenation.clone(),
+          tab_size: run.tab_size,
+        })
+        .collect(),
+      false => Box::default(),
     };
     let bytes = shared
       + mem::size_of::<Entry>()
       + mem::size_of_val(spans)
-      + levels.map_or(0, <[u8]>::len)
-      + mem::size_of_val(&*breaks);
+      + mem::size_of_val(&*shaping)
+      + mem::size_of_val(&*found.breaks);
     let state = &mut *self.0.borrow_mut();
     let entry = Entry {
-      text: text.clone(),
       font_size,
       atom_scale,
       spans: spans.into(),
-      levels: levels.map(Into::into),
+      shaping,
       wrap: wrap.copied(),
-      line: line.clone(),
-      breaks: breaks.clone(),
+      found: found.clone(),
       base,
       used: Cell::new(0),
       bytes,
@@ -236,7 +340,7 @@ impl Cache {
     if state.bytes > 2 * BUDGET {
       state.trim(BUDGET, u64::MAX);
     }
-    (text, line, breaks)
+    found
   }
 }
 
@@ -375,14 +479,14 @@ mod tests {
       inset: [px(0.); 2],
       nowrap: false,
     }];
-    let (_, first, _) = cache.get(&text, "hello", px(16.), &spans, None, None);
-    let (_, again, _) = cache.get(&text, "hello", px(16.), &spans, None, None);
+    let first = cache.get(&text, "hello", px(16.), &spans, &[], None).line;
+    let again = cache.get(&text, "hello", px(16.), &spans, &[], None).line;
     assert!(Rc::ptr_eq(&first, &again));
     let wrap = Wrapping {
       width: Some(px(1.)),
       ..Default::default()
     };
-    cache.get(&text, "hello", px(16.), &spans, None, Some(&wrap));
+    cache.get(&text, "hello", px(16.), &spans, &[], Some(&wrap));
     assert_eq!(cache.0.borrow().entries.len(), 2);
     for _ in 0..=KEEP_FRAMES {
       cache.end_frame();
@@ -409,13 +513,13 @@ mod tests {
     let cache = &text.cache;
     let word = "word ".repeat(2000);
     let spans = span(word.len(), text.face(&crate::Font::new("Helvetica")));
-    cache.get(&text, &word, px(16.), &spans, None, None);
+    cache.get(&text, &word, px(16.), &spans, &[], None);
     let line = cache.0.borrow().bytes;
     let wrap = Wrapping {
       width: Some(px(100.)),
       ..Default::default()
     };
-    cache.get(&text, &word, px(16.), &spans, None, Some(&wrap));
+    cache.get(&text, &word, px(16.), &spans, &[], Some(&wrap));
     let breaks = cache.0.borrow().bytes - line;
     assert!(line > word.len() && breaks < line / 2, "{line} {breaks}");
   }
@@ -427,7 +531,7 @@ mod tests {
     let spans = span(4008, text.face(&crate::Font::new("Helvetica")));
     let get = |index: usize| {
       let line = format!("{}{index:08}", "x".repeat(4000));
-      cache.get(&text, &line, px(16.), &spans, None, None).1
+      cache.get(&text, &line, px(16.), &spans, &[], None).line
     };
     // Each frame shapes 1.5 MB of new lines and the first line again.
     let count = (3 << 19) / cache_bytes(&text, &get(0));
@@ -445,18 +549,8 @@ mod tests {
     // The first line and the lines of the last two frames stay, the oldest lines left.
     let kept = |index: usize| {
       let line = format!("{}{index:08}", "x".repeat(4000));
-      let key = (
-        line.as_str(),
-        px(16.),
-        &spans[..],
-        None::<&[u8]>,
-        None::<&Wrapping>,
-      );
-      cache
-        .0
-        .borrow()
-        .entries
-        .contains_key(&FxBuildHasher.hash_one(key))
+      let key = cache.hash(&text, &line, px(16.), &spans, &[]).0;
+      cache.0.borrow().entries.contains_key(&key)
     };
     assert!(Rc::ptr_eq(&first, &get(0)) && !kept(1));
     assert!(
@@ -469,7 +563,7 @@ mod tests {
   fn cache_bytes(text: &crate::TextSystem, line: &Line) -> usize {
     let state = text.cache.0.borrow();
     (state.entries.values())
-      .find(|entry| std::ptr::eq(&*entry.line, line))
+      .find(|entry| std::ptr::eq(&*entry.found.line, line))
       .map_or(1, |entry| entry.bytes)
   }
 
@@ -494,15 +588,57 @@ mod tests {
         &format!("{word}{index:08}"),
         px(16.),
         &spans,
-        None,
+        &[],
         None,
       );
       assert!(cache.0.borrow().bytes <= 2 * BUDGET);
     }
     // The newest lines stay.
     let newest = format!("{word}{:08}", 255);
-    let (_, line, _) = cache.get(&text, &newest, px(16.), &spans, None, None);
-    assert_eq!(Rc::strong_count(&line), 2);
+    let line = cache.get(&text, &newest, px(16.), &spans, &[], None).line;
+    assert!(Rc::strong_count(&line) > 1);
+  }
+
+  // Hyphens, levels and tab stops stay with the line, so the rows of such text break once.
+  #[test]
+  fn hyphenated_tabbed_and_mixed_lines_shape_and_break_once() {
+    let text = crate::TextSystem::new();
+    let wrap = Wrapping {
+      width: Some(px(60.)),
+      ..Default::default()
+    };
+    for (source, rtl) in [
+      ("hy\u{ad}phen\u{ad}ated words", false),
+      ("tab\tstops\tand more", false),
+      ("abc \u{5d0}\u{5d1}\u{5d2} def", true),
+    ] {
+      let lines = || text.shape_text(source, px(16.), &[styled_run(source.len(), rtl)], &wrap);
+      let (first, again) = (lines().remove(0), lines().remove(0));
+      assert!(Rc::ptr_eq(first.logical(), again.logical()), "{source}");
+      assert!(Rc::ptr_eq(&first.breaks, &again.breaks), "{source}");
+      assert!(first.rows() > 1, "{source}");
+    }
+    let tabbed = text.shape_text(
+      "a\tb",
+      px(16.),
+      &[styled_run(3, false)],
+      &Wrapping::default(),
+    );
+    let plain = text.shape_text(
+      "a b",
+      px(16.),
+      &[styled_run(3, false)],
+      &Wrapping::default(),
+    );
+    assert!(tabbed[0].line.width > plain[0].line.width);
+  }
+
+  fn styled_run(len: usize, rtl: bool) -> crate::TextRun {
+    crate::TextRun {
+      rtl,
+      tab_size: 8.,
+      ..styled(len, 0)
+    }
   }
 
   #[test]

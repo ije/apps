@@ -349,18 +349,30 @@ impl<B: PageStore> Atlas<B> {
       matches!(key, TileKey::Image(_)) && frame.wrapping_sub(entry.used.get()) > 1
     };
     // Images can draw a part of their tile.
-    let mut unread: Vec<_> = (tiles.iter())
+    let mut unread: FxHashMap<u32, Vec<Rect<i32>>> = FxHashMap::default();
+    for tile in (tiles.iter())
       .filter(|(key, entry)| old(key, entry))
       .filter_map(|(_, entry)| entry.tile)
-      .map(|tile| (tile.page, tile.rect))
-      .collect();
+    {
+      unread.entry(tile.page).or_default().push(tile.rect);
+    }
     for (color, page, texels) in read {
       if unread.is_empty() {
         break;
       }
+      let Some(rects) = unread.get_mut(&page).filter(|_| color) else {
+        continue;
+      };
       let texels = texels.map(|value| value as i32);
-      unread.retain(|&(at, rect)| !color || at != page || !rect.intersects(texels));
+      rects.retain(|rect| !rect.intersects(texels));
+      if rects.is_empty() {
+        unread.remove(&page);
+      }
     }
+    // Tiles of a page don't overlap, so an origin finds one.
+    let unread: FxHashSet<_> = (unread.into_iter())
+      .flat_map(|(page, rects)| rects.into_iter().map(move |rect| (page, rect.origin)))
+      .collect();
     let mut retired = self.retired.borrow_mut();
     tiles.retain(|key, entry| {
       if !old(key, entry) {
@@ -369,7 +381,7 @@ impl<B: PageStore> Atlas<B> {
       let Some(tile) = entry.tile else {
         return false;
       };
-      if !unread.contains(&(tile.page, tile.rect)) {
+      if !unread.contains(&(tile.page, tile.rect.origin)) {
         return true;
       }
       retired.push_back((PENDING_SUBMISSION, tile));

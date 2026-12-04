@@ -46,6 +46,7 @@ use std::{
   cell::{Cell, RefCell},
   hash::{Hash, Hasher},
   mem,
+  ops::Range,
   rc::Rc,
 };
 
@@ -665,45 +666,50 @@ impl TextSystem {
   /// when that is closer than half a space.
   fn tab_stops(
     &self,
-    line: Rc<Line>,
+    line: &Line,
     text: &str,
     pieces: &[(usize, &TextRun)],
     font_size: Pixels,
   ) -> Rc<Line> {
-    let mut tabbed = (*line).clone();
+    let mut tabbed = line.clone();
     let mut shift = px(0.);
+    // The run of the last tab: its text, and the space and the stop of its tabs.
+    let mut run: Option<(Range<usize>, Pixels, Pixels)> = None;
     for at in 0..tabbed.glyphs.len() {
       tabbed.glyphs[at].x += shift;
       let glyph = tabbed.glyphs[at];
-      if text.as_bytes().get(glyph.index as usize) != Some(&b'\t') {
+      let index = glyph.index as usize;
+      if text.as_bytes().get(index) != Some(&b'\t') {
         continue;
       }
-      let Some(run) = pieces
-        .iter()
-        .scan(0, |end, &(len, run)| {
-          *end += len;
-          Some((*end, run))
-        })
-        .find(|(end, _)| *end > glyph.index as usize)
-        .map(|(_, run)| run)
-      else {
+      if run
+        .as_ref()
+        .is_none_or(|(range, ..)| !range.contains(&index))
+      {
+        let mut start = 0;
+        let found = pieces.iter().find(|&&(len, _)| {
+          start += len;
+          start > index
+        });
+        run = found.map(|&(len, run)| {
+          let size = run.font_size.unwrap_or(font_size);
+          let space = self
+            .advance(self.face(&run.font), size, ' ')
+            .unwrap_or(size * 0.25)
+            + run.letter_spacing
+            + run.word_spacing;
+          let stop = if run.tab_size < 0. {
+            px(-run.tab_size)
+          } else {
+            space * run.tab_size
+          };
+          (start - len..start, space, stop)
+        });
+      }
+      let Some((_, space, stop)) = run.clone().filter(|(.., stop)| *stop > px(0.)) else {
         continue;
-      };
-      let size = run.font_size.unwrap_or(font_size);
-      let space = self
-        .advance(self.face(&run.font), size, ' ')
-        .unwrap_or(size * 0.25)
-        + run.letter_spacing
-        + run.word_spacing;
-      let stop = if run.tab_size < 0. {
-        px(-run.tab_size)
-      } else {
-        space * run.tab_size
       };
       let end = tabbed.glyphs.get(at + 1).map_or(line.width, |next| next.x) + shift;
-      if stop <= px(0.) {
-        continue;
-      }
       let mut next = stop * ((glyph.x / stop).floor() + 1.);
       if next - glyph.x < space * 0.5 {
         next += stop;
@@ -774,17 +780,16 @@ impl TextSystem {
         indent: wrapping.indent.line(index),
         ..*wrapping
       });
-      let hyphens = self.hyphens(source, pieces, font_size);
-      let levels = bidi::levels(source, pieces);
-      let alone = banded.is_none() && hyphens.is_none();
-      let (text, line, mut breaks) = self.cache().get(
+      let alone = banded.is_none();
+      let found = self.cache().get(
         self,
         source,
         font_size,
         &spans,
-        levels.as_deref(),
+        pieces,
         wrap.as_ref().filter(|_| alone),
       );
+      let (line, mut breaks) = (&found.line, found.breaks);
       let mut shifts = Rc::default();
       if let Some(wrap) = wrap.filter(|_| !alone) {
         let mut end = 0;
@@ -797,11 +802,11 @@ impl TextSystem {
           })
           .collect();
         breaks = breaks::breaks_beside(
-          &line,
-          &text,
+          line,
+          &found.text,
           &wrap,
           &nowrap,
-          hyphens.as_deref().unwrap_or_default(),
+          found.hyphens.as_deref().unwrap_or_default(),
           banded.as_mut(),
         )
         .into();
@@ -816,7 +821,7 @@ impl TextSystem {
           .chain([line.glyphs.len()])
           .map(|to| {
             let height = banded.height.as_mut().map_or(banded.line, |measure| {
-              measure(&line, from..to, banded.offset, &mut banded.carry)
+              measure(line, from..to, banded.offset, &mut banded.carry)
             });
             let [left, right] = banded.edges(banded.y, height).0;
             let y = banded.y;
@@ -827,11 +832,6 @@ impl TextSystem {
           .collect();
       }
       self.spans.set(spans);
-      let line = if source.contains('\t') {
-        self.tab_stops(line, &text, pieces, font_size)
-      } else {
-        line
-      };
       rows += breaks.len() + 1;
       // The newline takes one byte of the runs.
       let mut clear = 0;
@@ -843,13 +843,13 @@ impl TextSystem {
         band.offset += source.len() + 1;
       }
       let mut line = TextLine {
-        line,
+        line: found.shown,
         breaks,
         wrap: wrapping.width,
-        text,
+        text: found.text,
         looks: looks(pieces.iter().copied()),
         shifts,
-        extra: hyphens.map(|hyphens| {
+        extra: found.hyphens.map(|hyphens| {
           Rc::new(Extra {
             hyphens: Some(hyphens),
             ..Extra::default()
