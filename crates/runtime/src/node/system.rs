@@ -167,7 +167,8 @@ impl Hasher {
 
 pub(crate) enum Codec {
   Encode(flate2::Compress),
-  // The dictionary of a zlib stream waits here until its header asks for it.
+  // Whether a gzip member that ends goes on to the next one, and the dictionary of a zlib stream, which waits here
+  // until its header asks for it.
   Decode(flate2::Decompress, bool, Option<Vec<u8>>),
   Brotli(Brotli),
 }
@@ -313,7 +314,7 @@ impl Brotli {
 }
 
 impl Codec {
-  pub(super) fn new(
+  pub(crate) fn new(
     format: &str,
     inflate: bool,
     level: Option<i64>,
@@ -354,7 +355,7 @@ impl Codec {
   }
 
   // Stops when the output has `limit` bytes, and returns the output and the count of input bytes it read.
-  pub(super) fn write(
+  pub(crate) fn write(
     &mut self,
     mut input: &[u8],
     flush: u64,

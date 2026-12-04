@@ -134,14 +134,14 @@ globalThis.__appsPlatform = (call, node, codec) => {
       if (!input) { close(); throw new TypeError('Expected an ArrayBuffer or view'); }
       let offset = 0;
       try {
+        // A call stops at 1 MB of output, so a small input that inflates much comes in parts.
         while (true) {
-          const end = Math.min(offset + 65536, input.length);
-          const result = call('web.platform.compression.write', state.id, offset || end < input.length ? input.subarray(offset, end) : input, finish && end === input.length);
+          const result = call('web.platform.compression.write', state.id, offset ? input.subarray(offset) : input, finish);
           offset += result.read;
           const output = codecBytes.decode(result.bytes);
           if (output.length) controller.enqueue(output);
-          if (result.done) { if (offset < input.length) throw new TypeError('Trailing compressed data'); break; }
-          if (offset < input.length || output.length === 65536 || finish) continue;
+          if (result.done) break;
+          if (offset < input.length || output.length === 1 << 20 || finish) continue;
           break;
         }
       } catch (error) { close(); throw new TypeError(error.message); }
