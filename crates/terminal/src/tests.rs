@@ -436,6 +436,14 @@ fn frames_have_the_images_of_the_screen() {
 }
 
 #[test]
+fn lists_keep_empty_strings() {
+  let list = |bytes: &[u8]| unsafe { list(bytes.as_ptr(), bytes.len()) };
+  assert!(list(b"").is_empty());
+  assert_eq!(list(b"\0"), [""]);
+  assert_eq!(list(b"git\0-m\0\0x\0"), ["git", "-m", "", "x"]);
+}
+
+#[test]
 fn a_program_runs_in_a_pty() {
   let test = Test::new(40, 4);
   let (argv, cwd): (&[&str], _) = if cfg!(windows) {

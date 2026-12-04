@@ -61,30 +61,30 @@ pub fn spawn(
   cwd: &str,
   size: [u32; 4],
 ) -> Result<Program> {
-  let (mut master, mut slave) = (0, 0);
-  let size = window_size(size);
-  if unsafe {
-    libc::openpty(
-      &mut master,
-      &mut slave,
-      std::ptr::null_mut(),
-      std::ptr::null_mut(),
-      &size as *const _ as *mut _,
-    )
-  } != 0
-  {
+  // Each file is close-on-exec from the start, so a fork on another thread can't take the PTY or the pipe.
+  let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+  let master = unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) };
+  if master < 0 {
     return Err(Error::last_os_error());
   }
-  let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-  let mut pipe = [0; 2];
-  if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+  let master = unsafe { File::from_raw_fd(master) };
+  let fd = master.as_raw_fd();
+  let mut name = [0 as libc::c_char; 128];
+  #[cfg(target_os = "macos")]
+  let named = unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME as _, name.as_mut_ptr()) };
+  #[cfg(not(target_os = "macos"))]
+  let named = unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) };
+  if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 || named != 0 {
     return Err(Error::last_os_error());
   }
-  let (stopped, stop) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
-  // Other programs of the app must not get the PTY or the pipe.
-  for fd in [master.as_raw_fd(), slave.as_raw_fd(), pipe[0], pipe[1]] {
-    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+  let slave = unsafe { libc::open(name.as_ptr(), flags) };
+  if slave < 0 {
+    return Err(Error::last_os_error());
   }
+  let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+  unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &window_size(size)) };
+  let (stopped, stop) = std::io::pipe()?;
+  let (stopped, stop) = (OwnedFd::from(stopped), OwnedFd::from(stop));
   let home = std::env::var("HOME").unwrap_or_default();
   let login = || std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
   let mut command = match argv {
@@ -147,6 +147,17 @@ pub fn spawn(
       libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
       if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
         return Err(Error::last_os_error());
+      }
+      // Linux 5.11 marks all files in one call. Older kernels and macOS mark them one by one.
+      #[cfg(target_os = "linux")]
+      if libc::syscall(
+        libc::SYS_close_range,
+        3,
+        u32::MAX,
+        libc::CLOSE_RANGE_CLOEXEC,
+      ) == 0
+      {
+        return Ok(());
       }
       for fd in 3..files {
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);

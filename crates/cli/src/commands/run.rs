@@ -8,7 +8,7 @@ use notify::Watcher;
 use serde_json::{Value, json};
 use std::{
   cell::RefCell,
-  collections::BTreeSet,
+  collections::{BTreeSet, HashMap},
   io::{BufWriter, PipeWriter, Write},
   path::{Path, PathBuf},
   process::Command,
@@ -259,13 +259,12 @@ pub fn run(
             .iter()
             .filter(|(key, _)| std::env::var_os(key).is_none()),
         );
-        child = Some(
+        child = Some(App::spawn(
           cmd
             .args(args)
             .env("APPS_JSC_LIBRARY", &library)
-            .current_dir(root)
-            .spawn()?,
-        );
+            .current_dir(root),
+        )?);
         drop(reader);
         let dev_bundle = dev_bundle.clone();
         running = watch.then(|| files.clone());
@@ -315,10 +314,15 @@ pub fn run(
           None
         };
       }
-      if let Some(process) = &mut child
-        && let Some(status) = process.try_wait()?
+      if let Some(app) = &mut child
+        && let Some(status) = app.process.try_wait()?
       {
-        child = None;
+        child.take().unwrap().end();
+        // Ctrl+C goes to the app, which owns the terminal, so its end by SIGINT ends the run.
+        #[cfg(unix)]
+        if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGINT) {
+          return Ok(130);
+        }
         if !watch {
           return Ok(status.code().unwrap_or(1));
         }
@@ -339,25 +343,28 @@ pub fn run(
       }
       match rx.recv_timeout(Duration::from_millis(100)) {
         Ok(Ok(event)) if !matches!(event.kind, notify::EventKind::Access(_)) => {
-          if let Some(cache) = &cache
-            && (!matches!(
-              event.kind,
-              notify::EventKind::Modify(
-                notify::event::ModifyKind::Data(_) | notify::event::ModifyKind::Metadata(_)
-              )
-            ) || event
-              .paths
-              .iter()
-              .any(|path| path.ends_with("package.json") || path.ends_with("tsconfig.json")))
-          {
-            cache.resolutions.borrow_mut().clear();
-          }
           for path in &event.paths {
             if !path.exists() {
               watched.retain(|directory| !directory.starts_with(path));
             }
           }
           let files = files.borrow();
+          // A new or removed file can change how imports resolve. Saves that replace a file of the build by a
+          // rename can't, so they keep the resolutions.
+          if let Some(cache) = &cache
+            && event.paths.iter().any(|path| {
+              path.ends_with("package.json")
+                || path.ends_with("tsconfig.json")
+                || !matches!(
+                  event.kind,
+                  notify::EventKind::Modify(
+                    notify::event::ModifyKind::Data(_) | notify::event::ModifyKind::Metadata(_)
+                  )
+                ) && !(files.contains(path) && path.is_file())
+            })
+          {
+            cache.resolutions.borrow_mut().clear();
+          }
           for path in event.paths.iter().filter(|path| files.contains(*path)) {
             let extension = path.extension().unwrap_or_default();
             addon |= extension == "node";
@@ -408,7 +415,8 @@ pub fn run(
             })
         };
         let rebuilt = compile(Rc::clone(&next_files)).and_then(|bundle| {
-          if rust.is_none() && restart(&bundle) {
+          let restart = restart(&bundle);
+          if rust.is_none() && restart {
             if validator.is_none() {
               validator = Some(JsContext::new(
                 JavaScriptCore::load()?,
@@ -418,13 +426,12 @@ pub fn run(
             }
             validator.as_ref().unwrap().validate_bundle(&bundle)?;
           }
-          Ok(bundle)
+          Ok((bundle, restart))
         });
         match rebuilt {
-          Ok(next) => {
+          Ok((next, restart)) => {
             files = next_files;
             failed = false;
-            let restart = restart(&next);
             let (assets, _) = (std::mem::take(&mut asset), std::mem::take(&mut addon));
             if !restart && let Some(old) = &running {
               let (patch, pages) = update(old, &next, assets);
@@ -466,9 +473,8 @@ pub fn run(
             match binary.take().map_or_else(build, Ok) {
               Ok(path) => {
                 binary = Some(path);
-                if let Some(mut process) = child.take() {
-                  let _ = process.kill();
-                  let _ = process.wait();
+                if let Some(app) = child.take() {
+                  app.end();
                 }
                 if let Some(writer) = writer.take() {
                   let _ = writer.join();
@@ -493,15 +499,113 @@ pub fn run(
       }
     }
   })();
-  if let Some(mut process) = child {
-    let _ = process.kill();
-    let _ = process.wait();
+  if let Some(app) = child {
+    app.end();
   }
   if let Some(writer) = writer {
     let _ = writer.join();
   }
   drop(dev_folder);
   result
+}
+
+// The app runs in a process group of its own, or a job object on Windows, so its end also ends the processes that
+// it started.
+struct App {
+  process: std::process::Child,
+  // The app took the terminal from the CLI, as a shell gives it to its foreground job.
+  #[cfg(unix)]
+  foreground: bool,
+  #[cfg(windows)]
+  job: windows::Win32::Foundation::HANDLE,
+}
+
+impl App {
+  fn spawn(cmd: &mut Command) -> Result<Self> {
+    #[cfg(unix)]
+    let foreground = unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() };
+    // Both sides take the terminal, as a shell does, so the app never reads it as a background job.
+    #[cfg(unix)]
+    unsafe {
+      use std::os::unix::process::CommandExt;
+      cmd.process_group(0).pre_exec(move || {
+        if foreground {
+          let mut ttou: libc::sigset_t = std::mem::zeroed();
+          libc::sigemptyset(&mut ttou);
+          libc::sigaddset(&mut ttou, libc::SIGTTOU);
+          libc::sigprocmask(libc::SIG_BLOCK, &ttou, std::ptr::null_mut());
+          libc::tcsetpgrp(0, libc::getpid());
+          libc::sigprocmask(libc::SIG_UNBLOCK, &ttou, std::ptr::null_mut());
+        }
+        Ok(())
+      });
+    }
+    let process = cmd.spawn()?;
+    #[cfg(unix)]
+    if foreground {
+      let pid = process.id() as i32;
+      unsafe {
+        libc::setpgid(pid, pid);
+        libc::tcsetpgrp(0, pid);
+      }
+    }
+    #[cfg(windows)]
+    let job = unsafe {
+      use std::os::windows::io::AsRawHandle;
+      use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+      let job = CreateJobObjectW(None, windows::core::PCWSTR::null())?;
+      let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        (&raw const limits).cast(),
+        size_of_val(&limits) as u32,
+      )?;
+      AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+      job
+    };
+    Ok(Self {
+      process,
+      #[cfg(unix)]
+      foreground,
+      #[cfg(windows)]
+      job,
+    })
+  }
+
+  // Sends SIGTERM to the group, and SIGKILL to what is left of it after 1 second.
+  fn end(mut self) {
+    #[cfg(unix)]
+    unsafe {
+      let group = -(self.process.id() as i32);
+      libc::kill(group, libc::SIGTERM);
+      let deadline = Instant::now() + Duration::from_secs(1);
+      while self.process.try_wait().is_ok()
+        && libc::kill(group, 0) == 0
+        && Instant::now() < deadline
+      {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+      libc::kill(group, libc::SIGKILL);
+      // The CLI is in the background now, so it takes the terminal back with SIGTTOU blocked.
+      if self.foreground {
+        let mut ttou: libc::sigset_t = std::mem::zeroed();
+        let mut old = ttou;
+        libc::sigemptyset(&mut ttou);
+        libc::sigaddset(&mut ttou, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut old);
+        libc::tcsetpgrp(0, libc::getpgrp());
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+      }
+    }
+    #[cfg(windows)]
+    unsafe {
+      let _ = windows::Win32::Foundation::CloseHandle(self.job);
+    }
+    let _ = self.process.kill();
+    let _ = self.process.wait();
+  }
 }
 
 // The chunks that main and children like `fork()` can run without a window, with what they load.
@@ -573,18 +677,33 @@ fn write_bytecode(path: &Path, identity: &[u8; 16]) -> Result<()> {
 
 // The script chunks that a file loads, also through other chunks.
 fn reach(files: &BBTreeMap<String, String>, start: &str) -> BTreeSet<String> {
+  reach_with(files, start, &mut HashMap::new())
+}
+
+// `links` keeps the chunks that each file names, for the next calls.
+fn reach_with(
+  files: &BBTreeMap<String, String>,
+  start: &str,
+  links: &mut HashMap<String, Vec<String>>,
+) -> BTreeSet<String> {
   let mut chunks = BTreeSet::new();
   let mut pending = vec![start.to_owned()];
   while let Some(name) = pending.pop() {
-    let source = files.get(&name).map_or("", String::as_str);
-    for (at, _) in source.match_indices("script-") {
-      let rest = &source[at + 7..];
-      let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-      if digits > 0 && rest[digits..].starts_with(".js") {
-        let chunk = format!("script-{}.js", &rest[..digits]);
-        if chunks.insert(chunk.clone()) {
-          pending.push(chunk);
-        }
+    let named = links.entry(name).or_insert_with_key(|name| {
+      let source = files.get(name).map_or("", String::as_str);
+      source
+        .match_indices("script-")
+        .filter_map(|(at, _)| {
+          let rest = &source[at + 7..];
+          let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+          (digits > 0 && rest[digits..].starts_with(".js"))
+            .then(|| format!("script-{}.js", &rest[..digits]))
+        })
+        .collect()
+    });
+    for chunk in named {
+      if chunks.insert(chunk.clone()) {
+        pending.push(chunk.clone());
       }
     }
   }
@@ -666,10 +785,84 @@ fn update(
       json!([start, end, &b[start..b.len() - end], a.len()]),
     );
   }
+  // Pages share chunks, so each file finds its scripts and its sheets once.
+  let (mut links_old, mut links_new) = (HashMap::new(), HashMap::new());
+  let mut found = HashMap::new();
+  let sheets_of = |name: &String| -> Option<Vec<Value>> {
+    let mut sheets = Vec::new();
+    let (a, b) = (old.get(name)?, new.get(name)?);
+    if name.starts_with("sheet-") {
+      sheets.push(json!([name, b]));
+      Some(sheets)
+    } else if name.ends_with(".html") {
+      let (mut a, mut b) = (Document::parse(a), Document::parse(b));
+      if a.nodes.len() != b.nodes.len() {
+        return None;
+      }
+      for id in 0..b.nodes.len() {
+        let (key, old, new) = if b.nodes[id].tag == "link" {
+          let key = apps_runtime::bundle::LINK_SHEET;
+          (
+            id,
+            a.nodes[id].attrs.remove(key),
+            b.nodes[id].attrs.remove(key),
+          )
+        } else if let Some(parent) = b.nodes[id].parent
+          && b.nodes[parent].tag == "style"
+          && b.nodes[id].tag == "#text"
+        {
+          let take = |node: &mut apps_runtime::dom::Node| Some(std::mem::take(&mut node.text));
+          (parent, take(&mut a.nodes[id]), take(&mut b.nodes[id]))
+        } else {
+          continue;
+        };
+        if old != new {
+          sheets.push(json!([key, new]));
+        }
+      }
+      (a.serialize(0) == b.serialize(0)).then_some(sheets)
+    } else {
+      let sheet = |line: &str| {
+        let module: Value =
+          serde_json::from_str(line.strip_prefix("$appsDefine(")?.strip_suffix(");")?).ok()?;
+        // Code that reads the text of the module keeps the old text, so the page reloads.
+        let id = &module["id"];
+        if [
+          format!("{{\"id\":{id},\"local\":\""),
+          format!("$appsImport({id})"),
+          format!("$appsRequire({id})"),
+        ]
+        .iter()
+        .any(|mark| b.contains(mark.as_str()))
+        {
+          return None;
+        }
+        serde_json::from_str::<[Value; 2]>(
+          module["code"]
+            .as_str()?
+            .strip_prefix("const $appsDefault=$appsImport.style(")?
+            .strip_suffix(");")?,
+        )
+        .ok()
+      };
+      let (a, b) = (a.split('\n'), b.split('\n'));
+      if a.clone().count() != b.clone().count() {
+        return None;
+      }
+      for (a, b) in a.zip(b).filter(|(a, b)| a != b) {
+        let ([file, _], [key, text]) = (sheet(a)?, sheet(b)?);
+        if file != key {
+          return None;
+        }
+        sheets.push(json!([key, text]));
+      }
+      Some(sheets)
+    }
+  };
   let mut pages = serde_json::Map::new();
   for page in new.keys().filter(|name| name.ends_with(".html")) {
-    let mut files = reach(old, page);
-    files.extend(reach(new, page));
+    let mut files = reach_with(old, page, &mut links_old);
+    files.extend(reach_with(new, page, &mut links_new));
     files.insert(page.clone());
     // Any page can load a `<link>` sheet that a page script names.
     files.extend(
@@ -687,76 +880,9 @@ fn update(
           .iter()
           .filter(|name| patch.contains_key(*name))
           .try_fold(Vec::new(), |mut sheets, name| {
-            let (a, b) = (old.get(name)?, new.get(name)?);
-            if name.starts_with("sheet-") {
-              sheets.push(json!([name, b]));
-              Some(sheets)
-            } else if name.ends_with(".html") {
-              let (mut a, mut b) = (Document::parse(a), Document::parse(b));
-              if a.nodes.len() != b.nodes.len() {
-                return None;
-              }
-              for id in 0..b.nodes.len() {
-                let (key, old, new) = if b.nodes[id].tag == "link" {
-                  let key = apps_runtime::bundle::LINK_SHEET;
-                  (
-                    id,
-                    a.nodes[id].attrs.remove(key),
-                    b.nodes[id].attrs.remove(key),
-                  )
-                } else if let Some(parent) = b.nodes[id].parent
-                  && b.nodes[parent].tag == "style"
-                  && b.nodes[id].tag == "#text"
-                {
-                  let take =
-                    |node: &mut apps_runtime::dom::Node| Some(std::mem::take(&mut node.text));
-                  (parent, take(&mut a.nodes[id]), take(&mut b.nodes[id]))
-                } else {
-                  continue;
-                };
-                if old != new {
-                  sheets.push(json!([key, new]));
-                }
-              }
-              (a.serialize(0) == b.serialize(0)).then_some(sheets)
-            } else {
-              let sheet = |line: &str| {
-                let module: Value =
-                  serde_json::from_str(line.strip_prefix("$appsDefine(")?.strip_suffix(");")?)
-                    .ok()?;
-                // Code that reads the text of the module keeps the old text, so the page reloads.
-                let id = &module["id"];
-                if [
-                  format!("{{\"id\":{id},\"local\":\""),
-                  format!("$appsImport({id})"),
-                  format!("$appsRequire({id})"),
-                ]
-                .iter()
-                .any(|mark| b.contains(mark.as_str()))
-                {
-                  return None;
-                }
-                serde_json::from_str::<[Value; 2]>(
-                  module["code"]
-                    .as_str()?
-                    .strip_prefix("const $appsDefault=$appsImport.style(")?
-                    .strip_suffix(");")?,
-                )
-                .ok()
-              };
-              let (a, b) = (a.split('\n'), b.split('\n'));
-              if a.clone().count() != b.clone().count() {
-                return None;
-              }
-              for (a, b) in a.zip(b).filter(|(a, b)| a != b) {
-                let ([file, _], [key, text]) = (sheet(a)?, sheet(b)?);
-                if file != key {
-                  return None;
-                }
-                sheets.push(json!([key, text]));
-              }
-              Some(sheets)
-            }
+            let found = found.entry(name.clone()).or_insert_with(|| sheets_of(name));
+            sheets.extend(found.as_ref()?.iter().cloned());
+            Some(sheets)
           })
       })
       .flatten();

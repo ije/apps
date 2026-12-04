@@ -1149,6 +1149,7 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
         && let Some(path) = match resolve_file(
           &path,
           entry_fields(self.builder.realm == Realm::Renderer, false),
+          Some(&self.builder.shared),
         ) {
           Ok(path) => Some(path),
           Err(_) if self.followed => None,
@@ -1193,10 +1194,16 @@ impl<'a> VisitMut<'a> for Linker<'a, '_> {
           .path
           .components()
           .any(|part| part.as_os_str() == "node_modules");
-        match self
-          .local_path(preload)
-          .map(|path| (resolve_file(&path, entry_fields(false, false)), path))
-        {
+        match self.local_path(preload).map(|path| {
+          (
+            resolve_file(
+              &path,
+              entry_fields(false, false),
+              Some(&self.builder.shared),
+            ),
+            path,
+          )
+        }) {
           Some((Ok(path), _)) => {
             self.cacheable = false;
             let index = self.builder.shared.chunk(path, Realm::Preload)?;
