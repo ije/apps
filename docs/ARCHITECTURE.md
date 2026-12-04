@@ -103,7 +103,7 @@ Each desktop `BrowserWindow` has its own render thread. The main thread runs the
 | Network | A shared Tokio runtime for HTTP, WebSocket, TCP, and server I/O. The OS root certificates load on a thread of their own, so the first TLS handshake doesn't stop other I/O |
 | JavaScript workers | One thread and JavaScriptCore VM per worker. A shared worker is one thread for all pages that connect to it, and each connection has its own port |
 | Standard input | One thread per context that reads `process.stdin`, from its first read |
-| Child processes | One thread per output pipe of a child, and one for its input from the first write. On macOS and Linux the network thread sees the exits through a kqueue or a pidfd, and on Windows one thread per child waits for its exit |
+| Child processes | On macOS and Linux the network thread reads the output pipes of children and sees their exits through a kqueue or a pidfd. On Windows one thread reads each output pipe and one waits for each exit. An input pipe gets a thread from its first write |
 | Terminal programs | Three threads per program of a terminal session: one reads its output into the terminal, one writes its input, and one waits for its exit |
 
 On Windows, the Win32 message thread owns the native windows. The DWM pacing thread posts ticks to each render thread, which owns its D3D11 device and swap chain. On Linux, one display thread reads Wayland or X11 events and owns native surfaces and the clipboard. Linux windows share a GPU device and compiled pipelines. Each render thread owns its swap chain, buffers, and atlas. Wayland uses compositor frame callbacks. X11 uses a timer on the render thread.

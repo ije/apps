@@ -24,6 +24,11 @@ enum Event {
 
 type Writes = Sender<Option<Vec<u8>>>;
 
+#[cfg(unix)]
+type Pipe = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type Pipe = Box<dyn Read + Send>;
+
 enum Input {
   // Most children get no input, so the writer thread starts with the first write. Without bytes this closes the pipe.
   Idle(Box<dyn FnOnce(Option<Vec<u8>>) -> io::Result<Writes> + Send>),
@@ -37,7 +42,9 @@ struct Process {
   finished: Vec<&'static str>,
   exited: Arc<AtomicBool>,
   events: Receiver<Event>,
-  readers: Vec<(&'static str, Arc<AtomicU8>, std::thread::Thread)>,
+  readers: Vec<(&'static str, Arc<AtomicU8>, Resume)>,
+  // Readers on the network thread wait here while the event queue is full.
+  drained: Arc<Drained>,
   status: Option<ExitStatus>,
   open_streams: usize,
   spawned: bool,
@@ -55,6 +62,7 @@ impl Process {
       exited: Arc::default(),
       events,
       readers: Vec::new(),
+      drained: Arc::default(),
       status: None,
       open_streams: 0,
       spawned: false,
@@ -116,13 +124,58 @@ type Output = (Vec<u8>, Vec<u8>, Option<(&'static str, i32)>);
 const PAUSED: u8 = 1;
 const CLOSED: u8 = 2;
 
+// Wakes a reader after its gate changed.
+enum Resume {
+  Thread(std::thread::Thread),
+  #[cfg(unix)]
+  Task(Arc<tokio::sync::Notify>),
+}
+
+impl Resume {
+  fn resume(&self) {
+    match self {
+      Self::Thread(thread) => thread.unpark(),
+      #[cfg(unix)]
+      Self::Task(notify) => notify.notify_waiters(),
+    }
+  }
+}
+
+#[derive(Default)]
+struct Drained {
+  notify: tokio::sync::Notify,
+  dropped: AtomicBool,
+}
+
+impl Drained {
+  // Queues an event without blocking the network thread. Returns false when nobody reads the queue anymore.
+  #[cfg(unix)]
+  async fn send(&self, sender: &SyncSender<Event>, mut event: Event) -> bool {
+    loop {
+      let notified = self.notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      match sender.try_send(event) {
+        Ok(()) => return true,
+        Err(mpsc::TrySendError::Full(back)) if !self.dropped.load(Ordering::Acquire) => {
+          event = back;
+          notified.await;
+        }
+        Err(_) => return false,
+      }
+    }
+  }
+}
+
 impl Drop for Process {
   fn drop(&mut self) {
     self.inputs.clear();
     for (_, state, reader) in &self.readers {
       state.store(CLOSED, Ordering::Release);
-      reader.unpark();
+      reader.resume();
     }
+    self.drained.dropped.store(true, Ordering::Release);
+    self.drained.notify.notify_waiters();
     if self.status.is_none()
       && let Some(mut child) = self.child.take()
     {
@@ -208,60 +261,167 @@ impl Process {
     sender: &SyncSender<Event>,
     wake: &Waker,
     #[cfg(unix)] pipes: Vec<(&'static str, std::os::unix::net::UnixStream)>,
-    outputs: Vec<(&'static str, Box<dyn Read + Send>)>,
+    outputs: Vec<(&'static str, Pipe)>,
   ) -> io::Result<()> {
     #[cfg(unix)]
-    let mut outputs = outputs;
-
-    #[cfg(unix)]
     for (name, pipe) in pipes {
-      outputs.push((name, Box::new(pipe.try_clone()?)));
+      self.read_task(name, pipe.try_clone()?.into(), true, sender, wake)?;
       self.pipe_in(name, pipe, sender, wake, |pipe| {
         let _ = pipe.shutdown(std::net::Shutdown::Write);
       });
     }
-    for (name, mut pipe) in outputs {
-      self.open_streams += 1;
-      let (sender, wake) = (sender.clone(), wake.clone());
-      let state = Arc::new(AtomicU8::new(0));
-      let gate = state.clone();
-      let reader = std::thread::Builder::new()
-        .name(format!("apps-{name}"))
-        .spawn(move || {
-          let mut bytes = [0; 16384];
-          loop {
-            while gate.load(Ordering::Acquire) == PAUSED {
-              std::thread::park();
+    for (name, pipe) in outputs {
+      #[cfg(unix)]
+      self.read_task(name, pipe, false, sender, wake)?;
+      #[cfg(windows)]
+      self.read_thread(name, pipe, sender, wake)?;
+    }
+    Ok(())
+  }
+
+  // Windows pipes can't wait on the network thread, and the standard input of this process is shared with others,
+  // so it can't become non-blocking.
+  fn read_thread(
+    &mut self,
+    name: &'static str,
+    mut pipe: Box<dyn Read + Send>,
+    sender: &SyncSender<Event>,
+    wake: &Waker,
+  ) -> io::Result<()> {
+    self.open_streams += 1;
+    let (sender, wake) = (sender.clone(), wake.clone());
+    let state = Arc::new(AtomicU8::new(0));
+    let gate = state.clone();
+    let reader = std::thread::Builder::new()
+      .name(format!("apps-{name}"))
+      .spawn(move || {
+        let mut bytes = [0; 16384];
+        loop {
+          while gate.load(Ordering::Acquire) == PAUSED {
+            std::thread::park();
+          }
+          if gate.load(Ordering::Acquire) == CLOSED {
+            break;
+          }
+          match pipe.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(_) if gate.load(Ordering::Acquire) == CLOSED => break,
+            Ok(size) => {
+              if sender
+                .send(Event::Data(name, bytes[..size].to_vec()))
+                .is_err()
+              {
+                return;
+              }
+              wake.wake();
             }
-            if gate.load(Ordering::Acquire) == CLOSED {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+              let _ = sender.send(Event::Error(name, error));
               break;
             }
-            match pipe.read(&mut bytes) {
-              Ok(0) => break,
-              Ok(_) if gate.load(Ordering::Acquire) == CLOSED => break,
-              Ok(size) => {
-                if sender
-                  .send(Event::Data(name, bytes[..size].to_vec()))
-                  .is_err()
-                {
-                  return;
-                }
-                wake.wake();
-              }
-              Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-              Err(error) => {
-                let _ = sender.send(Event::Error(name, error));
-                break;
-              }
-            }
           }
-          drop(pipe);
-          if sender.send(Event::End(name)).is_ok() {
+        }
+        drop(pipe);
+        if sender.send(Event::End(name)).is_ok() {
+          wake.wake();
+        }
+      })?;
+    self
+      .readers
+      .push((name, state, Resume::Thread(reader.thread().clone())));
+    Ok(())
+  }
+
+  // Reads a pipe on the network thread. A socket shares its file with the writer thread, so it reads with
+  // `MSG_DONTWAIT` and stays blocking for that thread. A pipe of the child belongs to this reader alone.
+  #[cfg(unix)]
+  fn read_task(
+    &mut self,
+    name: &'static str,
+    pipe: std::os::fd::OwnedFd,
+    socket: bool,
+    sender: &SyncSender<Event>,
+    wake: &Waker,
+  ) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
+    if !socket {
+      let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+      if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+      }
+    }
+    let runtime = crate::web::network().map_err(io::Error::other)?;
+    let _guard = runtime.enter();
+    // SAFETY: the `AsyncFd` owns the descriptor, so it stays open while it is registered.
+    let pipe = unsafe {
+      tokio::io::unix::AsyncFd::register_with_interest(pipe, tokio::io::Interest::READABLE)
+    }?;
+    self.open_streams += 1;
+    let state = Arc::new(AtomicU8::new(0));
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (gate, resumed, drained) = (state.clone(), resume.clone(), self.drained.clone());
+    let (sender, wake) = (sender.clone(), wake.clone());
+    runtime.spawn(crate::web::boxed(async move {
+      let mut bytes = vec![0; 16384];
+      loop {
+        let notified = resumed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match gate.load(Ordering::Acquire) {
+          CLOSED => break,
+          PAUSED => {
+            notified.await;
+            continue;
+          }
+          _ => {}
+        }
+        let read = tokio::select! {
+          _ = &mut notified => continue,
+          ready = pipe.readable() => match ready {
+            Ok(mut ready) => match ready.try_io(|pipe| {
+              let (at, size) = (bytes.as_mut_ptr().cast(), bytes.len());
+              let read = unsafe {
+                if socket {
+                  libc::recv(pipe.as_raw_fd(), at, size, libc::MSG_DONTWAIT)
+                } else {
+                  libc::read(pipe.as_raw_fd(), at, size)
+                }
+              };
+              usize::try_from(read).map_err(|_| io::Error::last_os_error())
+            }) {
+              Ok(read) => read,
+              Err(_) => continue,
+            },
+            Err(error) => Err(error),
+          },
+        };
+        match read {
+          Ok(0) => break,
+          Ok(_) if gate.load(Ordering::Acquire) == CLOSED => break,
+          Ok(size) => {
+            if !drained
+              .send(&sender, Event::Data(name, bytes[..size].to_vec()))
+              .await
+            {
+              return;
+            }
             wake.wake();
           }
-        })?;
-      self.readers.push((name, state, reader.thread().clone()));
-    }
+          Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+          Err(error) => {
+            drained.send(&sender, Event::Error(name, error)).await;
+            break;
+          }
+        }
+      }
+      drop(pipe);
+      if drained.send(&sender, Event::End(name)).await {
+        wake.wake();
+      }
+    }));
+    self.readers.push((name, state, Resume::Task(resume)));
     Ok(())
   }
 
@@ -401,19 +561,23 @@ impl Process {
     #[cfg(unix)]
     drop(std::mem::take(&mut builder_ends));
     let (sender, receiver) = mpsc::sync_channel(8);
-    let outputs: Vec<(&'static str, Box<dyn Read + Send>)> = [
+    #[cfg(unix)]
+    let outputs: [Option<(&'static str, Pipe)>; 2] = [
+      child.stdout.take().map(|out| ("stdout", out.into())),
+      child.stderr.take().map(|out| ("stderr", out.into())),
+    ];
+    #[cfg(windows)]
+    let outputs: [Option<(&'static str, Pipe)>; 2] = [
       child
         .stdout
         .take()
-        .map(|pipe| ("stdout", Box::new(pipe) as _)),
+        .map(|out| ("stdout", Box::new(out) as _)),
       child
         .stderr
         .take()
-        .map(|pipe| ("stderr", Box::new(pipe) as _)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+        .map(|out| ("stderr", Box::new(out) as _)),
+    ];
+    let outputs: Vec<_> = outputs.into_iter().flatten().collect();
     let stdin = child.stdin.take();
     #[cfg(unix)]
     let exit = child.id();
@@ -473,7 +637,7 @@ impl Process {
       let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         (current != CLOSED).then_some(next)
       });
-      reader.unpark();
+      reader.resume();
     }
   }
 
@@ -516,10 +680,12 @@ impl Process {
       writes.send(None)?;
       // A parent that stops reading must not keep this process from exiting.
       let deadline = Instant::now() + Duration::from_secs(1);
-      while let Ok(event) = self
-        .events
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-      {
+      while let Ok(event) = {
+        self.drained.notify.notify_waiters();
+        self
+          .events
+          .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+      } {
         if matches!(event, Event::Finish(_)) {
           break;
         }
@@ -566,6 +732,7 @@ impl Process {
       self.spawned = true;
       events.push(json!({"id": id, "event": "spawn"}));
     }
+    self.drained.notify.notify_waiters();
     for (index, event) in self.events.try_iter().take(8).enumerate() {
       if index == 7 {
         Waker::current().wake();
@@ -613,6 +780,7 @@ impl Process {
       if self.status.is_some() && self.open_streams == 0 {
         break None;
       }
+      self.drained.notify.notify_waiters();
       let event = match deadline {
         Some(deadline) => self
           .events
@@ -784,13 +952,7 @@ impl State {
         let stdin: Box<dyn Read + Send> = Box::new(io::stdin());
         let (sender, receiver) = mpsc::sync_channel(8);
         let mut process = Process::new(None, receiver, false);
-        process.pipe_out(
-          &sender,
-          &Waker::current(),
-          #[cfg(unix)]
-          Vec::new(),
-          vec![("fd0", stdin)],
-        )?;
+        process.read_thread("fd0", stdin, &sender, &Waker::current())?;
         Ok(json!(self.add(process)))
       }
       "channel" => {
@@ -811,5 +973,48 @@ impl State {
       }
       _ => bail!("Unsupported child process operation: {op}"),
     }
+  }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+  use super::{Event, Resume};
+  use serde_json::json;
+  use std::time::Duration;
+
+  #[test]
+  fn output_pipes_read_on_the_network_thread_and_pause_alone() {
+    let mut state = super::State::default();
+    let script = "printf e >&2; head -c 1048576 /dev/zero";
+    let spawned = state
+      .call("spawn", &json!(["/bin/sh", ["-c", script], {}]))
+      .unwrap();
+    let id = spawned["id"].clone();
+    state.call("pause", &json!([id, "stdout", true])).unwrap();
+    let process = state.child(&id).unwrap();
+    assert!((process.readers.iter()).all(|(_, _, reader)| matches!(reader, Resume::Task(_))));
+    let (mut stdout, mut ended) = (0, Vec::new());
+    let next = |process: &mut super::Process| {
+      process.drained.notify.notify_waiters();
+      process.events.recv_timeout(Duration::from_secs(5)).ok()
+    };
+    loop {
+      match next(process).expect("stderr reads while stdout is paused") {
+        Event::Data("stdout", data) => stdout += data.len(),
+        Event::Data("stderr", _) => break,
+        _ => {}
+      }
+    }
+    assert!(stdout < 1048576);
+    state.call("pause", &json!([id, "stdout", false])).unwrap();
+    let process = state.child(&id).unwrap();
+    while ended.len() < 2 {
+      match next(process).expect("stdout ends after resume") {
+        Event::Data("stdout", data) => stdout += data.len(),
+        Event::End(name) => ended.push(name),
+        _ => {}
+      }
+    }
+    assert_eq!(stdout, 1048576);
   }
 }
