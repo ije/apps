@@ -84,7 +84,7 @@ pub(super) unsafe extern "C" fn call(
   } else {
     unsafe { std::slice::from_raw_parts(args, count) }
   };
-  let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Ptr> {
+  let result = (|| -> Result<Ptr> {
     let generic = values
       .first()
       .is_some_and(|&value| api.kind(ctx, value) == 3);
@@ -275,18 +275,15 @@ pub(super) unsafe extern "C" fn call(
       report_nodes(&binding, ctx, id);
     }
     result
-  }));
-  let (message, code) = match result {
-    Ok(Ok(value)) => return value,
-    Ok(Err(error)) => (
-      error.to_string(),
-      error
-        .downcast_ref::<std::io::Error>()
-        .map(crate::node::code),
-    ),
-    Err(_) => ("Host call failed".into(), None),
+  })();
+  let error = match result {
+    Ok(value) => return value,
+    Err(error) => error,
   };
-  api.throw_error(ctx, exception, &message, code);
+  let code = error
+    .downcast_ref::<std::io::Error>()
+    .map(crate::node::code);
+  api.throw_error(ctx, exception, &error.to_string(), code);
   api.make_undefined(ctx)
 }
 
@@ -323,7 +320,10 @@ pub(super) fn dispatch(
       }
       if op == "create" {
         let mut values = values.clone();
-        values[0]["inspectable"] = false.into();
+        values[0]
+          .as_object_mut()
+          .context("Expected view options")?
+          .insert("inspectable".into(), false.into());
         let host = &mut *host;
         return host
           .browsers
@@ -446,7 +446,7 @@ pub(super) fn dispatch(
       (host.link.clone(), host.app.rust_main)
     };
     let mut message = args.take();
-    message[0] = role.to_string().into();
+    *message.get_mut(0).context("Expected a bridge message")? = role.to_string().into();
     if let Some(link) = link {
       use crate::host::link::{ToMain, ToPage};
       use payload::Payload;

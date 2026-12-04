@@ -182,25 +182,22 @@ unsafe extern "C" fn ffi_call(
     return ptr::null_mut();
   };
   let (api, role, ffi) = (&binding.api, binding.role, &binding.ffi);
-  let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-    || -> Result<crate::node::ffi::Output> {
-      anyhow::ensure!(count > 0, "Missing FFI request");
-      let values = unsafe { std::slice::from_raw_parts(args, count) };
-      if api.kind(ctx, values[0]) == 3 {
-        let id = api.to_f64(ctx, values[0]) as u64;
-        return ffi
-          .invoke(api, ctx, role, id, &values[1..])
-          .map(crate::node::ffi::Output::Object);
-      }
-      let request = serde_json::from_str(&api.text(ctx, values[0]))?;
-      ffi.call(api, ctx, role, &request, &values[1..])
-    },
-  ));
+  let result = (|| -> Result<crate::node::ffi::Output> {
+    anyhow::ensure!(count > 0 && !args.is_null(), "Missing FFI request");
+    let values = unsafe { std::slice::from_raw_parts(args, count) };
+    if api.kind(ctx, values[0]) == 3 {
+      let id = api.to_f64(ctx, values[0]) as u64;
+      return ffi
+        .invoke(api, ctx, role, id, &values[1..])
+        .map(crate::node::ffi::Output::Object);
+    }
+    let request = serde_json::from_str(&api.text(ctx, values[0]))?;
+    ffi.call(api, ctx, role, &request, &values[1..])
+  })();
   let value = match result {
-    Ok(Ok(crate::node::ffi::Output::Object(value))) => return value,
-    Ok(Ok(crate::node::ffi::Output::Json(value))) => serde_json::json!({"value":value}),
-    Ok(Err(error)) => serde_json::json!({"error":error.to_string()}),
-    Err(_) => serde_json::json!({"error":"FFI call failed"}),
+    Ok(crate::node::ffi::Output::Object(value)) => return value,
+    Ok(crate::node::ffi::Output::Json(value)) => serde_json::json!({"value":value}),
+    Err(error) => serde_json::json!({"error":error.to_string()}),
   };
   if !exception.is_null() {
     unsafe { *exception = ptr::null_mut() };
