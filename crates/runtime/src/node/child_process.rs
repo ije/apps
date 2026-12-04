@@ -7,7 +7,7 @@ use std::{
   process::{Child, Command, ExitStatus, Stdio},
   sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
   },
   time::{Duration, Instant},
@@ -22,9 +22,20 @@ enum Event {
   Exit,
 }
 
+type Writes = Sender<Option<Vec<u8>>>;
+
+enum Input {
+  // Most children get no input, so the writer thread starts with the first write. Without bytes this closes the pipe.
+  Idle(Box<dyn FnOnce(Option<Vec<u8>>) -> io::Result<Writes> + Send>),
+  Open(Writes),
+}
+
 struct Process {
   child: Option<Child>,
-  inputs: Vec<(&'static str, Sender<Option<Vec<u8>>>)>,
+  inputs: Vec<(&'static str, Input)>,
+  // Inputs that closed without a writer thread, for their `finish` events.
+  finished: Vec<&'static str>,
+  exited: Arc<AtomicBool>,
   events: Receiver<Event>,
   readers: Vec<(&'static str, Arc<AtomicU8>, std::thread::Thread)>,
   status: Option<ExitStatus>,
@@ -40,6 +51,8 @@ impl Process {
     Self {
       child,
       inputs: Vec::new(),
+      finished: Vec::new(),
+      exited: Arc::default(),
       events,
       readers: Vec::new(),
       status: None,
@@ -71,7 +84,22 @@ impl Process {
       });
     }
     self.status = Some(status);
-    self.inputs.clear();
+    for (name, input) in std::mem::take(&mut self.inputs) {
+      self.close(name, input);
+    }
+  }
+
+  fn close(&mut self, name: &'static str, input: Input) {
+    match input {
+      Input::Idle(start) => {
+        let _ = start(None);
+        self.open_streams -= 1;
+        self.finished.push(name);
+      }
+      Input::Open(writes) => {
+        let _ = writes.send(None);
+      }
+    }
   }
 
   fn code(&self) -> Option<i32> {
@@ -127,45 +155,52 @@ impl Process {
     sender: &SyncSender<Event>,
     wake: &Waker,
     close: fn(W),
-  ) -> io::Result<()> {
-    let (input, writes) = mpsc::channel::<Option<Vec<u8>>>();
-    self.inputs.push((name, input));
+  ) {
     self.open_streams += 1;
     let (sender, wake) = (sender.clone(), wake.clone());
-    std::thread::Builder::new()
-      .name(format!("apps-{name}"))
-      .spawn(move || {
-        while let Ok(Some(mut bytes)) = writes.recv() {
-          // A burst of small writes, like IPC messages, costs one write, one event and one wake.
-          let (mut count, mut open) = (1, true);
-          while open && bytes.len() < 1 << 20 {
-            match writes.try_recv() {
-              Ok(Some(more)) => {
-                bytes.extend_from_slice(&more);
-                count += 1;
+    let start = move |first: Option<Vec<u8>>| {
+      let (input, writes) = mpsc::channel::<Option<Vec<u8>>>();
+      let Some(first) = first else {
+        close(pipe);
+        return Ok(input);
+      };
+      let _ = input.send(Some(first));
+      std::thread::Builder::new()
+        .name(format!("apps-{name}"))
+        .spawn(move || {
+          while let Ok(Some(mut bytes)) = writes.recv() {
+            // A burst of small writes, like IPC messages, costs one write, one event and one wake.
+            let (mut count, mut open) = (1, true);
+            while open && bytes.len() < 1 << 20 {
+              match writes.try_recv() {
+                Ok(Some(more)) => {
+                  bytes.extend_from_slice(&more);
+                  count += 1;
+                }
+                Ok(None) => open = false,
+                Err(_) => break,
               }
-              Ok(None) => open = false,
-              Err(_) => break,
+            }
+            if let Err(error) = pipe.write_all(&bytes) {
+              let _ = sender.send(Event::Error(name, error));
+              break;
+            }
+            if sender.send(Event::Written(name, count)).is_err() {
+              return;
+            }
+            wake.wake();
+            if !open {
+              break;
             }
           }
-          if let Err(error) = pipe.write_all(&bytes) {
-            let _ = sender.send(Event::Error(name, error));
-            break;
+          close(pipe);
+          if sender.send(Event::Finish(name)).is_ok() {
+            wake.wake();
           }
-          if sender.send(Event::Written(name, count)).is_err() {
-            return;
-          }
-          wake.wake();
-          if !open {
-            break;
-          }
-        }
-        close(pipe);
-        if sender.send(Event::Finish(name)).is_ok() {
-          wake.wake();
-        }
-      })?;
-    Ok(())
+        })?;
+      Ok(input)
+    };
+    self.inputs.push((name, Input::Idle(Box::new(start))));
   }
 
   fn pipe_out(
@@ -183,7 +218,7 @@ impl Process {
       outputs.push((name, Box::new(pipe.try_clone()?)));
       self.pipe_in(name, pipe, sender, wake, |pipe| {
         let _ = pipe.shutdown(std::net::Shutdown::Write);
-      })?;
+      });
     }
     for (name, mut pipe) in outputs {
       self.open_streams += 1;
@@ -396,14 +431,15 @@ impl Process {
       pipes,
       outputs,
     )?;
-    let (exited, waker) = (sender.clone(), wake.clone());
+    let (exited, flag, waker) = (sender.clone(), process.exited.clone(), wake.clone());
+    // This runs on the network thread, which must not wait for a full queue. The flag tells the exit then.
     crate::node::on_exit(exit, move || {
-      if exited.send(Event::Exit).is_ok() {
-        waker.wake();
-      }
+      flag.store(true, Ordering::Release);
+      let _ = exited.try_send(Event::Exit);
+      waker.wake();
     })?;
     if let Some(pipe) = stdin {
-      process.pipe_in("stdin", pipe, &sender, &wake, drop)?;
+      process.pipe_in("stdin", pipe, &sender, &wake, drop);
     }
     wake.wake();
     Ok(Ok((process, pid)))
@@ -452,11 +488,21 @@ impl Process {
       } else {
         "Child stream is closed"
       })?;
-    match bytes {
-      None => self.inputs.remove(index).1.send(None)?,
-      Some(bytes) => self.inputs[index]
-        .1
-        .send(Some(crate::node::bytes(bytes)?.to_vec()))?,
+    let (name, input) = self.inputs.remove(index);
+    match (input, bytes) {
+      (input, None) => self.close(name, input),
+      (Input::Open(writes), Some(bytes)) => {
+        writes.send(Some(crate::node::bytes(bytes)?.to_vec()))?;
+        self.inputs.push((name, Input::Open(writes)));
+      }
+      (Input::Idle(start), Some(bytes)) => match start(Some(crate::node::bytes(bytes)?.to_vec())) {
+        Ok(writes) => self.inputs.push((name, Input::Open(writes))),
+        Err(error) => {
+          self.open_streams -= 1;
+          self.finished.push(name);
+          return Err(error.into());
+        }
+      },
     }
     Ok(())
   }
@@ -464,7 +510,10 @@ impl Process {
   #[cfg(unix)]
   fn flush(&mut self, stream: &Value) -> Result<()> {
     if let Some(index) = self.inputs.iter().position(|(name, _)| stream == *name) {
-      self.inputs.remove(index).1.send(None)?;
+      let Input::Open(writes) = self.inputs.remove(index).1 else {
+        return Ok(());
+      };
+      writes.send(None)?;
       // A parent that stops reading must not keep this process from exiting.
       let deadline = Instant::now() + Duration::from_secs(1);
       while let Ok(event) = self
@@ -517,7 +566,6 @@ impl Process {
       self.spawned = true;
       events.push(json!({"id": id, "event": "spawn"}));
     }
-    let mut exited = false;
     for (index, event) in self.events.try_iter().take(8).enumerate() {
       if index == 7 {
         Waker::current().wake();
@@ -534,19 +582,19 @@ impl Process {
                         self.open_streams -= 1;
                         json!({"id": id, "event": "end", "stream": stream})
                     }
-                    Event::Exit => {
-                        exited = true;
-                        continue;
-                    }
+                    Event::Exit => continue,
                 });
     }
-    if exited
+    if self.exited.load(Ordering::Acquire)
       && self.status.is_none()
       && let Some(child) = &mut self.child
       && let Some(status) = child.try_wait()?
     {
       self.exit(status);
       events.push(json!({"id": id, "event": "exit", "code": self.code(), "signal": self.signal}));
+    }
+    for stream in self.finished.drain(..) {
+      events.push(json!({"id": id, "event": "finish", "stream": stream}));
     }
     if (self.status.is_some() || self.child.is_none()) && self.open_streams == 0 {
       events.push(json!({"id": id, "event": "close", "code": self.code(), "signal": self.signal}));
@@ -559,6 +607,9 @@ impl Process {
   fn wait(&mut self, deadline: Option<Instant>, limit: usize, kill_signal: &str) -> Result<Output> {
     let (mut stdout, mut stderr) = (Vec::<u8>::new(), Vec::<u8>::new());
     let error = loop {
+      if self.status.is_none() && self.exited.load(Ordering::Acquire) {
+        self.reap()?;
+      }
       if self.status.is_some() && self.open_streams == 0 {
         break None;
       }

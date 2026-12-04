@@ -97,6 +97,13 @@ fn stat(meta: &fs::Metadata) -> Value {
 // Handles start here, so smaller descriptors are the ones that this process inherited, like fd 3 from a parent.
 const FIRST_HANDLE: u64 = 1 << 20;
 
+// Only a descriptor without close-on-exec can come from the parent. The runtime opens its own with the flag, so
+// scripts can't use or close them.
+#[cfg(unix)]
+fn inherited(id: u64) -> bool {
+  id < FIRST_HANDLE && unsafe { libc::fcntl(id as libc::c_int, libc::F_GETFD) } == 0
+}
+
 #[cfg(unix)]
 const SYNC: i32 = libc::O_SYNC;
 #[cfg(not(unix))]
@@ -185,7 +192,7 @@ impl Files {
       return Ok(file.clone());
     }
     #[cfg(unix)]
-    if id < FIRST_HANDLE {
+    if inherited(id) {
       use std::os::fd::FromRawFd;
       let copy = unsafe { libc::fcntl(id as libc::c_int, libc::F_DUPFD_CLOEXEC, 64) };
       if copy >= 0 {
@@ -580,7 +587,7 @@ impl Files {
         let id = args[0].as_u64().context("Expected descriptor")?;
         let removed = self.0.lock().unwrap().remove(&id).is_some();
         #[cfg(unix)]
-        let closed = id < FIRST_HANDLE && unsafe { libc::close(id as libc::c_int) } == 0;
+        let closed = inherited(id) && unsafe { libc::close(id as libc::c_int) } == 0;
         #[cfg(not(unix))]
         let closed = false;
         if !removed && !closed {
@@ -671,5 +678,26 @@ impl Files {
       }
       _ => system::call(op, args),
     }
+  }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+  use std::os::fd::AsRawFd;
+
+  #[test]
+  fn scripts_reach_only_inherited_descriptors() {
+    let files = super::Files::default();
+    // Descriptors of the runtime have close-on-exec, so scripts can't use or close them.
+    let own = tempfile::tempfile().unwrap();
+    let fd = own.as_raw_fd();
+    assert!(files.call("fstat", &serde_json::json!([fd])).is_err());
+    assert!(files.call("close", &serde_json::json!([fd])).is_err());
+    assert!(own.metadata().is_ok());
+    // A descriptor without the flag is one that a child gets from its parent.
+    let shared = unsafe { libc::fcntl(fd, libc::F_DUPFD, 64) };
+    assert!(files.call("fstat", &serde_json::json!([shared])).is_ok());
+    files.call("close", &serde_json::json!([shared])).unwrap();
+    assert_eq!(unsafe { libc::fcntl(shared, libc::F_GETFD) }, -1);
   }
 }
