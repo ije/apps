@@ -841,4 +841,45 @@ mod process {
       }
     }
   }
+
+  #[test]
+  fn restarts_and_stops_end_the_processes_that_the_app_started() {
+    let mut app = App::new();
+    fs::write(
+      app.directory.path().join("runtime"),
+      "#!/bin/sh\nfd=${1#--bundle-fd=}; shift\nhead -n 1 <&$fd > \"$APPS_RUN_BUNDLE\"\nsleep 30 &\nprintf '%s\\n' \"$!\" >> \"$APPS_RUN_LOG\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    let entry = app.root.join("index.js");
+    fs::write(&entry, "console.log(1);").unwrap();
+    app.child = Some(
+      app
+        .command()
+        .arg("--watch")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    app.wait(1);
+    let alive = |pid: &str| {
+      Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    };
+    let first = app.launches().trim().to_owned();
+    assert!(alive(&first));
+    fs::write(&entry, "console.log(2);").unwrap();
+    app.wait(2);
+    assert!(
+      !alive(&first),
+      "Process {first} of the first app is still running"
+    );
+    assert_eq!(app.stop().unwrap().code(), Some(130));
+    for pid in app.launches().lines() {
+      assert!(!alive(pid), "Process {pid} is still running");
+    }
+  }
 }
