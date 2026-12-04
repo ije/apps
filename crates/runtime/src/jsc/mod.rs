@@ -194,6 +194,8 @@ pub struct JavaScriptCore {
   run_deferred: unsafe extern "C" fn(Ptr) -> bool,
   wait_delay: unsafe extern "C" fn(Ptr) -> f64,
   deferred_waker: std::cell::OnceCell<Box<Waker>>,
+  // Chunks that JSC reads in place. They go with the VM, after `group_release`.
+  pub(crate) chunks: RefCell<Vec<bytes::Bytes>>,
   set_name: unsafe extern "C" fn(Ptr, Ptr),
   execution_limit: Limit,
   create: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
@@ -490,6 +492,7 @@ impl JavaScriptCore {
         run_deferred: *library.get(b"JSContextGroupRunDeferredWork\0")?,
         wait_delay: *library.get(b"JSContextGroupWaitDelay\0")?,
         deferred_waker: Default::default(),
+        chunks: Default::default(),
         contents: payload::Contents {
           take: *library.get(b"JSObjectTakeContents\0")?,
           bytes: *library.get(b"JSContentsGetBytes\0")?,

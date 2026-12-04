@@ -807,6 +807,23 @@ mod tests {
   }
 
   #[test]
+  fn the_vm_keeps_each_chunk_once_and_frees_it_with_itself() {
+    let chunk = bytes::Bytes::from(b"globalThis.runs = (globalThis.runs ?? 0) + 1".to_vec());
+    let host = Rc::new(RefCell::new(Host::default()));
+    let scripts = std::collections::HashMap::from([("script-1.js".to_owned(), chunk.clone())]);
+    host
+      .borrow_mut()
+      .update_app(|app| app.scripts = std::sync::Arc::new(scripts));
+    let api = JavaScriptCore::load().unwrap();
+    let main = JsContext::new(api.clone(), host.clone(), Role::Main).unwrap();
+    let script = "__appsChunk('script-1.js'); __appsChunk('script-1.js'); runs";
+    assert_eq!(main.eval(script, "test").unwrap(), "2");
+    assert_eq!(api.chunks.borrow().len(), 1);
+    drop((main, api, host));
+    assert!(chunk.is_unique());
+  }
+
+  #[test]
   fn mapped_scripts_run_in_place_and_keep_their_mapping() {
     let map = |source: &[u8]| {
       let mut map = memmap2::MmapMut::map_anon(source.len()).unwrap();
