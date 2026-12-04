@@ -135,10 +135,12 @@ pub fn run(
   // removes it.
   let dev_folder = (rust.is_none() || mcp.is_some())
     .then(|| {
-      let mut folder = tempfile::Builder::new();
       #[cfg(unix)]
-      folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-      folder.tempdir()
+      return tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir();
+      #[cfg(not(unix))]
+      tempfile::Builder::new().tempdir()
     })
     .transpose()?;
   let dev_bundle = dev_folder
