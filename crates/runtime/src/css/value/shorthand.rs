@@ -675,8 +675,10 @@ pub(crate) fn expand(key: &str, value: &str, out: &mut Vec<(String, String)>) ->
         "none".to_owned(),
         "currentcolor".to_owned(),
       );
+      // Each part comes once.
+      let mut seen = 0u8;
       for &part in &parts {
-        if matches!(
+        let (slot, bit) = if matches!(
           part,
           "none"
             | "hidden"
@@ -690,14 +692,19 @@ pub(crate) fn expand(key: &str, value: &str, out: &mut Vec<(String, String)>) ->
             | "outset"
             | "auto"
         ) {
-          style = part.into();
+          (&mut style, 1)
         } else if matches!(part, "thin" | "medium" | "thick")
           || length(part) && !part.starts_with("var(")
         {
-          width = part.into();
+          (&mut width, 2)
         } else {
-          color = part.into();
+          (&mut color, 4)
+        };
+        if seen & bit != 0 {
+          return true;
         }
+        seen |= bit;
+        *slot = part.into();
       }
       names
         .chunks(3)
@@ -895,12 +902,30 @@ pub(crate) fn expand(key: &str, value: &str, out: &mut Vec<(String, String)>) ->
             {
               return true;
             }
-            "italic" => values[0] = part.into(),
-            _ if part.starts_with("oblique") => values[0] = part.into(),
-            "small-caps" => values[1] = part.into(),
-            "bold" | "bolder" | "lighter" => values[2] = part.into(),
-            _ if part.ends_with("condensed") || part.ends_with("expanded") => {
-              values[3] = part.into()
+            // Each of these comes once, and `oblique` can take an angle in [-90deg, 90deg].
+            "italic" | "oblique" | "small-caps" | "bold" | "bolder" | "lighter" | "condensed"
+            | "semi-condensed" | "extra-condensed" | "ultra-condensed" | "expanded"
+            | "semi-expanded" | "extra-expanded" | "ultra-expanded" => {
+              let slot = match part {
+                "italic" | "oblique" => 0,
+                "small-caps" => 1,
+                "bold" | "bolder" | "lighter" => 2,
+                _ => 3,
+              };
+              if values[slot] != "normal" {
+                return true;
+              }
+              values[slot] = part.into();
+              if part == "oblique"
+                && let Some(angle) = parts.get(index + 1).filter(|angle| {
+                  Lengths::new(16., 100., 100.)
+                    .math(angle, f32::NAN, &[])
+                    .is_some_and(|(angle, kind)| kind == Kind::Angle && angle.abs() <= 90.)
+                })
+              {
+                values[0] = format!("oblique {}", angle.to_ascii_lowercase());
+                index += 1;
+              }
             }
             "normal" => {}
             // Like Chrome, `0` is the size, and another weight out of [1, 1000] makes the whole value

@@ -277,16 +277,20 @@ pub(crate) fn supports(name: &str, value: &str) -> Option<bool> {
     }));
   }
   let grammar = grammar(name)?;
-  // Like Chrome, a border, outline or column rule takes no negative width.
+  // Like Chrome, a border, outline or column rule takes no negative width, and its width, style and color
+  // each come once.
   if (matches!(name, "column-rule" | "outline" | "border")
     || name.starts_with("border-")
       && !name.contains("radius")
       && !name.contains("image")
       && !name.contains("spacing"))
-    && components(&lower, ' ').iter().any(|part| {
+    && (components(&lower, ' ').iter().any(|part| {
       part
         .strip_prefix('-')
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+    }) || !lower.contains("var(") && {
+      let mut parts = Vec::new();
+      expand(name, &lower, &mut parts) && parts.is_empty()
     })
   {
     return Some(false);
@@ -401,7 +405,7 @@ pub(crate) fn fold(name: &str, value: &str) -> Option<String> {
   }
   (kind == Kind::Number).then(|| {
     if integer {
-      (value.round() as i64).to_string()
+      ((value + 0.5).floor() as i64).to_string()
     } else {
       (value as f32 + 0.).to_string()
     }
@@ -992,15 +996,16 @@ fn matches(syntax: &str, value: &str, exact: bool) -> bool {
                     "<color>" => {
                         value.eq_ignore_ascii_case("currentcolor")
                             || color(value).is_some()
-                            || (value.contains("(from ") || value.contains("contrast-color("))
+                            || (value.contains("(from ")
+                                || value.contains("contrast-color(")
+                                || value.starts_with("color-mix("))
                                 && color(
                                     &value.to_ascii_lowercase().replace("currentcolor", "black"),
                                 )
                                 .is_some()
-                            || ["light-dark(", "color-mix("]
-                                .iter()
-                                .any(|function| value.starts_with(function) && value.ends_with(')'))
-                            || value.starts_with("contrast-color(") && value.contains("light-dark(")
+                            || value.starts_with("light-dark(") && value.ends_with(')')
+                            || (value.starts_with("contrast-color(") || value.starts_with("color-mix("))
+                                && value.contains("light-dark(")
                     }
                     "<custom-ident>" => {
                         !value.is_empty()
@@ -1033,10 +1038,9 @@ fn matches(syntax: &str, value: &str, exact: bool) -> bool {
                     "<size>" => syntax_matches("min-content|max-content|fit-content|stretch|<calc-size>|-webkit-fill-available|-webkit-min-content|-webkit-max-content|-webkit-fit-content", value),
                     "<calc-size>" => calc_size(value).is_some_and(|(basis, size)| {
                         let sized = |part: &str| part.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| word.eq_ignore_ascii_case("size"));
-                        let size = with_size(size, "(1px)");
-                        ((basis.eq_ignore_ascii_case("any") && !sized(calc_size(value).map_or("", |(_, size)| size)))
+                        ((basis.eq_ignore_ascii_case("any") && !sized(size))
                             || syntax_matches("auto|<length-percentage>|min-content|max-content|fit-content|stretch|<calc-size>", basis))
-                            && syntax_matches("<length-percentage>", &format!("calc({size})"))
+                            && syntax_matches("<length-percentage>", &format!("calc({})", with_size(size, "(1px)")))
                     }),
                     // A place, which can have an overflow position before it.
                     "<place>" | "<place-self>" | "<place-side>" | "<place-anchor>" => {

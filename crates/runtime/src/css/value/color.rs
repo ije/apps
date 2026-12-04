@@ -1,5 +1,5 @@
 use crate::css::{
-  value::tokens::components, value::tokens::number, value::units::Kind, value::units::Lengths,
+  Memo, value::tokens::components, value::tokens::number, value::units::Kind, value::units::Lengths,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -64,20 +64,39 @@ const SYSTEM_COLORS: [(&str, u32, &str); 20] = [
 
 pub(crate) fn serialize(value: &str) -> Option<String> {
   thread_local! {
-      static SERIALIZED: std::cell::RefCell<rustc_hash::FxHashMap<Box<str>, Option<String>>> =
+      static SERIALIZED: std::cell::RefCell<Memo<Box<str>, Option<String>, 512>> =
           Default::default();
   }
-  if let Some(text) = SERIALIZED.with_borrow(|memo| memo.get(value).cloned()) {
+  if let Some(text) = SERIALIZED.with_borrow_mut(|memo| memo.get(value).cloned()) {
     return text;
   }
   let text = (|| {
     let lower = value.trim().to_ascii_lowercase();
-    let (mut space, mut channels, alpha) = parse(&lower, 0)?;
     let function = lower.split_once('(').map_or("", |(name, _)| name);
     let own = matches!(
       function,
       "color" | "color-mix" | "lab" | "lch" | "oklab" | "oklch"
     ) || lower.contains("(from ");
+    if !own {
+      let (rgb, alpha) = color(value)?;
+      let fraction = f32::from(alpha) / 255.;
+      let short = (fraction * 100.).round() / 100.;
+      return Some(match alpha {
+        255 => format!("rgb({}, {}, {})", rgb >> 16, rgb >> 8 & 255, rgb & 255),
+        _ => format!(
+          "rgba({}, {}, {}, {})",
+          rgb >> 16,
+          rgb >> 8 & 255,
+          rgb & 255,
+          if (short * 255.).round() as u8 == alpha {
+            short
+          } else {
+            (fraction * 1000.).round() / 1000.
+          }
+        ),
+      });
+    }
+    let (mut space, mut channels, alpha) = parse(&lower, 0)?;
     if matches!(space, Space::Hsl | Space::Hwb) {
       channels = convert(space, channels, Space::Srgb);
       space = Space::Srgb;
@@ -104,25 +123,6 @@ pub(crate) fn serialize(value: &str) -> Option<String> {
       Space::Oklch => "oklch(",
       Space::Hsl | Space::Hwb => "",
     };
-    if !own {
-      let (rgb, alpha) = color(value)?;
-      let fraction = f32::from(alpha) / 255.;
-      let short = (fraction * 100.).round() / 100.;
-      return Some(match alpha {
-        255 => format!("rgb({}, {}, {})", rgb >> 16, rgb >> 8 & 255, rgb & 255),
-        _ => format!(
-          "rgba({}, {}, {}, {})",
-          rgb >> 16,
-          rgb >> 8 & 255,
-          rgb & 255,
-          if (short * 255.).round() as u8 == alpha {
-            short
-          } else {
-            (fraction * 1000.).round() / 1000.
-          }
-        ),
-      });
-    }
     let channels = channels.map(number).join(" ");
     // `none` is NaN.
     Some(if alpha < 1. || alpha.is_nan() {
@@ -134,12 +134,7 @@ pub(crate) fn serialize(value: &str) -> Option<String> {
       format!("{name}{channels})")
     })
   })();
-  SERIALIZED.with_borrow_mut(|memo| {
-    if memo.len() >= 1024 {
-      memo.clear();
-    }
-    memo.insert(value.into(), text.clone());
-  });
+  SERIALIZED.with_borrow_mut(|memo| memo.insert(value.into(), text.clone()));
   text
 }
 
@@ -301,7 +296,7 @@ const EPSILON: f64 = 216. / 24389.;
 type Rgb = Option<((u32, u8), Option<[f32; 3]>)>;
 
 thread_local! {
-    static COLORS: std::cell::RefCell<rustc_hash::FxHashMap<Box<str>, Rgb>> = Default::default();
+    static COLORS: std::cell::RefCell<Memo<Box<str>, Rgb, 512>> = Default::default();
 }
 
 pub fn rgba((rgb, alpha): (u32, u8)) -> renderer::Color {
@@ -351,7 +346,7 @@ pub fn wide_rgb(value: &str) -> Option<(u32, u8)> {
 
 fn lookup(value: &str) -> Rgb {
   let value = value.trim();
-  if let Some(color) = COLORS.with_borrow(|colors| colors.get(value).copied()) {
+  if let Some(color) = COLORS.with_borrow_mut(|colors| colors.get(value).copied()) {
     return color;
   }
   let color = parse(value, 0).map(|(space, channels, alpha)| {
@@ -367,12 +362,7 @@ fn lookup(value: &str) -> Rgb {
       wide.then_some(rgb),
     )
   });
-  COLORS.with_borrow_mut(|colors| {
-    if colors.len() >= 1024 {
-      colors.clear();
-    }
-    colors.insert(value.into(), color);
-  });
+  COLORS.with_borrow_mut(|colors| colors.insert(value.into(), color));
   color
 }
 
