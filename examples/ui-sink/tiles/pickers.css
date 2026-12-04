@@ -576,7 +576,8 @@
   color: var(--tile-accent-ink);
 }
 
-.pk-segments input:focus::placeholder {
+.pk-segments input:focus::placeholder,
+.pk-segments input:focus::selection {
   color: var(--tile-accent-ink);
 }
 

@@ -182,7 +182,7 @@ function Avatar({
   )
 }
 
-/** Splits a formatted hint into keycaps: "Ctrl+Alt+N" or "⌘⌥N". */
+/** Splits a formatted hint into keycaps: "Ctrl+Alt+N" or "⌥⌘N". */
 function Keys({ text }: { text: string }) {
   // The hint wraps its keys in bidi isolates (U+2066…U+2069); keep only the visible keys.
   const visible = text.replace(/[\u2066-\u2069]/g, "")
