@@ -6,7 +6,7 @@ use std::rc::Rc;
 pub const SOFT_HYPHEN: char = '\u{ad}';
 
 /// Other values than `hyphens: manual` with the hyphen of the font.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Hash)]
 pub struct Hyphenation {
   /// Whether soft hyphens break.
   pub manual: bool,

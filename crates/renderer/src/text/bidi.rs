@@ -416,8 +416,13 @@ impl TextLine {
     let mut line = Line {
       glyphs: Vec::with_capacity(logical.glyphs.len()),
       levels: Vec::with_capacity(logical.glyphs.len()),
-      rights: Vec::new(),
-      ..*logical
+      width: logical.width,
+      ascent: logical.ascent,
+      descent: logical.descent,
+      len: logical.len,
+      font_size: logical.font_size,
+      sorted: logical.sorted,
+      ..Line::default()
     };
     let mut pen = match insets {
       Some(_) => px(0.),

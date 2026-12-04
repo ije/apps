@@ -30,6 +30,8 @@ pub struct Line {
   pub(crate) rights: Vec<Pixels>,
   /// Glyph `x` and `index` never decrease, so hit tests can bisect.
   pub(crate) sorted: bool,
+  /// The glyph indexes, sorted and unique, for the text end of a glyph in unsorted lines.
+  pub(crate) starts: std::cell::OnceCell<Box<[u32]>>,
 }
 
 impl Line {
@@ -62,6 +64,18 @@ impl Line {
 
   pub fn nearest_index(&self, x: Pixels) -> usize {
     self.nearest_in(x, 0..self.glyphs.len())
+  }
+
+  /// Where the text of the glyph with `index` ends: the next glyph index of the line, or its end.
+  fn end_of(&self, index: u32) -> usize {
+    let starts = self.starts.get_or_init(|| {
+      let mut all: Vec<u32> = self.glyphs.iter().map(|glyph| glyph.index).collect();
+      all.sort_unstable();
+      all.dedup();
+      all.into()
+    });
+    (starts.get(starts.partition_point(|&start| start <= index)))
+      .map_or(self.len, |&end| end as usize)
   }
 
   fn nearest_in(&self, x: Pixels, glyphs: Range<usize>) -> usize {
@@ -118,11 +132,7 @@ impl Line {
   /// The text offsets at the left and right edges of the glyph at visual place `at`.
   fn edges(&self, at: usize) -> [usize; 2] {
     let index = self.glyphs[at].index;
-    let end = (self.glyphs.iter())
-      .map(|glyph| glyph.index)
-      .filter(|&other| other > index)
-      .min()
-      .map_or(self.len, |end| end as usize);
+    let end = self.end_of(index);
     match self.reversed(at) {
       true => [end, index as usize],
       false => [index as usize, end],
@@ -139,18 +149,14 @@ impl Line {
       let mut start = glyphs.start;
       while start < glyphs.end {
         let level = self.levels[start];
-        let len = (glyphs.start.max(start)..glyphs.end)
+        let len = (start..glyphs.end)
           .take_while(|&at| self.levels[at] == level)
           .count();
         let run = start..start + len;
         start = run.end;
         let indexes = || run.clone().map(|at| self.glyphs[at].index as usize);
         let (low, high) = (indexes().min().unwrap_or(0), indexes().max().unwrap_or(0));
-        let end = (self.glyphs.iter())
-          .map(|glyph| glyph.index as usize)
-          .filter(|&other| other > high)
-          .min()
-          .unwrap_or(self.len);
+        let end = self.end_of(high as u32);
         if !(low..=end).contains(&index) {
           continue;
         }

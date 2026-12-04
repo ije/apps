@@ -108,6 +108,7 @@ impl Banded<'_> {
 }
 
 /// Returns the glyph index that starts each row after the first.
+#[cfg(test)]
 pub(crate) fn breaks(
   line: &Line,
   text: &str,
@@ -140,7 +141,11 @@ pub(crate) fn breaks_beside(
   mut banded: Option<&mut Banded<'_>>,
 ) -> Vec<u32> {
   let width = wrapping.width.unwrap_or_default();
-  let held = |index: usize| nowrap.iter().any(|range| range.contains(&index));
+  // The ranges are sorted and apart.
+  let held = |index: usize| {
+    let at = nowrap.partition_point(|range| range.end <= index);
+    nowrap.get(at).is_some_and(|range| range.contains(&index))
+  };
   // Like Chromium, preserved tabs turn balance and pretty off.
   let even = wrapping.wrap != TextWrap::Wrap
     && wrapping.max_lines.is_none()
