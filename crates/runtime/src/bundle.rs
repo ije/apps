@@ -532,12 +532,18 @@ pub fn from_descriptor(fd: usize) -> Result<(Bundle, impl std::io::BufRead + Sen
   };
   #[cfg(windows)]
   let input = unsafe {
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows::Win32::Foundation::{
       HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
     };
-    SetHandleInformation(HANDLE(fd as _), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
-    fs::File::from_raw_handle(fd as _)
+    // No handle is 0, so 0 is standard input, as on Unix.
+    let handle = if fd == 0 {
+      std::io::stdin().as_raw_handle()
+    } else {
+      fd as _
+    };
+    SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+    fs::File::from_raw_handle(handle)
   };
   let mut input = std::io::BufReader::new(input);
   let mut line = Vec::new();

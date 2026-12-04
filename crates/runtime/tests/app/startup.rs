@@ -393,6 +393,8 @@ fn checks_run_every_timer_that_is_due_at_startup() {
   assert!(text.contains("LAST AFTER 16"), "{text}");
 }
 
+// Only macOS and Linux libraries have a build ID for the cache.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_damaged_bytecode_cache_is_not_used() {
   let directory = tempfile::tempdir().unwrap();

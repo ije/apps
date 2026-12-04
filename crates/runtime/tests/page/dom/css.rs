@@ -192,7 +192,11 @@ fn computed_styles_follow_random_tree_changes() {
             () => { const el = box.children[random(box.children.length)]; if (el) el.remove(); },
             () => { const el = holder(); if (!el.id) el.remove(); },
         ];
-        for (; step < 200; step++) {
+    "#, "test").unwrap();
+  // Each run takes 20 steps, so a slow debug build stays below the time limit of page scripts.
+  for _ in 0..10 {
+    engine.eval(r#"
+        for (const end = step + 20; step < end; step++) {
             for (let count = 1 + random(3); count--;) steps[random(steps.length)]();
             if (list.children.length > 30) list.replaceChildren(...Array.from(list.children).slice(0, 8));
             if (document.body.querySelectorAll('*').length > 400) box.replaceChildren();
@@ -209,8 +213,14 @@ fn computed_styles_follow_random_tree_changes() {
                 if (back !== place) throw Error(`step ${step}: <${el.tagName} class="${el.className}"> has ${back}, not ${place}`);
             }
         }
-        if (slotted < 100) throw Error(`only ${slotted} slots with nodes`);
     "#, "test").unwrap();
+  }
+  engine
+    .eval(
+      "if (slotted < 100) throw Error(`only ${slotted} slots with nodes`);",
+      "test",
+    )
+    .unwrap();
 }
 
 // Release builds hash only the changed nodes, so this is a check of them.
