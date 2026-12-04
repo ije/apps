@@ -263,7 +263,7 @@ impl Styles {
         .map(|(_, sheet, user)| (sheet.clone(), *user))
         .collect(),
       previous: None,
-      top_layer: !page.top_layer.is_empty(),
+      top_layer: page.top_layer.to_vec(),
     }
   }
 

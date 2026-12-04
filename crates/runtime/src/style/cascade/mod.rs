@@ -313,7 +313,7 @@ impl StyleCache {
 #[derive(Default)]
 pub(crate) struct StyleContext {
   pub shadows: Rc<Shadows>,
-  pub top_layer: bool,
+  pub top_layer: Vec<usize>,
   pub animated: HashMap<usize, Style>,
   pub theme: u32,
   pub scale: f32,
@@ -371,11 +371,17 @@ fn choose<'a>(
       previous.values.len() <= doc.nodes.len() && previous.lengths.list_len() <= 4096
     });
   let mut fast = previous.is_some() && !style_cache.full;
-  // This scan relies on the page setting `top_layer` whenever a node is fullscreen.
-  let fullscreen = context.is_none_or(|context| context.top_layer)
-    && order
-      .iter()
-      .any(|&(id, _)| doc.nodes[id as usize].state & crate::dom::FULLSCREEN != 0);
+  let full = |id: usize| {
+    doc
+      .nodes
+      .get(id)
+      .is_some_and(|node| node.state & crate::dom::FULLSCREEN != 0)
+  };
+  // A fullscreen node is always in the top layer of the page.
+  let fullscreen = match context {
+    Some(context) => (context.top_layer.iter()).any(|&id| full(id) && walk.walk.contains(id)),
+    None => order.iter().any(|&(id, _)| full(id as usize)),
+  };
   let inserted = context.map_or(&[][..], |context| &context.inserted[..]);
   let scale = context.map_or(1., |context| context.scale);
   let metrics = text_system.map(|_| scale);

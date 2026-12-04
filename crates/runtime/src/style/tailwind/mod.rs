@@ -189,6 +189,9 @@ pub(crate) struct Update<'a> {
   pub(crate) added: Vec<(Rc<Stylesheet>, Vec<Rc<Stylesheet>>)>,
   pub(crate) rules: Vec<&'a Rule>,
   pub(crate) keys: &'a FxHashMap<usize, u64>,
+  // The classes that this update compiled first, and the nodes that hold them.
+  pub(crate) compiled: &'a FxHashSet<Box<str>>,
+  pub(crate) holders: &'a [usize],
 }
 
 const INLINE_VALUE: u8 = 1;
@@ -233,6 +236,8 @@ struct Config {
   work: std::cell::Cell<usize>,
   nested: std::cell::Cell<u8>,
   classes: FxHashMap<String, bool>,
+  compiled: FxHashSet<Box<str>>,
+  holders: Vec<usize>,
   scanned: Vec<u64>,
   // The serial of the walk and the latest node revision of the last scan, so the next one reads only the nodes
   // that joined or changed since.
@@ -530,6 +535,8 @@ impl Config {
       }
     }
     let mut fresh = Vec::new();
+    self.compiled.clear();
+    self.holders.clear();
     if self.scanned.len() < doc.nodes.len() {
       self.scanned.resize(doc.nodes.len(), 0);
     }
@@ -574,6 +581,10 @@ impl Config {
           let compiled = self.compile(class, &escape(class), self.important);
           self.classes.insert(class.to_owned(), compiled.is_some());
           if let Some(compiled) = compiled {
+            self.compiled.insert(class.into());
+            if self.holders.last() != Some(&id) {
+              self.holders.push(id);
+            }
             let css = css(&compiled.rules);
             used.push_str(&css);
             let rules = Stylesheet::parse(&css).0.into_iter();
@@ -776,6 +787,8 @@ impl Config {
       added,
       rules,
       keys: &self.keys,
+      compiled: &self.compiled,
+      holders: &self.holders,
     }
   }
 

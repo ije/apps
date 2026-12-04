@@ -214,16 +214,18 @@ impl StyleScope {
       .collect();
     self.push(rules, Some(update.keys), matches);
     self.blocks.extend(blocks.iter().cloned());
-    Some(self.rematch(start, doc, matches))
+    Some(self.rematch(start, doc, matches, Some((update.compiled, update.holders))))
   }
 
   // Forget the matched rules of the nodes that the rules from `start` can match, and mark them dirty. False
-  // means that the rules can also reach other nodes, so only a full pass finds them all.
+  // means that the rules can also reach other nodes, so only a full pass finds them all. When all the rules are
+  // keyed by classes that a Tailwind update compiled first, only the nodes that hold them can match.
   pub(crate) fn rematch(
     &mut self,
     start: usize,
     doc: &Document,
     matches: &mut crate::dom::SelectorCache,
+    compiled: Option<(&rustc_hash::FxHashSet<Box<str>>, &[usize])>,
   ) -> bool {
     let added = self.pseudos.iter().filter(|pseudo| pseudo.2 >= start);
     let passed = added
@@ -241,15 +243,20 @@ impl StyleScope {
       }
     }
     let [ids, classes, tags, attributes, values] = &names;
+    let holders = compiled
+      .filter(|(compiled, _)| {
+        names
+          .iter()
+          .enumerate()
+          .all(|(kind, names)| names.is_empty() || kind == 1)
+          && classes.iter().all(|class| compiled.contains(*class))
+      })
+      .map(|(_, holders)| holders);
     let mut pair = String::new();
-    for (id, node) in doc.nodes.iter().enumerate() {
-      let class = |name: &String| {
-        name
-          .split_ascii_whitespace()
-          .any(|class| classes.contains(class))
-      };
-      let lower = crate::css::selector::lowercase;
-      if (tags.contains(&*lower(&node.tag))
+    let lower = crate::css::selector::lowercase;
+    let mut reached = |id: usize| {
+      let node = &doc.nodes[id];
+      tags.contains(&*lower(&node.tag))
         || !attributes.is_empty()
           && node
             .attrs
@@ -263,12 +270,20 @@ impl StyleScope {
             pair.push_str(value);
             values.contains(pair.as_str())
           })
-        || !classes.is_empty() && node.attrs.get("class").is_some_and(class)
-        || !ids.is_empty()
-          && node
-            .attrs
-            .get("id")
-            .is_some_and(|id| ids.contains(id.as_str())))
+        || !classes.is_empty()
+          && (node.attrs.get("class")).is_some_and(|names| {
+            names
+              .split_ascii_whitespace()
+              .any(|class| classes.contains(class))
+          })
+        || !ids.is_empty() && (node.attrs.get("id")).is_some_and(|id| ids.contains(id.as_str()))
+    };
+    let all: Box<dyn Iterator<Item = usize>> = match holders {
+      Some(holders) => Box::new(holders.iter().copied()),
+      None => Box::new(0..doc.nodes.len()),
+    };
+    for id in all {
+      if reached(id)
         && let Some(matched) = self.nodes.get_mut(id)
       {
         *matched = None;
@@ -861,7 +876,7 @@ impl StyleCache {
               cached.keys[order] = key;
             }
             cached.push(pending, None, &mut self.matches);
-            let local = cached.rematch(start, doc, &mut self.matches);
+            let local = cached.rematch(start, doc, &mut self.matches, None);
             let Collect {
               mut keyframes,
               properties,
