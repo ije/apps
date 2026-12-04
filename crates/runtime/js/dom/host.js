@@ -87,6 +87,8 @@ let stale = true,
   staleAt,
   scrolled = false,
   scrolledAt,
+  // The layout count when this task last read the scroll offsets. Only script scrolls move them during a task.
+  scrollsRead = -1,
   laid = false,
   version = 0,
   shape = 0;
@@ -227,6 +229,7 @@ const call = (name, ...args) => {
   }
   if (name === 'dom.scroll') {
     scrolled = true;
+    scrollsRead = -1;
     scrolledAt = geometry[2];
     version++;
   } else if (

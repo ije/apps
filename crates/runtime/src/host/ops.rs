@@ -208,7 +208,9 @@ pub(super) unsafe extern "C" fn call(
       if values.get(2).is_some_and(|&value| api.to_bool(ctx, value)) {
         crate::web::dom::geometry::layout_flags(&mut page.doc, state, viewport);
       }
-      state.geometry.sync_scroll();
+      if state.geometry.scroll_synced != renderer::scroll_moves() {
+        state.geometry.sync_scroll();
+      }
       if !values.get(1).is_some_and(|&value| api.to_bool(ctx, value)) {
         return Ok(api.make_null(ctx));
       }
